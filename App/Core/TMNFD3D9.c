@@ -1,4 +1,6 @@
 #include "TMNFD3D9.h"
+#include "TMNFCore.h"
+#include "TMNFMetalRenderer.h"
 #include "TMNFWin32.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
@@ -6,6 +8,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+
+static int g_d3d9_present_count = 0;
 
 #define D3D9_MAGIC       0x44334439u
 #define D3D9_OBJ         0x000A1400u
@@ -164,7 +168,17 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
             case 7u: d3d9_fill_caps(com_arg(c, 0)); com_ret(c, 1u, 0u); return 1;
             case 8u: { uint32_t p = com_arg(c, 1); if (p) { gw32(p, 800u); gw32(p + 4u, 600u); gw32(p + 8u, 60u); gw32(p + 12u, 22u); } com_ret(c, 2u, 0u); return 1; }
             case 9u: { uint32_t p = com_arg(c, 0); if (p) { gzero(p, 32u); gw32(p + 0u, 0u); gw32(p + 4u, 1u); } com_ret(c, 1u, 0u); return 1; }
-            case 17u: log_line("D3D9 Present\n"); com_ret(c, 4u, 0u); return 1;
+            case 17u: {
+                g_d3d9_present_count++;
+                log_line("D3D9 Present #%d\n", g_d3d9_present_count);
+                int metal_ok = tmnf_metal_present_frame();
+                log_line("D3D9 Present -> %s: %s\n",
+                         metal_ok ? "Metal present" : "Metal present FAILED",
+                         tmnf_metal_present_log());
+                if (metal_ok) tmnf_core_request_frame_stop();
+                com_ret(c, 4u, 0u);
+                return 1;
+            }
             case 41u: com_ret(c, 0u, 0u); return 1;
             case 42u: com_ret(c, 0u, 0u); return 1;
             case 43u: com_ret(c, 6u, 0u); return 1;

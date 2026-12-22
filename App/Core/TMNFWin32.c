@@ -1,10 +1,15 @@
 #include "TMNFWin32.h"
 #include "TMNFD3D9.h"
+#include "TMNFDInput8.h"
+#include "TMNFCore.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
 #include "x86_mem.h"
 
 #include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,8 +19,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define WIN32_MAX_IMPORTS 512
+#define WIN32_MAX_IMPORTS 2048
 #define WIN32_MAX_FILES 32
+#define WIN32_MAX_FINDS 8
+#define WIN32_MAX_MAPPINGS 8
+#define WIN32_MAX_MISSING 96
 #define WIN32_MAX_MODULES 32
 #define WIN32_HEAP_START 0x01000000u
 #define WIN32_HEAP_END   0x01F00000u
@@ -40,7 +48,20 @@ typedef struct {
     char name[96];
     uint32_t thunk_addr;
     const Win32Def *def;
+    uint8_t logged;
 } Win32Import;
+
+typedef struct {
+    DIR *dir;
+    char dirpath[1024];
+    char pattern[260];
+    int used;
+} WinFind;
+
+typedef struct {
+    uint8_t *data;
+    size_t size;
+} WinMapping;
 
 static char *g_log = NULL;
 static size_t g_log_cap = 0u;
@@ -65,6 +86,22 @@ static uint32_t g_next_module_handle = 0x70000000u;
 static uint32_t g_main_hwnd = WIN32_MAIN_HWND;
 static uint64_t g_perf_base_us = 0u;
 static int g_quit_posted = 0;
+static int g_quit_delivered = 0;
+static uint32_t g_main_wndproc = 0u;
+static char g_main_title[256];
+static int32_t g_cursor_x = 400;
+static int32_t g_cursor_y = 300;
+static int g_cursor_show = 0;
+static WinFind g_finds[WIN32_MAX_FINDS];
+static WinMapping g_mappings[WIN32_MAX_MAPPINGS];
+static uint64_t g_missing_total = 0;
+static char g_missing_names[WIN32_MAX_MISSING][128];
+static uint32_t g_missing_counts[WIN32_MAX_MISSING];
+static int g_missing_distinct = 0;
+static uint32_t g_rand_seed = 1u;
+static uint32_t g_temp_seq = 0u;
+static uint32_t g_window_userdata = 0u;
+static uint32_t g_window_style = 0u;
 
 static int gw_valid(uint32_t addr, uint32_t len) {
     return g_tmnf_guest_base && addr < g_tmnf_guest_size &&
@@ -193,7 +230,11 @@ static int win_processor_feature(CpuState *c) {
     return win_ret(c, 1u, r);
 }
 static int win_last_error(CpuState *c) { return win_ret_noargs(c, g_last_error); }
-static int win_set_last_error(CpuState *c) { g_last_error = arg(c, 0); return win_ret(c, 1u, 0u); }
+static int win_set_last_error(CpuState *c) {
+    g_last_error = arg(c, 0);
+    gw32(TEB_DEFAULT_ADDR + 0x34u, g_last_error);
+    return win_ret(c, 1u, 0u);
+}
 
 static int win_version(CpuState *c) { return win_ret_noargs(c, 0x0A280105u); }
 static int win_version_ex_a(CpuState *c) {
@@ -809,15 +850,1565 @@ static int win_direct3d_create9(CpuState *c) {
     return win_ret(c, 1u, obj);
 }
 
+/* ---- WebAssembly-port compatibility layer --------------------------------- */
+
+static int is_cdecl_dll(const char *dll) {
+    return dll && strcasecmp(dll, "OpenAL32.dll") == 0;
+}
+
+static int is_cdecl_name(const char *dll, const char *name) {
+    if (is_cdecl_dll(dll)) return 1;
+    if (name && (strcasecmp(name, "wsprintfA") == 0 || strcasecmp(name, "wsprintfW") == 0 ||
+                 strcasecmp(name, "wvsprintfA") == 0 || strcasecmp(name, "wvsprintfW") == 0)) return 1;
+    return 0;
+}
+
+static int win_ret_cdecl(CpuState *c, uint32_t eax) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret = gr32(esp);
+    c->gpr[REG_EAX] = eax;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret;
+    return 1;
+}
+
+static uint64_t filetime_from_time(time_t t) {
+    return ((uint64_t)t + 11644473600ULL) * 10000000ULL;
+}
+
+static uint32_t guest_wstr_len(uint32_t addr) {
+    uint32_t n = 0u;
+    while (n < 65536u && gr16(addr + n * 2u) != 0u) n++;
+    return n;
+}
+
+static int win_encode_pointer(CpuState *c) { return win_ret(c, 1u, arg(c, 0)); }
+static int win_decode_pointer(CpuState *c) { return win_ret(c, 1u, arg(c, 0)); }
+
+static uint16_t char_type_bits(uint16_t ch) {
+    if (ch >= 0x41u && ch <= 0x5Au) return 0x0101u;
+    if (ch >= 0x61u && ch <= 0x7Au) return 0x0102u;
+    if (ch >= 0x30u && ch <= 0x39u) return 0x0004u;
+    if (ch == 0x20u || ch == 0x09u || ch == 0x0Au || ch == 0x0Du) return 0x0008u;
+    if (ch < 0x20u || ch == 0x7Fu) return 0x0020u;
+    return 0x0010u;
+}
+
+static int win_get_string_type_w(CpuState *c) {
+    uint32_t src = arg(c, 1), out = arg(c, 3);
+    int32_t cnt = (int32_t)arg(c, 2);
+    uint32_t len;
+    if (cnt == -1) len = guest_wstr_len(src) + 1u;
+    else if (cnt < 0) return win_ret(c, 4u, 0u);
+    else len = (uint32_t)cnt;
+    for (uint32_t i = 0u; i < len && i < 65536u; i++) {
+        gw16(out + i * 2u, char_type_bits(gr16(src + i * 2u)));
+    }
+    return win_ret(c, 4u, 1u);
+}
+
+static int win_get_string_type_a(CpuState *c) {
+    uint32_t src = arg(c, 2), out = arg(c, 4);
+    int32_t cnt = (int32_t)arg(c, 3);
+    uint32_t len;
+    if (cnt == -1) {
+        len = 0u;
+        while (len < 4096u && gr8(src + len) != 0u) len++;
+        len++;
+    } else if (cnt < 0) return win_ret(c, 5u, 0u);
+    else len = (uint32_t)cnt;
+    for (uint32_t i = 0u; i < len && i < 65536u; i++) {
+        gw16(out + i * 2u, char_type_bits(gr8(src + i)));
+    }
+    return win_ret(c, 5u, 1u);
+}
+
+static int win_lcmap_string_a(CpuState *c) {
+    uint32_t flags = arg(c, 1), src = arg(c, 2), dst = arg(c, 4);
+    int32_t cch_src = (int32_t)arg(c, 3), cch_dst = (int32_t)arg(c, 5);
+    char buf[512];
+    size_t len = 0u;
+    if (cch_src == -1) {
+        while (len + 1u < sizeof(buf) && gr8(src + (uint32_t)len) != 0u) {
+            buf[len] = (char)gr8(src + (uint32_t)len);
+            len++;
+        }
+        buf[len++] = '\0';
+    } else {
+        len = (size_t)cch_src < sizeof(buf) ? (size_t)cch_src : sizeof(buf) - 1u;
+        for (size_t i = 0u; i < len; i++) buf[i] = (char)gr8(src + (uint32_t)i);
+    }
+    if ((flags & 0x100u) != 0u) for (size_t i = 0u; i < len; i++) buf[i] = (char)tolower((unsigned char)buf[i]);
+    if ((flags & 0x200u) != 0u) for (size_t i = 0u; i < len; i++) buf[i] = (char)toupper((unsigned char)buf[i]);
+    if (cch_dst == 0) return win_ret(c, 6u, (uint32_t)len);
+    uint32_t n = (uint32_t)len < (uint32_t)cch_dst ? (uint32_t)len : (uint32_t)cch_dst;
+    for (uint32_t i = 0u; i < n; i++) gw8(dst + i, (uint8_t)buf[i]);
+    return win_ret(c, 6u, n);
+}
+
+static int win_lcmap_string_w(CpuState *c) {
+    uint32_t flags = arg(c, 1), src = arg(c, 2), dst = arg(c, 4);
+    int32_t cch_src = (int32_t)arg(c, 3), cch_dst = (int32_t)arg(c, 5);
+    uint16_t buf[512];
+    size_t len = 0u;
+    if (cch_src == -1) {
+        while (len + 1u < sizeof(buf) / sizeof(buf[0])) {
+            buf[len] = gr16(src + (uint32_t)len * 2u);
+            if (buf[len] == 0u) break;
+            len++;
+        }
+        buf[len++] = 0u;
+    } else {
+        len = (size_t)cch_src < sizeof(buf) / sizeof(buf[0]) ? (size_t)cch_src : sizeof(buf) / sizeof(buf[0]) - 1u;
+        for (size_t i = 0u; i < len; i++) buf[i] = gr16(src + (uint32_t)i * 2u);
+    }
+    for (size_t i = 0u; i < len; i++) {
+        if ((flags & 0x100u) != 0u && buf[i] >= 'A' && buf[i] <= 'Z') buf[i] = (uint16_t)(buf[i] + 32u);
+        if ((flags & 0x200u) != 0u && buf[i] >= 'a' && buf[i] <= 'z') buf[i] = (uint16_t)(buf[i] - 32u);
+    }
+    if (cch_dst == 0) return win_ret(c, 6u, (uint32_t)len);
+    uint32_t n = (uint32_t)len < (uint32_t)cch_dst ? (uint32_t)len : (uint32_t)cch_dst;
+    for (uint32_t i = 0u; i < n; i++) gw16(dst + i * 2u, buf[i]);
+    return win_ret(c, 6u, n);
+}
+
+static int win_compare_string_w(CpuState *c) {
+    uint32_t flags = arg(c, 1), a_ptr = arg(c, 2), b_ptr = arg(c, 4);
+    int32_t a_len = (int32_t)arg(c, 3), b_len = (int32_t)arg(c, 5);
+    char a[512], b[512];
+    if (a_len == -1) guest_wstr(a_ptr, a, sizeof(a));
+    else { size_t n = (size_t)a_len < sizeof(a) - 1u ? (size_t)a_len : sizeof(a) - 1u; for (size_t i = 0u; i < n; i++) a[i] = (char)(gr16(a_ptr + (uint32_t)i * 2u) & 0xFFu); a[n] = 0; }
+    if (b_len == -1) guest_wstr(b_ptr, b, sizeof(b));
+    else { size_t n = (size_t)b_len < sizeof(b) - 1u ? (size_t)b_len : sizeof(b) - 1u; for (size_t i = 0u; i < n; i++) b[i] = (char)(gr16(b_ptr + (uint32_t)i * 2u) & 0xFFu); b[n] = 0; }
+    int r = (flags & 1u) ? strcasecmp(a, b) : strcmp(a, b);
+    return win_ret(c, 6u, r < 0 ? 1u : (r > 0 ? 3u : 2u));
+}
+
+static int win_compare_string_a(CpuState *c) {
+    uint32_t flags = arg(c, 1), a_ptr = arg(c, 2), b_ptr = arg(c, 4);
+    int32_t a_len = (int32_t)arg(c, 3), b_len = (int32_t)arg(c, 5);
+    char a[512], b[512];
+    if (a_len == -1) guest_cstr(a_ptr, a, sizeof(a));
+    else { size_t n = (size_t)a_len < sizeof(a) - 1u ? (size_t)a_len : sizeof(a) - 1u; for (size_t i = 0u; i < n; i++) a[i] = (char)gr8(a_ptr + (uint32_t)i); a[n] = 0; }
+    if (b_len == -1) guest_cstr(b_ptr, b, sizeof(b));
+    else { size_t n = (size_t)b_len < sizeof(b) - 1u ? (size_t)b_len : sizeof(b) - 1u; for (size_t i = 0u; i < n; i++) b[i] = (char)gr8(b_ptr + (uint32_t)i); b[n] = 0; }
+    int r = (flags & 1u) ? strcasecmp(a, b) : strcmp(a, b);
+    return win_ret(c, 6u, r < 0 ? 1u : (r > 0 ? 3u : 2u));
+}
+
+static int win_lstrlen_a(CpuState *c) {
+    char s[4096]; guest_cstr(arg(c, 0), s, sizeof(s));
+    return win_ret(c, 1u, (uint32_t)strlen(s));
+}
+static int win_lstrlen_w(CpuState *c) {
+    return win_ret(c, 1u, guest_wstr_len(arg(c, 0)));
+}
+static int win_lstrcmp_a(CpuState *c) {
+    char a[1024], b[1024]; guest_cstr(arg(c, 0), a, sizeof(a)); guest_cstr(arg(c, 1), b, sizeof(b));
+    int r = strcmp(a, b);
+    return win_ret(c, 2u, (uint32_t)(r < 0 ? -1 : (r > 0 ? 1 : 0)));
+}
+static int win_lstrcmpi_w(CpuState *c) {
+    char a[1024], b[1024]; guest_wstr(arg(c, 0), a, sizeof(a)); guest_wstr(arg(c, 1), b, sizeof(b));
+    int r = strcasecmp(a, b);
+    return win_ret(c, 2u, (uint32_t)(r < 0 ? -1 : (r > 0 ? 1 : 0)));
+}
+static int win_lstrcpy_a(CpuState *c) {
+    uint32_t dst = arg(c, 0); char s[4096]; guest_cstr(arg(c, 1), s, sizeof(s));
+    guest_write_cstr(dst, s, 4096u);
+    return win_ret(c, 2u, dst);
+}
+static int win_lstrcpy_w(CpuState *c) {
+    uint32_t dst = arg(c, 0); char s[2048]; guest_wstr(arg(c, 1), s, sizeof(s));
+    guest_write_wstr(dst, s, 2048u);
+    return win_ret(c, 2u, dst);
+}
+static int win_lstrcpyn_w(CpuState *c) {
+    uint32_t dst = arg(c, 0), cap = arg(c, 2); char s[2048]; guest_wstr(arg(c, 1), s, sizeof(s));
+    if (cap > 0u) guest_write_wstr(dst, s, cap);
+    return win_ret(c, 3u, dst);
+}
+static int win_lstrcat_a(CpuState *c) {
+    char a[2048], b[2048]; guest_cstr(arg(c, 0), a, sizeof(a)); guest_cstr(arg(c, 1), b, sizeof(b));
+    size_t la = strlen(a); if (la + strlen(b) + 1u < sizeof(a)) strcat(a, b);
+    guest_write_cstr(arg(c, 0), a, 2048u);
+    return win_ret(c, 2u, arg(c, 0));
+}
+static int win_lstrcat_w(CpuState *c) {
+    char a[2048], b[2048]; guest_wstr(arg(c, 0), a, sizeof(a)); guest_wstr(arg(c, 1), b, sizeof(b));
+    size_t la = strlen(a); if (la + strlen(b) + 1u < sizeof(a)) strcat(a, b);
+    guest_write_wstr(arg(c, 0), a, 2048u);
+    return win_ret(c, 2u, arg(c, 0));
+}
+
+static void write_win32_file_attributes(uint32_t p, const struct stat *st, int ok) {
+    if (!gw_valid(p, 36u)) return;
+    memset(g_tmnf_guest_base + p, 0, 36u);
+    if (!ok) return;
+    gw32(p + 0u, S_ISDIR(st->st_mode) ? 0x10u : 0x80u);
+    uint64_t ft = filetime_from_time(st->st_mtime);
+    gw64(p + 4u, ft); gw64(p + 12u, ft); gw64(p + 20u, ft);
+    gw32(p + 28u, (uint32_t)((uint64_t)st->st_size >> 32));
+    gw32(p + 32u, (uint32_t)st->st_size);
+}
+
+static int win_get_file_attributes_ex_w(CpuState *c) {
+    char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
+    char path[1024]; resolve_game_path(name, path, sizeof(path));
+    struct stat st;
+    int ok = (stat(path, &st) == 0);
+    write_win32_file_attributes(arg(c, 2), &st, ok);
+    if (!ok) g_last_error = 2u;
+    return win_ret(c, 3u, ok ? 1u : 0u);
+}
+static int win_get_file_attributes_ex_a(CpuState *c) {
+    char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
+    char path[1024]; resolve_game_path(name, path, sizeof(path));
+    struct stat st;
+    int ok = (stat(path, &st) == 0);
+    write_win32_file_attributes(arg(c, 2), &st, ok);
+    if (!ok) g_last_error = 2u;
+    return win_ret(c, 3u, ok ? 1u : 0u);
+}
+
+static int wildcard_ci(const char *pat, const char *name) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return 1;
+            for (; *name; name++) if (wildcard_ci(pat, name)) return 1;
+            return 0;
+        }
+        if (*pat == '?') { if (!*name) return 0; pat++; name++; continue; }
+        if (tolower((unsigned char)*pat) != tolower((unsigned char)*name)) return 0;
+        pat++; name++;
+    }
+    return *name == '\0';
+}
+
+static int read_find_entry(WinFind *f, char *name_out, size_t name_cap,
+                           int *is_dir, uint64_t *size, time_t *mtime) {
+    if (!f || !f->dir) return 0;
+    struct dirent *de;
+    while ((de = readdir(f->dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (!wildcard_ci(f->pattern, de->d_name)) continue;
+        char full[1400];
+        snprintf(full, sizeof(full), "%s/%s", f->dirpath, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        snprintf(name_out, name_cap, "%s", de->d_name);
+        *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        *size = (uint64_t)st.st_size;
+        *mtime = st.st_mtime;
+        return 1;
+    }
+    return 0;
+}
+
+static void write_find_data_w(uint32_t ptr, const char *name, int is_dir, uint64_t size, time_t mtime) {
+    if (!gw_valid(ptr, 592u)) return;
+    memset(g_tmnf_guest_base + ptr, 0, 592u);
+    gw32(ptr + 0u, is_dir ? 0x10u : 0x80u);
+    uint64_t ft = filetime_from_time(mtime);
+    gw64(ptr + 4u, ft); gw64(ptr + 12u, ft); gw64(ptr + 20u, ft);
+    gw32(ptr + 28u, (uint32_t)(size >> 32));
+    gw32(ptr + 32u, (uint32_t)size);
+    guest_write_wstr(ptr + 44u, name, 260u);
+}
+
+static void write_find_data_a(uint32_t ptr, const char *name, int is_dir, uint64_t size, time_t mtime) {
+    if (!gw_valid(ptr, 320u)) return;
+    memset(g_tmnf_guest_base + ptr, 0, 320u);
+    gw32(ptr + 0u, is_dir ? 0x10u : 0x80u);
+    uint64_t ft = filetime_from_time(mtime);
+    gw64(ptr + 4u, ft); gw64(ptr + 12u, ft); gw64(ptr + 20u, ft);
+    gw32(ptr + 28u, (uint32_t)(size >> 32));
+    gw32(ptr + 32u, (uint32_t)size);
+    guest_write_cstr(ptr + 44u, name, 260u);
+}
+
+static int find_slot_for_handle(uint32_t h) {
+    if (h >= 0x500u && h < 0x500u + (uint32_t)WIN32_MAX_FINDS) return (int)(h - 0x500u);
+    return -1;
+}
+
+static uint32_t find_open_pattern(const char *winpat, int wide_out, uint32_t out_ptr) {
+    char path[1024];
+    resolve_game_path(winpat, path, sizeof(path));
+    char *slash = strrchr(path, '/');
+    char dirpath[1024], pattern[260];
+    if (slash) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen >= sizeof(dirpath)) dlen = sizeof(dirpath) - 1u;
+        memcpy(dirpath, path, dlen); dirpath[dlen] = 0;
+        snprintf(pattern, sizeof(pattern), "%s", slash + 1);
+        if (!dirpath[0]) strcpy(dirpath, ".");
+    } else {
+        snprintf(dirpath, sizeof(dirpath), "%s", path);
+        snprintf(pattern, sizeof(pattern), "*");
+    }
+    if (!pattern[0]) snprintf(pattern, sizeof(pattern), "*");
+    int slot = -1;
+    for (int i = 0; i < WIN32_MAX_FINDS; i++) if (!g_finds[i].used) { slot = i; break; }
+    if (slot < 0) { g_last_error = 18u; return 0xFFFFFFFFu; }
+    DIR *d = opendir(dirpath);
+    if (!d) { g_last_error = 2u; return 0xFFFFFFFFu; }
+    WinFind *f = &g_finds[slot];
+    memset(f, 0, sizeof(*f));
+    f->dir = d; f->used = 1;
+    snprintf(f->dirpath, sizeof(f->dirpath), "%s", dirpath);
+    snprintf(f->pattern, sizeof(f->pattern), "%s", pattern);
+    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
+    if (!read_find_entry(f, name, sizeof(name), &is_dir, &size, &mtime)) {
+        closedir(d); memset(f, 0, sizeof(*f));
+        g_last_error = 2u;
+        return 0xFFFFFFFFu;
+    }
+    if (wide_out) write_find_data_w(out_ptr, name, is_dir, size, mtime);
+    else write_find_data_a(out_ptr, name, is_dir, size, mtime);
+    return 0x500u + (uint32_t)slot;
+}
+
+static int win_find_first_file_w(CpuState *c) {
+    char pat[512]; guest_wstr(arg(c, 0), pat, sizeof(pat));
+    uint32_t h = find_open_pattern(pat, 1, arg(c, 1));
+    return win_ret(c, 2u, h);
+}
+static int win_find_first_file_a(CpuState *c) {
+    char pat[512]; guest_cstr(arg(c, 0), pat, sizeof(pat));
+    uint32_t h = find_open_pattern(pat, 0, arg(c, 1));
+    return win_ret(c, 2u, h);
+}
+static int win_find_next_file_w(CpuState *c) {
+    int slot = find_slot_for_handle(arg(c, 0));
+    if (slot < 0 || !g_finds[slot].used) { g_last_error = 18u; return win_ret(c, 2u, 0u); }
+    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
+    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &mtime)) {
+        g_last_error = 18u; return win_ret(c, 2u, 0u);
+    }
+    write_find_data_w(arg(c, 1), name, is_dir, size, mtime);
+    return win_ret(c, 2u, 1u);
+}
+static int win_find_next_file_a(CpuState *c) {
+    int slot = find_slot_for_handle(arg(c, 0));
+    if (slot < 0 || !g_finds[slot].used) { g_last_error = 18u; return win_ret(c, 2u, 0u); }
+    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
+    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &mtime)) {
+        g_last_error = 18u; return win_ret(c, 2u, 0u);
+    }
+    write_find_data_a(arg(c, 1), name, is_dir, size, mtime);
+    return win_ret(c, 2u, 1u);
+}
+static void close_find_slot(int slot) {
+    if (slot >= 0 && slot < WIN32_MAX_FINDS && g_finds[slot].used) {
+        if (g_finds[slot].dir) closedir(g_finds[slot].dir);
+        memset(&g_finds[slot], 0, sizeof(g_finds[slot]));
+    }
+}
+static int win_find_close(CpuState *c) {
+    int slot = find_slot_for_handle(arg(c, 0));
+    close_find_slot(slot);
+    return win_ret(c, 1u, 1u);
+}
+
+static int win_remove_directory_w(CpuState *c) {
+    char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
+    char path[1024]; resolve_game_path(name, path, sizeof(path));
+    return win_ret(c, 1u, rmdir(path) == 0 ? 1u : 0u);
+}
+static int win_remove_directory_a(CpuState *c) {
+    char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
+    char path[1024]; resolve_game_path(name, path, sizeof(path));
+    return win_ret(c, 1u, rmdir(path) == 0 ? 1u : 0u);
+}
+static int win_create_directory_a(CpuState *c) {
+    char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
+    char path[1024]; resolve_game_path(name, path, sizeof(path));
+    mkdir(path, 0755);
+    return win_ret(c, 2u, 1u);
+}
+static int win_copy_file_w(CpuState *c) {
+    char srcw[512], dstw[512]; guest_wstr(arg(c, 0), srcw, sizeof(srcw)); guest_wstr(arg(c, 1), dstw, sizeof(dstw));
+    char src[1024], dst[1024]; resolve_game_path(srcw, src, sizeof(src)); resolve_game_path(dstw, dst, sizeof(dst));
+    FILE *in = fopen(src, "rb"); if (!in) { g_last_error = 2u; return win_ret(c, 3u, 0u); }
+    if (arg(c, 2) && access(dst, F_OK) == 0) { fclose(in); g_last_error = 80u; return win_ret(c, 3u, 0u); }
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); g_last_error = 5u; return win_ret(c, 3u, 0u); }
+    char buf[8192]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+    fclose(in); fclose(out);
+    return win_ret(c, 3u, 1u);
+}
+static int win_move_file_w(CpuState *c) {
+    char srcw[512], dstw[512]; guest_wstr(arg(c, 0), srcw, sizeof(srcw)); guest_wstr(arg(c, 1), dstw, sizeof(dstw));
+    char src[1024], dst[1024]; resolve_game_path(srcw, src, sizeof(src)); resolve_game_path(dstw, dst, sizeof(dst));
+    int ok = (rename(src, dst) == 0);
+    if (!ok) g_last_error = 2u;
+    return win_ret(c, 2u, ok ? 1u : 0u);
+}
+static int win_move_file_ex_w(CpuState *c) {
+    char srcw[512], dstw[512]; guest_wstr(arg(c, 0), srcw, sizeof(srcw)); guest_wstr(arg(c, 1), dstw, sizeof(dstw));
+    char src[1024], dst[1024]; resolve_game_path(srcw, src, sizeof(src)); resolve_game_path(dstw, dst, sizeof(dst));
+    if ((arg(c, 2) & 1u) != 0u) remove(dst);
+    int ok = (rename(src, dst) == 0);
+    if (!ok) g_last_error = 2u;
+    return win_ret(c, 3u, ok ? 1u : 0u);
+}
+static int win_get_short_path_name_w(CpuState *c) {
+    char src[1024]; guest_wstr(arg(c, 0), src, sizeof(src));
+    guest_write_wstr(arg(c, 1), src, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(src));
+}
+static int win_get_short_path_name_a(CpuState *c) {
+    char src[1024]; guest_cstr(arg(c, 0), src, sizeof(src));
+    guest_write_cstr(arg(c, 1), src, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(src));
+}
+static int win_get_long_path_name_w(CpuState *c) {
+    char src[1024]; guest_wstr(arg(c, 0), src, sizeof(src));
+    guest_write_wstr(arg(c, 1), src, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(src));
+}
+static int win_get_long_path_name_a(CpuState *c) {
+    char src[1024]; guest_cstr(arg(c, 0), src, sizeof(src));
+    guest_write_cstr(arg(c, 1), src, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(src));
+}
+static int win_get_full_path_name_w(CpuState *c) {
+    char src[1024]; guest_wstr(arg(c, 0), src, sizeof(src));
+    if (arg(c, 2)) guest_write_wstr(arg(c, 2), src, arg(c, 1));
+    return win_ret(c, 4u, (uint32_t)strlen(src));
+}
+static int win_get_full_path_name_a(CpuState *c) {
+    char src[1024]; guest_cstr(arg(c, 0), src, sizeof(src));
+    if (arg(c, 2)) guest_write_cstr(arg(c, 2), src, arg(c, 1));
+    return win_ret(c, 4u, (uint32_t)strlen(src));
+}
+static int win_get_temp_path_w(CpuState *c) {
+    const char *tmp = "C:\\Users\\Player\\AppData\\Local\\Temp\\";
+    guest_write_wstr(arg(c, 1), tmp, arg(c, 0));
+    return win_ret(c, 2u, (uint32_t)strlen(tmp));
+}
+static int win_get_temp_path_a(CpuState *c) {
+    const char *tmp = "C:\\Users\\Player\\AppData\\Local\\Temp\\";
+    guest_write_cstr(arg(c, 1), tmp, arg(c, 0));
+    return win_ret(c, 2u, (uint32_t)strlen(tmp));
+}
+static int win_get_temp_file_name_w(CpuState *c) {
+    char dir[512], pfx[16]; guest_wstr(arg(c, 0), dir, sizeof(dir)); guest_wstr(arg(c, 1), pfx, sizeof(pfx));
+    uint32_t unique = arg(c, 2) & 0xFFFFu;
+    g_temp_seq = (g_temp_seq + 1u) & 0xFFFFu;
+    if (g_temp_seq == 0u) g_temp_seq = 1u;
+    uint32_t num = unique ? unique : g_temp_seq;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s\\%s%04X.tmp", dir, pfx, num);
+    guest_write_wstr(arg(c, 3), path, 260u);
+    if (unique == 0u) {
+        char host[1024]; resolve_game_path(path, host, sizeof(host));
+        FILE *fp = fopen(host, "wb"); if (fp) fclose(fp);
+    }
+    return win_ret(c, 4u, num);
+}
+static int win_get_private_profile_string_a(CpuState *c) {
+    char sec[128], key[128], def[512], file[512];
+    guest_cstr(arg(c, 0), sec, sizeof(sec));
+    guest_cstr(arg(c, 1), key, sizeof(key));
+    guest_cstr(arg(c, 2), def, sizeof(def));
+    guest_cstr(arg(c, 5), file, sizeof(file));
+    char val[512]; snprintf(val, sizeof(val), "%s", def);
+    char host[1024]; resolve_game_path(file, host, sizeof(host));
+    FILE *fp = fopen(host, "rb");
+    if (fp) {
+        char line[512]; int in_sec = 0;
+        while (fgets(line, sizeof(line), fp)) {
+            char *s = line;
+            while (*s == ' ' || *s == '\t') s++;
+            size_t n = strlen(s);
+            while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = 0;
+            if (!*s || *s == ';') continue;
+            if (*s == '[' && n > 1 && s[n - 1] == ']') {
+                s[n - 1] = 0;
+                in_sec = (strcasecmp(s + 1, sec) == 0);
+                continue;
+            }
+            if (in_sec) {
+                char *eq = strchr(s, '=');
+                if (eq) {
+                    *eq = 0;
+                    char *k = s; size_t kn = strlen(k);
+                    while (kn > 0 && (k[kn - 1] == ' ' || k[kn - 1] == '\t')) k[--kn] = 0;
+                    char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+                    if (strcasecmp(k, key) == 0) { snprintf(val, sizeof(val), "%s", v); break; }
+                }
+            }
+        }
+        fclose(fp);
+    }
+    guest_write_cstr(arg(c, 3), val, arg(c, 4));
+    return win_ret(c, 6u, (uint32_t)strlen(val));
+}
+static int win_get_volume_information_w(CpuState *c) {
+    if (arg(c, 1)) guest_write_wstr(arg(c, 1), "TMNF", arg(c, 2));
+    if (arg(c, 3)) gw32(arg(c, 3), 0x12345678u);
+    if (arg(c, 4)) gw32(arg(c, 4), 255u);
+    if (arg(c, 5)) gw32(arg(c, 5), 0u);
+    if (arg(c, 6)) guest_write_wstr(arg(c, 6), "NTFS", arg(c, 7));
+    return win_ret(c, 8u, 1u);
+}
+static int win_get_disk_free_space_ex_w(CpuState *c) {
+    uint64_t freeb = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (arg(c, 1)) gw64(arg(c, 1), freeb);
+    if (arg(c, 2)) gw64(arg(c, 2), freeb * 2ULL);
+    if (arg(c, 3)) gw64(arg(c, 3), freeb);
+    return win_ret(c, 4u, 1u);
+}
+static int win_get_disk_free_space_w(CpuState *c) {
+    if (arg(c, 1)) gw32(arg(c, 1), 8u);
+    if (arg(c, 2)) gw32(arg(c, 2), 512u);
+    if (arg(c, 3)) gw32(arg(c, 3), 1000000u);
+    if (arg(c, 4)) gw32(arg(c, 4), 4000000u);
+    return win_ret(c, 5u, 1u);
+}
+
+static int win_create_file_mapping(CpuState *c) {
+    uint32_t hFile = arg(c, 0);
+    int slot = -1;
+    for (int i = 0; i < WIN32_MAX_MAPPINGS; i++) if (!g_mappings[i].data) { slot = i; break; }
+    if (slot < 0) return win_ret(c, 6u, 0u);
+    uint8_t *data = NULL; size_t size = 0u;
+    FILE *fp = file_for_handle(hFile);
+    if (fp) {
+        long cur = ftell(fp);
+        fseek(fp, 0, SEEK_END); long end = ftell(fp); fseek(fp, cur, SEEK_SET);
+        if (end > 0 && end < 64L * 1024L * 1024L) {
+            size = (size_t)end;
+            data = (uint8_t *)calloc(1u, size);
+            if (data) { fseek(fp, 0, SEEK_SET); (void)fread(data, 1u, size, fp); fseek(fp, cur, SEEK_SET); }
+        }
+    }
+    if (!data) {
+        uint32_t sz = arg(c, 4);
+        if (sz == 0u) sz = 65536u;
+        if (sz > 64u * 1024u * 1024u) sz = 64u * 1024u * 1024u;
+        size = sz;
+        data = (uint8_t *)calloc(1u, size);
+    }
+    if (!data) return win_ret(c, 6u, 0u);
+    g_mappings[slot].data = data; g_mappings[slot].size = size;
+    return win_ret(c, 6u, 0x600u + (uint32_t)slot);
+}
+static int win_map_view_of_file(CpuState *c) {
+    uint32_t h = arg(c, 0);
+    if (h < 0x600u || h >= 0x600u + (uint32_t)WIN32_MAX_MAPPINGS) return win_ret(c, 5u, 0u);
+    WinMapping *m = &g_mappings[h - 0x600u];
+    if (!m->data) return win_ret(c, 5u, 0u);
+    uint64_t off = ((uint64_t)arg(c, 2) << 32) | arg(c, 3);
+    uint32_t bytes = arg(c, 4);
+    if (off >= m->size) return win_ret(c, 5u, 0u);
+    size_t avail = m->size - (size_t)off;
+    size_t len = bytes && bytes < avail ? bytes : avail;
+    uint32_t ptr = heap_alloc_size((uint32_t)len, 1);
+    if (ptr && gw_valid(ptr, (uint32_t)len)) memcpy(g_tmnf_guest_base + ptr, m->data + off, len);
+    return win_ret(c, 5u, ptr);
+}
+
+static int win_get_file_size_ex(CpuState *c) {
+    FILE *fp = file_for_handle(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (!fp) { g_last_error = 6u; return win_ret(c, 2u, 0u); }
+    long cur = ftell(fp); fseek(fp, 0, SEEK_END); long end = ftell(fp); fseek(fp, cur, SEEK_SET);
+    if (end < 0) end = 0;
+    if (p) gw64(p, (uint64_t)end);
+    return win_ret(c, 2u, 1u);
+}
+static int win_set_file_pointer_ex(CpuState *c) {
+    FILE *fp = file_for_handle(arg(c, 0));
+    if (!fp) return win_ret(c, 5u, 0u);
+    uint64_t dist = ((uint64_t)arg(c, 2) << 32) | arg(c, 1);
+    uint32_t out = arg(c, 3);
+    uint32_t method = arg(c, 4);
+    int whence = SEEK_SET;
+    if (method == 1u) whence = SEEK_CUR;
+    else if (method == 2u) whence = SEEK_END;
+    if (fseeko(fp, (off_t)(int64_t)dist, whence) != 0) return win_ret(c, 5u, 0u);
+    off_t pos = ftello(fp);
+    if (out) {
+        if (gw_valid(out, 8u)) { gw32(out, (uint32_t)pos); gw32(out + 4u, (uint32_t)((uint64_t)pos >> 32)); }
+    }
+    return win_ret(c, 5u, 1u);
+}
+static int win_get_file_information_by_handle(CpuState *c) {
+    FILE *fp = file_for_handle(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (!fp || !gw_valid(p, 52u)) return win_ret(c, 2u, 0u);
+    memset(g_tmnf_guest_base + p, 0, 52u);
+    struct stat st;
+    if (fstat(fileno(fp), &st) == 0) {
+        gw32(p + 0u, S_ISDIR(st.st_mode) ? 0x10u : 0x80u);
+        uint64_t ft = filetime_from_time(st.st_mtime);
+        gw64(p + 4u, ft); gw64(p + 12u, ft); gw64(p + 20u, ft);
+        gw32(p + 28u, 0x12345678u);
+        gw32(p + 32u, (uint32_t)((uint64_t)st.st_size >> 32));
+        gw32(p + 36u, (uint32_t)st.st_size);
+        gw32(p + 40u, 1u);
+    }
+    return win_ret(c, 2u, 1u);
+}
+
+static int win_get_tick_count64(CpuState *c) { return win_ret_noargs(c, (uint32_t)now_ms()); }
+static int win_query_unbiased_interrupt_time(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p) gw64(p, (uint64_t)(now_ms() * 10000.0));
+    return win_ret(c, 1u, 1u);
+}
+static int win_get_system_times(CpuState *c) {
+    if (arg(c, 0)) gw64(arg(c, 0), 0u);
+    if (arg(c, 1)) gw64(arg(c, 1), 0u);
+    if (arg(c, 2)) gw64(arg(c, 2), (uint64_t)(now_ms() * 10000.0));
+    return win_ret(c, 3u, 1u);
+}
+static int win_get_native_system_info(CpuState *c) { return win_system_info(c); }
+static int win_get_locale_zero(CpuState *c) { (void)c; return 0; }
+static int win_get_default_lang_id(CpuState *c) { return win_ret_noargs(c, 0x0409u); }
+static int win_get_default_lcid(CpuState *c) { return win_ret_noargs(c, 0x0409u); }
+static int win_get_default_ui_language(CpuState *c) { return win_ret_noargs(c, 0x0409u); }
+static int win_thread_locale(CpuState *c) { return win_ret_noargs(c, 0x0409u); }
+static int win_set_thread_locale(CpuState *c) { return win_ret(c, 1u, 1u); }
+
+static int win_get_module_handle_ex_a(CpuState *c) {
+    uint32_t flags = arg(c, 0), namep = arg(c, 1), outp = arg(c, 2);
+    (void)flags;
+    uint32_t h = 0u;
+    if (namep) { char name[256]; guest_cstr(namep, name, sizeof(name)); h = module_handle_for(name, 1); }
+    else h = g_image_base;
+    if (outp) gw32(outp, h);
+    return win_ret(c, 3u, h ? 1u : 0u);
+}
+static int win_get_module_handle_ex_w(CpuState *c) {
+    uint32_t flags = arg(c, 0), namep = arg(c, 1), outp = arg(c, 2);
+    (void)flags;
+    uint32_t h = 0u;
+    if (namep) { char name[256]; guest_wstr(namep, name, sizeof(name)); h = module_handle_for(name, 1); }
+    else h = g_image_base;
+    if (outp) gw32(outp, h);
+    return win_ret(c, 3u, h ? 1u : 0u);
+}
+static int win_get_system_directory_a(CpuState *c) {
+    const char *s = "C:\\Windows\\System32"; guest_write_cstr(arg(c, 0), s, arg(c, 1));
+    return win_ret(c, 2u, (uint32_t)strlen(s));
+}
+static int win_get_system_directory_w(CpuState *c) {
+    const char *s = "C:\\Windows\\System32"; guest_write_wstr(arg(c, 0), s, arg(c, 1));
+    return win_ret(c, 2u, (uint32_t)strlen(s));
+}
+static int win_get_windows_directory_a(CpuState *c) {
+    const char *s = "C:\\Windows"; guest_write_cstr(arg(c, 0), s, arg(c, 1));
+    return win_ret(c, 2u, (uint32_t)strlen(s));
+}
+static int win_get_windows_directory_w(CpuState *c) {
+    const char *s = "C:\\Windows"; guest_write_wstr(arg(c, 0), s, arg(c, 1));
+    return win_ret(c, 2u, (uint32_t)strlen(s));
+}
+static int win_get_current_directory_a(CpuState *c) {
+    const char *s = "C:\\TrackMania"; guest_write_cstr(arg(c, 1), s, arg(c, 0));
+    return win_ret(c, 2u, (uint32_t)strlen(s));
+}
+static int win_set_current_directory(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 1u); }
+static int win_is_wow64_process(CpuState *c) {
+    if (arg(c, 1)) gw32(arg(c, 1), 0u);
+    return win_ret(c, 2u, 1u);
+}
+static int win_get_process_affinity_mask(CpuState *c) {
+    if (arg(c, 1)) gw32(arg(c, 1), 1u);
+    if (arg(c, 2)) gw32(arg(c, 2), 1u);
+    return win_ret(c, 3u, 1u);
+}
+static int win_get_exit_code_process(CpuState *c) {
+    if (arg(c, 1)) gw32(arg(c, 1), 0u);
+    return win_ret(c, 2u, 1u);
+}
+
+static uint32_t random_u32(void) {
+    g_rand_seed = g_rand_seed * 214013u + 2531011u;
+    return g_rand_seed;
+}
+
+static int win_raise_exception(CpuState *c) {
+    uint32_t code = arg(c, 0);
+    log_append("RaiseException(code=0x%08X flags=0x%08X)\n", code, arg(c, 1));
+    return win_ret(c, 4u, 0u);
+}
+static int win_rtl_unwind(CpuState *c) { return win_ret(c, 4u, 0u); }
+static int win_simple_ret_one(CpuState *c) { return win_ret(c, 0u, 1u); }
+
+/* GDI32 minimal drawing surface (loading screens use GetDIBits/dib sections) */
+static uint32_t g_gdi_bits_ptr = 0u;
+static uint32_t g_gdi_bits_size = 0u;
+
+static int win_gdi_get_device_caps(CpuState *c) {
+    uint32_t idx = arg(c, 1);
+    uint32_t r = 0u;
+    if (idx == 8u) r = 800u;
+    else if (idx == 10u) r = 600u;
+    else if (idx == 12u) r = 32u;
+    else if (idx == 14u) r = 1u;
+    else if (idx == 88u) r = 32u;
+    return win_ret(c, 2u, r);
+}
+static int win_gdi_create_dib_section(CpuState *c) {
+    uint32_t bi = arg(c, 1);
+    int32_t w = (int32_t)gr32(bi + 4u), h = (int32_t)gr32(bi + 8u);
+    uint16_t bpp = gr16(bi + 14u);
+    if (w <= 0) w = 800; if (h <= 0) h = 600;
+    if (w > 4096) w = 4096; if (h > 4096) h = 4096;
+    uint32_t bytes = (uint32_t)w * (uint32_t)h * (uint32_t)(bpp >= 24 ? 4 : (bpp / 8 ? bpp / 8 : 1));
+    if (bytes > 64u * 1024u * 1024u) bytes = 64u * 1024u * 1024u;
+    g_gdi_bits_ptr = heap_alloc_size(bytes, 1);
+    g_gdi_bits_size = g_gdi_bits_ptr ? bytes : 0u;
+    if (arg(c, 3)) gw32(arg(c, 3), g_gdi_bits_ptr);
+    log_append("GDI CreateDIBSection(%dx%d, %u bpp) -> bits 0x%08X (%u bytes)\n", w, h, bpp, g_gdi_bits_ptr, bytes);
+    return win_ret(c, 6u, 0x00400003u);
+}
+static int win_gdi_get_dibits(CpuState *c) {
+    uint32_t hdc = arg(c, 0), hbmp = arg(c, 1), start = arg(c, 2), lines = arg(c, 3);
+    uint32_t bits = arg(c, 4), bi = arg(c, 5);
+    (void)hdc; (void)hbmp; (void)start; (void)bi;
+    if (bits && g_gdi_bits_ptr && g_gdi_bits_size > 0u) {
+        uint32_t n = g_gdi_bits_size;
+        if (lines > 0u && n > lines * 4096u) n = lines * 4096u;
+        if (gw_valid(bits, n)) memcpy(g_tmnf_guest_base + bits, g_tmnf_guest_base + g_gdi_bits_ptr, n);
+    }
+    return win_ret(c, 7u, lines ? lines : 0u);
+}
+static int win_gdi_text_extent(CpuState *c) {
+    if (arg(c, 3)) { gw32(arg(c, 3) + 0u, 0u); gw32(arg(c, 3) + 4u, 0u); }
+    return win_ret(c, 4u, 1u);
+}
+
+/* USER32 helpers */
+static int win_register_class_w(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    uint32_t wndproc = gr32(p + 4u);
+    uint32_t nameptr = gr32(p + 36u);
+    char name[128];
+    if (nameptr > 0xFFFFu) guest_wstr(nameptr, name, sizeof(name)); else snprintf(name, sizeof(name), "#%u", nameptr);
+    g_main_wndproc = wndproc;
+    log_append("USER32 RegisterClassW(\"%s\", wndProc=0x%08X)\n", name, wndproc);
+    return win_ret(c, 1u, 0xC001u);
+}
+static int win_register_class_a(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    uint32_t wndproc = gr32(p + 4u);
+    uint32_t nameptr = gr32(p + 36u);
+    char name[128];
+    if (nameptr > 0xFFFFu) guest_cstr(nameptr, name, sizeof(name)); else snprintf(name, sizeof(name), "#%u", nameptr);
+    g_main_wndproc = wndproc;
+    log_append("USER32 RegisterClassA(\"%s\", wndProc=0x%08X)\n", name, wndproc);
+    return win_ret(c, 1u, 0xC001u);
+}
+static int win_register_class_ex_w(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    g_main_wndproc = gr32(p + 8u);
+    return win_register_class(c);
+}
+static int win_create_window_a(CpuState *c) {
+    uint32_t cls = arg(c, 1), title = arg(c, 2);
+    char clsname[128], t[256];
+    if (cls > 0xFFFFu) guest_cstr(cls, clsname, sizeof(clsname)); else snprintf(clsname, sizeof(clsname), "#%u", cls);
+    if (title) guest_cstr(title, t, sizeof(t)); else t[0] = '\0';
+    g_window_style = arg(c, 3);
+    if (!g_main_title[0]) snprintf(g_main_title, sizeof(g_main_title), "%s", t);
+    log_append("USER32 CreateWindowExA(\"%s\", \"%s\")\n", clsname, t);
+    return win_ret(c, 12u, g_main_hwnd);
+}
+static int win_get_window_text_w(CpuState *c) {
+    guest_write_wstr(arg(c, 1), g_main_title, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(g_main_title));
+}
+static int win_get_window_text_a(CpuState *c) {
+    guest_write_cstr(arg(c, 1), g_main_title, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(g_main_title));
+}
+static int win_set_window_text_w(CpuState *c) {
+    uint32_t p = arg(c, 1);
+    if (p) guest_wstr(p, g_main_title, sizeof(g_main_title));
+    return win_ret(c, 2u, 1u);
+}
+static int win_set_window_text_a(CpuState *c) {
+    uint32_t p = arg(c, 1);
+    if (p) guest_cstr(p, g_main_title, sizeof(g_main_title));
+    return win_ret(c, 2u, 1u);
+}
+static int win_get_window_long_w(CpuState *c) {
+    int32_t idx = (int32_t)arg(c, 1);
+    uint32_t r = 0u;
+    if (idx == -21) r = g_window_userdata;
+    else if (idx == -16) r = g_window_style;
+    else if (idx == -4) r = g_main_wndproc;
+    return win_ret(c, 2u, r);
+}
+static int win_set_window_long_w(CpuState *c) {
+    int32_t idx = (int32_t)arg(c, 1); uint32_t val = arg(c, 2);
+    uint32_t old = 0u;
+    if (idx == -21) { old = g_window_userdata; g_window_userdata = val; }
+    else if (idx == -16) { old = g_window_style; g_window_style = val; }
+    else if (idx == -4) { old = g_main_wndproc; g_main_wndproc = val; }
+    return win_ret(c, 3u, old);
+}
+static int win_window_text_ops(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (gw_valid(p, 16u)) { gw32(p, arg(c, 1)); gw32(p + 4u, arg(c, 2)); gw32(p + 8u, arg(c, 3)); gw32(p + 12u, arg(c, 4)); }
+    return win_ret(c, 5u, 1u);
+}
+static int win_peak_message_w(CpuState *c) {
+    uint32_t msg = arg(c, 0);
+    if (g_quit_posted && !g_quit_delivered) {
+        if (gw_valid(msg, 28u)) {
+            memset(g_tmnf_guest_base + msg, 0, 28u);
+            gw32(msg + 0u, g_main_hwnd);
+            gw32(msg + 4u, 0x0012u); /* WM_QUIT */
+            gw32(msg + 8u, 0u);
+            gw32(msg + 12u, 0u);
+            gw32(msg + 16u, (uint32_t)now_ms());
+            gw32(msg + 20u, (uint32_t)g_cursor_x);
+            gw32(msg + 24u, (uint32_t)g_cursor_y);
+        }
+        if ((arg(c, 4) & 1u) != 0u) g_quit_delivered = 1;
+        return win_ret(c, 5u, 1u);
+    }
+    return win_ret(c, 5u, 0u);
+}
+static int win_dispatch_message_w(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    uint32_t hwnd = gr32(p), msg = gr32(p + 4u), wp = gr32(p + 8u), lp = gr32(p + 12u);
+    uint32_t r = 0u;
+    if (g_main_wndproc) {
+        uint32_t args[4];
+        args[0] = hwnd; args[1] = msg; args[2] = wp; args[3] = lp;
+        r = tmnf_core_call_guest(g_main_wndproc, args, 4);
+    }
+    return win_ret(c, 1u, r);
+}
+static int win_send_message_w(CpuState *c) {
+    uint32_t hwnd = arg(c, 0), msg = arg(c, 1), wp = arg(c, 2), lp = arg(c, 3);
+    uint32_t r = 0u;
+    if (g_main_wndproc && hwnd == g_main_hwnd) {
+        uint32_t args[4];
+        args[0] = hwnd; args[1] = msg; args[2] = wp; args[3] = lp;
+        r = tmnf_core_call_guest(g_main_wndproc, args, 4);
+    }
+    return win_ret(c, 4u, r);
+}
+static int win_char_upper_w(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p < 0x10000u) {
+        uint32_t ch = p;
+        if (ch >= 'a' && ch <= 'z') ch -= 32u;
+        return win_ret(c, 1u, ch);
+    }
+    char s[2048]; guest_wstr(p, s, sizeof(s));
+    for (size_t i = 0u; s[i]; i++) s[i] = (char)toupper((unsigned char)s[i]);
+    guest_write_wstr(p, s, 2048u);
+    return win_ret(c, 1u, p);
+}
+static int win_char_upper_a(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p < 0x10000u) {
+        uint32_t ch = p & 0xFFu;
+        if (ch >= 'a' && ch <= 'z') ch -= 32u;
+        return win_ret(c, 1u, ch);
+    }
+    char s[2048]; guest_cstr(p, s, sizeof(s));
+    for (size_t i = 0u; s[i]; i++) s[i] = (char)toupper((unsigned char)s[i]);
+    guest_write_cstr(p, s, 2048u);
+    return win_ret(c, 1u, p);
+}
+static int win_char_lower_w(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p < 0x10000u) {
+        uint32_t ch = p;
+        if (ch >= 'A' && ch <= 'Z') ch += 32u;
+        return win_ret(c, 1u, ch);
+    }
+    char s[2048]; guest_wstr(p, s, sizeof(s));
+    for (size_t i = 0u; s[i]; i++) s[i] = (char)tolower((unsigned char)s[i]);
+    guest_write_wstr(p, s, 2048u);
+    return win_ret(c, 1u, p);
+}
+static int win_rect_copy(CpuState *c) {
+    uint32_t dst = arg(c, 0), src = arg(c, 1);
+    for (uint32_t i = 0u; i < 4u; i++) gw32(dst + i * 4u, gr32(src + i * 4u));
+    return win_ret(c, 2u, 1u);
+}
+static int win_rect_empty(CpuState *c) {
+    uint32_t r = arg(c, 0);
+    for (uint32_t i = 0u; i < 4u; i++) gw32(r + i * 4u, 0u);
+    return win_ret(c, 1u, 1u);
+}
+static int win_cursor_pos(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p) { gw32(p, (uint32_t)g_cursor_x); gw32(p + 4u, (uint32_t)g_cursor_y); }
+    return win_ret(c, 1u, 1u);
+}
+static int win_get_keyboard_state(CpuState *c) {
+    gzero(arg(c, 0), 256u);
+    return win_ret(c, 1u, 1u);
+}
+static int win_get_async_key_state2(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
+
+/* ADVAPI32 */
+static int win_reg_create_key_ex(CpuState *c) {
+    if (arg(c, 7)) gw32(arg(c, 7), 0x90001u);
+    return win_ret(c, 9u, 0u);
+}
+static int win_reg_return(CpuState *c) {
+    (void)c;
+    return 0;
+}
+static int win_reg_success(CpuState *c) { return win_ret(c, 0u, 0u); }
+static int win_reg_delete_key(CpuState *c) { return win_ret(c, 2u, 0u); }
+static int win_reg_enum_key(CpuState *c) { return win_ret(c, 8u, 259u); }
+static int win_reg_query_info(CpuState *c) { return win_ret(c, 12u, 0u); }
+static int win_reg_create_key(CpuState *c) {
+    if (arg(c, 2)) gw32(arg(c, 2), 0x90003u);
+    return win_ret(c, 3u, 0u);
+}
+static int win_get_user_name_w(CpuState *c) {
+    uint32_t buf = arg(c, 0), len_ptr = arg(c, 1);
+    uint32_t cap = len_ptr ? gr32(len_ptr) : 0u;
+    const char *val = "Player";
+    guest_write_wstr(buf, val, cap);
+    if (len_ptr) gw32(len_ptr, (uint32_t)strlen(val) + 1u);
+    return win_ret(c, 2u, 1u);
+}
+static int win_get_user_name_a(CpuState *c) {
+    uint32_t buf = arg(c, 0), len_ptr = arg(c, 1);
+    uint32_t cap = len_ptr ? gr32(len_ptr) : 0u;
+    const char *val = "Player";
+    guest_write_cstr(buf, val, cap);
+    if (len_ptr) gw32(len_ptr, (uint32_t)strlen(val) + 1u);
+    return win_ret(c, 2u, 1u);
+}
+static int win_crypt_acquire(CpuState *c) {
+    if (arg(c, 0)) gw32(arg(c, 0), 0x90002u);
+    return win_ret(c, 5u, 1u);
+}
+static int win_crypt_gen_random(CpuState *c) {
+    uint32_t h = arg(c, 0), len = arg(c, 1), buf = arg(c, 2);
+    (void)h;
+    if (gw_valid(buf, len)) {
+        for (uint32_t i = 0u; i < len; i++) {
+            uint32_t r = random_u32();
+            gw8(buf + i, (uint8_t)(r >> 16));
+        }
+    }
+    return win_ret(c, 3u, 1u);
+}
+static int win_rtl_gen_random(CpuState *c) {
+    uint32_t buf = arg(c, 0), len = arg(c, 1);
+    if (gw_valid(buf, len)) {
+        for (uint32_t i = 0u; i < len; i++) gw8(buf + i, (uint8_t)(random_u32() >> 16));
+    }
+    return win_ret(c, 2u, 1u);
+}
+static int win_get_window_thread_process_id(CpuState *c) {
+    if (arg(c, 1)) gw32(arg(c, 1), 1000u);
+    return win_ret(c, 2u, 1004u);
+}
+static int win_crypt_release(CpuState *c) { return win_ret(c, 2u, 1u); }
+static int win_open_process_token(CpuState *c) {
+    if (arg(c, 2)) gw32(arg(c, 2), 0x90004u);
+    return win_ret(c, 3u, 1u);
+}
+static int win_get_token_information(CpuState *c) { return win_ret(c, 5u, 0u); }
+static int win_lookup_privilege(CpuState *c) { return win_ret(c, 3u, 1u); }
+static int win_adjust_token_privileges(CpuState *c) { return win_ret(c, 6u, 1u); }
+static int win_event_register(CpuState *c) {
+    if (arg(c, 3)) gw32(arg(c, 3), 0x90005u);
+    return win_ret(c, 4u, 0u);
+}
+static int win_event_write(CpuState *c) { return win_ret(c, 4u, 0u); }
+static int win_event_unregister(CpuState *c) { return win_ret(c, 1u, 0u); }
+
+/* SHELL32 / SHFOLDER */
+static int win_sh_get_folder_path_w(CpuState *c) {
+    guest_write_wstr(arg(c, 4), "C:\\Users\\Player\\AppData\\Roaming", 260u);
+    return win_ret(c, 5u, 0u);
+}
+static int win_sh_get_folder_path_a(CpuState *c) {
+    guest_write_cstr(arg(c, 4), "C:\\Users\\Player\\AppData\\Roaming", 260u);
+    return win_ret(c, 5u, 0u);
+}
+static int win_command_line_to_argv_w(CpuState *c) {
+    char cmd[1024]; guest_wstr(arg(c, 0), cmd, sizeof(cmd));
+    char parts[32][256];
+    int count = 0;
+    const char *p = cmd;
+    while (*p && count < 32) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        size_t n = 0u;
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"' && n + 1u < sizeof(parts[0])) parts[count][n++] = *p++;
+            if (*p == '"') p++;
+        } else {
+            while (*p && *p != ' ' && *p != '\t' && n + 1u < sizeof(parts[0])) parts[count][n++] = *p++;
+        }
+        parts[count][n] = 0;
+        count++;
+    }
+    uint32_t argv = heap_alloc_size((uint32_t)(count + 1) * 4u, 1);
+    if (!argv) return win_ret(c, 2u, 0u);
+    for (int i = 0; i < count; i++) {
+        uint32_t sp = heap_alloc_size(((uint32_t)strlen(parts[i]) + 1u) * 2u, 1);
+        if (sp) guest_write_wstr(sp, parts[i], (uint32_t)strlen(parts[i]) + 1u);
+        gw32(argv + (uint32_t)i * 4u, sp);
+    }
+    if (arg(c, 1)) gw32(arg(c, 1), (uint32_t)count);
+    return win_ret(c, 2u, argv);
+}
+
+/* OLEAUT32 */
+static int win_sys_alloc_string(CpuState *c) {
+    char s[2048]; guest_wstr(arg(c, 0), s, sizeof(s));
+    uint32_t bytes = ((uint32_t)strlen(s) + 1u) * 2u;
+    uint32_t ptr = heap_alloc_size(bytes, 1);
+    if (ptr) guest_write_wstr(ptr, s, (uint32_t)strlen(s) + 1u);
+    return win_ret(c, 1u, ptr);
+}
+static int win_sys_free_string(CpuState *c) { return win_ret(c, 1u, 0u); }
+static int win_variant_init(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (gw_valid(p, 16u)) memset(g_tmnf_guest_base + p, 0, 16u);
+    return win_ret(c, 1u, 0u);
+}
+static int win_variant_clear(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (gw_valid(p, 16u)) memset(g_tmnf_guest_base + p, 0, 16u);
+    return win_ret(c, 1u, 0u);
+}
+
+/* IPHLPAPI */
+static int win_get_adapters_info(CpuState *c) {
+    uint32_t out = arg(c, 0), lenptr = arg(c, 1);
+    const uint32_t need = 640u;
+    if (!lenptr) { g_last_error = 87u; return win_ret(c, 2u, 87u); }
+    uint32_t cap = gr32(lenptr);
+    if (!out || cap < need) { gw32(lenptr, need); return win_ret(c, 2u, 111u); }
+    gzero(out, need);
+    gw32(out + 0u, 0u);
+    gw32(out + 4u, 1u);
+    guest_write_cstr(out + 8u, "{TMNF-NATIVE-ADAPTER-0001}", 260u);
+    guest_write_cstr(out + 268u, "Native Virtual Ethernet Adapter", 132u);
+    gw32(out + 400u, 6u);
+    gw8(out + 404u, 0x02); gw8(out + 405u, 0x54); gw8(out + 406u, 0x4D);
+    gw8(out + 407u, 0x4E); gw8(out + 408u, 0x46); gw8(out + 409u, 0x01);
+    gw32(out + 412u, 1u);
+    gw32(out + 416u, 6u);
+    gw32(out + 420u, 1u);
+    guest_write_cstr(out + 432u, "127.0.0.1", 16u);
+    guest_write_cstr(out + 448u, "255.255.255.0", 16u);
+    guest_write_cstr(out + 472u, "127.0.0.1", 16u);
+    guest_write_cstr(out + 488u, "255.255.255.0", 16u);
+    gw32(lenptr, need);
+    return win_ret(c, 2u, 0u);
+}
+
+static int win_ole_coinitialize(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
+static int win_ole_couninitialize(CpuState *c) { (void)c; return win_ret_noargs(c, 0u); }
+static int win_ole_cocreateinstance(CpuState *c) { return win_ret(c, 5u, 0x80040154u); }
+static int win_ole_coinitialize_ex(CpuState *c) { (void)arg(c, 0); (void)arg(c, 1); return win_ret(c, 2u, 0u); }
+static int win_ole_cocreate_guid(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (gw_valid(p, 16u)) for (uint32_t i = 0u; i < 16u; i++) gw8(p + i, (uint8_t)(random_u32() >> 16));
+    return win_ret(c, 1u, 0u);
+}
+static int win_ole_task_alloc(CpuState *c) { return win_ret(c, 1u, heap_alloc_size(arg(c, 0), 0)); }
+static int win_ole_task_free(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
+
+/* OpenAL32 (cdecl) */
+static int win_al_gen_objects(CpuState *c) {
+    uint32_t n = arg(c, 0), out = arg(c, 1);
+    for (uint32_t i = 0u; i < n && i < 64u; i++) {
+        gw32(out + i * 4u, 0x50010u + i);
+    }
+    return win_ret_cdecl(c, 0u);
+}
+static int win_al_get_iv(CpuState *c) {
+    uint32_t out = arg(c, 2);
+    if (out) gw32(out, 0u);
+    return win_ret_cdecl(c, 0u);
+}
+static int win_al_get_fv(CpuState *c) {
+    uint32_t out = arg(c, 2);
+    if (out) gw32(out, 0u);
+    return win_ret_cdecl(c, 0u);
+}
+static int win_al_get_string(CpuState *c) {
+    (void)c;
+    return win_ret_cdecl(c, 0u);
+}
+static int win_al_source_play(CpuState *c) { (void)arg(c, 0); return win_ret_cdecl(c, 0u); }
+
+/* winmm extras */
+static int win_time_get_dev_caps(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p) { gw32(p, 1u); gw32(p + 4u, 1000000u); }
+    return win_ret(c, 2u, 0u);
+}
+static int win_direct_input8_create(CpuState *c) {
+    (void)tmnf_dinput8_direct_input8_create(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
+    return win_ret(c, 5u, 0u);
+}
+
+static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
+
 #define K_SIMPLE(name, nargs, ret) { "kernel32.dll", name, nargs, ret, NULL }
 #define K_FN(name, nargs, fn) { "kernel32.dll", name, nargs, 0u, fn }
 #define U_SIMPLE(name, nargs, ret) { "user32.dll", name, nargs, ret, NULL }
 #define U_FN(name, nargs, fn) { "user32.dll", name, nargs, 0u, fn }
 #define A_SIMPLE(name, nargs, ret) { "advapi32.dll", name, nargs, ret, NULL }
+#define A_FN(name, nargs, fn) { "advapi32.dll", name, nargs, 0u, fn }
 #define W_SIMPLE(name, nargs, ret) { "winmm.dll", name, nargs, ret, NULL }
 #define W_FN(name, nargs, fn) { "winmm.dll", name, nargs, 0u, fn }
+#define G_SIMPLE(name, nargs, ret) { "gdi32.dll", name, nargs, ret, NULL }
+#define G_FN(name, nargs, fn) { "gdi32.dll", name, nargs, 0u, fn }
+#define O_SIMPLE(name, nargs, ret) { "OpenAL32.dll", name, nargs, ret, NULL }
+#define O_FN(name, nargs, fn) { "OpenAL32.dll", name, nargs, 0u, fn }
 
 static const Win32Def g_defs[] = {
+    /* Step 7: WebAssembly-port compatibility layer. */
+    K_FN("EncodePointer", 1, win_encode_pointer),
+    K_FN("DecodePointer", 1, win_decode_pointer),
+    K_FN("GetStringTypeW", 4, win_get_string_type_w),
+    K_FN("GetStringTypeA", 5, win_get_string_type_a),
+    K_FN("LCMapStringW", 6, win_lcmap_string_w),
+    K_FN("LCMapStringA", 6, win_lcmap_string_a),
+    K_FN("CompareStringW", 6, win_compare_string_w),
+    K_FN("CompareStringA", 6, win_compare_string_a),
+    K_FN("lstrlenA", 1, win_lstrlen_a),
+    K_FN("lstrlenW", 1, win_lstrlen_w),
+    K_FN("lstrcmpA", 2, win_lstrcmp_a),
+    K_FN("lstrcmpiW", 2, win_lstrcmpi_w),
+    K_FN("lstrcpyA", 2, win_lstrcpy_a),
+    K_FN("lstrcpyW", 2, win_lstrcpy_w),
+    K_FN("lstrcpynW", 3, win_lstrcpyn_w),
+    K_FN("lstrcatA", 2, win_lstrcat_a),
+    K_FN("lstrcatW", 2, win_lstrcat_w),
+    K_FN("GetFileAttributesExW", 3, win_get_file_attributes_ex_w),
+    K_FN("GetFileAttributesExA", 3, win_get_file_attributes_ex_a),
+    K_FN("FindFirstFileW", 2, win_find_first_file_w),
+    K_FN("FindFirstFileA", 2, win_find_first_file_a),
+    K_FN("FindNextFileW", 2, win_find_next_file_w),
+    K_FN("FindNextFileA", 2, win_find_next_file_a),
+    K_FN("FindClose", 1, win_find_close),
+    K_FN("RemoveDirectoryW", 1, win_remove_directory_w),
+    K_FN("RemoveDirectoryA", 1, win_remove_directory_a),
+    K_FN("CreateDirectoryA", 2, win_create_directory_a),
+    K_FN("CopyFileW", 3, win_copy_file_w),
+    K_FN("MoveFileW", 2, win_move_file_w),
+    K_FN("MoveFileExW", 3, win_move_file_ex_w),
+    K_FN("GetShortPathNameW", 3, win_get_short_path_name_w),
+    K_FN("GetShortPathNameA", 3, win_get_short_path_name_a),
+    K_FN("GetLongPathNameW", 3, win_get_long_path_name_w),
+    K_FN("GetLongPathNameA", 3, win_get_long_path_name_a),
+    K_FN("GetFullPathNameW", 4, win_get_full_path_name_w),
+    K_FN("GetFullPathNameA", 4, win_get_full_path_name_a),
+    K_FN("GetTempPathW", 2, win_get_temp_path_w),
+    K_FN("GetTempPathA", 2, win_get_temp_path_a),
+    K_FN("GetTempFileNameW", 4, win_get_temp_file_name_w),
+    K_FN("GetPrivateProfileStringA", 6, win_get_private_profile_string_a),
+    K_FN("GetVolumeInformationW", 8, win_get_volume_information_w),
+    K_FN("GetDiskFreeSpaceExW", 4, win_get_disk_free_space_ex_w),
+    K_FN("GetDiskFreeSpaceW", 5, win_get_disk_free_space_w),
+    K_FN("CreateFileMappingW", 6, win_create_file_mapping),
+    K_FN("CreateFileMappingA", 6, win_create_file_mapping),
+    K_FN("MapViewOfFile", 5, win_map_view_of_file),
+    K_SIMPLE("UnmapViewOfFile", 1, 1u),
+    K_FN("GetFileSizeEx", 2, win_get_file_size_ex),
+    K_FN("SetFilePointerEx", 5, win_set_file_pointer_ex),
+    K_FN("GetFileInformationByHandle", 2, win_get_file_information_by_handle),
+    K_FN("GetTickCount64", 0, win_get_tick_count64),
+    K_FN("GetSystemTimePreciseAsFileTime", 1, win_system_time_as_filetime),
+    K_FN("QueryUnbiasedInterruptTime", 1, win_query_unbiased_interrupt_time),
+    K_FN("QueryInterruptTime", 1, win_query_unbiased_interrupt_time),
+    K_FN("QueryInterruptTimePrecise", 1, win_query_unbiased_interrupt_time),
+    K_FN("GetSystemTimes", 3, win_get_system_times),
+    K_FN("GetNativeSystemInfo", 1, win_get_native_system_info),
+    K_SIMPLE("GetUserDefaultLangID", 0, 0x0409u),
+    K_SIMPLE("GetSystemDefaultLCID", 0, 0x0409u),
+    K_SIMPLE("GetUserDefaultUILanguage", 0, 0x0409u),
+    K_SIMPLE("GetSystemDefaultUILanguage", 0, 0x0409u),
+    K_SIMPLE("GetThreadLocale", 0, 0x0409u),
+    K_SIMPLE("SetThreadLocale", 1, 1u),
+    K_FN("GetModuleHandleExA", 3, win_get_module_handle_ex_a),
+    K_FN("GetModuleHandleExW", 3, win_get_module_handle_ex_w),
+    K_FN("GetSystemDirectoryA", 2, win_get_system_directory_a),
+    K_FN("GetSystemDirectoryW", 2, win_get_system_directory_w),
+    K_FN("GetWindowsDirectoryA", 2, win_get_windows_directory_a),
+    K_FN("GetWindowsDirectoryW", 2, win_get_windows_directory_w),
+    K_FN("GetCurrentDirectoryA", 2, win_get_current_directory_a),
+    K_SIMPLE("SetCurrentDirectoryW", 1, 1u),
+    K_SIMPLE("SetCurrentDirectoryA", 1, 1u),
+    K_FN("IsWow64Process", 2, win_is_wow64_process),
+    K_FN("GetProcessAffinityMask", 3, win_get_process_affinity_mask),
+    K_SIMPLE("SetProcessAffinityMask", 2, 1u),
+    K_FN("GetExitCodeProcess", 2, win_get_exit_code_process),
+    K_FN("RaiseException", 4, win_raise_exception),
+    K_FN("RtlUnwind", 4, win_rtl_unwind),
+    K_SIMPLE("GetCurrentProcessorNumber", 0, 0u),
+    K_SIMPLE("SwitchToThread", 0, 0u),
+    K_SIMPLE("SetErrorMode", 1, 0u),
+    K_SIMPLE("GetErrorMode", 0, 0u),
+    K_SIMPLE("AddVectoredExceptionHandler", 2, 1u),
+    K_SIMPLE("RemoveVectoredExceptionHandler", 1, 1u),
+    K_SIMPLE("CreateSemaphoreA", 4, 0x00020005u),
+    K_SIMPLE("CreateSemaphoreW", 4, 0x00020005u),
+    K_SIMPLE("ReleaseSemaphore", 3, 1u),
+    K_SIMPLE("WaitForMultipleObjects", 4, 0u),
+    K_SIMPLE("WaitForMultipleObjectsEx", 5, 0u),
+    K_SIMPLE("ReleaseMutex", 1, 1u),
+    K_SIMPLE("SetHandleInformation", 3, 1u),
+    K_SIMPLE("GetHandleInformation", 2, 1u),
+    K_SIMPLE("GetOverlappedResult", 4, 1u),
+    K_SIMPLE("DuplicateHandle", 7, 1u),
+    K_SIMPLE("OpenProcess", 3, 0x00030001u),
+    K_SIMPLE("InitializeSListHead", 1, 0u),
+    K_SIMPLE("InterlockedPushEntrySList", 2, 0u),
+    K_SIMPLE("InterlockedPopEntrySList", 1, 0u),
+    K_SIMPLE("InterlockedFlushSList", 1, 0u),
+    K_SIMPLE("QueryDepthSList", 1, 0u),
+    K_SIMPLE("FlsAlloc", 1, 0u),
+    K_SIMPLE("FlsGetValue", 1, 0u),
+    K_SIMPLE("FlsSetValue", 2, 1u),
+    K_SIMPLE("FlsFree", 1, 1u),
+    K_SIMPLE("GetLogicalDrives", 0, 4u),
+    K_SIMPLE("GetDriveTypeA", 1, 3u),
+    K_SIMPLE("CreateToolhelp32Snapshot", 2, 0xFFFFFFFFu),
+    K_SIMPLE("Process32First", 2, 0u),
+    K_SIMPLE("Process32Next", 2, 0u),
+    K_SIMPLE("FindResourceA", 3, 0u),
+    K_SIMPLE("FindResourceW", 3, 0u),
+    K_SIMPLE("LoadResource", 2, 0u),
+    K_SIMPLE("LockResource", 1, 0u),
+    K_SIMPLE("SizeofResource", 2, 0u),
+    K_SIMPLE("FindFirstVolumeW", 2, 0xFFFFFFFFu),
+    K_SIMPLE("FindNextVolumeW", 3, 0u),
+    K_SIMPLE("FindVolumeClose", 1, 1u),
+    K_SIMPLE("GetEnvironmentVariableA", 3, 0u),
+    K_SIMPLE("GetEnvironmentVariableW", 3, 0u),
+    K_SIMPLE("ExpandEnvironmentStringsA", 3, 0u),
+    K_SIMPLE("ExpandEnvironmentStringsW", 3, 0u),
+    K_SIMPLE("GetComputerNameA", 2, 1u),
+    K_SIMPLE("GetComputerNameW", 2, 1u),
+    K_SIMPLE("GetProcessTimes", 5, 1u),
+    K_SIMPLE("GetThreadTimes", 5, 1u),
+    K_SIMPLE("VirtualProtect", 4, 1u),
+    K_SIMPLE("VirtualQuery", 3, 0u),
+    K_SIMPLE("HeapValidate", 3, 1u),
+    K_SIMPLE("HeapCompact", 2, 0u),
+    K_SIMPLE("GetProcessHeaps", 2, 1u),
+    K_SIMPLE("GlobalSize", 1, 0u),
+    K_SIMPLE("GlobalFlags", 1, 0u),
+    K_SIMPLE("LocalSize", 1, 0u),
+    K_SIMPLE("InterlockedExchangeAdd", 2, 0u),
+    K_SIMPLE("DeviceIoControl", 8, 1u),
+    K_SIMPLE("GetSystemTimeAdjustment", 3, 1u),
+    K_SIMPLE("GetPrivateProfileStringW", 6, 0u),
+    K_SIMPLE("WritePrivateProfileStringA", 4, 1u),
+    K_SIMPLE("WritePrivateProfileStringW", 4, 1u),
+
+    U_FN("RegisterClassW", 1, win_register_class_w),
+    U_FN("RegisterClassA", 1, win_register_class_a),
+    U_SIMPLE("RegisterClassExA", 1, 0u),
+    U_FN("RegisterClassExW", 1, win_register_class_ex_w),
+    U_FN("CreateWindowExA", 12, win_create_window_a),
+    U_FN("GetWindowTextW", 3, win_get_window_text_w),
+    U_FN("GetWindowTextA", 3, win_get_window_text_a),
+    U_FN("SetWindowTextW", 2, win_set_window_text_w),
+    U_FN("SetWindowTextA", 2, win_set_window_text_a),
+    U_FN("GetWindowLongW", 2, win_get_window_long_w),
+    U_FN("GetWindowLongA", 2, win_get_window_long_w),
+    U_FN("SetWindowLongW", 3, win_set_window_long_w),
+    U_FN("SetWindowLongA", 3, win_set_window_long_w),
+    U_FN("PeekMessageW", 5, win_peak_message_w),
+    U_FN("DispatchMessageW", 1, win_dispatch_message_w),
+    U_FN("SendMessageW", 4, win_send_message_w),
+    U_SIMPLE("DispatchMessageA", 1, 0u),
+    U_SIMPLE("SendMessageA", 4, 0u),
+    U_SIMPLE("DefWindowProcA", 4, 0u),
+    U_FN("CharUpperW", 1, win_char_upper_w),
+    U_FN("CharUpperA", 1, win_char_upper_a),
+    U_FN("CharLowerW", 1, win_char_lower_w),
+    U_FN("SetRect", 5, win_window_text_ops),
+    U_FN("SetRectEmpty", 1, win_rect_empty),
+    U_FN("CopyRect", 2, win_rect_copy),
+    U_FN("GetCursorPos", 1, win_cursor_pos),
+    U_FN("GetKeyboardState", 1, win_get_keyboard_state),
+    U_SIMPLE("GetKeyState", 1, 0u),
+    U_SIMPLE("GetActiveWindow", 0, WIN32_MAIN_HWND),
+    U_SIMPLE("GetForegroundWindow", 0, WIN32_MAIN_HWND),
+    U_SIMPLE("GetParent", 1, 0u),
+    U_SIMPLE("GetWindow", 2, 0u),
+    U_SIMPLE("IsWindow", 1, 1u),
+    U_SIMPLE("IsWindowVisible", 1, 1u),
+    U_SIMPLE("IsWindowEnabled", 1, 1u),
+    U_SIMPLE("DestroyWindow", 1, 1u),
+    U_SIMPLE("DestroyIcon", 1, 1u),
+    U_SIMPLE("DestroyCursor", 1, 1u),
+    U_SIMPLE("DestroyMenu", 1, 1u),
+    U_SIMPLE("SetCapture", 1, 0u),
+    U_SIMPLE("ReleaseCapture", 0, 1u),
+    U_SIMPLE("GetCapture", 0, 0u),
+    U_SIMPLE("GetMessagePos", 0, 0u),
+    U_SIMPLE("GetMessageTime", 0, 0u),
+    U_SIMPLE("LoadStringW", 4, 0u),
+    U_SIMPLE("LoadStringA", 4, 0u),
+    U_SIMPLE("GetClassLongW", 2, 0u),
+    U_SIMPLE("GetClassLongA", 2, 0u),
+    U_SIMPLE("SetClassLongW", 3, 0u),
+    U_SIMPLE("SetClassLongA", 3, 0u),
+    U_FN("GetWindowThreadProcessId", 2, win_get_window_thread_process_id),
+    U_SIMPLE("GetTopWindow", 1, 0u),
+    U_SIMPLE("ScreenToClient", 2, 1u),
+    U_SIMPLE("AdjustWindowRect", 3, 1u),
+    U_SIMPLE("AdjustWindowRectEx", 4, 1u),
+    U_SIMPLE("OffsetRect", 3, 1u),
+    U_SIMPLE("InflateRect", 3, 1u),
+    U_SIMPLE("PtInRect", 3, 0u),
+    U_SIMPLE("EqualRect", 2, 0u),
+    U_SIMPLE("IntersectRect", 3, 0u),
+    U_SIMPLE("UnionRect", 3, 0u),
+
+    A_FN("GetUserNameW", 2, win_get_user_name_w),
+    A_FN("GetUserNameA", 2, win_get_user_name_a),
+    A_FN("RegCreateKeyExA", 9, win_reg_create_key_ex),
+    A_FN("RegCreateKeyExW", 9, win_reg_create_key_ex),
+    A_FN("RegCreateKeyA", 3, win_reg_create_key),
+    A_FN("RegCreateKeyW", 3, win_reg_create_key),
+    A_SIMPLE("RegDeleteKeyA", 2, 2u),
+    A_SIMPLE("RegDeleteKeyW", 2, 2u),
+    A_SIMPLE("RegDeleteValueA", 2, 2u),
+    A_SIMPLE("RegDeleteValueW", 2, 2u),
+    A_SIMPLE("RegEnumKeyExA", 8, 259u),
+    A_SIMPLE("RegEnumKeyExW", 8, 259u),
+    A_SIMPLE("RegEnumValueA", 8, 259u),
+    A_SIMPLE("RegEnumValueW", 8, 259u),
+    A_SIMPLE("RegQueryInfoKeyA", 12, 0u),
+    A_SIMPLE("RegQueryInfoKeyW", 12, 0u),
+    A_SIMPLE("RegFlushKey", 1, 0u),
+    A_FN("CryptAcquireContextA", 5, win_crypt_acquire),
+    A_FN("CryptAcquireContextW", 5, win_crypt_acquire),
+    A_FN("CryptGenRandom", 3, win_crypt_gen_random),
+    A_FN("CryptReleaseContext", 2, win_crypt_release),
+    A_FN("SystemFunction036", 2, win_rtl_gen_random),
+    A_FN("OpenProcessToken", 3, win_open_process_token),
+    A_SIMPLE("GetTokenInformation", 5, 0u),
+    A_SIMPLE("LookupPrivilegeValueA", 3, 1u),
+    A_SIMPLE("LookupPrivilegeValueW", 3, 1u),
+    A_SIMPLE("AdjustTokenPrivileges", 6, 1u),
+    A_SIMPLE("CheckTokenMembership", 3, 1u),
+    A_FN("EventRegister", 4, win_event_register),
+    A_FN("EventWrite", 4, win_event_write),
+    A_FN("EventUnregister", 1, win_event_unregister),
+    A_SIMPLE("AllocateAndInitializeSid", 11, 0u),
+    A_SIMPLE("FreeSid", 1, 0u),
+    A_SIMPLE("GetSecurityInfo", 8, 5u),
+    A_SIMPLE("SetSecurityInfo", 7, 0u),
+    A_SIMPLE("SetEntriesInAclW", 4, 5u),
+    A_SIMPLE("RegisterEventSourceA", 2, 0u),
+    A_SIMPLE("RegisterEventSourceW", 2, 0u),
+    A_SIMPLE("DeregisterEventSource", 1, 1u),
+    A_SIMPLE("ReportEventA", 9, 1u),
+    A_SIMPLE("ReportEventW", 9, 1u),
+    A_SIMPLE("EqualSid", 2, 1u),
+    A_SIMPLE("IsValidSid", 1, 1u),
+    A_SIMPLE("GetLengthSid", 1, 12u),
+    A_SIMPLE("CopySid", 3, 1u),
+    A_SIMPLE("InitializeSecurityDescriptor", 2, 1u),
+    A_SIMPLE("SetSecurityDescriptorDacl", 4, 1u),
+    A_SIMPLE("ConvertSidToStringSidW", 2, 0u),
+
+    G_FN("CreateDIBSection", 6, win_gdi_create_dib_section),
+    G_FN("GetDIBits", 7, win_gdi_get_dibits),
+    G_FN("GetDeviceCaps", 2, win_gdi_get_device_caps),
+    G_FN("GetTextExtentPoint32W", 4, win_gdi_text_extent),
+    G_SIMPLE("CreateCompatibleDC", 1, 0x00400001u),
+    G_SIMPLE("CreateCompatibleBitmap", 3, 0x00400002u),
+    G_SIMPLE("CreateBitmap", 5, 0x00400002u),
+    G_SIMPLE("CreateDIBitmap", 6, 0x00400002u),
+    G_SIMPLE("SelectObject", 2, 0u),
+    G_SIMPLE("DeleteObject", 1, 1u),
+    G_SIMPLE("DeleteDC", 1, 1u),
+    G_SIMPLE("CreateFontIndirectW", 1, 0x00400010u),
+    G_SIMPLE("CreateFontIndirectA", 1, 0x00400010u),
+    G_SIMPLE("CreateFontW", 14, 0x00400010u),
+    G_SIMPLE("CreateFontA", 14, 0x00400010u),
+    G_SIMPLE("CreateSolidBrush", 1, 0x00400011u),
+    G_SIMPLE("CreatePen", 3, 0x00400012u),
+    G_SIMPLE("SetBkMode", 2, 1u),
+    G_SIMPLE("SetTextColor", 2, 0u),
+    G_SIMPLE("SetBkColor", 2, 0u),
+    G_SIMPLE("BitBlt", 9, 1u),
+    G_SIMPLE("StretchBlt", 11, 1u),
+    G_SIMPLE("StretchDIBits", 13, 0u),
+    G_SIMPLE("SetDIBitsToDevice", 12, 0u),
+    G_SIMPLE("SetDIBits", 7, 0u),
+    G_SIMPLE("GetStockObject", 1, 0x00400020u),
+    G_SIMPLE("CreatePalette", 1, 0x00400021u),
+    G_SIMPLE("SelectPalette", 3, 0u),
+    G_SIMPLE("RealizePalette", 1, 0u),
+    G_SIMPLE("TextOutW", 5, 1u),
+    G_SIMPLE("TextOutA", 5, 1u),
+    G_SIMPLE("ExtTextOutW", 8, 1u),
+    G_SIMPLE("ExtTextOutA", 8, 1u),
+    G_SIMPLE("GetObjectW", 3, 0u),
+    G_SIMPLE("GetObjectA", 3, 0u),
+    G_SIMPLE("SetStretchBltMode", 2, 1u),
+    G_SIMPLE("GetCurrentObject", 2, 0u),
+    G_SIMPLE("GetPixel", 3, 0u),
+    G_SIMPLE("SetPixel", 4, 0u),
+    G_SIMPLE("SetROP2", 2, 1u),
+    G_SIMPLE("GetClipBox", 2, 0u),
+    G_SIMPLE("CreateRectRgn", 4, 0x00400022u),
+    G_SIMPLE("SelectClipRgn", 2, 1u),
+    G_SIMPLE("CombineRgn", 4, 1u),
+    G_SIMPLE("GetBitmapBits", 3, 0u),
+
+    { "shell32.dll", "CommandLineToArgvW", 2, 0u, win_command_line_to_argv_w },
+    { "shell32.dll", "ShellExecuteW", 6, 33u, NULL },
+    { "shell32.dll", "ShellExecuteA", 6, 33u, NULL },
+    { "shell32.dll", "SHFileOperationW", 1, 0u, NULL },
+    { "shell32.dll", "SHFileOperationA", 1, 0u, NULL },
+    { "shell32.dll", "SHGetSpecialFolderPathW", 4, 1u, NULL },
+    { "shell32.dll", "SHGetFolderPathW", 5, 0u, win_sh_get_folder_path_w },
+    { "shell32.dll", "SHGetFolderPathA", 5, 0u, win_sh_get_folder_path_a },
+    { "shfolder.dll", "SHGetFolderPathW", 5, 0u, win_sh_get_folder_path_w },
+    { "shfolder.dll", "SHGetFolderPathA", 5, 0u, win_sh_get_folder_path_a },
+
+    { "version.dll", "GetFileVersionInfoSizeW", 2, 0u, NULL },
+    { "version.dll", "GetFileVersionInfoSizeA", 2, 0u, NULL },
+    { "version.dll", "GetFileVersionInfoW", 4, 0u, NULL },
+    { "version.dll", "GetFileVersionInfoA", 4, 0u, NULL },
+    { "version.dll", "VerQueryValueW", 4, 0u, NULL },
+    { "version.dll", "VerQueryValueA", 4, 0u, NULL },
+
+    { "ole32.dll", "CoInitialize", 1, 0u, win_ole_coinitialize },
+    { "ole32.dll", "CoUninitialize", 0, 0u, win_ole_couninitialize },
+    { "ole32.dll", "CoCreateInstance", 5, 0u, win_ole_cocreateinstance },
+    { "ole32.dll", "CoInitializeEx", 2, 0u, win_ole_coinitialize_ex },
+    { "ole32.dll", "CoCreateGuid", 1, 0u, win_ole_cocreate_guid },
+    { "ole32.dll", "CoTaskMemAlloc", 1, 0u, win_ole_task_alloc },
+    { "ole32.dll", "CoTaskMemFree", 1, 0u, win_ole_task_free },
+    { "OLEAUT32.dll", "ord_2", 1, 0u, win_sys_alloc_string },
+    { "OLEAUT32.dll", "ord_6", 1, 0u, win_sys_free_string },
+    { "OLEAUT32.dll", "SysAllocString", 1, 0u, win_sys_alloc_string },
+    { "OLEAUT32.dll", "SysFreeString", 1, 0u, win_sys_free_string },
+    { "OLEAUT32.dll", "SysStringLen", 1, 0u, NULL },
+    { "OLEAUT32.dll", "SysStringByteLen", 1, 0u, NULL },
+    { "OLEAUT32.dll", "SysAllocStringLen", 2, 0u, NULL },
+    { "OLEAUT32.dll", "VariantInit", 1, 0u, win_variant_init },
+    { "OLEAUT32.dll", "VariantClear", 1, 0u, win_variant_clear },
+    { "OLEAUT32.dll", "VariantCopy", 2, 0u, NULL },
+    { "OLEAUT32.dll", "VariantChangeType", 4, 0u, NULL },
+    { "OLEAUT32.dll", "SafeArrayCreate", 3, 0u, NULL },
+    { "OLEAUT32.dll", "SafeArrayDestroy", 1, 0u, NULL },
+    { "OLEAUT32.dll", "SafeArrayGetLBound", 3, 0u, NULL },
+    { "OLEAUT32.dll", "SafeArrayGetUBound", 3, 0u, NULL },
+    { "OLEAUT32.dll", "SafeArrayAccessData", 2, 0u, NULL },
+    { "OLEAUT32.dll", "SafeArrayUnaccessData", 1, 0u, NULL },
+
+    { "comdlg32.dll", "GetOpenFileNameW", 1, 0u, NULL },
+    { "comdlg32.dll", "GetSaveFileNameW", 1, 0u, NULL },
+    { "comdlg32.dll", "GetOpenFileNameA", 1, 0u, NULL },
+    { "comdlg32.dll", "GetSaveFileNameA", 1, 0u, NULL },
+    { "comdlg32.dll", "CommDlgExtendedError", 0, 0u, NULL },
+
+    { "iphlpapi.dll", "GetAdaptersInfo", 2, 0u, win_get_adapters_info },
+    { "iphlpapi.dll", "GetNetworkParams", 2, 0u, NULL },
+    { "iphlpapi.dll", "GetIpAddrTable", 3, 0u, NULL },
+
+    O_SIMPLE("alcOpenDevice", 1, 0x50001u),
+    O_SIMPLE("alcCloseDevice", 1, 1u),
+    O_SIMPLE("alcCreateContext", 3, 0x50002u),
+    O_SIMPLE("alcMakeContextCurrent", 1, 1u),
+    O_SIMPLE("alcDestroyContext", 1, 0u),
+    O_SIMPLE("alcProcessContext", 1, 0u),
+    O_SIMPLE("alcSuspendContext", 1, 0u),
+    O_SIMPLE("alcGetError", 1, 0u),
+    O_SIMPLE("alcIsExtensionPresent", 3, 0u),
+    O_FN("alcGetString", 2, win_al_get_string),
+    O_SIMPLE("alcGetIntegerv", 4, 0u),
+    O_SIMPLE("alcCaptureOpenDevice", 4, 0u),
+    O_SIMPLE("alcCaptureCloseDevice", 1, 1u),
+    O_SIMPLE("alcCaptureStart", 1, 0u),
+    O_SIMPLE("alcCaptureStop", 1, 0u),
+    O_SIMPLE("alcCaptureSamples", 3, 0u),
+    O_SIMPLE("alcGetCurrentContext", 0, 0u),
+    O_SIMPLE("alcGetContextsDevice", 1, 0u),
+    O_SIMPLE("alGetError", 0, 0u),
+    O_FN("alGetString", 1, win_al_get_string),
+    O_SIMPLE("alGetInteger", 1, 0u),
+    O_SIMPLE("alIsExtensionPresent", 1, 0u),
+    O_SIMPLE("alGetProcAddress", 1, 0u),
+    O_SIMPLE("alGetEnumValue", 1, 0u),
+    O_SIMPLE("alDopplerFactor", 1, 0u),
+    O_SIMPLE("alDistanceModel", 1, 0u),
+    O_SIMPLE("alEnable", 1, 0u),
+    O_SIMPLE("alDisable", 1, 0u),
+    O_SIMPLE("alIsEnabled", 1, 0u),
+    O_FN("alGenBuffers", 2, win_al_gen_objects),
+    O_SIMPLE("alDeleteBuffers", 2, 0u),
+    O_SIMPLE("alBufferData", 4, 0u),
+    O_FN("alGenSources", 2, win_al_gen_objects),
+    O_SIMPLE("alDeleteSources", 2, 0u),
+    O_SIMPLE("alSourcei", 3, 0u),
+    O_SIMPLE("alSource3i", 4, 0u),
+    O_SIMPLE("alSourcef", 3, 0u),
+    O_SIMPLE("alSource3f", 4, 0u),
+    O_FN("alGetSourcei", 3, win_al_get_iv),
+    O_FN("alGetSourcef", 3, win_al_get_fv),
+    O_FN("alSourcePlay", 1, win_al_source_play),
+    O_SIMPLE("alSourceStop", 1, 0u),
+    O_SIMPLE("alSourceQueueBuffers", 3, 0u),
+    O_SIMPLE("alSourceUnqueueBuffers", 3, 0u),
+    O_SIMPLE("alSourcePause", 1, 0u),
+    O_SIMPLE("alSourceRewind", 1, 0u),
+    O_SIMPLE("alSourcePlayv", 2, 0u),
+    O_SIMPLE("alSourceStopv", 2, 0u),
+    O_SIMPLE("alSourcePausev", 2, 0u),
+    O_SIMPLE("alSourceRewindv", 2, 0u),
+    O_SIMPLE("alListenerf", 2, 0u),
+    O_SIMPLE("alListener3f", 4, 0u),
+    O_SIMPLE("alListenerfv", 2, 0u),
+    O_SIMPLE("alListeneri", 2, 0u),
+    O_SIMPLE("alListener3i", 4, 0u),
+    O_SIMPLE("alListeneriv", 2, 0u),
+    O_SIMPLE("alGetListenerf", 2, 0u),
+    O_SIMPLE("alGetListeneri", 2, 0u),
+    O_SIMPLE("alGetListenerfv", 2, 0u),
+    O_SIMPLE("alGetListener3f", 4, 0u),
+    O_SIMPLE("alGetListeneriv", 2, 0u),
+    O_SIMPLE("alGetSource3f", 5, 0u),
+    O_FN("alGetSourceiv", 3, win_al_get_iv),
+    O_FN("alGetSourcefv", 3, win_al_get_fv),
+    O_FN("alGetBufferf", 3, win_al_get_fv),
+    O_FN("alGetBufferi", 3, win_al_get_iv),
+    O_FN("alGetBufferfv", 3, win_al_get_fv),
+    O_FN("alGetBufferiv", 3, win_al_get_iv),
+    O_SIMPLE("alBufferf", 3, 0u),
+    O_SIMPLE("alBuffer3f", 4, 0u),
+    O_SIMPLE("alBufferi", 3, 0u),
+    O_SIMPLE("alBuffer3i", 4, 0u),
+    O_SIMPLE("alSourcefv", 3, 0u),
+    O_SIMPLE("alSourceiv", 3, 0u),
+    O_SIMPLE("alIsSource", 1, 0u),
+    O_SIMPLE("alIsBuffer", 1, 0u),
+    O_SIMPLE("alDopplerVelocity", 1, 0u),
+    O_SIMPLE("alSpeedOfSound", 1, 0u),
+
     K_SIMPLE("GetCurrentProcess", 0, 0xFFFFFFFFu),
     K_SIMPLE("GetCurrentProcessId", 0, 1000u),
     K_SIMPLE("GetCurrentThread", 0, 0xFFFFFFFEu),
@@ -1036,18 +2627,609 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("GetClipboardData", 1, 0u),
     U_SIMPLE("SetClipboardData", 2, 0u),
     U_SIMPLE("IsClipboardFormatAvailable", 1, 0u),
+    { "dinput8.dll", "DirectInput8Create", 5, 0u, win_direct_input8_create },
     { "d3d9.dll", "Direct3DCreate9", 1, 0u, win_direct3d_create9 },
     { "d3d9.dll", "D3DPERF_SetOptions", 1, 0u, NULL },
+    { "d3d9.dll", "D3DPERF_BeginEvent", 2, 0u, NULL },
+    { "d3d9.dll", "D3DPERF_EndEvent", 0, 0u, NULL },
+    { "d3d9.dll", "D3DPERF_GetStatus", 0, 0u, NULL },
+    { "d3d9.dll", "D3DPERF_QueryRepeatFrame", 0, 0u, NULL },
+    { "d3d9.dll", "D3DPERF_SetMarker", 2, 0u, NULL },
+    { "d3d9.dll", "D3DPERF_SetRegion", 2, 0u, NULL },
     { NULL, NULL, 0, 0, NULL }
 };
 
-static const Win32Def *find_def(const char *dll, const char *name) {
-    for (int i = 0; g_defs[i].name; i++) {
-        if (strcasecmp(g_defs[i].dll, dll) == 0 && strcmp(g_defs[i].name, name) == 0) {
-            return &g_defs[i];
+/* Argument counts for imported functions we only stub with a safe default.
+ * They keep esp balanced on stdcall returns so one missing function does not
+ * corrupt the caller's stack. OpenAL32/wsprintf are cdecl and pop no args. */
+typedef struct {
+    const char *dll;
+    const char *name;
+    uint8_t nargs;
+} Win32StubDef;
+
+static const Win32StubDef g_stub_defs[] = {
+    /* KERNEL32 */
+    { "kernel32.dll", "ReadFileEx", 5 }, { "kernel32.dll", "WriteFileEx", 5 },
+    { "kernel32.dll", "LockFile", 5 }, { "kernel32.dll", "UnlockFile", 5 },
+    { "kernel32.dll", "LockFileEx", 6 }, { "kernel32.dll", "UnlockFileEx", 5 },
+    { "kernel32.dll", "SetFileInformationByHandle", 4 },
+    { "kernel32.dll", "GetFinalPathNameByHandleW", 4 }, { "kernel32.dll", "GetFinalPathNameByHandleA", 4 },
+    { "kernel32.dll", "CreateHardLinkW", 3 }, { "kernel32.dll", "CreateHardLinkA", 3 },
+    { "kernel32.dll", "CreateSymbolicLinkW", 3 }, { "kernel32.dll", "CreateSymbolicLinkA", 3 },
+    { "kernel32.dll", "GetTempFileNameA", 4 }, { "kernel32.dll", "GetVolumePathNameW", 3 },
+    { "kernel32.dll", "GetVolumeNameForVolumeMountPointW", 3 },
+    { "kernel32.dll", "QueryDosDeviceA", 3 }, { "kernel32.dll", "QueryDosDeviceW", 3 },
+    { "kernel32.dll", "GetLogicalDriveStringsA", 2 }, { "kernel32.dll", "GetLogicalDriveStringsW", 2 },
+    { "kernel32.dll", "GetDiskFreeSpaceA", 5 }, { "kernel32.dll", "CreateDirectoryExW", 3 },
+    { "kernel32.dll", "SearchPathA", 6 }, { "kernel32.dll", "SearchPathW", 6 },
+    { "kernel32.dll", "PeekNamedPipe", 6 }, { "kernel32.dll", "CreatePipe", 4 },
+    { "kernel32.dll", "CreateNamedPipeA", 11 }, { "kernel32.dll", "CreateNamedPipeW", 11 },
+    { "kernel32.dll", "ConnectNamedPipe", 2 }, { "kernel32.dll", "DisconnectNamedPipe", 1 },
+    { "kernel32.dll", "WaitNamedPipeA", 2 }, { "kernel32.dll", "WaitNamedPipeW", 2 },
+    { "kernel32.dll", "SetNamedPipeHandleState", 4 }, { "kernel32.dll", "TransactNamedPipe", 7 },
+    { "kernel32.dll", "GetNamedPipeInfo", 5 }, { "kernel32.dll", "OpenFileMappingW", 3 },
+    { "kernel32.dll", "OpenFileMappingA", 3 }, { "kernel32.dll", "MapViewOfFileEx", 6 },
+    { "kernel32.dll", "FlushViewOfFile", 2 }, { "kernel32.dll", "VirtualProtectEx", 5 },
+    { "kernel32.dll", "VirtualQueryEx", 4 }, { "kernel32.dll", "ReadProcessMemory", 5 },
+    { "kernel32.dll", "WriteProcessMemory", 5 }, { "kernel32.dll", "VirtualLock", 2 },
+    { "kernel32.dll", "VirtualUnlock", 2 }, { "kernel32.dll", "HeapSetInformation", 4 },
+    { "kernel32.dll", "HeapQueryInformation", 5 }, { "kernel32.dll", "HeapLock", 1 },
+    { "kernel32.dll", "HeapUnlock", 1 }, { "kernel32.dll", "LocalReAlloc", 3 },
+    { "kernel32.dll", "LocalLock", 1 }, { "kernel32.dll", "LocalUnlock", 1 },
+    { "kernel32.dll", "GlobalReAlloc", 3 }, { "kernel32.dll", "GlobalHandle", 1 },
+    { "kernel32.dll", "InterlockedCompareExchange64", 3 }, { "kernel32.dll", "InterlockedExchange64", 2 },
+    { "kernel32.dll", "InterlockedIncrement64", 1 }, { "kernel32.dll", "InterlockedDecrement64", 1 },
+    { "kernel32.dll", "InterlockedExchangeAdd64", 2 },
+    { "kernel32.dll", "InitializeSRWLock", 1 }, { "kernel32.dll", "AcquireSRWLockExclusive", 1 },
+    { "kernel32.dll", "ReleaseSRWLockExclusive", 1 }, { "kernel32.dll", "AcquireSRWLockShared", 1 },
+    { "kernel32.dll", "ReleaseSRWLockShared", 1 }, { "kernel32.dll", "InitializeConditionVariable", 1 },
+    { "kernel32.dll", "SleepConditionVariableCS", 3 }, { "kernel32.dll", "SleepConditionVariableSRW", 4 },
+    { "kernel32.dll", "WakeConditionVariable", 1 }, { "kernel32.dll", "WakeAllConditionVariable", 1 },
+    { "kernel32.dll", "InitOnceExecuteOnce", 4 }, { "kernel32.dll", "InitOnceBeginInitialize", 4 },
+    { "kernel32.dll", "InitOnceComplete", 3 }, { "kernel32.dll", "InitOnceInitialize", 1 },
+    { "kernel32.dll", "SetThreadStackGuarantee", 1 }, { "kernel32.dll", "GetCurrentThreadStackLimits", 2 },
+    { "kernel32.dll", "SetThreadDescription", 2 }, { "kernel32.dll", "GetThreadDescription", 2 },
+    { "kernel32.dll", "GetThreadId", 1 }, { "kernel32.dll", "GetProcessId", 1 },
+    { "kernel32.dll", "TryEnterCriticalSection", 1 },
+    { "kernel32.dll", "CreateWaitableTimerA", 3 }, { "kernel32.dll", "CreateWaitableTimerW", 3 },
+    { "kernel32.dll", "SetWaitableTimer", 6 }, { "kernel32.dll", "CancelWaitableTimer", 1 },
+    { "kernel32.dll", "GetSystemTimePreciseAsFileTime", 1 }, { "kernel32.dll", "GetSystemTimeAdjustment", 3 },
+    { "kernel32.dll", "TzSpecificLocalTimeToSystemTime", 3 }, { "kernel32.dll", "SystemTimeToTzSpecificLocalTime", 3 },
+    { "kernel32.dll", "FileTimeToDosDateTime", 3 }, { "kernel32.dll", "DosDateTimeToFileTime", 3 },
+    { "kernel32.dll", "SetSystemTime", 1 }, { "kernel32.dll", "SetLocalTime", 1 },
+    { "kernel32.dll", "GetDynamicTimeZoneInformation", 1 },
+    { "kernel32.dll", "QueryThreadCycleTime", 2 }, { "kernel32.dll", "QueryProcessCycleTime", 2 },
+    { "kernel32.dll", "CreateJobObjectA", 2 }, { "kernel32.dll", "CreateJobObjectW", 2 },
+    { "kernel32.dll", "AssignProcessToJobObject", 2 }, { "kernel32.dll", "SetInformationJobObject", 4 },
+    { "kernel32.dll", "QueryInformationJobObject", 5 }, { "kernel32.dll", "GetProcessHandleCount", 2 },
+    { "kernel32.dll", "GetProcessWorkingSetSize", 3 }, { "kernel32.dll", "SetProcessWorkingSetSize", 3 },
+    { "kernel32.dll", "SetEnvironmentVariableW", 2 },
+    { "kernel32.dll", "SetThreadPriorityBoost", 2 }, { "kernel32.dll", "GetThreadPriorityBoost", 2 },
+    { "kernel32.dll", "SetThreadIdealProcessor", 2 }, { "kernel32.dll", "GetThreadSelectorEntry", 3 },
+    { "kernel32.dll", "VerifyVersionInfoA", 3 }, { "kernel32.dll", "VerifyVersionInfoW", 3 },
+    { "kernel32.dll", "VerSetConditionMask", 3 },
+    { "kernel32.dll", "GetLogicalProcessorInformation", 2 }, { "kernel32.dll", "GetLogicalProcessorInformationEx", 3 },
+    { "kernel32.dll", "GetActiveProcessorCount", 1 }, { "kernel32.dll", "GetMaximumProcessorCount", 1 },
+    { "kernel32.dll", "GetActiveProcessorGroupCount", 0 }, { "kernel32.dll", "GetMaximumProcessorGroupCount", 0 },
+    { "kernel32.dll", "GetNumaHighestNodeNumber", 1 }, { "kernel32.dll", "GetSystemFirmwareTable", 4 },
+    { "kernel32.dll", "EnumSystemFirmwareTables", 3 },
+    { "kernel32.dll", "CreateFiber", 2 }, { "kernel32.dll", "DeleteFiber", 1 },
+    { "kernel32.dll", "SwitchToFiber", 1 }, { "kernel32.dll", "ConvertThreadToFiber", 1 },
+    { "kernel32.dll", "ConvertFiberToThread", 0 }, { "kernel32.dll", "CreateActCtxW", 1 },
+    { "kernel32.dll", "CreateActCtxA", 1 }, { "kernel32.dll", "ActivateActCtx", 2 },
+    { "kernel32.dll", "DeactivateActCtx", 2 }, { "kernel32.dll", "ReleaseActCtx", 1 },
+    { "kernel32.dll", "IsValidLanguageGroup", 2 }, { "kernel32.dll", "EnumSystemLocalesW", 2 },
+    { "kernel32.dll", "GetLocaleInfoEx", 4 }, { "kernel32.dll", "GetUserDefaultLocaleName", 2 },
+    { "kernel32.dll", "GetSystemDefaultLocaleName", 2 }, { "kernel32.dll", "CompareStringOrdinal", 5 },
+    { "kernel32.dll", "FindNLSString", 7 }, { "kernel32.dll", "FindNLSStringEx", 9 },
+    { "kernel32.dll", "NormalizeString", 4 }, { "kernel32.dll", "IsNormalizedString", 3 },
+    { "kernel32.dll", "FoldStringA", 5 }, { "kernel32.dll", "FoldStringW", 5 },
+    { "kernel32.dll", "GetStringTypeExA", 5 }, { "kernel32.dll", "GetStringTypeExW", 5 },
+    { "kernel32.dll", "GetDateFormatA", 6 }, { "kernel32.dll", "GetDateFormatW", 6 },
+    { "kernel32.dll", "GetDateFormatEx", 7 }, { "kernel32.dll", "GetTimeFormatA", 6 },
+    { "kernel32.dll", "GetTimeFormatW", 6 }, { "kernel32.dll", "GetTimeFormatEx", 6 },
+    { "kernel32.dll", "GetNumberFormatA", 6 }, { "kernel32.dll", "GetNumberFormatW", 6 },
+    { "kernel32.dll", "GetCurrencyFormatA", 6 }, { "kernel32.dll", "GetCurrencyFormatW", 6 },
+    { "kernel32.dll", "IsDBCSLeadByte", 1 }, { "kernel32.dll", "IsDBCSLeadByteEx", 2 },
+    { "kernel32.dll", "CharNextA", 1 }, { "kernel32.dll", "CharNextW", 1 },
+    { "kernel32.dll", "lstrcpynA", 3 }, { "kernel32.dll", "lstrcmpiA", 2 },
+    { "kernel32.dll", "MulDiv", 3 }, { "kernel32.dll", "GetProductInfo", 5 },
+    { "kernel32.dll", "GetGeoInfoW", 6 }, { "kernel32.dll", "GetGeoInfoA", 6 },
+    { "kernel32.dll", "AddDllDirectory", 1 }, { "kernel32.dll", "RemoveDllDirectory", 1 },
+    { "kernel32.dll", "SetDllDirectoryA", 1 }, { "kernel32.dll", "SetDllDirectoryW", 1 },
+    { "kernel32.dll", "SetDefaultDllDirectories", 1 }, { "kernel32.dll", "GetDllDirectoryW", 2 },
+    { "kernel32.dll", "GetDllDirectoryA", 2 }, { "kernel32.dll", "LoadLibraryExA", 3 },
+    { "kernel32.dll", "LoadLibraryExW", 3 }, { "kernel32.dll", "FreeLibraryAndExitThread", 2 },
+    { "kernel32.dll", "SetFileAttributesA", 2 }, { "kernel32.dll", "SetFileAttributesW", 2 },
+    { "kernel32.dll", "SetThreadErrorMode", 2 }, { "kernel32.dll", "GetThreadErrorMode", 0 },
+    { "kernel32.dll", "CreateTimerQueue", 0 }, { "kernel32.dll", "CreateTimerQueueTimer", 7 },
+    { "kernel32.dll", "DeleteTimerQueueTimer", 3 }, { "kernel32.dll", "DeleteTimerQueue", 1 },
+    { "kernel32.dll", "ChangeTimerQueueTimer", 4 }, { "kernel32.dll", "QueueUserWorkItem", 3 },
+    { "kernel32.dll", "RegisterWaitForSingleObject", 6 }, { "kernel32.dll", "UnregisterWait", 2 },
+    { "kernel32.dll", "UnregisterWaitEx", 2 }, { "kernel32.dll", "CreateThreadpool", 0 },
+    { "kernel32.dll", "CloseThreadpool", 1 }, { "kernel32.dll", "CreateThreadpoolWork", 3 },
+    { "kernel32.dll", "SubmitThreadpoolWork", 1 }, { "kernel32.dll", "WaitForThreadpoolWorkCallbacks", 2 },
+    { "kernel32.dll", "CloseThreadpoolWork", 1 }, { "kernel32.dll", "CreateThreadpoolTimer", 3 },
+    { "kernel32.dll", "SetThreadpoolTimer", 4 }, { "kernel32.dll", "WaitForThreadpoolTimerCallbacks", 2 },
+    { "kernel32.dll", "CloseThreadpoolTimer", 1 }, { "kernel32.dll", "TrySubmitThreadpoolCallback", 3 },
+    { "kernel32.dll", "InitializeThreadpoolEnvironment", 1 }, { "kernel32.dll", "DestroyThreadpoolEnvironment", 1 },
+    { "kernel32.dll", "GetSystemTimes", 3 }, { "kernel32.dll", "GetProcessTimes", 5 },
+    { "kernel32.dll", "GetThreadTimes", 5 }, { "kernel32.dll", "GetSystemTimePreciseAsFileTime", 1 },
+    { "kernel32.dll", "GetCurrentDirectoryW", 2 }, { "kernel32.dll", "GetCurrentDirectoryA", 2 },
+    { "kernel32.dll", "OpenFileMappingW", 3 }, { "kernel32.dll", "OpenFileMappingA", 3 },
+    { "kernel32.dll", "GetVolumeInformationA", 8 }, { "kernel32.dll", "GetDiskFreeSpaceExA", 4 },
+    { "kernel32.dll", "GetDiskFreeSpaceExW", 4 }, { "kernel32.dll", "GetShortPathNameA", 3 },
+    { "kernel32.dll", "GetLongPathNameA", 3 }, { "kernel32.dll", "GetFullPathNameA", 4 },
+    { "kernel32.dll", "GetTempPathA", 2 }, { "kernel32.dll", "GetTempFileNameW", 4 },
+    { "kernel32.dll", "CopyFileA", 3 }, { "kernel32.dll", "MoveFileA", 2 },
+    { "kernel32.dll", "MoveFileExA", 3 }, { "kernel32.dll", "GetPrivateProfileStringW", 6 },
+    { "kernel32.dll", "GetPrivateProfileIntA", 4 }, { "kernel32.dll", "GetPrivateProfileIntW", 4 },
+    { "kernel32.dll", "GetPrivateProfileSectionA", 4 }, { "kernel32.dll", "GetPrivateProfileSectionW", 4 },
+    { "kernel32.dll", "GetPrivateProfileSectionNamesA", 3 },
+    { "kernel32.dll", "WritePrivateProfileStringA", 4 }, { "kernel32.dll", "WritePrivateProfileStringW", 4 },
+    { "kernel32.dll", "GetProfileStringA", 5 }, { "kernel32.dll", "GetProfileStringW", 5 },
+    { "kernel32.dll", "GetProfileIntA", 3 }, { "kernel32.dll", "GetProfileIntW", 3 },
+    { "kernel32.dll", "WriteProfileStringA", 3 }, { "kernel32.dll", "WriteProfileStringW", 3 },
+    { "kernel32.dll", "GetSystemWow64DirectoryA", 2 }, { "kernel32.dll", "GetSystemWow64DirectoryW", 2 },
+    { "kernel32.dll", "GetSystemWindowsDirectoryA", 2 }, { "kernel32.dll", "GetSystemWindowsDirectoryW", 2 },
+    { "kernel32.dll", "GetUserProfileDirectoryW", 3 }, { "kernel32.dll", "GetUserProfileDirectoryA", 3 },
+    { "kernel32.dll", "CreateProcessA", 10 }, { "kernel32.dll", "CreateProcessW", 10 },
+    { "kernel32.dll", "WaitForDebugEvent", 2 }, { "kernel32.dll", "ContinueDebugEvent", 3 },
+    { "kernel32.dll", "DebugBreak", 0 }, { "kernel32.dll", "DebugBreakProcess", 1 },
+    { "kernel32.dll", "SetThreadExecutionState", 1 },
+    { "kernel32.dll", "GetSystemPowerStatus", 1 }, { "kernel32.dll", "GetPhysicallyInstalledSystemMemory", 1 },
+    { "kernel32.dll", "GlobalMemoryStatusEx", 1 }, { "kernel32.dll", "GetLargePageMinimum", 0 },
+    { "kernel32.dll", "GetMemoryErrorHandlingCapabilities", 1 },
+    { "kernel32.dll", "GetProcessDEPPolicy", 3 }, { "kernel32.dll", "SetProcessDEPPolicy", 1 },
+    { "kernel32.dll", "GetSystemDEPPolicy", 0 }, { "kernel32.dll", "GetProcessMitigationPolicy", 3 },
+    { "kernel32.dll", "GetThreadErrorMode", 0 }, { "kernel32.dll", "RaiseFailFastException", 3 },
+    { "kernel32.dll", "RtlCaptureContext", 1 }, { "kernel32.dll", "RtlLookupFunctionEntry", 3 },
+    { "kernel32.dll", "RtlVirtualUnwind", 8 }, { "kernel32.dll", "RtlPcToFileHeader", 2 },
+    { "kernel32.dll", "AddVectoredContinueHandler", 2 }, { "kernel32.dll", "RemoveVectoredContinueHandler", 1 },
+    { "kernel32.dll", "SetThreadUILanguage", 1 }, { "kernel32.dll", "GetThreadUILanguage", 0 },
+    { "kernel32.dll", "GetUserDefaultUILanguage", 0 }, { "kernel32.dll", "GetSystemDefaultUILanguage", 0 },
+    { "kernel32.dll", "GetSystemDefaultLCID", 0 }, { "kernel32.dll", "GetSystemDefaultLangID", 0 },
+    { "kernel32.dll", "GetUserDefaultLCID", 0 }, { "kernel32.dll", "GetUserDefaultLangID", 0 },
+    { "kernel32.dll", "CompareStringEx", 9 }, { "kernel32.dll", "CompareStringOrdinal", 5 },
+    { "kernel32.dll", "LCMapStringEx", 9 }, { "kernel32.dll", "GetLocaleInfoEx", 4 },
+    { "kernel32.dll", "EnumSystemLocalesEx", 4 }, { "kernel32.dll", "IsValidLocaleName", 1 },
+    { "kernel32.dll", "ResolveLocaleName", 3 },
+    { "kernel32.dll", "FindFirstFileExA", 6 }, { "kernel32.dll", "FindFirstFileExW", 6 },
+    { "kernel32.dll", "CreateDirectoryW", 2 }, { "kernel32.dll", "GetFileAttributesA", 1 },
+    { "kernel32.dll", "GetFileAttributesW", 1 }, { "kernel32.dll", "FindClose", 1 },
+    { "kernel32.dll", "MapViewOfFile", 5 }, { "kernel32.dll", "CreateFileMappingW", 6 },
+    { "kernel32.dll", "CreateFileMappingA", 6 },
+    { "kernel32.dll", "WaitForSingleObject", 2 }, { "kernel32.dll", "WaitForSingleObjectEx", 3 },
+    { "kernel32.dll", "Sleep", 1 }, { "kernel32.dll", "SleepEx", 2 },
+    { "kernel32.dll", "GetFullPathNameW", 4 }, { "kernel32.dll", "GetShortPathNameW", 3 },
+    { "kernel32.dll", "GetTempPathW", 2 }, { "kernel32.dll", "GetTempFileNameW", 4 },
+    { "MISSING.dll", "MissingCall", 2 },
+
+    /* USER32 */
+    { "user32.dll", "GetMessageW", 4 }, { "user32.dll", "GetMessageA", 4 },
+    { "user32.dll", "PeekMessageW", 5 }, { "user32.dll", "PeekMessageA", 5 },
+    { "user32.dll", "TranslateMessage", 1 }, { "user32.dll", "TranslateAcceleratorA", 3 },
+    { "user32.dll", "TranslateAcceleratorW", 3 },
+    { "user32.dll", "GetKeyboardLayout", 1 }, { "user32.dll", "GetKeyboardLayoutList", 2 },
+    { "user32.dll", "GetKeyboardLayoutNameW", 1 }, { "user32.dll", "GetKeyboardLayoutNameA", 1 },
+    { "user32.dll", "MapVirtualKeyW", 2 }, { "user32.dll", "MapVirtualKeyA", 2 },
+    { "user32.dll", "MapVirtualKeyExW", 3 }, { "user32.dll", "MapVirtualKeyExA", 3 },
+    { "user32.dll", "VkKeyScanW", 1 }, { "user32.dll", "VkKeyScanA", 1 },
+    { "user32.dll", "VkKeyScanExW", 2 }, { "user32.dll", "VkKeyScanExA", 2 },
+    { "user32.dll", "ToAscii", 5 }, { "user32.dll", "ToAsciiEx", 6 },
+    { "user32.dll", "ToUnicode", 5 }, { "user32.dll", "ToUnicodeEx", 6 },
+    { "user32.dll", "GetKeyNameTextW", 3 }, { "user32.dll", "GetKeyNameTextA", 3 },
+    { "user32.dll", "SetKeyboardState", 1 }, { "user32.dll", "RegisterHotKey", 4 },
+    { "user32.dll", "UnregisterHotKey", 2 },
+    { "user32.dll", "CreateWindowA", 11 }, { "user32.dll", "CreateWindowW", 11 },
+    { "user32.dll", "GetClassInfoExW", 3 }, { "user32.dll", "GetClassInfoExA", 3 },
+    { "user32.dll", "GetClassInfoW", 3 }, { "user32.dll", "GetClassInfoA", 3 },
+    { "user32.dll", "GetClassLongPtrW", 2 }, { "user32.dll", "GetClassLongPtrA", 2 },
+    { "user32.dll", "SetClassLongPtrW", 3 }, { "user32.dll", "SetClassLongPtrA", 3 },
+    { "user32.dll", "GetWindowLongPtrW", 2 }, { "user32.dll", "GetWindowLongPtrA", 2 },
+    { "user32.dll", "SetWindowLongPtrW", 3 }, { "user32.dll", "SetWindowLongPtrA", 3 },
+    { "user32.dll", "GetWindowTextLengthW", 1 }, { "user32.dll", "GetWindowTextLengthA", 1 },
+    { "user32.dll", "MoveWindow", 6 }, { "user32.dll", "SetWindowPlacement", 2 },
+    { "user32.dll", "GetWindowPlacement", 2 }, { "user32.dll", "IsZoomed", 1 },
+    { "user32.dll", "GetWindowInfo", 2 }, { "user32.dll", "GetTitleBarInfo", 2 },
+    { "user32.dll", "SetLayeredWindowAttributes", 4 }, { "user32.dll", "UpdateLayeredWindow", 9 },
+    { "user32.dll", "GetLayeredWindowAttributes", 4 }, { "user32.dll", "SetWindowRgn", 3 },
+    { "user32.dll", "GetWindowRgn", 2 }, { "user32.dll", "SetParent", 2 },
+    { "user32.dll", "GetAncestor", 2 }, { "user32.dll", "GetLastActivePopup", 1 },
+    { "user32.dll", "AllowSetForegroundWindow", 1 }, { "user32.dll", "LockSetForegroundWindow", 1 },
+    { "user32.dll", "GetQueueStatus", 1 }, { "user32.dll", "MsgWaitForMultipleObjectsEx", 6 },
+    { "user32.dll", "WaitMessage", 0 }, { "user32.dll", "PostMessageW", 4 },
+    { "user32.dll", "PostMessageA", 4 }, { "user32.dll", "SendMessageTimeoutW", 7 },
+    { "user32.dll", "SendMessageTimeoutA", 7 }, { "user32.dll", "SendNotifyMessageW", 4 },
+    { "user32.dll", "SendNotifyMessageA", 4 }, { "user32.dll", "PostThreadMessageW", 4 },
+    { "user32.dll", "RegisterWindowMessageW", 1 }, { "user32.dll", "RegisterWindowMessageA", 1 },
+    { "user32.dll", "GetMessageExtraInfo", 0 }, { "user32.dll", "SetMessageExtraInfo", 1 },
+    { "user32.dll", "GetInputState", 0 }, { "user32.dll", "MessageBeep", 1 },
+    { "user32.dll", "FlashWindow", 2 }, { "user32.dll", "FlashWindowEx", 1 },
+    { "user32.dll", "LoadIconA", 2 }, { "user32.dll", "LoadCursorA", 2 },
+    { "user32.dll", "LoadImageA", 6 }, { "user32.dll", "CopyIcon", 1 },
+    { "user32.dll", "GetIconInfoExW", 2 }, { "user32.dll", "GetIconInfoExA", 2 },
+    { "user32.dll", "DrawIcon", 4 }, { "user32.dll", "DrawIconEx", 9 },
+    { "user32.dll", "LoadBitmapW", 2 }, { "user32.dll", "LoadBitmapA", 2 },
+    { "user32.dll", "LoadMenuW", 2 }, { "user32.dll", "LoadMenuA", 2 },
+    { "user32.dll", "CreateMenu", 0 }, { "user32.dll", "CreatePopupMenu", 0 },
+    { "user32.dll", "AppendMenuW", 4 }, { "user32.dll", "AppendMenuA", 4 },
+    { "user32.dll", "InsertMenuW", 5 }, { "user32.dll", "InsertMenuA", 5 },
+    { "user32.dll", "ModifyMenuW", 5 }, { "user32.dll", "ModifyMenuA", 5 },
+    { "user32.dll", "DeleteMenu", 3 }, { "user32.dll", "RemoveMenu", 3 },
+    { "user32.dll", "SetMenu", 2 }, { "user32.dll", "GetMenu", 1 },
+    { "user32.dll", "GetSubMenu", 2 }, { "user32.dll", "TrackPopupMenu", 7 },
+    { "user32.dll", "TrackPopupMenuEx", 6 }, { "user32.dll", "CheckMenuItem", 3 },
+    { "user32.dll", "EnableMenuItem", 3 }, { "user32.dll", "SetMenuItemInfoW", 4 },
+    { "user32.dll", "SetMenuItemInfoA", 4 }, { "user32.dll", "GetMenuItemInfoW", 4 },
+    { "user32.dll", "GetMenuItemInfoA", 4 }, { "user32.dll", "DrawMenuBar", 1 },
+    { "user32.dll", "GetSystemMenu", 2 }, { "user32.dll", "GetMenuItemCount", 1 },
+    { "user32.dll", "SetWindowsHookExW", 4 }, { "user32.dll", "SetWindowsHookExA", 4 },
+    { "user32.dll", "UnhookWindowsHookEx", 1 }, { "user32.dll", "CallNextHookEx", 4 },
+    { "user32.dll", "SystemParametersInfoW", 4 }, { "user32.dll", "SystemParametersInfoA", 4 },
+    { "user32.dll", "GetSysColor", 1 }, { "user32.dll", "GetSysColorBrush", 1 },
+    { "user32.dll", "DrawTextW", 5 }, { "user32.dll", "DrawTextA", 5 },
+    { "user32.dll", "DrawTextExW", 6 }, { "user32.dll", "DrawTextExA", 6 },
+    { "user32.dll", "FillRect", 3 }, { "user32.dll", "FrameRect", 3 },
+    { "user32.dll", "InvalidateRect", 3 }, { "user32.dll", "ValidateRect", 2 },
+    { "user32.dll", "RedrawWindow", 4 }, { "user32.dll", "BeginPaint", 2 },
+    { "user32.dll", "EndPaint", 2 }, { "user32.dll", "GetUpdateRect", 3 },
+    { "user32.dll", "GetDCEx", 3 }, { "user32.dll", "GetWindowDC", 1 },
+    { "user32.dll", "SetCursor", 1 }, { "user32.dll", "ClipCursor", 1 },
+    { "user32.dll", "GetClipCursor", 1 }, { "user32.dll", "CreateDialogParamW", 5 },
+    { "user32.dll", "CreateDialogParamA", 5 }, { "user32.dll", "DialogBoxParamA", 5 },
+    { "user32.dll", "IsDialogMessageW", 2 }, { "user32.dll", "IsDialogMessageA", 2 },
+    { "user32.dll", "GetDlgItemTextW", 4 }, { "user32.dll", "GetDlgItemTextA", 4 },
+    { "user32.dll", "SetDlgItemTextW", 3 }, { "user32.dll", "SetDlgItemTextA", 3 },
+    { "user32.dll", "GetDlgItemInt", 4 }, { "user32.dll", "SetDlgItemInt", 4 },
+    { "user32.dll", "CheckDlgButton", 3 }, { "user32.dll", "IsDlgButtonChecked", 2 },
+    { "user32.dll", "SendDlgItemMessageW", 5 }, { "user32.dll", "SendDlgItemMessageA", 5 },
+    { "user32.dll", "GetDlgCtrlID", 1 }, { "user32.dll", "GetWindowThreadProcessId", 2 },
+    { "user32.dll", "AttachThreadInput", 3 }, { "user32.dll", "RegisterClipboardFormatW", 1 },
+    { "user32.dll", "RegisterClipboardFormatA", 1 }, { "user32.dll", "GetClipboardFormatNameW", 4 },
+    { "user32.dll", "GetClipboardFormatNameA", 4 }, { "user32.dll", "EnumClipboardFormats", 1 },
+    { "user32.dll", "CountClipboardFormats", 0 }, { "user32.dll", "EnumWindows", 2 },
+    { "user32.dll", "EnumChildWindows", 3 }, { "user32.dll", "EnumThreadWindows", 3 },
+    { "user32.dll", "EnumDesktopWindows", 3 }, { "user32.dll", "GetPropW", 2 },
+    { "user32.dll", "GetPropA", 2 }, { "user32.dll", "SetPropW", 3 },
+    { "user32.dll", "SetPropA", 3 }, { "user32.dll", "RemovePropW", 2 },
+    { "user32.dll", "RemovePropA", 2 }, { "user32.dll", "GetRawInputData", 6 },
+    { "user32.dll", "RegisterRawInputDevices", 3 }, { "user32.dll", "GetRawInputDeviceList", 3 },
+    { "user32.dll", "GetRawInputDeviceInfoW", 4 }, { "user32.dll", "GetRawInputDeviceInfoA", 4 },
+    { "user32.dll", "ChangeDisplaySettingsW", 2 }, { "user32.dll", "ChangeDisplaySettingsA", 2 },
+    { "user32.dll", "ChangeDisplaySettingsExW", 5 }, { "user32.dll", "ChangeDisplaySettingsExA", 5 },
+    { "user32.dll", "EnumDisplaySettingsW", 3 }, { "user32.dll", "EnumDisplaySettingsA", 3 },
+    { "user32.dll", "EnumDisplaySettingsExW", 4 }, { "user32.dll", "EnumDisplaySettingsExA", 4 },
+    { "user32.dll", "GetMonitorInfoW", 2 }, { "user32.dll", "GetMonitorInfoA", 2 },
+    { "user32.dll", "MonitorFromWindow", 2 }, { "user32.dll", "MonitorFromRect", 2 },
+    { "user32.dll", "MonitorFromPoint", 3 }, { "user32.dll", "EnumDisplayMonitors", 4 },
+    { "user32.dll", "GetGuiResources", 2 }, { "user32.dll", "BlockInput", 1 },
+    { "user32.dll", "SetProcessDPIAware", 0 }, { "user32.dll", "IsProcessDPIAware", 0 },
+    { "user32.dll", "FindWindowW", 2 }, { "user32.dll", "FindWindowA", 2 },
+    { "user32.dll", "FindWindowExA", 4 }, { "user32.dll", "GetWindowThreadProcessId", 2 },
+    { "user32.dll", "GetWindowModuleFileNameW", 3 }, { "user32.dll", "GetWindowModuleFileNameA", 3 },
+    { "user32.dll", "SetWindowPos", 7 }, { "user32.dll", "SetWindowTextA", 2 },
+    { "user32.dll", "SetWindowTextW", 2 }, { "user32.dll", "GetWindowRect", 2 },
+    { "user32.dll", "GetClientRect", 2 }, { "user32.dll", "ClientToScreen", 2 },
+    { "user32.dll", "GetDesktopWindow", 0 }, { "user32.dll", "GetFocus", 0 },
+    { "user32.dll", "SetFocus", 1 }, { "user32.dll", "ShowCursor", 1 },
+    { "user32.dll", "SetCursorPos", 2 }, { "user32.dll", "SetTimer", 4 },
+    { "user32.dll", "KillTimer", 2 }, { "user32.dll", "GetWindowLongW", 2 },
+    { "user32.dll", "GetWindowLongA", 2 }, { "user32.dll", "SetWindowLongW", 3 },
+    { "user32.dll", "SetWindowLongA", 3 }, { "user32.dll", "GetAsyncKeyState", 1 },
+    { "user32.dll", "CharUpperW", 1 }, { "user32.dll", "CharLowerW", 1 },
+    { "user32.dll", "CharUpperA", 1 }, { "user32.dll", "CharLowerA", 1 },
+    { "user32.dll", "MessageBoxW", 4 }, { "user32.dll", "MessageBoxA", 4 },
+    { "user32.dll", "DefWindowProcW", 4 }, { "user32.dll", "DefWindowProcA", 4 },
+
+    /* GDI32 */
+    { "gdi32.dll", "GetDCOrgEx", 2 }, { "gdi32.dll", "SaveDC", 1 },
+    { "gdi32.dll", "RestoreDC", 2 }, { "gdi32.dll", "SetMapMode", 2 },
+    { "gdi32.dll", "GetMapMode", 1 }, { "gdi32.dll", "SetWindowOrgEx", 5 },
+    { "gdi32.dll", "SetViewportOrgEx", 5 }, { "gdi32.dll", "SetBrushOrgEx", 4 },
+    { "gdi32.dll", "GetBrushOrgEx", 2 }, { "gdi32.dll", "GetWindowOrgEx", 2 },
+    { "gdi32.dll", "GetViewportOrgEx", 2 }, { "gdi32.dll", "SetWindowExtEx", 4 },
+    { "gdi32.dll", "SetViewportExtEx", 4 }, { "gdi32.dll", "GetWindowExtEx", 2 },
+    { "gdi32.dll", "GetViewportExtEx", 2 }, { "gdi32.dll", "CreateBrushIndirect", 1 },
+    { "gdi32.dll", "CreateHatchBrush", 2 }, { "gdi32.dll", "CreatePatternBrush", 1 },
+    { "gdi32.dll", "CreatePenIndirect", 1 }, { "gdi32.dll", "CreateDIBPatternBrushPt", 2 },
+    { "gdi32.dll", "ExtCreatePen", 5 }, { "gdi32.dll", "GetDIBColorTable", 4 },
+    { "gdi32.dll", "SetDIBColorTable", 4 }, { "gdi32.dll", "GetNearestPaletteIndex", 2 },
+    { "gdi32.dll", "GetPaletteEntries", 4 }, { "gdi32.dll", "SetPaletteEntries", 4 },
+    { "gdi32.dll", "ResizePalette", 2 }, { "gdi32.dll", "AnimatePalette", 4 },
+    { "gdi32.dll", "CreateHalftonePalette", 1 }, { "gdi32.dll", "GetSystemPaletteEntries", 4 },
+    { "gdi32.dll", "GetSystemPaletteUse", 1 }, { "gdi32.dll", "GetTextColor", 1 },
+    { "gdi32.dll", "GetBkColor", 1 }, { "gdi32.dll", "GetBkMode", 1 },
+    { "gdi32.dll", "GetTextExtentPoint32A", 4 }, { "gdi32.dll", "GetTextExtentPointA", 4 },
+    { "gdi32.dll", "GetTextExtentExPointW", 7 }, { "gdi32.dll", "GetCharABCWidthsW", 4 },
+    { "gdi32.dll", "GetCharABCWidthsA", 4 }, { "gdi32.dll", "GetFontLanguageInfo", 1 },
+    { "gdi32.dll", "GetGlyphOutlineW", 8 }, { "gdi32.dll", "GetGlyphOutlineA", 8 },
+    { "gdi32.dll", "GetKerningPairsW", 3 }, { "gdi32.dll", "GetOutlineTextMetricsW", 3 },
+    { "gdi32.dll", "GetTextMetricsW", 2 }, { "gdi32.dll", "GetTextMetricsA", 2 },
+    { "gdi32.dll", "GetTextFaceW", 3 }, { "gdi32.dll", "SetTextAlign", 2 },
+    { "gdi32.dll", "GetTextAlign", 1 }, { "gdi32.dll", "SetTextJustification", 3 },
+    { "gdi32.dll", "GdiFlush", 0 }, { "gdi32.dll", "GdiSetBatchLimit", 1 },
+    { "gdi32.dll", "GdiGetBatchLimit", 0 }, { "gdi32.dll", "GdiAlphaBlend", 11 },
+    { "gdi32.dll", "AlphaBlend", 11 }, { "gdi32.dll", "TransparentBlt", 11 },
+    { "gdi32.dll", "MaskBlt", 12 }, { "gdi32.dll", "PlgBlt", 10 },
+    { "gdi32.dll", "PatBlt", 6 }, { "gdi32.dll", "InvertRect", 2 },
+    { "gdi32.dll", "FillRgn", 3 }, { "gdi32.dll", "FrameRgn", 5 },
+    { "gdi32.dll", "PaintRgn", 2 }, { "gdi32.dll", "BeginPath", 1 },
+    { "gdi32.dll", "EndPath", 1 }, { "gdi32.dll", "CloseFigure", 1 },
+    { "gdi32.dll", "StrokePath", 1 }, { "gdi32.dll", "FillPath", 1 },
+    { "gdi32.dll", "StrokeAndFillPath", 1 }, { "gdi32.dll", "GetClipRgn", 2 },
+    { "gdi32.dll", "ExtSelectClipRgn", 3 }, { "gdi32.dll", "OffsetRgn", 3 },
+    { "gdi32.dll", "GetRgnBox", 2 }, { "gdi32.dll", "PtInRegion", 3 },
+    { "gdi32.dll", "RectInRegion", 2 }, { "gdi32.dll", "CreateRectRgnIndirect", 1 },
+    { "gdi32.dll", "CreateEllipticRgn", 4 }, { "gdi32.dll", "CreateEllipticRgnIndirect", 1 },
+    { "gdi32.dll", "CreatePolygonRgn", 3 }, { "gdi32.dll", "CreatePolyPolygonRgn", 4 },
+    { "gdi32.dll", "MoveToEx", 4 }, { "gdi32.dll", "LineTo", 3 },
+    { "gdi32.dll", "Polyline", 3 }, { "gdi32.dll", "Polygon", 3 },
+    { "gdi32.dll", "PolyPolyline", 4 }, { "gdi32.dll", "PolyPolygon", 4 },
+    { "gdi32.dll", "PolyBezier", 3 }, { "gdi32.dll", "PolyBezierTo", 3 },
+    { "gdi32.dll", "Arc", 9 }, { "gdi32.dll", "Chord", 9 },
+    { "gdi32.dll", "Pie", 9 }, { "gdi32.dll", "Rectangle", 5 },
+    { "gdi32.dll", "RoundRect", 7 }, { "gdi32.dll", "Ellipse", 5 },
+    { "gdi32.dll", "AngleArc", 6 }, { "gdi32.dll", "SetArcDirection", 2 },
+    { "gdi32.dll", "SetPixelV", 4 }, { "gdi32.dll", "CreateBitmapIndirect", 1 },
+    { "gdi32.dll", "GetBitmapDimensionEx", 2 }, { "gdi32.dll", "SetBitmapDimensionEx", 4 },
+    { "gdi32.dll", "SetBitmapBits", 3 }, { "gdi32.dll", "StartDocW", 2 },
+    { "gdi32.dll", "StartDocA", 2 }, { "gdi32.dll", "EndDoc", 1 },
+    { "gdi32.dll", "StartPage", 1 }, { "gdi32.dll", "EndPage", 1 },
+    { "gdi32.dll", "AbortDoc", 1 }, { "gdi32.dll", "SetAbortProc", 2 },
+    { "gdi32.dll", "Escape", 5 }, { "gdi32.dll", "ExtEscape", 6 },
+    { "gdi32.dll", "ChoosePixelFormat", 2 }, { "gdi32.dll", "DescribePixelFormat", 5 },
+    { "gdi32.dll", "SetPixelFormat", 3 }, { "gdi32.dll", "SwapBuffers", 1 },
+    { "gdi32.dll", "SetDCBrushColor", 2 }, { "gdi32.dll", "GetDCBrushColor", 1 },
+    { "gdi32.dll", "SetDCPenColor", 2 }, { "gdi32.dll", "GetDCPenColor", 1 },
+    { "gdi32.dll", "AddFontResourceW", 1 }, { "gdi32.dll", "AddFontResourceA", 1 },
+    { "gdi32.dll", "RemoveFontResourceW", 1 }, { "gdi32.dll", "RemoveFontResourceA", 1 },
+    { "gdi32.dll", "EnumFontFamiliesExW", 5 }, { "gdi32.dll", "EnumFontFamiliesExA", 5 },
+    { "gdi32.dll", "GetTextCharset", 1 }, { "gdi32.dll", "CreateEnhMetaFileW", 2 },
+    { "gdi32.dll", "CreateEnhMetaFileA", 2 }, { "gdi32.dll", "CloseEnhMetaFile", 1 },
+    { "gdi32.dll", "DeleteEnhMetaFile", 1 }, { "gdi32.dll", "GdiComment", 3 },
+    { "gdi32.dll", "GetDeviceCaps", 2 }, { "gdi32.dll", "GetDIBits", 7 },
+    { "gdi32.dll", "CreateDIBSection", 6 }, { "gdi32.dll", "CreateCompatibleDC", 1 },
+    { "gdi32.dll", "CreateCompatibleBitmap", 3 }, { "gdi32.dll", "SelectObject", 2 },
+    { "gdi32.dll", "DeleteObject", 1 }, { "gdi32.dll", "DeleteDC", 1 },
+    { "gdi32.dll", "GetStockObject", 1 }, { "gdi32.dll", "BitBlt", 9 },
+    { "gdi32.dll", "StretchBlt", 11 }, { "gdi32.dll", "StretchDIBits", 13 },
+
+    /* ADVAPI32 */
+    { "advapi32.dll", "RegSetValueA", 5 }, { "advapi32.dll", "RegSetValueW", 5 },
+    { "advapi32.dll", "RegEnumKeyA", 4 }, { "advapi32.dll", "RegEnumKeyW", 4 },
+    { "advapi32.dll", "RegQueryMultipleValuesW", 5 }, { "advapi32.dll", "RegQueryMultipleValuesA", 5 },
+    { "advapi32.dll", "RegSaveKeyW", 3 }, { "advapi32.dll", "RegSaveKeyA", 3 },
+    { "advapi32.dll", "RegRestoreKeyW", 3 }, { "advapi32.dll", "RegRestoreKeyA", 3 },
+    { "advapi32.dll", "RegLoadKeyW", 3 }, { "advapi32.dll", "RegLoadKeyA", 3 },
+    { "advapi32.dll", "RegUnLoadKeyW", 2 }, { "advapi32.dll", "RegUnLoadKeyA", 2 },
+    { "advapi32.dll", "RegNotifyChangeKeyValue", 5 }, { "advapi32.dll", "RegGetValueW", 7 },
+    { "advapi32.dll", "RegGetValueA", 7 }, { "advapi32.dll", "RegDeleteTreeW", 2 },
+    { "advapi32.dll", "RegDeleteTreeA", 2 }, { "advapi32.dll", "RegCopyTreeW", 3 },
+    { "advapi32.dll", "RegCopyTreeA", 3 },
+    { "advapi32.dll", "OpenSCManagerA", 3 }, { "advapi32.dll", "OpenSCManagerW", 3 },
+    { "advapi32.dll", "CloseServiceHandle", 1 }, { "advapi32.dll", "OpenServiceA", 3 },
+    { "advapi32.dll", "OpenServiceW", 3 }, { "advapi32.dll", "QueryServiceStatusEx", 4 },
+    { "advapi32.dll", "QueryServiceStatus", 2 }, { "advapi32.dll", "StartServiceA", 3 },
+    { "advapi32.dll", "StartServiceW", 3 }, { "advapi32.dll", "ControlService", 3 },
+    { "advapi32.dll", "CreateServiceW", 11 }, { "advapi32.dll", "CreateServiceA", 11 },
+    { "advapi32.dll", "DeleteService", 1 }, { "advapi32.dll", "OpenEventLogA", 2 },
+    { "advapi32.dll", "OpenEventLogW", 2 }, { "advapi32.dll", "CloseEventLog", 1 },
+    { "advapi32.dll", "ReadEventLogA", 7 }, { "advapi32.dll", "ReadEventLogW", 7 },
+    { "advapi32.dll", "GetNumberOfEventLogRecords", 2 }, { "advapi32.dll", "GetOldestEventLogRecord", 2 },
+    { "advapi32.dll", "NotifyChangeEventLog", 2 },
+    { "advapi32.dll", "InitializeAcl", 3 }, { "advapi32.dll", "AddAccessAllowedAce", 4 },
+    { "advapi32.dll", "AddAccessDeniedAce", 4 }, { "advapi32.dll", "AddAccessAllowedAceEx", 6 },
+    { "advapi32.dll", "AddAccessDeniedAceEx", 6 }, { "advapi32.dll", "DeleteAce", 2 },
+    { "advapi32.dll", "GetAce", 3 }, { "advapi32.dll", "FindFirstFreeAce", 2 },
+    { "advapi32.dll", "SetSecurityDescriptorOwner", 3 }, { "advapi32.dll", "SetSecurityDescriptorGroup", 3 },
+    { "advapi32.dll", "SetSecurityDescriptorSacl", 4 }, { "advapi32.dll", "GetSecurityDescriptorDacl", 4 },
+    { "advapi32.dll", "GetSecurityDescriptorOwner", 3 }, { "advapi32.dll", "GetSecurityDescriptorGroup", 3 },
+    { "advapi32.dll", "GetSecurityDescriptorSacl", 4 }, { "advapi32.dll", "IsValidSecurityDescriptor", 1 },
+    { "advapi32.dll", "SetFileSecurityW", 3 }, { "advapi32.dll", "SetFileSecurityA", 3 },
+    { "advapi32.dll", "GetFileSecurityW", 5 }, { "advapi32.dll", "GetFileSecurityA", 5 },
+    { "advapi32.dll", "GetNamedSecurityInfoW", 8 }, { "advapi32.dll", "GetNamedSecurityInfoA", 8 },
+    { "advapi32.dll", "SetNamedSecurityInfoW", 7 }, { "advapi32.dll", "SetNamedSecurityInfoA", 7 },
+    { "advapi32.dll", "ImpersonateSelf", 1 }, { "advapi32.dll", "RevertToSelf", 0 },
+    { "advapi32.dll", "DuplicateToken", 3 }, { "advapi32.dll", "DuplicateTokenEx", 6 },
+    { "advapi32.dll", "SetThreadToken", 2 }, { "advapi32.dll", "OpenThreadToken", 4 },
+    { "advapi32.dll", "AccessCheck", 7 }, { "advapi32.dll", "LookupAccountNameW", 7 },
+    { "advapi32.dll", "LookupAccountNameA", 7 }, { "advapi32.dll", "LookupAccountSidW", 7 },
+    { "advapi32.dll", "LookupAccountSidA", 7 }, { "advapi32.dll", "GetSidSubAuthority", 2 },
+    { "advapi32.dll", "GetSidSubAuthorityCount", 1 }, { "advapi32.dll", "GetSidIdentifierAuthority", 1 },
+    { "advapi32.dll", "IsWellKnownSid", 2 }, { "advapi32.dll", "ConvertStringSidToSidW", 2 },
+    { "advapi32.dll", "ConvertStringSidToSidA", 2 }, { "advapi32.dll", "GetWindowsAccountDomainSid", 2 },
+    { "advapi32.dll", "CreateWellKnownSid", 4 },
+    { "advapi32.dll", "SystemFunction040", 3 }, { "advapi32.dll", "SystemFunction041", 3 },
+    { "advapi32.dll", "RtlEncryptMemory", 3 }, { "advapi32.dll", "RtlDecryptMemory", 3 },
+    { "advapi32.dll", "RtlGenRandom", 2 },
+    { "advapi32.dll", "GetUserNameExW", 2 }, { "advapi32.dll", "GetUserNameExA", 2 },
+    { "advapi32.dll", "GetComputerNameExW", 3 }, { "advapi32.dll", "GetComputerNameExA", 3 },
+    { "advapi32.dll", "ExitWindowsEx", 2 }, { "advapi32.dll", "LockWorkStation", 0 },
+    { "advapi32.dll", "FindFirstChangeNotificationW", 3 }, { "advapi32.dll", "FindFirstChangeNotificationA", 3 },
+    { "advapi32.dll", "FindNextChangeNotification", 1 }, { "advapi32.dll", "FindCloseChangeNotification", 1 },
+    { "advapi32.dll", "ReadDirectoryChangesW", 8 },
+    { "advapi32.dll", "EventActivityIdControl", 2 }, { "advapi32.dll", "EventWriteTransfer", 6 },
+    { "advapi32.dll", "EventSetInformation", 4 }, { "advapi32.dll", "EventEnabled", 2 },
+    { "advapi32.dll", "EventWriteString", 5 }, { "advapi32.dll", "EventWriteEx", 8 },
+    { "advapi32.dll", "EventRegister", 4 }, { "advapi32.dll", "EventWrite", 4 },
+    { "advapi32.dll", "CryptCreateHash", 5 }, { "advapi32.dll", "CryptHashData", 4 },
+    { "advapi32.dll", "CryptGetHashParam", 5 }, { "advapi32.dll", "CryptDestroyHash", 1 },
+    { "advapi32.dll", "CryptDeriveKey", 5 }, { "advapi32.dll", "CryptDestroyKey", 1 },
+    { "advapi32.dll", "CryptEncrypt", 7 }, { "advapi32.dll", "CryptDecrypt", 7 },
+    { "advapi32.dll", "CryptImportKey", 6 }, { "advapi32.dll", "CryptExportKey", 6 },
+    { "advapi32.dll", "CryptSetKeyParam", 4 }, { "advapi32.dll", "CryptGetKeyParam", 5 },
+    { "advapi32.dll", "CryptSetHashParam", 4 }, { "advapi32.dll", "CryptGetProvParam", 5 },
+    { "advapi32.dll", "CryptSetProvParam", 4 },
+
+    /* SHELL32 / SHFOLDER / VERSION */
+    { "shell32.dll", "SHGetFolderPathAndSubDirW", 6 }, { "shell32.dll", "SHGetKnownFolderPath", 4 },
+    { "shell32.dll", "SHCreateDirectoryExW", 3 }, { "shell32.dll", "SHCreateDirectoryExA", 3 },
+    { "shell32.dll", "SHBrowseForFolderW", 1 }, { "shell32.dll", "SHBrowseForFolderA", 1 },
+    { "shell32.dll", "SHGetPathFromIDListW", 2 }, { "shell32.dll", "SHGetPathFromIDListA", 2 },
+    { "shell32.dll", "SHGetSpecialFolderLocation", 3 }, { "shell32.dll", "ShellExecuteExW", 1 },
+    { "shell32.dll", "ShellExecuteExA", 1 }, { "shell32.dll", "Shell_NotifyIconW", 2 },
+    { "shell32.dll", "Shell_NotifyIconA", 2 }, { "shell32.dll", "ExtractIconW", 3 },
+    { "shell32.dll", "ExtractIconA", 3 }, { "shell32.dll", "ExtractIconExW", 5 },
+    { "shell32.dll", "ExtractIconExA", 5 }, { "shell32.dll", "DragQueryFileW", 4 },
+    { "shell32.dll", "DragQueryFileA", 4 }, { "shell32.dll", "DragQueryPoint", 2 },
+    { "shell32.dll", "DragFinish", 1 }, { "shell32.dll", "DragAcceptFiles", 2 },
+    { "shell32.dll", "SHGetFileInfoW", 5 }, { "shell32.dll", "SHGetFileInfoA", 5 },
+    { "shell32.dll", "SHGetDiskFreeSpaceExW", 4 }, { "shell32.dll", "SHGetDiskFreeSpaceExA", 4 },
+    { "shell32.dll", "SHChangeNotify", 4 }, { "shell32.dll", "SHAddToRecentDocs", 2 },
+    { "shell32.dll", "DuplicateIcon", 1 }, { "shell32.dll", "FindExecutableW", 3 },
+    { "shell32.dll", "FindExecutableA", 3 }, { "shell32.dll", "IsUserAnAdmin", 0 },
+    { "shell32.dll", "SHGetSpecialFolderPathA", 4 }, { "shell32.dll", "SHGetFolderPathA", 5 },
+    { "version.dll", "GetFileVersionInfoSizeExW", 3 }, { "version.dll", "GetFileVersionInfoSizeExA", 3 },
+    { "version.dll", "GetFileVersionInfoExW", 5 }, { "version.dll", "GetFileVersionInfoExA", 5 },
+    { "version.dll", "VerLanguageNameW", 3 }, { "version.dll", "VerLanguageNameA", 3 },
+
+    /* OLE32 / OLEAUT32 */
+    { "ole32.dll", "CoCreateInstanceEx", 6 }, { "ole32.dll", "CoGetClassObject", 5 },
+    { "ole32.dll", "CoRegisterClassObject", 5 }, { "ole32.dll", "CoRevokeClassObject", 1 },
+    { "ole32.dll", "CoSetProxyBlanket", 10 }, { "ole32.dll", "CoInitializeSecurity", 9 },
+    { "ole32.dll", "CoTaskMemRealloc", 2 }, { "ole32.dll", "CoGetMalloc", 2 },
+    { "ole32.dll", "CoFreeUnusedLibraries", 0 }, { "ole32.dll", "OleInitialize", 1 },
+    { "ole32.dll", "OleUninitialize", 0 }, { "ole32.dll", "CLSIDFromString", 2 },
+    { "ole32.dll", "CLSIDFromProgID", 2 }, { "ole32.dll", "StringFromCLSID", 2 },
+    { "ole32.dll", "StringFromGUID2", 3 }, { "ole32.dll", "CoCreateFreeThreadedMarshaler", 2 },
+    { "ole32.dll", "CreateStreamOnHGlobal", 3 }, { "ole32.dll", "CoGetCurrentProcess", 0 },
+    { "ole32.dll", "CoWaitForMultipleHandles", 5 },
+    { "OLEAUT32.dll", "SysReAllocString", 2 }, { "OLEAUT32.dll", "SysReAllocStringLen", 3 },
+    { "OLEAUT32.dll", "SysAllocStringByteLen", 2 }, { "OLEAUT32.dll", "VariantCopyInd", 2 },
+    { "OLEAUT32.dll", "VariantChangeTypeEx", 5 }, { "OLEAUT32.dll", "DispGetIDsOfNames", 4 },
+    { "OLEAUT32.dll", "DispInvoke", 6 }, { "OLEAUT32.dll", "DispGetParam", 5 },
+    { "OLEAUT32.dll", "DispFreeException", 1 }, { "OLEAUT32.dll", "GetErrorInfo", 2 },
+    { "OLEAUT32.dll", "SetErrorInfo", 2 }, { "OLEAUT32.dll", "CreateErrorInfo", 1 },
+    { "OLEAUT32.dll", "LoadTypeLib", 2 }, { "OLEAUT32.dll", "LoadTypeLibEx", 3 },
+    { "OLEAUT32.dll", "RegisterTypeLib", 3 }, { "OLEAUT32.dll", "UnRegisterTypeLib", 7 },
+    { "OLEAUT32.dll", "SafeArrayCreateVector", 3 }, { "OLEAUT32.dll", "SafeArrayCopy", 2 },
+    { "OLEAUT32.dll", "SafeArrayLock", 1 }, { "OLEAUT32.dll", "SafeArrayUnlock", 1 },
+    { "OLEAUT32.dll", "SafeArrayPutElement", 3 }, { "OLEAUT32.dll", "SafeArrayGetElement", 3 },
+    { "OLEAUT32.dll", "SafeArrayPtrOfIndex", 2 }, { "OLEAUT32.dll", "SafeArrayGetDim", 1 },
+    { "OLEAUT32.dll", "SafeArrayGetElemsize", 1 }, { "OLEAUT32.dll", "SafeArrayGetVartype", 2 },
+    { "OLEAUT32.dll", "VarBstrCat", 3 }, { "OLEAUT32.dll", "VarBstrCmp", 5 },
+    { "OLEAUT32.dll", "VarBstrFromR8", 5 }, { "OLEAUT32.dll", "VarBstrToR8", 3 },
+    { "OLEAUT32.dll", "VarFormat", 7 }, { "OLEAUT32.dll", "VarParseNumFromStr", 4 },
+    { "OLEAUT32.dll", "VarNumFromParseNum", 4 }, { "OLEAUT32.dll", "SystemTimeToVariantTime", 2 },
+    { "OLEAUT32.dll", "VariantTimeToSystemTime", 2 }, { "OLEAUT32.dll", "VariantTimeToDosDateTime", 3 },
+    { "OLEAUT32.dll", "DosDateTimeToVariantTime", 2 }, { "OLEAUT32.dll", "ord_3", 2 },
+    { "OLEAUT32.dll", "ord_4", 3 }, { "OLEAUT32.dll", "ord_5", 1 },
+    { "OLEAUT32.dll", "ord_7", 2 }, { "OLEAUT32.dll", "ord_8", 2 },
+
+    /* COMDLG32 */
+    { "comdlg32.dll", "ChooseColorW", 1 }, { "comdlg32.dll", "ChooseColorA", 1 },
+    { "comdlg32.dll", "ChooseFontW", 1 }, { "comdlg32.dll", "ChooseFontA", 1 },
+    { "comdlg32.dll", "PrintDlgW", 1 }, { "comdlg32.dll", "PrintDlgA", 1 },
+    { "comdlg32.dll", "PrintDlgExW", 1 }, { "comdlg32.dll", "PrintDlgExA", 1 },
+    { "comdlg32.dll", "PageSetupDlgW", 1 }, { "comdlg32.dll", "GetFileTitleW", 3 },
+    { "comdlg32.dll", "GetFileTitleA", 3 },
+
+    /* IPHLPAPI */
+    { "iphlpapi.dll", "GetIfTable", 3 }, { "iphlpapi.dll", "GetIfEntry", 1 },
+    { "iphlpapi.dll", "GetIpForwardTable", 3 }, { "iphlpapi.dll", "GetTcpTable", 3 },
+    { "iphlpapi.dll", "GetUdpTable", 3 }, { "iphlpapi.dll", "GetNumberOfInterfaces", 1 },
+    { "iphlpapi.dll", "GetInterfaceInfo", 2 }, { "iphlpapi.dll", "GetAdaptersAddresses", 5 },
+    { "iphlpapi.dll", "NotifyAddrChange", 2 }, { "iphlpapi.dll", "NotifyRouteChange", 2 },
+    { "iphlpapi.dll", "CancelIPChangeNotify", 1 }, { "iphlpapi.dll", "GetBestInterface", 2 },
+    { "iphlpapi.dll", "GetBestRoute", 3 }, { "iphlpapi.dll", "SendARP", 4 },
+    { "iphlpapi.dll", "IcmpCreateFile", 0 }, { "iphlpapi.dll", "IcmpCloseHandle", 1 },
+    { "iphlpapi.dll", "IcmpSendEcho", 8 }, { "iphlpapi.dll", "GetExtendedTcpTable", 6 },
+    { "iphlpapi.dll", "GetExtendedUdpTable", 6 }, { "iphlpapi.dll", "GetTcp6Table", 3 },
+    { "iphlpapi.dll", "GetUdp6Table", 3 },
+
+    /* D3D9 extra */
+    { "d3d9.dll", "Direct3DCreate9Ex", 2 }, { "d3d9.dll", "D3DPERF_BeginEvent", 2 },
+    { "d3d9.dll", "D3DPERF_EndEvent", 0 }, { "d3d9.dll", "D3DPERF_GetStatus", 0 },
+    { "d3d9.dll", "D3DPERF_QueryRepeatFrame", 0 }, { "d3d9.dll", "D3DPERF_SetMarker", 2 },
+    { "d3d9.dll", "D3DPERF_SetOptions", 1 }, { "d3d9.dll", "D3DPERF_SetRegion", 2 },
+
+    /* DINPUT8 extra */
+    { "dinput8.dll", "DirectInput8Create", 5 },
+
+    /* WINMM extra */
+    { "winmm.dll", "timeBeginPeriod", 1 }, { "winmm.dll", "timeEndPeriod", 1 },
+    { "winmm.dll", "timeGetDevCaps", 2 }, { "winmm.dll", "mmioOpenW", 3 },
+    { "winmm.dll", "mmioOpenA", 3 }, { "winmm.dll", "mmioClose", 2 },
+    { "winmm.dll", "mmioDescend", 4 }, { "winmm.dll", "mmioAscend", 3 },
+    { "winmm.dll", "mmioRead", 3 }, { "winmm.dll", "mmioSeek", 3 },
+    { NULL, NULL, 0 }
+};
+
+static const Win32Def *find_def_in(const Win32Def *defs, const char *dll, const char *name) {
+    for (int i = 0; defs[i].name; i++) {
+        if (strcasecmp(defs[i].dll, dll) == 0 && strcasecmp(defs[i].name, name) == 0) {
+            return &defs[i];
         }
     }
     return NULL;
+}
+
+static const Win32Def *find_def(const char *dll, const char *name) {
+    const Win32Def *d = find_def_in(g_defs, dll, name);
+    if (d) return d;
+    /* OLEAUT32 imports arrive by ordinal (#2, #6) or as ord_2/ord_6. */
+    if (name && name[0] == '#') {
+        char alt[32];
+        snprintf(alt, sizeof(alt), "ord_%s", name + 1);
+        d = find_def_in(g_defs, dll, alt);
+        if (d) return d;
+    }
+    return NULL;
+}
+
+static const Win32StubDef *find_stub_def(const char *dll, const char *name) {
+    for (int i = 0; g_stub_defs[i].name; i++) {
+        if (strcasecmp(g_stub_defs[i].dll, dll) == 0 && strcasecmp(g_stub_defs[i].name, name) == 0) {
+            return &g_stub_defs[i];
+        }
+    }
+    if (name && name[0] == '#') {
+        char alt[32];
+        snprintf(alt, sizeof(alt), "ord_%s", name + 1);
+        for (int i = 0; g_stub_defs[i].name; i++) {
+            if (strcasecmp(g_stub_defs[i].dll, dll) == 0 && strcasecmp(g_stub_defs[i].name, alt) == 0) {
+                return &g_stub_defs[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+static void record_missing(const char *dll, const char *name) {
+    char key[128];
+    snprintf(key, sizeof(key), "%s!%s", dll, name);
+    for (int i = 0; i < g_missing_distinct; i++) {
+        if (strcasecmp(g_missing_names[i], key) == 0) {
+            g_missing_counts[i]++;
+            return;
+        }
+    }
+    if (g_missing_distinct < WIN32_MAX_MISSING) {
+        snprintf(g_missing_names[g_missing_distinct], sizeof(g_missing_names[0]), "%s", key);
+        g_missing_counts[g_missing_distinct] = 1u;
+        g_missing_distinct++;
+    }
+}
+
+void tmnf_win32_log_summary(void) {
+    if (g_last20_count > 0) {
+        log_append("last 20 calls:\n");
+        int start = g_last20_count < 20 ? 0 : g_last20_next;
+        for (int i = 0; i < g_last20_count; i++) {
+            log_append("  %s\n", g_last20[(start + i) % 20]);
+        }
+    }
+    if (g_missing_distinct > 0) {
+        log_append("missing Win32 call summary (%llu calls, %d distinct, safe defaults returned):\n",
+                   (unsigned long long)g_missing_total, g_missing_distinct);
+        for (int i = 0; i < g_missing_distinct; i++) {
+            log_append("  %s x%u\n", g_missing_names[i], g_missing_counts[i]);
+        }
+    } else {
+        log_append("missing Win32 call summary: none\n");
+    }
 }
 
 void tmnf_win32_reset(const char *game_root) {
@@ -1075,6 +3257,29 @@ void tmnf_win32_reset(const char *game_root) {
     g_next_module_handle = 0x70000000u;
     g_main_hwnd = WIN32_MAIN_HWND;
     g_quit_posted = 0;
+    g_quit_delivered = 0;
+    g_main_wndproc = 0u;
+    g_main_title[0] = '\0';
+    g_cursor_x = 400;
+    g_cursor_y = 300;
+    g_cursor_show = 0;
+    g_window_userdata = 0u;
+    g_window_style = 0u;
+    g_rand_seed = 1u;
+    g_temp_seq = 0u;
+    g_gdi_bits_ptr = 0u;
+    g_gdi_bits_size = 0u;
+    g_missing_total = 0;
+    g_missing_distinct = 0;
+    memset(g_missing_names, 0, sizeof(g_missing_names));
+    memset(g_missing_counts, 0, sizeof(g_missing_counts));
+    for (int i = 0; i < WIN32_MAX_FINDS; i++) {
+        if (g_finds[i].used) close_find_slot(i);
+    }
+    for (int i = 0; i < WIN32_MAX_MAPPINGS; i++) {
+        if (g_mappings[i].data) { free(g_mappings[i].data); g_mappings[i].data = NULL; }
+        g_mappings[i].size = 0u;
+    }
     g_perf_base_us = (uint64_t)(now_ms() * 1000.0);
     g_game_root[0] = '\0';
     if (game_root) snprintf(g_game_root, sizeof(g_game_root), "%s", game_root);
@@ -1104,7 +3309,7 @@ void tmnf_win32_set_log(char *buf, size_t cap) {
 uint32_t tmnf_win32_register_import(const char *dll, const char *name) {
     if (!dll || !name) return 0u;
     for (int i = 0; i < g_import_count; i++) {
-        if (strcasecmp(g_imports[i].dll, dll) == 0 && strcmp(g_imports[i].name, name) == 0) {
+        if (strcasecmp(g_imports[i].dll, dll) == 0 && strcasecmp(g_imports[i].name, name) == 0) {
             return g_imports[i].thunk_addr;
         }
     }
@@ -1115,6 +3320,7 @@ uint32_t tmnf_win32_register_import(const char *dll, const char *name) {
     snprintf(imp->name, sizeof(imp->name), "%s", name);
     imp->thunk_addr = THUNK_BASE_ADDR + (uint32_t)id * THUNK_STRIDE;
     imp->def = find_def(dll, name);
+    imp->logged = 0u;
     if (imp->def) g_implemented_imports++;
     return imp->thunk_addr;
 }
@@ -1158,27 +3364,32 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     }
     Win32Import *imp = &g_imports[thunk_id];
     g_call_count++;
+    const Win32StubDef *stub = imp->def ? NULL : find_stub_def(imp->dll, imp->name);
+    uint32_t nargs = imp->def ? imp->def->nargs : (stub ? stub->nargs : 0u);
     char argbuf[160];
-    log_args(c, imp->def ? imp->def->nargs : 8u, argbuf, sizeof(argbuf));
+    log_args(c, imp->def ? imp->def->nargs : (stub ? nargs : 8u), argbuf, sizeof(argbuf));
     char line[256];
     snprintf(line, sizeof(line), "#%d %s!%s args=(%s) eax=0x%08X", g_call_count, imp->dll, imp->name, argbuf, c->gpr[REG_EAX]);
     remember_call(line);
-    log_append("Win32 call %s\n", line);
+    if (!imp->logged) {
+        imp->logged = 1u;
+        log_append("Win32 call %s\n", line);
+    }
 
     if (!imp->def) {
         g_missing_calls++;
-        log_append("missing Win32 call: %s!%s args=(%s) eax=0x%08X\n", imp->dll, imp->name, argbuf, c->gpr[REG_EAX]);
-        log_append("last 20 calls:\n");
-        int start = g_last20_count < 20 ? 0 : g_last20_next;
-        for (int i = 0; i < g_last20_count; i++) {
-            log_append("  %s\n", g_last20[(start + i) % 20]);
-        }
-        c->stop_reason = STOP_UNIMPL;
-        return 0;
+        g_missing_total++;
+        record_missing(imp->dll, imp->name);
+        const char *conv = is_cdecl_name(imp->dll, imp->name) ? "cdecl" : (stub ? "stdcall" : "unknown-stdcall");
+        log_append("missing Win32 call: %s!%s args=(%s) -> %s stub nargs=%u ret=0\n",
+                   imp->dll, imp->name, argbuf, conv, nargs);
+        if (is_cdecl_name(imp->dll, imp->name)) return win_ret_cdecl(c, 0u);
+        return win_ret(c, nargs, 0u);
     }
     if (imp->def->fn) {
         int r = imp->def->fn(c);
         return r;
     }
+    if (is_cdecl_name(imp->dll, imp->name)) return win_ret_cdecl(c, imp->def->ret);
     return win_ret(c, imp->def->nargs, imp->def->ret);
 }

@@ -255,3 +255,56 @@ destinationBytesPerImage:16 * 16 * 4];
 const char *tmnf_metal_last_log(void) {
     return g_metal_log;
 }
+
+static char g_present_log[512];
+static int g_present_count = 0;
+
+int tmnf_metal_present_frame(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+        snprintf(g_present_log, sizeof(g_present_log), "Metal Present FAIL: no system default device");
+        return 0;
+    }
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!queue) {
+        snprintf(g_present_log, sizeof(g_present_log), "Metal Present FAIL: no command queue");
+        return 0;
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:800 height:600 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    if (!target) {
+        snprintf(g_present_log, sizeof(g_present_log), "Metal Present FAIL: no render target");
+        return 0;
+    }
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.02, 0.03, 0.05, 1.0);
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+    if (!enc) {
+        snprintf(g_present_log, sizeof(g_present_log), "Metal Present FAIL: no render encoder");
+        return 0;
+    }
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    g_present_count++;
+    if (cmd.error) {
+        snprintf(g_present_log, sizeof(g_present_log), "Metal Present FAIL: %s",
+                 [[cmd.error localizedDescription] UTF8String]);
+        return 0;
+    }
+    snprintf(g_present_log, sizeof(g_present_log),
+             "Metal Present: frame %d committed 800x600 render pass (BGRA8, GPU ok)",
+             g_present_count);
+    return 1;
+}
+
+const char *tmnf_metal_present_log(void) {
+    return g_present_log;
+}

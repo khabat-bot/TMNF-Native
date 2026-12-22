@@ -188,7 +188,7 @@ int tmnf_pe_build_test_image(uint8_t *out, uint32_t cap, uint32_t *out_size) {
 
 /* Synthetic PE for Step 4: imports KERNEL32!GetTickCount (implemented) and
  * MISSING!MissingCall (unimplemented), so the startup path resolves imports,
- * logs a Win32 call, then stops cleanly at the missing call. */
+ * logs a Win32 call, then continues past the missing call with a safe default. */
 int tmnf_pe_build_import_test_image(uint8_t *out, uint32_t cap, uint32_t *out_size) {
     if (!out || !out_size || cap < PE_TEST_FILE_SIZE) return 0;
     memset(out, 0, PE_TEST_FILE_SIZE);
@@ -249,7 +249,7 @@ int tmnf_pe_build_import_test_image(uint8_t *out, uint32_t cap, uint32_t *out_si
 
     /* Entry: mov eax,0x1111; call [KERNEL32!GetTickCount];
      * mov eax,0x1111; push 0x1111; push 0x2222;
-     * call [MISSING!MissingCall]; jmp $. */
+     * call [MISSING!MissingCall]; hlt. */
     const uint8_t code[] = {
         0xB8, 0x11, 0x11, 0x00, 0x00,
         0xFF, 0x15, 0x00, 0x20, 0x40, 0x00,
@@ -257,7 +257,7 @@ int tmnf_pe_build_import_test_image(uint8_t *out, uint32_t cap, uint32_t *out_si
         0x68, 0x11, 0x11, 0x00, 0x00,
         0x68, 0x22, 0x22, 0x00, 0x00,
         0xFF, 0x15, 0x08, 0x20, 0x40, 0x00,
-        0xEB, 0xFE
+        0xF4
     };
     memcpy(out + 0x200u, code, sizeof(code));
 

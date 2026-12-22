@@ -22,5 +22,7 @@ typedef struct TmnfRenderTestResult {
 
 const TmnfRenderTestResult *tmnf_metal_self_test_run(void);
 const char *tmnf_metal_last_log(void);
+int tmnf_metal_present_frame(void);
+const char *tmnf_metal_present_log(void);
 
 #endif

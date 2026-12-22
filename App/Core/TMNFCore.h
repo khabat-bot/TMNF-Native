@@ -91,6 +91,13 @@ typedef struct TmnfStartupResult {
 int tmnf_core_init(uint8_t *memory, uint32_t size);
 void tmnf_core_set_callbacks(const TmnfCoreCallbacks *callbacks);
 
+/* Re-entrant guest call used by WndProc, timer callbacks and _initterm. */
+uint32_t tmnf_core_call_guest(uint32_t addr, const uint32_t *args, int nargs);
+/* Ask the frame runner to stop after the current API call (D3D9 Present). */
+void tmnf_core_request_frame_stop(void);
+void tmnf_core_clear_frame_stop(void);
+int tmnf_core_frame_stop_requested(void);
+
 /* Runs the hand-assembled x86 blob and returns the last result. */
 const TmnfSelfTestResult *tmnf_self_test_run(void);
 

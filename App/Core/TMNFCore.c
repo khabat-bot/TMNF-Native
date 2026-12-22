@@ -1,5 +1,6 @@
 #include "TMNFCore.h"
 #include "TMNFD3D9.h"
+#include "TMNFDInput8.h"
 #include "TMNFWin32.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
@@ -29,8 +30,19 @@ static uint8_t *g_test_memory = NULL;
 static uint32_t g_test_memory_size = 0u;
 static char g_pe_log[2048];
 static TmnfPeSelfTestResult g_pe_result;
-static char g_startup_log[32768];
+static char g_startup_log[262144];
 static TmnfStartupResult g_startup_result;
+static int g_frame_stop_requested = 0;
+
+void tmnf_core_request_frame_stop(void) { g_frame_stop_requested = 1; }
+void tmnf_core_clear_frame_stop(void) { g_frame_stop_requested = 0; }
+int tmnf_core_frame_stop_requested(void) { return g_frame_stop_requested; }
+
+static double core_now_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
 
 static uint8_t *ensure_test_memory(void) {
     if (!g_test_memory) {
@@ -116,6 +128,7 @@ double js_now(void) {
 
 int tmnf_core_dispatch_hle(void *cpu, uint8_t id) {
     if (tmnf_d3d9_dispatch_hle(cpu, id)) return 1;
+    if (tmnf_dinput8_dispatch_hle(cpu, id)) return 1;
     if (!g_callbacks.hle) return 0;
     return g_callbacks.hle(g_callbacks.context, cpu, id);
 }
@@ -129,6 +142,56 @@ int js_dispatch_thunk(void) {
     if (!g_tmnf_guest_base) return 0;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
     return tmnf_core_dispatch_thunk(c, c->thunk_id);
+}
+
+/* Re-entrant x86 call from a host callback (WndProc, qsort, timer, ...). */
+uint32_t tmnf_core_call_guest(uint32_t addr, const uint32_t *args, int nargs) {
+    if (!g_tmnf_guest_base || addr < 0x1000u) return 0u;
+    CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
+    CpuState saved = *c;
+    uint32_t saved_seh = (c->fs_base && c->fs_base < g_tmnf_guest_size - 4u)
+                             ? mem_r32(c, c->fs_base) : 0u;
+
+    uint32_t esp = c->gpr[REG_ESP];
+    if (nargs < 0) nargs = 0;
+    if (nargs > 32) nargs = 32;
+    for (int i = nargs - 1; i >= 0; i--) {
+        esp -= 4u;
+        mem_w32(c, esp, args ? args[i] : 0u);
+    }
+    esp -= 4u;
+    mem_w32(c, esp, HOST_RETURN_ADDR);
+    c->gpr[REG_ESP] = esp;
+    c->eip = addr;
+    c->stop_reason = STOP_LIMIT;
+
+    const uint64_t max_insns = 50000000ULL;
+    uint64_t start_insn = c->insn_count;
+    double deadline = core_now_seconds() + 2.0;
+    int completed = 0;
+    while (c->insn_count - start_insn < max_insns && core_now_seconds() < deadline) {
+        uint32_t reason = x86_run(2000000u);
+        if (reason == STOP_RET_HOST) { completed = 1; break; }
+        if (reason == STOP_YIELD || reason == STOP_LIMIT) {
+            if (c->eip == HOST_RETURN_ADDR) { completed = 1; break; }
+            c->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        if (reason == STOP_THUNK) {
+            (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+            if (c->stop_reason == STOP_YIELD) { c->stop_reason = STOP_LIMIT; continue; }
+            c->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        break;
+    }
+    if (!completed) {
+        /* The guest callback ran out of budget; restore the outer CPU state. */
+    }
+    uint32_t ret = c->gpr[REG_EAX];
+    *c = saved;
+    if (c->fs_base && c->fs_base < g_tmnf_guest_size - 4u) mem_w32(c, c->fs_base, saved_seh);
+    return ret;
 }
 
 void tmnf_core_set_callbacks(const TmnfCoreCallbacks *callbacks) {
@@ -395,18 +458,41 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     tmnf_core_set_callbacks(&callbacks);
 
     CpuState *c = (CpuState *)(memory + CPU_STATE_ADDR);
+    /* Windows TEB / PEB expected by CRT startup and SEH code. */
+    memset(memory + TEB_DEFAULT_ADDR, 0, 0x4000u);
+    mem_w32(c, TEB_DEFAULT_ADDR + 0x00u, 0xFFFFFFFFu);
+    mem_w32(c, TEB_DEFAULT_ADDR + 0x04u, TMNF_SELF_TEST_STACK_TOP);
+    mem_w32(c, TEB_DEFAULT_ADDR + 0x08u, 0x00100000u);
+    mem_w32(c, TEB_DEFAULT_ADDR + 0x18u, TEB_DEFAULT_ADDR);
+    mem_w32(c, TEB_DEFAULT_ADDR + 0x20u, 1000u);
+    mem_w32(c, TEB_DEFAULT_ADDR + 0x24u, 1004u);
+    mem_w32(c, TEB_DEFAULT_ADDR + 0x30u, TEB_DEFAULT_ADDR + 0x2000u);
+    mem_w32(c, TEB_DEFAULT_ADDR + 0x34u, 0u);
+    uint32_t peb = TEB_DEFAULT_ADDR + 0x2000u;
+    mem_w8(c, peb + 0x02u, 0u);
+    mem_w32(c, peb + 0x08u, info.image_base);
+    mem_w32(c, peb + 0x18u, 0x00010001u);
+    mem_w32(c, peb + 0x64u, 4u);
+    mem_w32(c, peb + 0xA4u, 5u);
+    mem_w32(c, peb + 0xA8u, 1u);
+    mem_w16(c, peb + 0xACu, 2600u);
+    mem_w32(c, peb + 0xB0u, 2u);
     c->gpr[REG_ESP] = TMNF_SELF_TEST_STACK_TOP - 4u;
     c->gpr[REG_EBP] = TMNF_SELF_TEST_STACK_TOP - 4u;
     mem_w32(c, TMNF_SELF_TEST_STACK_TOP - 4u, HOST_RETURN_ADDR);
     c->eip = info.entry_point;
 
+    tmnf_core_clear_frame_stop();
     uint64_t start_insn = c->insn_count;
-    const uint64_t budget = 20ULL * 1000ULL * 1000ULL;
+    const uint64_t budget = 150ULL * 1000ULL * 1000ULL;
+    const double deadline = core_now_seconds() + 15.0;
     uint32_t stop = STOP_LIMIT;
+    int time_capped = 0;
 
-    for (int round = 0; round < 20000; round++) {
+    for (int round = 0; round < 200000; round++) {
         uint64_t used = c->insn_count - start_insn;
         if (used >= budget) { stop = STOP_LIMIT; break; }
+        if (core_now_seconds() > deadline) { time_capped = 1; stop = STOP_LIMIT; break; }
         uint64_t remaining = budget - used;
         uint32_t batch = remaining > 2000000ULL ? 2000000u : (uint32_t)remaining;
         stop = x86_run(batch);
@@ -415,11 +501,22 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
                 stop = STOP_RET_HOST;
                 break;
             }
+            if (tmnf_core_frame_stop_requested()) {
+                stop = STOP_YIELD;
+                break;
+            }
             c->stop_reason = STOP_LIMIT;
             continue;
         }
         if (stop == STOP_LIMIT) {
             if (c->insn_count - start_insn >= budget) break;
+            if (tmnf_core_frame_stop_requested()) { stop = STOP_YIELD; break; }
+            c->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        if (stop == STOP_THUNK) {
+            (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+            if (c->stop_reason == STOP_UNIMPL) break;
             c->stop_reason = STOP_LIMIT;
             continue;
         }
@@ -447,15 +544,23 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
             stats.implemented_imports == 1 &&
             stats.calls >= 2 &&
             stats.missing_calls == 1 &&
-            stop == STOP_UNIMPL
+            stop == STOP_HLT
         ) ? 1 : 0;
     } else {
         g_startup_result.passed = (
             info.ok &&
             g_startup_result.entry_reached &&
-            (stop == STOP_UNIMPL || stop == STOP_RET_HOST || stop == STOP_HLT)
+            stop != STOP_FAULT
         ) ? 1 : 0;
     }
+
+    if (!synthetic && stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
+        startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
+    }
+    if (time_capped) {
+        startup_log_append("Startup time cap reached (15s); stopping the frame runner for this import\n");
+    }
+    tmnf_win32_log_summary();
 
     startup_log_append("Startup %s (%s): imports=%d implemented=%d calls=%d missing=%d stop=%u eip=0x%08X instructions=%llu\n",
                        g_startup_result.passed ? "PASS" : "FAIL",

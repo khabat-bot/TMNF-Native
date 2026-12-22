@@ -1,0 +1,265 @@
+#include "TMNFDInput8.h"
+#include "TMNFWin32.h"
+#include "tmnf_guest.h"
+#include "x86_core.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define DINPUT_MAGIC       0x44494E38u
+#define DINPUT_STUB_BASE   0x000A2000u
+#define DINPUT_STUB_DEV    0x000A2200u
+#define DINPUT_VTABLE      0x000A2100u
+#define DINPUT_DEV_VTABLE  0x000A2300u
+#define DINPUT_OBJ         0x000A2400u
+#define DINPUT_OBJ_MOUSE   0x000A2440u
+#define DINPUT_OBJ_KEYBOARD 0x000A2480u
+#define DINPUT_STUB_STRIDE 8u
+
+static int g_di_created = 0;
+static int g_di_devices = 0;
+
+static uint8_t *guest_base(void) { return g_tmnf_guest_base; }
+static int guest_ok(uint32_t addr, uint32_t len) {
+    return g_tmnf_guest_base && addr < g_tmnf_guest_size &&
+           len <= g_tmnf_guest_size - addr;
+}
+static uint32_t gr32(uint32_t a) {
+    if (!guest_ok(a, 4u)) return 0u;
+    uint8_t *p = guest_base() + a;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t gr16(uint32_t a) {
+    if (!guest_ok(a, 2u)) return 0u;
+    uint8_t *p = guest_base() + a;
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+static void gw8(uint32_t a, uint8_t v) { if (guest_ok(a, 1u)) guest_base()[a] = v; }
+static void gw16(uint32_t a, uint16_t v) { gw8(a, (uint8_t)v); gw8(a + 1u, (uint8_t)(v >> 8)); }
+static void gw32(uint32_t a, uint32_t v) {
+    gw8(a, (uint8_t)v); gw8(a + 1u, (uint8_t)(v >> 8));
+    gw8(a + 2u, (uint8_t)(v >> 16)); gw8(a + 3u, (uint8_t)(v >> 24));
+}
+static void gzero(uint32_t a, uint32_t n) {
+    if (guest_ok(a, n)) memset(guest_base() + a, 0, n);
+}
+static void write_wstr(uint32_t addr, const char *s, uint32_t cap) {
+    if (!s || cap == 0u) return;
+    uint32_t i = 0u;
+    for (; i < cap - 1u && s[i]; i++) gw16(addr + i * 2u, (uint16_t)(uint8_t)s[i]);
+    gw16(addr + i * 2u, 0u);
+}
+
+static void log_line(const char *fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    tmnf_win32_log_line(buf);
+}
+
+static uint32_t com_arg(CpuState *c, int i) {
+    return gr32(c->gpr[REG_ESP] + 8u + (uint32_t)i * 4u);
+}
+static void com_ret(CpuState *c, uint32_t nargs, uint32_t eax) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret = gr32(esp);
+    c->gpr[REG_EAX] = eax;
+    c->gpr[REG_ESP] = esp + (nargs + 2u) * 4u;
+    c->eip = ret;
+}
+
+static void build_stub(uint32_t addr, uint8_t id) {
+    gw8(addr + 0u, 0x0Fu);
+    gw8(addr + 1u, 0x3Fu);
+    gw8(addr + 2u, id);
+    gw8(addr + 3u, 0xC3u);
+    gw8(addr + 4u, 0u);
+    gw8(addr + 5u, 0u);
+    gw8(addr + 6u, 0u);
+    gw8(addr + 7u, 0u);
+}
+
+static void write_guid(uint32_t p, uint32_t d1, uint16_t d2, uint16_t d3,
+                       const uint8_t d4[8]) {
+    gw32(p + 0u, d1);
+    gw16(p + 4u, d2);
+    gw16(p + 6u, d3);
+    for (int i = 0; i < 8; i++) gw8(p + 8u + (uint32_t)i, d4[i]);
+}
+
+static void dinput_init_if_needed(void) {
+    if (g_di_created) return;
+    g_di_created = 1;
+    for (uint32_t slot = 0u; slot < 11u; slot++) {
+        build_stub(DINPUT_STUB_BASE + slot * DINPUT_STUB_STRIDE, (uint8_t)(0x80u + slot));
+        gw32(DINPUT_VTABLE + slot * 4u, DINPUT_STUB_BASE + slot * DINPUT_STUB_STRIDE);
+    }
+    for (uint32_t slot = 0u; slot < 32u; slot++) {
+        build_stub(DINPUT_STUB_DEV + slot * DINPUT_STUB_STRIDE, (uint8_t)(0x80u + slot));
+        gw32(DINPUT_DEV_VTABLE + slot * 4u, DINPUT_STUB_DEV + slot * DINPUT_STUB_STRIDE);
+    }
+    gw32(DINPUT_OBJ + 0u, DINPUT_MAGIC);
+    gw32(DINPUT_OBJ + 4u, 0u);
+    gw32(DINPUT_OBJ + 8u, 1u);
+    gw32(DINPUT_OBJ + 12u, DINPUT_VTABLE);
+    gw32(DINPUT_OBJ_MOUSE + 0u, DINPUT_MAGIC);
+    gw32(DINPUT_OBJ_MOUSE + 4u, 1u);
+    gw32(DINPUT_OBJ_MOUSE + 8u, 1u);
+    gw32(DINPUT_OBJ_MOUSE + 12u, DINPUT_DEV_VTABLE);
+    gw32(DINPUT_OBJ_MOUSE + 16u, 1u);
+    gw32(DINPUT_OBJ_MOUSE + 20u, 0u);
+    gw32(DINPUT_OBJ_KEYBOARD + 0u, DINPUT_MAGIC);
+    gw32(DINPUT_OBJ_KEYBOARD + 4u, 1u);
+    gw32(DINPUT_OBJ_KEYBOARD + 8u, 1u);
+    gw32(DINPUT_OBJ_KEYBOARD + 12u, DINPUT_DEV_VTABLE);
+    gw32(DINPUT_OBJ_KEYBOARD + 16u, 0u);
+    gw32(DINPUT_OBJ_KEYBOARD + 20u, 1u);
+}
+
+uint32_t tmnf_dinput8_direct_input8_create(uint32_t hinst, uint32_t version,
+                                          uint32_t riid_ptr, uint32_t out_ptr,
+                                          uint32_t outer) {
+    (void)hinst; (void)version; (void)riid_ptr; (void)outer;
+    dinput_init_if_needed();
+    if (out_ptr) gw32(out_ptr, DINPUT_OBJ);
+    log_line("DInput8 DirectInput8Create -> IDirectInput8W 0x%08X\n", DINPUT_OBJ);
+    return DINPUT_OBJ;
+}
+
+static void fill_ddoi(uint32_t p, uint32_t ofs, uint32_t dwType, const char *name, uint32_t guid_d1) {
+    if (!guest_ok(p, 576u)) return;
+    gzero(p, 576u);
+    gw32(p + 0u, 576u);
+    gw32(p + 4u, ofs);
+    gw32(p + 8u, dwType);
+    write_wstr(p + 12u, name, 260u);
+    (void)guid_d1;
+}
+
+static void dinput_dev_method(CpuState *c, uint32_t this_ptr, uint32_t slot) {
+    uint32_t is_mouse = gr32(this_ptr + 16u);
+    switch (slot) {
+        case 0u: { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, this_ptr); com_ret(c, 2u, 0u); return; }
+        case 1u: com_ret(c, 0u, 1u); return;
+        case 2u: com_ret(c, 0u, 1u); return;
+        case 3u: {
+            uint32_t p = com_arg(c, 0);
+            if (p) {
+                gzero(p, 44u);
+                gw32(p + 0u, 44u);
+                gw32(p + 4u, 1u); /* DIDC_ATTACHED */
+                gw32(p + 8u, is_mouse ? 0x12u : 0x13u);
+            }
+            com_ret(c, 1u, 0u);
+            return;
+        }
+        case 4u: com_ret(c, 3u, 0u); return;
+        case 5u: com_ret(c, 2u, 0u); return;
+        case 6u: com_ret(c, 2u, 0u); return;
+        case 7u: com_ret(c, 0u, 0u); return;
+        case 8u: com_ret(c, 0u, 0u); return;
+        case 9u: {
+            uint32_t cb = com_arg(c, 0), ptr = com_arg(c, 1);
+            if (cb > 0u) gzero(ptr, cb > 256u ? 256u : cb);
+            com_ret(c, 2u, 0u);
+            return;
+        }
+        case 10u: {
+            uint32_t cntptr = com_arg(c, 2);
+            if (cntptr) gw32(cntptr, 0u);
+            com_ret(c, 4u, 0u);
+            return;
+        }
+        case 11u: com_ret(c, 1u, 0u); return;
+        case 12u: com_ret(c, 1u, 0u); return;
+        case 13u: com_ret(c, 2u, 0u); return;
+        case 14u: {
+            uint32_t p = com_arg(c, 0);
+            if (p) { gzero(p, 576u); gw32(p + 0u, 576u); }
+            com_ret(c, 3u, 0u);
+            return;
+        }
+        case 15u: {
+            uint32_t p = com_arg(c, 0);
+            if (p) {
+                uint32_t sz = gr32(p); if (sz < 1080u) sz = 1080u;
+                gzero(p, sz > 2048u ? 1080u : sz);
+                gw32(p + 0u, sz);
+                static const uint8_t d4[8] = { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 };
+                write_guid(p + 4u, is_mouse ? 0x6F1D2B60u : 0x6F1D2B61u, 0xD5A0u, 0x11CFu, d4);
+                write_guid(p + 20u, is_mouse ? 0x6F1D2B60u : 0x6F1D2B61u, 0xD5A0u, 0x11CFu, d4);
+                gw32(p + 36u, is_mouse ? 0x0212u : 0x0413u);
+                write_wstr(p + 40u, is_mouse ? "Mouse" : "Keyboard", 260u);
+                write_wstr(p + 560u, is_mouse ? "Mouse" : "Keyboard", 260u);
+            }
+            com_ret(c, 1u, 0u);
+            return;
+        }
+        case 16u: com_ret(c, 2u, 0u); return;
+        case 17u: com_ret(c, 3u, 0u); return;
+        case 18u: com_ret(c, 4u, 0x80004001u); return;
+        case 19u: com_ret(c, 3u, 0u); return;
+        case 20u: com_ret(c, 2u, 0x80004001u); return;
+        case 21u: com_ret(c, 1u, 0u); return;
+        case 22u: com_ret(c, 1u, 0u); return;
+        case 23u: com_ret(c, 3u, 0u); return;
+        case 24u: com_ret(c, 1u, 0x80004001u); return;
+        case 25u: com_ret(c, 0u, 0u); return;
+        case 26u: com_ret(c, 4u, 0u); return;
+        case 27u: com_ret(c, 4u, 0u); return;
+        case 28u: com_ret(c, 4u, 0u); return;
+        case 29u: com_ret(c, 3u, 0u); return;
+        case 30u: com_ret(c, 3u, 0u); return;
+        case 31u: com_ret(c, 1u, 0x80004001u); return;
+        default: com_ret(c, 0u, 0u); return;
+    }
+}
+
+int tmnf_dinput8_dispatch_hle(void *cpu, uint8_t id) {
+    if (!guest_base() || !cpu) return 0;
+    CpuState *c = (CpuState *)cpu;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t this_ptr = gr32(esp + 4u);
+    uint32_t slot = (uint32_t)id - 0x80u;
+    if (this_ptr == DINPUT_OBJ) {
+        if (gr32(this_ptr) != DINPUT_MAGIC) return 0;
+        if (slot == 0u) { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, DINPUT_OBJ); com_ret(c, 2u, 0u); return 1; }
+        if (slot == 1u) { com_ret(c, 0u, 1u); return 1; }
+        if (slot == 2u) { com_ret(c, 0u, 1u); return 1; }
+        if (slot == 3u) {
+            uint32_t rguid = com_arg(c, 0), outp = com_arg(c, 1);
+            uint32_t d1 = gr32(rguid);
+            int is_keyboard = (d1 == 0x6F1D2B61u);
+            uint32_t dev = is_keyboard ? DINPUT_OBJ_KEYBOARD : DINPUT_OBJ_MOUSE;
+            if (outp) gw32(outp, dev);
+            g_di_devices++;
+            log_line("DInput8 CreateDevice(guid=0x%08X, keyboard=%d, mouse=%d) -> 0x%08X\n",
+                     d1, is_keyboard, !is_keyboard, dev);
+            com_ret(c, 3u, 0u);
+            return 1;
+        }
+        if (slot <= 10u) {
+            uint32_t nargs = slot == 4u ? 4u : (slot == 5u ? 1u : (slot == 6u ? 2u : (slot == 7u ? 2u : (slot == 8u ? 3u : (slot == 9u ? 5u : 4u)))));
+            uint32_t ret = slot == 8u ? 0x80070057u : 0u;
+            com_ret(c, nargs, ret);
+            return 1;
+        }
+        return 0;
+    }
+    if (this_ptr == DINPUT_OBJ_MOUSE || this_ptr == DINPUT_OBJ_KEYBOARD) {
+        if (gr32(this_ptr) != DINPUT_MAGIC) return 0;
+        if (slot >= 32u) return 0;
+        dinput_dev_method(c, this_ptr, slot);
+        return 1;
+    }
+    return 0;
+}
+
+void tmnf_dinput8_get_info(TmnfDInputInfo *out) {
+    if (!out) return;
+    out->created = g_di_created;
+    out->devices = g_di_devices;
+}
