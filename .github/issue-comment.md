@@ -1,13 +1,13 @@
-Inno Setup unpacking is in on `main` in commit `dab7819`. **Build unsigned IPA** passed (job 158011826131). Version is now **0.5.2 (7)**.
+Installer detection is fixed on `main` in commit `b5135a3`. **Build unsigned IPA** passed (job 158021355113). Version is now **0.5.3 (8)**.
 
 **What changed**
-- Ported the Inno Setup 5.2.3 unpacker to C under `App/Core/TMNFInno.c` + `App/Core/lzma_dec.c`: detects the 7-Zip SFX + `idska32` slice (and direct Inno Setup installers), reads Block 0/Block 1, decompresses LZMA1, extracts the `{app}` file tree, extracts `d3dx9_30.dll` from the MSZIP CAB (using zlib), patches `nadeo.ini`, and builds `Config/checksum.txt`.
-- The import flow now detects an Inno Setup installer and unpacks it into `Application Support/TMNFNative/Game/` instead of only copying it. The old file/folder copy paths are unchanged.
-- A progress overlay is shown while unpacking: reading the installer, then done/total files and MB unpacked.
-- After unpacking, startup looks for `Game/TmForever.exe` first, so it should no longer log `TmForever.exe not found; running synthetic import PE instead`. The synthetic import PE only runs when no real `TmForever.exe` is present.
-- Existing x86, PE and Metal triangle simulator tests still pass, and CI is green.
+- Import now starts security-scoped access on the picked file **before** detection, so the C `fopen` in `tmnf_inno_is_installer` can actually read the 530 MB setup file.
+- Detection now logs what it sees: `[import] detect tmnationsforever_setup.exe: size=... first16=... last16=... 7zOff=... rdlOff=... idska=... slice=0x... binSize=... branch=...` and `[import] detection: isInstaller=... likelySetup=...`. Offsets are 64-bit (`fseeko`/`ftello`), so the `idska32` slice is read past 2 GB correctly. The branch can be `7z-sfx+idska32`, `7z-sfx-no-idska32`, `standalone-rdlpts` or `unknown`.
+- Setup-like file names (`tmnationsforever_setup`, `inno`, or ending `setup.exe`) are unpacked even if detection returns false.
+- If `Game/tmnationsforever_setup.exe` already exists from the earlier 0.4.0 import, it is removed before unpacking, so the old copy no longer blocks detection or extraction.
+- Unpacking now logs `[import] unpack PASS: files=... bytes=...` or `[import] unpack FAILED: <last Inno log line>` before the `[inno] ...` lines.
 
 **What you should see**
-Import `tmnationsforever_setup.exe` again with **0.5.2 (7)**. The app should show the unpacking progress overlay, log `Inno Setup 5.2 installer detected`, the extracted file count and `Inno unpack PASS`, then `found TmForever.exe at Game/TmForever.exe` and run it. It should not say `TmForever.exe not found; running synthetic import PE instead`.
+Import `tmnationsforever_setup.exe` again with **0.5.3 (8)**. The log should show `[import] detect tmnationsforever_setup.exe: size=530600781 ... branch=7z-sfx+idska32` (or another named branch), `[import] detection: isInstaller=true likelySetup=true`, optionally `[import] removed old copied installer from Game`, the unpack progress overlay, then `[import] unpack PASS: files=... bytes=...` followed by `[inno] ...` lines and `[import] found TmForever.exe at Game/TmForever.exe`. If unpacking fails, it will now say `[import] unpack FAILED: <reason>` instead of staying silent, and the `[inno]` lines show where it stopped.
 
-The 530 MB installer is not in CI, so the actual extraction still needs your iPhone check. If it fails, **Copy log** or **Export log** and paste it here.
+The 530 MB installer is not in CI, so the actual extraction still needs your iPhone check. Paste the log here if it fails.

@@ -6,14 +6,16 @@ on:
 
 permissions:
   contents: read
-  issues: read
+  issues: write
 
 jobs:
   peek:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - name: Wait for a new issue comment
+      - uses: actions/checkout@v4
+
+      - name: Post comment and wait for next issue comment
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -30,8 +32,22 @@ jobs:
               "Accept": "application/vnd.github+json",
               "X-GitHub-Api-Version": "2022-11-28",
           }
-          url = "https://api.github.com/repos/khabat-bot/TMNF-Native/issues/1/comments?per_page=100"
-          after_id = 7966733958
+          base = "https://api.github.com/repos/khabat-bot/TMNF-Native/issues/1/comments"
+          body = open(".github/issue-comment.md", encoding="utf-8").read()
+          req = urllib.request.Request(
+              base,
+              data=json.dumps({"body": body}).encode("utf-8"),
+              headers=headers,
+              method="POST",
+          )
+          with urllib.request.urlopen(req) as resp:
+              created = json.load(resp)
+          posted_id = created["id"]
+          print("POSTED_COMMENT_ID", posted_id)
+          print("POSTED_COMMENT_URL", created["html_url"])
+
+          url = base + "?per_page=100"
+          after_id = posted_id
           deadline = time.time() + 30 * 60
 
           while time.time() < deadline:
