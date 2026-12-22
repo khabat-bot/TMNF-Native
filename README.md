@@ -6,4 +6,4 @@ The emulator behind it is the browser port by **rstreefland**: https://github.co
 
 The game itself is not in this repo. The user owns TrackMania Nations Forever on Steam and supplies their own TmForever.exe and game files at runtime. No Steam content is committed here.
 
-Status: step 7 — the WebAssembly Win32 call layer is being ported to C: real game startup continues past missing calls with safe defaults, logs every missing call, and runs a frame loop to D3D9 / Metal Present. Installer import, D3D9 exports, DX9 shader translation and a Metal synthetic-triangle renderer are in the app; architecture in `ARCHITECTURE.md` (see issue #1).
+Status: step 7 — the WebAssembly Win32 call layer is in C: real game startup continues past missing calls with safe defaults, logs missing calls once, detects GetProcAddress loops, has a 256 MB guest memory / 144 MB heap, and runs a frame loop toward D3D9 / Metal Present. Installer import, D3D9 exports, DX9 shader translation and a Metal synthetic-triangle renderer are in the app; architecture in `ARCHITECTURE.md` (see issue #1).

@@ -25,8 +25,18 @@
 #define WIN32_MAX_MAPPINGS 8
 #define WIN32_MAX_MISSING 96
 #define WIN32_MAX_MODULES 32
-#define WIN32_HEAP_START 0x01000000u
-#define WIN32_HEAP_END   0x01F00000u
+#define WIN32_HEAP_START 0x06000000u
+#define WIN32_HEAP_END   0x0F000000u
+
+static uint32_t heap_end(void) {
+    uint32_t lim = WIN32_HEAP_END;
+    if (g_tmnf_guest_size > 0x01000000u) {
+        uint32_t safe = g_tmnf_guest_size - 0x01000000u;
+        if (lim > safe) lim = safe;
+    }
+    if (lim <= WIN32_HEAP_START) lim = WIN32_HEAP_START + 0x01000000u;
+    return lim;
+}
 #define WIN32_CMD_A       0x00030000u
 #define WIN32_ENV_A       0x00031000u
 #define WIN32_CMD_W       0x00032000u
@@ -49,6 +59,7 @@ typedef struct {
     uint32_t thunk_addr;
     const Win32Def *def;
     uint8_t logged;
+    uint8_t gpa_logged;
 } Win32Import;
 
 typedef struct {
@@ -102,6 +113,12 @@ static uint32_t g_rand_seed = 1u;
 static uint32_t g_temp_seq = 0u;
 static uint32_t g_window_userdata = 0u;
 static uint32_t g_window_style = 0u;
+static uint32_t g_pointer_cookie = 0u;
+#define WIN32_MAX_GPA 32
+static char g_gpa_names[WIN32_MAX_GPA][96];
+static uint32_t g_gpa_counts[WIN32_MAX_GPA];
+static int g_gpa_distinct = 0;
+static int g_startup_loop_detected = 0;
 
 static int gw_valid(uint32_t addr, uint32_t len) {
     return g_tmnf_guest_base && addr < g_tmnf_guest_size &&
@@ -290,9 +307,10 @@ static int win_global_memory_status_ex(CpuState *c) {
 static uint32_t heap_alloc_size(uint32_t size, int zero) {
     if (size == 0u) size = 16u;
     uint32_t total = (size + 15u) & ~15u;
-    if (total > WIN32_HEAP_END - g_heap_next - 16u) return 0u;
+    uint32_t limit = heap_end();
+    if (total > limit - g_heap_next - 16u) return 0u;
     uint32_t hdr = (g_heap_next + 15u) & ~15u;
-    if (hdr + 16u + total > WIN32_HEAP_END) return 0u;
+    if (hdr + 16u + total > limit) return 0u;
     g_heap_next = hdr + 16u + total;
     gw32(hdr, size);
     uint32_t ptr = hdr + 16u;
@@ -300,7 +318,7 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
     return ptr;
 }
 static uint32_t heap_size_of(uint32_t ptr) {
-    if (ptr < WIN32_HEAP_START + 16u || ptr >= WIN32_HEAP_END) return 0u;
+    if (ptr < WIN32_HEAP_START + 16u || ptr >= heap_end()) return 0u;
     return gr32(ptr - 16u);
 }
 static int win_heap_alloc(CpuState *c) {
@@ -567,7 +585,37 @@ static int win_get_proc_address(CpuState *c) {
     else guest_cstr(p, proc, sizeof(proc));
     const char *dll = module_name_for_handle(hmod);
     uint32_t thunk = tmnf_win32_register_import(dll, proc);
-    log_append("import resolved (GetProcAddress): %s!%s -> thunk 0x%08X\n", dll, proc, thunk);
+    int id = (thunk >= THUNK_BASE_ADDR && thunk < THUNK_END_ADDR)
+                 ? (int)((thunk - THUNK_BASE_ADDR) / THUNK_STRIDE) : -1;
+    if (id >= 0 && id < g_import_count && !g_imports[id].gpa_logged) {
+        g_imports[id].gpa_logged = 1u;
+        log_append("import resolved (GetProcAddress): %s!%s -> thunk 0x%08X\n", dll, proc, thunk);
+    }
+    uint32_t count = 0u;
+    int slot = -1;
+    for (int i = 0; i < g_gpa_distinct; i++) {
+        if (strcasecmp(g_gpa_names[i], proc) == 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+        if (g_gpa_distinct < WIN32_MAX_GPA) {
+            slot = g_gpa_distinct++;
+            snprintf(g_gpa_names[slot], sizeof(g_gpa_names[slot]), "%s", proc);
+            g_gpa_counts[slot] = 0u;
+        }
+    }
+    if (slot >= 0) {
+        count = ++g_gpa_counts[slot];
+    }
+    if (slot >= 0 && count == 64u && !g_startup_loop_detected) {
+        g_startup_loop_detected = 1;
+        uint32_t caller = gr32(c->gpr[REG_ESP]);
+        log_append("Startup loop detected: GetProcAddress(%s) x%u at eip=0x%08X (thunk 0x%08X, hmod=0x%08X, proc=0x%08X)\n",
+                   proc, count, caller, thunk, hmod, p);
+        tmnf_win32_log_summary();
+        (void)win_ret(c, 2u, thunk);
+        c->stop_reason = STOP_UNIMPL;
+        return 0;
+    }
     return win_ret(c, 2u, thunk);
 }
 static int win_get_module_filename_a(CpuState *c) {
@@ -882,8 +930,14 @@ static uint32_t guest_wstr_len(uint32_t addr) {
     return n;
 }
 
-static int win_encode_pointer(CpuState *c) { return win_ret(c, 1u, arg(c, 0)); }
-static int win_decode_pointer(CpuState *c) { return win_ret(c, 1u, arg(c, 0)); }
+static int win_encode_pointer(CpuState *c) {
+    uint32_t v = arg(c, 0);
+    return win_ret(c, 1u, v ^ g_pointer_cookie);
+}
+static int win_decode_pointer(CpuState *c) {
+    uint32_t v = arg(c, 0);
+    return win_ret(c, 1u, v ^ g_pointer_cookie);
+}
 
 static uint16_t char_type_bits(uint16_t ch) {
     if (ch >= 0x41u && ch <= 0x5Au) return 0x0101u;
@@ -3271,6 +3325,12 @@ void tmnf_win32_reset(const char *game_root) {
     g_gdi_bits_size = 0u;
     g_missing_total = 0;
     g_missing_distinct = 0;
+    g_gpa_distinct = 0;
+    g_startup_loop_detected = 0;
+    memset(g_gpa_names, 0, sizeof(g_gpa_names));
+    memset(g_gpa_counts, 0, sizeof(g_gpa_counts));
+    g_pointer_cookie = (uint32_t)(now_ms() * 1000.0) ^ 0x9E3779B9u;
+    if (g_pointer_cookie == 0u) g_pointer_cookie = 0x6D2B79F5u;
     memset(g_missing_names, 0, sizeof(g_missing_names));
     memset(g_missing_counts, 0, sizeof(g_missing_counts));
     for (int i = 0; i < WIN32_MAX_FINDS; i++) {
@@ -3321,6 +3381,7 @@ uint32_t tmnf_win32_register_import(const char *dll, const char *name) {
     imp->thunk_addr = THUNK_BASE_ADDR + (uint32_t)id * THUNK_STRIDE;
     imp->def = find_def(dll, name);
     imp->logged = 0u;
+    imp->gpa_logged = 0u;
     if (imp->def) g_implemented_imports++;
     return imp->thunk_addr;
 }
@@ -3368,13 +3429,16 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     uint32_t nargs = imp->def ? imp->def->nargs : (stub ? stub->nargs : 0u);
     char argbuf[160];
     log_args(c, imp->def ? imp->def->nargs : (stub ? nargs : 8u), argbuf, sizeof(argbuf));
-    char line[256];
-    snprintf(line, sizeof(line), "#%d %s!%s args=(%s) eax=0x%08X", g_call_count, imp->dll, imp->name, argbuf, c->gpr[REG_EAX]);
+    char line[320];
+    snprintf(line, sizeof(line), "#%d %s!%s args=(%s)", g_call_count, imp->dll, imp->name, argbuf);
     remember_call(line);
+    int should_log = 0;
     if (!imp->logged) {
         imp->logged = 1u;
-        log_append("Win32 call %s\n", line);
+        should_log = 1;
     }
+    uint32_t in_eax = c->gpr[REG_EAX];
+    int handled = 1;
 
     if (!imp->def) {
         g_missing_calls++;
@@ -3383,13 +3447,17 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         const char *conv = is_cdecl_name(imp->dll, imp->name) ? "cdecl" : (stub ? "stdcall" : "unknown-stdcall");
         log_append("missing Win32 call: %s!%s args=(%s) -> %s stub nargs=%u ret=0\n",
                    imp->dll, imp->name, argbuf, conv, nargs);
-        if (is_cdecl_name(imp->dll, imp->name)) return win_ret_cdecl(c, 0u);
-        return win_ret(c, nargs, 0u);
+        if (is_cdecl_name(imp->dll, imp->name)) handled = win_ret_cdecl(c, 0u);
+        else handled = win_ret(c, nargs, 0u);
+    } else if (imp->def->fn) {
+        handled = imp->def->fn(c);
+    } else if (is_cdecl_name(imp->dll, imp->name)) {
+        handled = win_ret_cdecl(c, imp->def->ret);
+    } else {
+        handled = win_ret(c, imp->def->nargs, imp->def->ret);
     }
-    if (imp->def->fn) {
-        int r = imp->def->fn(c);
-        return r;
+    if (should_log) {
+        log_append("Win32 call %s ret=0x%08X (in_eax=0x%08X)\n", line, c->gpr[REG_EAX], in_eax);
     }
-    if (is_cdecl_name(imp->dll, imp->name)) return win_ret_cdecl(c, imp->def->ret);
-    return win_ret(c, imp->def->nargs, imp->def->ret);
+    return handled;
 }

@@ -19,7 +19,7 @@ uint32_t x86_run(uint32_t max_steps);
 
 #define TMNF_SELF_TEST_CODE_ADDR  0x00401000u
 #define TMNF_SELF_TEST_STACK_TOP  0x003FF000u
-#define TMNF_SELF_TEST_MEMORY     (32u * 1024u * 1024u)
+#define TMNF_SELF_TEST_MEMORY     (256u * 1024u * 1024u)
 #define TMNF_PE_TEST_LOAD_BASE    0x00500000u
 
 uint8_t *g_tmnf_guest_base = NULL;
@@ -46,8 +46,20 @@ static double core_now_seconds(void) {
 
 static uint8_t *ensure_test_memory(void) {
     if (!g_test_memory) {
-        g_test_memory = (uint8_t *)calloc(1u, TMNF_SELF_TEST_MEMORY);
-        if (g_test_memory) g_test_memory_size = TMNF_SELF_TEST_MEMORY;
+        const uint32_t sizes[4] = {
+            TMNF_SELF_TEST_MEMORY,
+            128u * 1024u * 1024u,
+            64u * 1024u * 1024u,
+            32u * 1024u * 1024u
+        };
+        for (int i = 0; i < 4; i++) {
+            uint8_t *p = (uint8_t *)calloc(1u, sizes[i]);
+            if (p) {
+                g_test_memory = p;
+                g_test_memory_size = sizes[i];
+                break;
+            }
+        }
     }
     return g_test_memory;
 }
@@ -408,6 +420,21 @@ static void startup_log_append(const char *fmt, ...) {
     va_end(ap);
 }
 
+static void startup_log_make_room(size_t reserve) {
+    size_t len = strlen(g_startup_log);
+    if (reserve + 1u >= sizeof(g_startup_log)) return;
+    if (len + reserve + 64u < sizeof(g_startup_log)) return;
+    size_t cut = sizeof(g_startup_log) - reserve - 1u;
+    if (cut > len) cut = len;
+    while (cut > 0u && g_startup_log[cut] != '\n') cut--;
+    if (cut == 0u) cut = sizeof(g_startup_log) - reserve - 1u;
+    if (cut < len) {
+        g_startup_log[cut] = '\0';
+        startup_log_append("[log] earlier startup lines truncated to keep the summary\n");
+        tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
+    }
+}
+
 static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t size,
                                                   uint32_t force_base,
                                                   const char *game_root,
@@ -554,6 +581,7 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         ) ? 1 : 0;
     }
 
+    startup_log_make_room(24576u);
     if (!synthetic && stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
         startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
     }
