@@ -1,0 +1,18 @@
+#ifndef TMNF_GUEST_H
+#define TMNF_GUEST_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+extern uint8_t *g_tmnf_guest_base;
+extern uint32_t g_tmnf_guest_size;
+
+static inline uintptr_t tmnf_guest_ptr(uint32_t addr) {
+    return (uintptr_t)(g_tmnf_guest_base + (size_t)addr);
+}
+
+/* Plain C seam between the guest core and the native host. */
+int tmnf_core_dispatch_hle(void *cpu, uint8_t id);
+int tmnf_core_dispatch_thunk(void *cpu, uint32_t thunk_id);
+
+#endif

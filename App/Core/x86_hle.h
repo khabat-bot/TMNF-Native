@@ -1,0 +1,1926 @@
+#ifndef X86_HLE_H
+#define X86_HLE_H
+
+#include "x86_core.h"
+#include "x86_mem.h"
+
+/* =========================================================================
+ * Native in-WASM C HLE accelerators dispatched via custom opcode:
+ *   0F FE <u8 id>
+ * Zero overhead on normal x86 instructions; zero WASM<->JS crossings!
+ * ========================================================================= */
+
+#define HLE_BLOWFISH_DOBLOCK 1
+#define HLE_MDCT_BACKWARD    2
+#define HLE_MEMCPY           3
+#define HLE_MEMSET           4
+#define HLE_CRC32            5
+
+/* ---- 1. CClassicCrypto_BlowFish::DoBlock (0x0090d6e0, __thiscall, ret 8) ----
+ * Layout at this (ECX):
+ *   +0x0000: uint32_t P[18]
+ *   +0x0048: uint32_t S0[256]
+ *   +0x0448: uint32_t S1[256]
+ *   +0x0848: uint32_t S2[256]
+ *   +0x0C48: uint32_t S3[256]
+ */
+static void hle_blowfish_doblock(CpuState *c) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret_eip = mem_r32(c, esp);
+    uint32_t in_ptr  = mem_r32(c, esp + 4u);
+    uint32_t out_ptr = mem_r32(c, esp + 8u);
+    uint32_t self    = c->gpr[REG_ECX];
+    if (!check_addr(c, self, 0x1048u) || !check_addr(c, in_ptr, 8u) || !check_addr(c, out_ptr, 8u)) {
+        return;
+    }
+
+    const uint32_t *P  = (const uint32_t *)(uintptr_t)(self);
+    const uint32_t *S0 = (const uint32_t *)(uintptr_t)(self + 0x0048u);
+    const uint32_t *S1 = (const uint32_t *)(uintptr_t)(self + 0x0448u);
+    const uint32_t *S2 = (const uint32_t *)(uintptr_t)(self + 0x0848u);
+    const uint32_t *S3 = (const uint32_t *)(uintptr_t)(self + 0x0C48u);
+
+    uint32_t L, R;
+    __builtin_memcpy(&L, (const void *)(uintptr_t)in_ptr, 4);
+    __builtin_memcpy(&R, (const void *)(uintptr_t)(in_ptr + 4u), 4);
+
+    L ^= P[0];
+    for (int i = 1; i <= 15; i += 2) {
+        uint32_t fL = ((S0[L >> 24] + S1[(L >> 16) & 0xFFu]) ^ S2[(L >> 8) & 0xFFu]) + S3[L & 0xFFu];
+        R ^= fL ^ P[i];
+        uint32_t fR = ((S0[R >> 24] + S1[(R >> 16) & 0xFFu]) ^ S2[(R >> 8) & 0xFFu]) + S3[R & 0xFFu];
+        L ^= fR ^ P[i + 1];
+    }
+    uint32_t out_lo = R ^ P[17];
+    uint32_t out_hi = L;
+
+    __builtin_memcpy((void *)(uintptr_t)out_ptr, &out_lo, 4);
+    __builtin_memcpy((void *)(uintptr_t)(out_ptr + 4u), &out_hi, 4);
+
+    c->gpr[REG_ESP] = esp + 12u; /* ret 8 */
+    c->eip = ret_eip;
+}
+
+/* ---- 2. libvorbis _mdct_backward (0x00a071c0, __cdecl) ----
+ * Matches Xiph libvorbis mdct.c (DATA_TYPE = float) bit-for-bit.
+ */
+static inline void hle_mdct_butterfly_8(float *x) {
+    float r0 = x[6] + x[2];
+    float r1 = x[6] - x[2];
+    float r2 = x[4] + x[0];
+    float r3 = x[4] - x[0];
+
+    x[6] = r0 + r2;
+    x[4] = r0 - r2;
+
+    r0 = x[5] - x[1];
+    r2 = x[7] - x[3];
+    x[0] = r1 + r0;
+    x[2] = r1 - r0;
+
+    r0 = x[5] + x[1];
+    r1 = x[7] + x[3];
+    x[3] = r2 + r3;
+    x[1] = r2 - r3;
+    x[7] = r1 + r0;
+    x[5] = r1 - r0;
+}
+
+static inline void hle_mdct_butterfly_16(float *x) {
+    const float cPI2_8 = 0.70710678118654752441f;
+    float r0 = x[1]  - x[9];
+    float r1 = x[0]  - x[8];
+
+    x[8]  += x[0];
+    x[9]  += x[1];
+    x[0]   = (r0 + r1) * cPI2_8;
+    x[1]   = (r0 - r1) * cPI2_8;
+
+    r0     = x[3]  - x[11];
+    r1     = x[10] - x[2];
+    x[10] += x[2];
+    x[11] += x[3];
+    x[2]   = r0;
+    x[3]   = r1;
+
+    r0     = x[12] - x[4];
+    r1     = x[13] - x[5];
+    x[12] += x[4];
+    x[13] += x[5];
+    x[4]   = (r0 - r1) * cPI2_8;
+    x[5]   = (r0 + r1) * cPI2_8;
+
+    r0     = x[14] - x[6];
+    r1     = x[15] - x[7];
+    x[14] += x[6];
+    x[15] += x[7];
+    x[6]   = r0;
+    x[7]   = r1;
+
+    hle_mdct_butterfly_8(x);
+    hle_mdct_butterfly_8(x + 8);
+}
+
+static inline void hle_mdct_butterfly_32(float *x) {
+    const float cPI3_8 = 0.38268343236508977175f;
+    const float cPI2_8 = 0.70710678118654752441f;
+    const float cPI1_8 = 0.92387953251128675613f;
+
+    float r0 = x[30] - x[14];
+    float r1 = x[31] - x[15];
+    x[30] += x[14];
+    x[31] += x[15];
+    x[14]  = r0;
+    x[15]  = r1;
+
+    r0     = x[28] - x[12];
+    r1     = x[29] - x[13];
+    x[28] += x[12];
+    x[29] += x[13];
+    x[12]  = r0 * cPI1_8 - r1 * cPI3_8;
+    x[13]  = r0 * cPI3_8 + r1 * cPI1_8;
+
+    r0     = x[26] - x[10];
+    r1     = x[27] - x[11];
+    x[26] += x[10];
+    x[27] += x[11];
+    x[10]  = (r0 - r1) * cPI2_8;
+    x[11]  = (r0 + r1) * cPI2_8;
+
+    r0     = x[24] - x[8];
+    r1     = x[25] - x[9];
+    x[24] += x[8];
+    x[25] += x[9];
+    x[8]   = r0 * cPI3_8 - r1 * cPI1_8;
+    x[9]   = r1 * cPI3_8 + r0 * cPI1_8;
+
+    r0     = x[22] - x[6];
+    r1     = x[7]  - x[23];
+    x[22] += x[6];
+    x[23] += x[7];
+    x[6]   = r1;
+    x[7]   = r0;
+
+    r0     = x[4]  - x[20];
+    r1     = x[5]  - x[21];
+    x[20] += x[4];
+    x[21] += x[5];
+    x[4]   = r1 * cPI1_8 + r0 * cPI3_8;
+    x[5]   = r1 * cPI3_8 - r0 * cPI1_8;
+
+    r0     = x[2]  - x[18];
+    r1     = x[3]  - x[19];
+    x[18] += x[2];
+    x[19] += x[3];
+    x[2]   = (r1 + r0) * cPI2_8;
+    x[3]   = (r1 - r0) * cPI2_8;
+
+    r0     = x[0]  - x[16];
+    r1     = x[1]  - x[17];
+    x[16] += x[0];
+    x[17] += x[1];
+    x[0]   = r1 * cPI3_8 + r0 * cPI1_8;
+    x[1]   = r1 * cPI1_8 - r0 * cPI3_8;
+
+    hle_mdct_butterfly_16(x);
+    hle_mdct_butterfly_16(x + 16);
+}
+
+static inline void hle_mdct_butterfly_first(const float *T, float *x, int points) {
+    float *x1 = x + points - 8;
+    float *x2 = x + (points >> 1) - 8;
+    float r0, r1;
+    do {
+        r0 = x1[6] - x2[6]; r1 = x1[7] - x2[7];
+        x1[6] += x2[6];     x1[7] += x2[7];
+        x2[6] = r1 * T[1] + r0 * T[0];
+        x2[7] = r1 * T[0] - r0 * T[1];
+
+        r0 = x1[4] - x2[4]; r1 = x1[5] - x2[5];
+        x1[4] += x2[4];     x1[5] += x2[5];
+        x2[4] = r1 * T[5] + r0 * T[4];
+        x2[5] = r1 * T[4] - r0 * T[5];
+
+        r0 = x1[2] - x2[2]; r1 = x1[3] - x2[3];
+        x1[2] += x2[2];     x1[3] += x2[3];
+        x2[2] = r1 * T[9] + r0 * T[8];
+        x2[3] = r1 * T[8] - r0 * T[9];
+
+        r0 = x1[0] - x2[0]; r1 = x1[1] - x2[1];
+        x1[0] += x2[0];     x1[1] += x2[1];
+        x2[0] = r1 * T[13] + r0 * T[12];
+        x2[1] = r1 * T[12] - r0 * T[13];
+
+        x1 -= 8;
+        x2 -= 8;
+        T += 16;
+    } while (x2 >= x);
+}
+
+static inline void hle_mdct_butterfly_generic(const float *T, float *x, int points, int trigint) {
+    float *x1 = x + points - 8;
+    float *x2 = x + (points >> 1) - 8;
+    float r0, r1;
+    do {
+        r0 = x1[6] - x2[6]; r1 = x1[7] - x2[7];
+        x1[6] += x2[6];     x1[7] += x2[7];
+        x2[6] = r1 * T[1] + r0 * T[0];
+        x2[7] = r1 * T[0] - r0 * T[1];
+        T += trigint;
+
+        r0 = x1[4] - x2[4]; r1 = x1[5] - x2[5];
+        x1[4] += x2[4];     x1[5] += x2[5];
+        x2[4] = r1 * T[1] + r0 * T[0];
+        x2[5] = r1 * T[0] - r0 * T[1];
+        T += trigint;
+
+        r0 = x1[2] - x2[2]; r1 = x1[3] - x2[3];
+        x1[2] += x2[2];     x1[3] += x2[3];
+        x2[2] = r1 * T[1] + r0 * T[0];
+        x2[3] = r1 * T[0] - r0 * T[1];
+        T += trigint;
+
+        r0 = x1[0] - x2[0]; r1 = x1[1] - x2[1];
+        x1[0] += x2[0];     x1[1] += x2[1];
+        x2[0] = r1 * T[1] + r0 * T[0];
+        x2[1] = r1 * T[0] - r0 * T[1];
+        T += trigint;
+
+        x1 -= 8;
+        x2 -= 8;
+    } while (x2 >= x);
+}
+
+static void hle_mdct_backward(CpuState *c) {
+    uint32_t esp      = c->gpr[REG_ESP];
+    uint32_t ret_eip  = mem_r32(c, esp);
+    uint32_t init_ptr = mem_r32(c, esp + 4u);
+    uint32_t in_ptr   = mem_r32(c, esp + 8u);
+    uint32_t out_ptr  = mem_r32(c, esp + 12u);
+
+    if (!check_addr(c, init_ptr, 20u)) return;
+    int32_t  n        = (int32_t)mem_r32(c, init_ptr + 0u);
+    int32_t  log2n    = (int32_t)mem_r32(c, init_ptr + 4u);
+    uint32_t trig_va  = mem_r32(c, init_ptr + 8u);
+    uint32_t brev_va  = mem_r32(c, init_ptr + 12u);
+
+    if (n <= 0 || (n & 31) != 0 || !check_addr(c, in_ptr, (uint32_t)(n >> 1) * 4u) ||
+        !check_addr(c, out_ptr, (uint32_t)n * 4u) || !check_addr(c, trig_va, (uint32_t)(n + (n >> 2)) * 4u) ||
+        !check_addr(c, brev_va, (uint32_t)(n >> 2) * 4u)) {
+        return;
+    }
+
+    const float   *trig   = (const float *)(uintptr_t)trig_va;
+    const int32_t *bitrev = (const int32_t *)(uintptr_t)brev_va;
+    const float   *in     = (const float *)(uintptr_t)in_ptr;
+    float         *out    = (float *)(uintptr_t)out_ptr;
+
+    int n2 = n >> 1;
+    int n4 = n >> 2;
+
+    /* 1. Pre-rotate */
+    {
+        const float *iX = in + n2 - 7;
+        float       *oX = out + n2 + n4;
+        const float *T  = trig + n4;
+        do {
+            oX -= 4;
+            oX[0] = -iX[2] * T[3] - iX[0] * T[2];
+            oX[1] =  iX[0] * T[3] - iX[2] * T[2];
+            oX[2] = -iX[6] * T[1] - iX[4] * T[0];
+            oX[3] =  iX[4] * T[1] - iX[6] * T[0];
+            iX -= 8;
+            T  += 4;
+        } while (iX >= in);
+
+        iX = in + n2 - 8;
+        oX = out + n2 + n4;
+        T  = trig + n4;
+        do {
+            T  -= 4;
+            oX[0] =  iX[4] * T[3] + iX[6] * T[2];
+            oX[1] =  iX[4] * T[2] - iX[6] * T[3];
+            oX[2] =  iX[0] * T[1] + iX[2] * T[0];
+            oX[3] =  iX[0] * T[0] - iX[2] * T[1];
+            iX -= 8;
+            oX += 4;
+        } while (iX >= in);
+    }
+
+    /* 2. Butterflies */
+    {
+        float *x = out + n2;
+        int stages = log2n - 5;
+        if (--stages > 0) {
+            hle_mdct_butterfly_first(trig, x, n2);
+        }
+        for (int i = 1; --stages > 0; i++) {
+            int count = 1 << i;
+            int step  = n2 >> i;
+            int tint  = 4 << i;
+            for (int j = 0; j < count; j++) {
+                hle_mdct_butterfly_generic(trig, x + step * j, step, tint);
+            }
+        }
+        for (int j = 0; j < n2; j += 32) {
+            hle_mdct_butterfly_32(x + j);
+        }
+    }
+
+    /* 3. Bitreverse */
+    {
+        const int32_t *bit = bitrev;
+        float *w0 = out;
+        float *w1 = out + n2;
+        const float *x = out + n2;
+        const float *T = trig + n;
+
+        do {
+            const float *x0 = x + bit[0];
+            const float *x1 = x + bit[1];
+
+            float r0 = x0[1] - x1[1];
+            float r1 = x0[0] + x1[0];
+            float r2 = r1 * T[0] + r0 * T[1];
+            float r3 = r1 * T[1] - r0 * T[0];
+
+            w1 -= 4;
+
+            r0 = 0.5f * (x0[1] + x1[1]);
+            r1 = 0.5f * (x0[0] - x1[0]);
+
+            w0[0] = r0 + r2;
+            w1[2] = r0 - r2;
+            w0[1] = r1 + r3;
+            w1[3] = r3 - r1;
+
+            x0 = x + bit[2];
+            x1 = x + bit[3];
+
+            r0 = x0[1] - x1[1];
+            r1 = x0[0] + x1[0];
+            r2 = r1 * T[2] + r0 * T[3];
+            r3 = r1 * T[3] - r0 * T[2];
+
+            r0 = 0.5f * (x0[1] + x1[1]);
+            r1 = 0.5f * (x0[0] - x1[0]);
+
+            w0[2] = r0 + r2;
+            w1[0] = r0 - r2;
+            w0[3] = r1 + r3;
+            w1[1] = r3 - r1;
+
+            T   += 4;
+            bit += 4;
+            w0  += 4;
+        } while (w0 < w1);
+    }
+
+    /* 4. Post-rotate */
+    {
+        const float *T  = trig + n2;
+        const float *iX = out;
+        float       *oX1 = out + n2 + n4;
+        float       *oX2 = out + n2 + n4;
+        do {
+            oX1 -= 4;
+            oX1[3] =  iX[0] * T[1] - iX[1] * T[0];
+            oX2[0] = -(iX[0] * T[0] + iX[1] * T[1]);
+
+            oX1[2] =  iX[2] * T[3] - iX[3] * T[2];
+            oX2[1] = -(iX[2] * T[2] + iX[3] * T[3]);
+
+            oX1[1] =  iX[4] * T[5] - iX[5] * T[4];
+            oX2[2] = -(iX[4] * T[4] + iX[5] * T[5]);
+
+            oX1[0] =  iX[6] * T[7] - iX[7] * T[6];
+            oX2[3] = -(iX[6] * T[6] + iX[7] * T[7]);
+
+            oX2 += 4;
+            iX  += 8;
+            T   += 8;
+        } while (iX < oX1);
+
+        const float *iXr = out + n2 + n4;
+        float       *oX  = out + n4;
+        float       *oXm = out + n4;
+        do {
+            oX  -= 4;
+            iXr -= 4;
+            oXm[0] = -(oX[3] = iXr[3]);
+            oXm[1] = -(oX[2] = iXr[2]);
+            oXm[2] = -(oX[1] = iXr[1]);
+            oXm[3] = -(oX[0] = iXr[0]);
+            oXm += 4;
+        } while (oXm < iXr);
+
+        const float *iX2 = out + n2 + n4;
+        float       *oX3 = out + n2 + n4;
+        do {
+            oX3 -= 4;
+            oX3[0] = iX2[3];
+            oX3[1] = iX2[2];
+            oX3[2] = iX2[1];
+            oX3[3] = iX2[0];
+            iX2 += 4;
+        } while (oX3 > out + n2);
+    }
+
+    c->gpr[REG_ESP] = esp + 4u; /* cdecl */
+    c->eip = ret_eip;
+}
+
+/* ---- 3. Fast overlap-safe _memcpy / _memmove (0x0040c730, 0x0040a8c0, __cdecl) ---- */
+static void hle_memcpy(CpuState *c) {
+    uint32_t esp     = c->gpr[REG_ESP];
+    uint32_t ret_eip = mem_r32(c, esp);
+    uint32_t dst_va  = mem_r32(c, esp + 4u);
+    uint32_t src_va  = mem_r32(c, esp + 8u);
+    uint32_t n       = mem_r32(c, esp + 12u);
+
+    if (n > 0u) {
+        if (!check_addr(c, dst_va, n) || !check_addr(c, src_va, n)) return;
+        uint8_t *d = (uint8_t *)(uintptr_t)dst_va;
+        const uint8_t *s = (const uint8_t *)(uintptr_t)src_va;
+        if (d < s || d >= s + n) {
+            /* Forward copy: 8 bytes at a time */
+            uint32_t i = 0;
+            while (i + 8u <= n) {
+                uint64_t v;
+                __builtin_memcpy(&v, s + i, 8);
+                __builtin_memcpy(d + i, &v, 8);
+                i += 8u;
+            }
+            while (i < n) { d[i] = s[i]; i++; }
+        } else if (d > s) {
+            /* Backward copy for overlapping memmove */
+            uint32_t i = n;
+            while (i >= 8u) {
+                i -= 8u;
+                uint64_t v;
+                __builtin_memcpy(&v, s + i, 8);
+                __builtin_memcpy(d + i, &v, 8);
+            }
+            while (i > 0u) { i--; d[i] = s[i]; }
+        }
+    }
+
+    c->gpr[REG_EAX] = dst_va;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret_eip;
+}
+
+/* ---- 4. Fast _memset (0x0040af70, __cdecl) ---- */
+static void hle_memset(CpuState *c) {
+    uint32_t esp     = c->gpr[REG_ESP];
+    uint32_t ret_eip = mem_r32(c, esp);
+    uint32_t dst_va  = mem_r32(c, esp + 4u);
+    uint8_t  val     = (uint8_t)(mem_r32(c, esp + 8u) & 0xFFu);
+    uint32_t n       = mem_r32(c, esp + 12u);
+
+    if (n > 0u) {
+        if (!check_addr(c, dst_va, n)) return;
+        uint8_t *d = (uint8_t *)(uintptr_t)dst_va;
+        uint64_t v64 = (uint64_t)val * 0x0101010101010101ULL;
+        uint32_t i = 0;
+        while (i + 8u <= n) {
+            __builtin_memcpy(d + i, &v64, 8);
+            i += 8u;
+        }
+        while (i < n) { d[i] = val; i++; }
+    }
+
+    c->gpr[REG_EAX] = dst_va;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret_eip;
+}
+
+/* ---- 5. Fast IEEE 802.3 _crc32 (0x00913f00, __cdecl) ---- */
+static uint32_t hle_crc32_table[256];
+static int hle_crc32_inited = 0;
+
+static void hle_crc32(CpuState *c) {
+    uint32_t esp     = c->gpr[REG_ESP];
+    uint32_t ret_eip = mem_r32(c, esp);
+    uint32_t crc     = mem_r32(c, esp + 4u);
+    uint32_t buf_va  = mem_r32(c, esp + 8u);
+    uint32_t len     = mem_r32(c, esp + 12u);
+
+    if (!buf_va) {
+        c->gpr[REG_EAX] = 0;
+        c->gpr[REG_ESP] = esp + 4u;
+        c->eip = ret_eip;
+        return;
+    }
+    if (len > 0u && !check_addr(c, buf_va, len)) return;
+
+    if (!hle_crc32_inited) {
+        for (uint32_t i = 0; i < 256u; i++) {
+            uint32_t v = i;
+            for (int k = 0; k < 8; k++) {
+                v = (v & 1u) ? (0xEDB88320u ^ (v >> 1)) : (v >> 1);
+            }
+            hle_crc32_table[i] = v;
+        }
+        hle_crc32_inited = 1;
+    }
+
+    const uint8_t *p = (const uint8_t *)(uintptr_t)buf_va;
+    uint32_t acc = ~crc;
+    for (uint32_t i = 0; i < len; i++) {
+        acc = hle_crc32_table[(acc ^ p[i]) & 0xFFu] ^ (acc >> 8);
+    }
+
+    c->gpr[REG_EAX] = ~acc;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret_eip;
+}
+
+/* ---- 6..26. Ultra-hot CRT, MD5, OpenAL, Win32 & Fast Slab Allocator (zero JS crossing!) ---- */
+#define HLE_ISALNUM           6
+#define HLE_ISALPHA           7
+#define HLE_ISDIGIT           8
+#define HLE_TOLOWER           9
+#define HLE_STRICMP           10
+#define HLE_ISSPACE           11
+#define HLE_TOUPPER           12
+#define HLE_RETURN_ZERO_CDECL 13
+#define HLE_MD5_PROCESS       14
+#define HLE_HEAP_ALLOC        15
+#define HLE_HEAP_FREE         16
+#define HLE_HEAP_SIZE         17
+#define HLE_HEAP_REALLOC      18
+#define HLE_MALLOC            19
+#define HLE_FREE              20
+#define HLE_STDCALL1_ZERO     21
+#define HLE_GET_LAST_ERROR    22
+#define HLE_SET_LAST_ERROR    23
+#define HLE_TLS_GET_VALUE     24
+#define HLE_ISNAN             25
+#define HLE_FINITE            26
+#define HLE_D3D_SET_VS        27
+#define HLE_D3D_SET_PS        28
+#define HLE_D3D_SET_VDECL     29
+#define HLE_D3D_SET_FVF       30
+#define HLE_D3D_SET_IB        31
+#define HLE_D3D_SET_STREAM    32
+#define HLE_D3D_SET_TEX       33
+#define HLE_D3D_SET_RS        34
+#define HLE_D3D_SET_SS        35
+#define HLE_D3D_SET_VS_CONSTF 36
+#define HLE_D3D_SET_PS_CONSTF 37
+#define HLE_D3D_SET_TRANSFORM 38
+#define HLE_D3D_QUERY_ISSUE   39
+#define HLE_D3D_QUERY_GETDATA 40
+#define HLE_QPC               41
+#define HLE_GM_BOX_TEST_INTER 42
+#define HLE_GM_BOX_SET_MINMAX 43
+#define HLE_GM_ISO4_SET_MULT  44
+#define HLE_GM_VEC3_SET_MULT  45
+#define HLE_RADIX_SORT_FLOAT  46
+#define HLE_GM_VEC4_SET_MULT  47
+#define HLE_GM_VEC3_MULT      48
+#define HLE_CRT_CISQRT        49
+#define HLE_CRT_FLOOR         50
+#define HLE_CRT_CICOS         51
+#define HLE_CRT_MODF          52
+#define HLE_VB_LOCK           53
+#define HLE_VB_UNLOCK         54
+#define HLE_D3D_SET_VS_CONSTI 55
+#define HLE_D3D_SET_VS_CONSTB 56
+#define HLE_D3D_SET_PS_CONSTB 57
+#define HLE_D3D_SET_TSS       58
+#define HLE_D3D_SET_VIEWPORT  59
+#define HLE_STDCALL2_ZERO     60
+#define HLE_STDCALL3_ZERO     61
+#define HLE_GET_TICK_MS       62
+#define HLE_SURF_ADDREF       63
+#define HLE_SURF_RELEASE      64
+#define HLE_CRT_CISIN         65
+#define HLE_LOAD_SPRITE_GEN   66
+#define HLE_GM_ISO4_NUSCALE_INV 67
+#define HLE_GM_FRUSTUM_TEST_INTER 68
+#define HLE_GM_FRUSTUM_LOCATED_TEST_INTER 69
+#define HLE_STATEBLOCK_SET_CONSTF 70
+#define HLE_COMPUTE_WORLD_MAT 71
+#define HLE_GM_BOX_SET_MULT   72
+#define HLE_GM_BOX_INCLUDE    73
+#define HLE_CRT_CIEXP         74
+
+extern double js_now(void);
+
+/* Shared linear-memory D3D9 fast-state mirror at D3D9_STATE_ADDR (0x01920000) */
+#define D3D9_OFF_ACTIVE_DEV    0x0000u
+#define D3D9_OFF_VS_PTR        0x0004u
+#define D3D9_OFF_PS_PTR        0x0008u
+#define D3D9_OFF_VDECL_PTR     0x000Cu
+#define D3D9_OFF_FVF           0x0010u
+#define D3D9_OFF_IB_PTR        0x0014u
+#define D3D9_OFF_VS_CONST_VER  0x0018u
+#define D3D9_OFF_PS_CONST_VER  0x001Cu
+#define D3D9_OFF_XFORM_MASK    0x0020u
+#define D3D9_OFF_VS_CONSTI_VER 0x0024u
+#define D3D9_OFF_VS_CONSTB_VER 0x0028u
+#define D3D9_OFF_PS_CONSTB_VER 0x002Cu
+#define D3D9_OFF_VP_VER        0x0030u
+#define D3D9_OFF_DIRTY_MASK    0x0034u
+#define D3D9_OFF_VS_DIRTY_RNG  0x0038u
+#define D3D9_OFF_PS_DIRTY_RNG  0x003Cu
+#define D3D9_OFF_TEXTURES      0x0040u
+
+#define D3D9_DIRTY_RS          (1u << 0)
+#define D3D9_DIRTY_SHADER      (1u << 1)
+#define D3D9_DIRTY_VS_CONST    (1u << 2)
+#define D3D9_DIRTY_PS_CONST    (1u << 3)
+#define D3D9_DIRTY_TEX         (1u << 4)
+#define D3D9_DIRTY_SS          (1u << 5)
+#define D3D9_DIRTY_VP_RT       (1u << 6)
+#define D3D9_DIRTY_VB_IB_DECL  (1u << 7)
+#define D3D9_DIRTY_MISC        (1u << 8)
+
+static inline void d3d9_mark_dirty(uint32_t bit) {
+    *(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_DIRTY_MASK) |= bit;
+}
+#define D3D9_OFF_STREAMS       0x0080u
+#define D3D9_OFF_RS            0x0140u
+#define D3D9_OFF_SS            0x0540u
+#define D3D9_OFF_VS_CONST_F    0x0940u
+#define D3D9_OFF_PS_CONST_F    0x1940u
+#define D3D9_OFF_TRANSFORMS    0x2740u
+#define D3D9_OFF_VS_CONST_I    0x2B40u
+#define D3D9_OFF_VS_CONST_B    0x2C40u
+#define D3D9_OFF_PS_CONST_B    0x2C80u
+#define D3D9_OFF_TSS           0x2CC0u
+#define D3D9_OFF_VIEWPORT      0x30C0u
+
+#define VB_MAGIC_FAST   0x56423939u
+#define SURF_MAGIC_FAST 0x53524639u
+
+/* Dedicated 64 MB in-WASM small-object slab arena (16..4096 B, 16-byte aligned).
+ * Matches SLAB_START..SLAB_END reserved below HEAP_START=0x06000000 in src/runtime/memory.js. */
+#define HLE_SLAB_START      0x02000000u
+#define HLE_SLAB_END        0x06000000u
+#define HLE_SLAB_MAGIC_LIVE 0x534C4142u /* 'SLAB' */
+#define HLE_SLAB_MAGIC_FREE 0x46524545u /* 'FREE' */
+
+static uint32_t hle_slab_bump = HLE_SLAB_START;
+static uint32_t hle_slab_free_heads[9];
+
+static inline void hle_slab_reset(void) {
+    hle_slab_bump = HLE_SLAB_START;
+    for (int i = 0; i < 9; i++) hle_slab_free_heads[i] = 0u;
+}
+
+static inline int hle_slab_class(uint32_t size) {
+    if (size > 4096u) return -1;
+    if (size <= 16u) return 0;
+    int cls = (32 - __builtin_clz(size - 1u)) - 4;
+    return cls < 0 ? 0 : cls;
+}
+
+static inline uint32_t hle_slab_alloc(uint32_t size, int zero) {
+    int cls = hle_slab_class(size);
+    if (cls < 0) return 0u;
+    uint32_t cap = 16u << cls;
+    uint32_t ptr = hle_slab_free_heads[cls];
+    if (ptr != 0u) {
+        hle_slab_free_heads[cls] = *(const uint32_t *)(uintptr_t)ptr;
+        *(uint32_t *)(uintptr_t)(ptr - 16u) = HLE_SLAB_MAGIC_LIVE;
+        if (zero) __builtin_memset((void *)(uintptr_t)ptr, 0, cap);
+        return ptr;
+    }
+    uint32_t total = 16u + cap;
+    if (hle_slab_bump + total > HLE_SLAB_END) return 0u;
+    uint32_t hdr = hle_slab_bump;
+    hle_slab_bump += total;
+    *(uint32_t *)(uintptr_t)(hdr + 0u) = HLE_SLAB_MAGIC_LIVE;
+    *(uint32_t *)(uintptr_t)(hdr + 4u) = (uint32_t)cls;
+    ptr = hdr + 16u;
+    if (zero) __builtin_memset((void *)(uintptr_t)ptr, 0, cap);
+    return ptr;
+}
+
+static inline int hle_slab_free(uint32_t ptr) {
+    if (ptr < HLE_SLAB_START + 16u || ptr >= HLE_SLAB_END || (ptr & 15u) != 0u) return 0;
+    uint32_t magic = *(const uint32_t *)(uintptr_t)(ptr - 16u);
+    if (magic != HLE_SLAB_MAGIC_LIVE) return 1;
+    uint32_t cls = *(const uint32_t *)(uintptr_t)(ptr - 12u);
+    if (cls >= 9u) return 1;
+    *(uint32_t *)(uintptr_t)(ptr - 16u) = HLE_SLAB_MAGIC_FREE;
+    *(uint32_t *)(uintptr_t)ptr = hle_slab_free_heads[cls];
+    hle_slab_free_heads[cls] = ptr;
+    return 1;
+}
+
+static inline uint32_t hle_slab_size(uint32_t ptr) {
+    if (ptr < HLE_SLAB_START + 16u || ptr >= HLE_SLAB_END || (ptr & 15u) != 0u) return 0u;
+    if (*(const uint32_t *)(uintptr_t)(ptr - 16u) != HLE_SLAB_MAGIC_LIVE) return 0u;
+    uint32_t cls = *(const uint32_t *)(uintptr_t)(ptr - 12u);
+    return cls < 9u ? (16u << cls) : 0u;
+}
+
+static inline void hle_cdecl_ret(CpuState *c, uint32_t eax) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret_eip = mem_r32(c, esp);
+    c->gpr[REG_EAX] = eax;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret_eip;
+}
+
+static inline void hle_stdcall_ret(CpuState *c, uint32_t eax, uint32_t n_args) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret_eip = mem_r32(c, esp);
+    c->gpr[REG_EAX] = eax;
+    c->gpr[REG_ESP] = esp + 4u + n_args * 4u;
+    c->eip = ret_eip;
+}
+
+/* ---- 14. Fast RFC 1321 md5_process (0x00913f20, EAX=data64, [ESP+4]=md5_state_s*, cdecl ret) ---- */
+static inline uint32_t md5_rol(uint32_t x, uint32_t s) { return (x << s) | (x >> (32u - s)); }
+
+static void hle_md5_process(CpuState *c) {
+    uint32_t esp      = c->gpr[REG_ESP];
+    uint32_t ret_eip  = mem_r32(c, esp);
+    uint32_t pms_va   = mem_r32(c, esp + 4u);
+    uint32_t data_va  = c->gpr[REG_EAX];
+    if (!check_addr(c, data_va, 64u) || !check_addr(c, pms_va, 24u)) return;
+
+    uint32_t x[16];
+    __builtin_memcpy(x, (const void *)(uintptr_t)data_va, 64);
+
+    uint32_t abcd[4];
+    __builtin_memcpy(abcd, (const void *)(uintptr_t)(pms_va + 8u), 16);
+    uint32_t a = abcd[0], b = abcd[1], cc = abcd[2], d = abcd[3];
+
+    static const uint32_t k[64] = {
+        0xd76aa478u,0xe8c7b756u,0x242070dbu,0xc1bdceeeu,0xf57c0fafu,0x4787c62au,0xa8304613u,0xfd469501u,
+        0x698098d8u,0x8b44f7afu,0xffff5bb1u,0x895cd7beu,0x6b901122u,0xfd987193u,0xa679438eu,0x49b40821u,
+        0xf61e2562u,0xc040b340u,0x265e5a51u,0xe9b6c7aau,0xd62f105du,0x02441453u,0xd8a1e681u,0xe7d3fbc8u,
+        0x21e1cde6u,0xc33707d6u,0xf4d50d87u,0x455a14edu,0xa9e3e905u,0xfcefa3f8u,0x676f02d9u,0x8d2a4c8au,
+        0xfffa3942u,0x8771f681u,0x6d9d6122u,0xfde5380cu,0xa4beea44u,0x4bdecfa9u,0xf6bb4b60u,0xbebfbc70u,
+        0x289b7ec6u,0xeaa127fau,0xd4ef3085u,0x04881d05u,0xd9d4d039u,0xe6db99e5u,0x1fa27cf8u,0xc4ac5665u,
+        0xf4292244u,0x432aff97u,0xab9423a7u,0xfc93a039u,0x655b59c3u,0x8f0ccc92u,0xffeff47du,0x85845dd1u,
+        0x6fa87e4fu,0xfe2ce6e0u,0xa3014314u,0x4e0811a1u,0xf7537e82u,0xbd3af235u,0x2ad7d2bbu,0xeb86d391u
+    };
+    static const uint8_t s[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5, 9,14,20,5, 9,14,20,5, 9,14,20,5, 9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+    };
+
+    for (uint32_t i = 0; i < 64u; i++) {
+        uint32_t f, g;
+        if (i < 16u)      { f = (b & cc) | ((~b) & d); g = i; }
+        else if (i < 32u) { f = (d & b) | ((~d) & cc); g = (5u * i + 1u) & 15u; }
+        else if (i < 48u) { f = b ^ cc ^ d;            g = (3u * i + 5u) & 15u; }
+        else              { f = cc ^ (b | (~d));       g = (7u * i) & 15u; }
+        uint32_t tmp = d;
+        d = cc;
+        cc = b;
+        b = b + md5_rol(a + f + k[i] + x[g], s[i]);
+        a = tmp;
+    }
+
+    abcd[0] += a; abcd[1] += b; abcd[2] += cc; abcd[3] += d;
+    __builtin_memcpy((void *)(uintptr_t)(pms_va + 8u), abcd, 16);
+
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret_eip;
+}
+
+static void hle_stricmp(CpuState *c) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret_eip = mem_r32(c, esp);
+    uint32_t a = mem_r32(c, esp + 4u);
+    uint32_t b = mem_r32(c, esp + 8u);
+    int32_t diff = 0;
+    if (a >= 0x1000u && b >= 0x1000u && a < c->mem_limit && b < c->mem_limit) {
+        const uint8_t *pa = (const uint8_t *)(uintptr_t)a;
+        const uint8_t *pb = (const uint8_t *)(uintptr_t)b;
+        for (;;) {
+            uint8_t ca = *pa++;
+            uint8_t cb = *pb++;
+            if (ca >= 'A' && ca <= 'Z') ca += 32;
+            if (cb >= 'A' && cb <= 'Z') cb += 32;
+            if (ca != cb || ca == 0) {
+                diff = (int32_t)ca - (int32_t)cb;
+                break;
+            }
+        }
+    }
+    c->gpr[REG_EAX] = (uint32_t)diff;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret_eip;
+}
+
+static inline void exec_hle_op(CpuState *c, uint8_t id) {
+    /* IDs 0x80..0xFF belong to the native host callback table. */
+    if (id >= 0x80u && tmnf_core_dispatch_hle(c, id)) return;
+    switch (id) {
+        case HLE_BLOWFISH_DOBLOCK: hle_blowfish_doblock(c); return;
+        case HLE_MDCT_BACKWARD:    hle_mdct_backward(c);    return;
+        case HLE_MEMCPY:           hle_memcpy(c);           return;
+        case HLE_MEMSET:           hle_memset(c);           return;
+        case HLE_CRC32:            hle_crc32(c);            return;
+        case HLE_ISALNUM: {
+            uint32_t ch = mem_r32(c, c->gpr[REG_ESP] + 4u) & 0xFFu;
+            uint32_t r = ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) ? 1u : 0u;
+            hle_cdecl_ret(c, r); return;
+        }
+        case HLE_ISALPHA: {
+            uint32_t ch = mem_r32(c, c->gpr[REG_ESP] + 4u) & 0xFFu;
+            uint32_t r = ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) ? 1u : 0u;
+            hle_cdecl_ret(c, r); return;
+        }
+        case HLE_ISDIGIT: {
+            uint32_t ch = mem_r32(c, c->gpr[REG_ESP] + 4u) & 0xFFu;
+            hle_cdecl_ret(c, (ch >= '0' && ch <= '9') ? 1u : 0u); return;
+        }
+        case HLE_TOLOWER: {
+            uint32_t ch = mem_r32(c, c->gpr[REG_ESP] + 4u) & 0xFFu;
+            hle_cdecl_ret(c, (ch >= 'A' && ch <= 'Z') ? (ch + 32u) : ch); return;
+        }
+        case HLE_STRICMP:          hle_stricmp(c); return;
+        case HLE_ISSPACE: {
+            uint32_t ch = mem_r32(c, c->gpr[REG_ESP] + 4u) & 0xFFu;
+            hle_cdecl_ret(c, (ch == ' ' || (ch >= 9u && ch <= 13u)) ? 1u : 0u); return;
+        }
+        case HLE_TOUPPER: {
+            uint32_t ch = mem_r32(c, c->gpr[REG_ESP] + 4u) & 0xFFu;
+            hle_cdecl_ret(c, (ch >= 'a' && ch <= 'z') ? (ch - 32u) : ch); return;
+        }
+        case HLE_RETURN_ZERO_CDECL: hle_cdecl_ret(c, 0u); return;
+        case HLE_MD5_PROCESS:       hle_md5_process(c); return;
+        case HLE_HEAP_ALLOC: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t flags = mem_r32(c, esp + 8u);
+            uint32_t size  = mem_r32(c, esp + 12u);
+            uint32_t ptr   = hle_slab_alloc(size, (flags & 8u) != 0u);
+            if (ptr != 0u) hle_stdcall_ret(c, ptr, 3u);
+            return; /* if ptr == 0, fall through to E9 JS HeapAlloc thunk */
+        }
+        case HLE_HEAP_FREE: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ptr = mem_r32(c, esp + 12u);
+            if (ptr == 0u || hle_slab_free(ptr)) hle_stdcall_ret(c, 1u, 3u);
+            return; /* else fall through to E9 JS HeapFree thunk */
+        }
+        case HLE_HEAP_SIZE: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ptr = mem_r32(c, esp + 12u);
+            uint32_t sz  = hle_slab_size(ptr);
+            if (sz != 0u) hle_stdcall_ret(c, sz, 3u);
+            return; /* else fall through to E9 JS HeapSize thunk */
+        }
+        case HLE_HEAP_REALLOC: {
+            uint32_t esp    = c->gpr[REG_ESP];
+            uint32_t flags  = mem_r32(c, esp + 8u);
+            uint32_t ptr    = mem_r32(c, esp + 12u);
+            uint32_t new_sz = mem_r32(c, esp + 16u);
+            int zero = (flags & 8u) != 0u;
+            if (ptr == 0u) {
+                uint32_t np = hle_slab_alloc(new_sz, zero);
+                if (np != 0u) hle_stdcall_ret(c, np, 4u);
+                return;
+            }
+            uint32_t old_sz = hle_slab_size(ptr);
+            if (old_sz != 0u) {
+                if (new_sz <= old_sz) { hle_stdcall_ret(c, ptr, 4u); return; }
+                uint32_t np = hle_slab_alloc(new_sz, zero);
+                if (np != 0u) {
+                    __builtin_memcpy((void *)(uintptr_t)np, (const void *)(uintptr_t)ptr, old_sz);
+                    hle_slab_free(ptr);
+                    hle_stdcall_ret(c, np, 4u);
+                    return;
+                }
+            }
+            return; /* fall through to E9 JS HeapReAlloc thunk */
+        }
+        case HLE_MALLOC: {
+            uint32_t esp  = c->gpr[REG_ESP];
+            uint32_t size = mem_r32(c, esp + 4u);
+            uint32_t ptr  = hle_slab_alloc(size, 0);
+            if (ptr != 0u) hle_cdecl_ret(c, ptr);
+            return;
+        }
+        case HLE_FREE: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ptr = mem_r32(c, esp + 4u);
+            if (ptr == 0u || hle_slab_free(ptr)) hle_cdecl_ret(c, 0u);
+            return;
+        }
+        case HLE_STDCALL1_ZERO:
+            hle_stdcall_ret(c, 0u, 1u);
+            return;
+        case HLE_GET_LAST_ERROR:
+            hle_stdcall_ret(c, mem_r32(c, TEB_DEFAULT_ADDR + 0x34u), 0u);
+            return;
+        case HLE_SET_LAST_ERROR: {
+            uint32_t err = mem_r32(c, c->gpr[REG_ESP] + 4u);
+            mem_w32(c, TEB_DEFAULT_ADDR + 0x34u, err);
+            hle_stdcall_ret(c, 0u, 1u);
+            return;
+        }
+        case HLE_TLS_GET_VALUE: {
+            uint32_t idx = mem_r32(c, c->gpr[REG_ESP] + 4u);
+            if (idx < 64u) {
+                hle_stdcall_ret(c, mem_r32(c, TEB_DEFAULT_ADDR + 0xE10u + idx * 4u), 1u);
+            }
+            return; /* idx >= 64 falls through to JS TlsGetValue */
+        }
+        case HLE_ISNAN: {
+            uint32_t esp = c->gpr[REG_ESP];
+            double d = mem_rf64(c, esp + 4u);
+            hle_cdecl_ret(c, __builtin_isnan(d) ? 1u : 0u);
+            return;
+        }
+        case HLE_FINITE: {
+            uint32_t esp = c->gpr[REG_ESP];
+            double d = mem_rf64(c, esp + 4u);
+            hle_cdecl_ret(c, __builtin_isfinite(d) ? 1u : 0u);
+            return;
+        }
+        /* ---- 27..40. Zero-crossing in-WASM D3D9 State-Setter & Query HLE ---- */
+        case HLE_D3D_SET_VS: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t v = mem_r32(c, esp + 8u);
+                uint32_t *slot = (uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VS_PTR);
+                if (*slot != v) { *slot = v; d3d9_mark_dirty(D3D9_DIRTY_SHADER); }
+                hle_stdcall_ret(c, 0u, 2u);
+            }
+            return;
+        }
+        case HLE_D3D_SET_PS: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t v = mem_r32(c, esp + 8u);
+                uint32_t *slot = (uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_PS_PTR);
+                if (*slot != v) { *slot = v; d3d9_mark_dirty(D3D9_DIRTY_SHADER); }
+                hle_stdcall_ret(c, 0u, 2u);
+            }
+            return;
+        }
+        case HLE_D3D_SET_VDECL: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t v = mem_r32(c, esp + 8u);
+                uint32_t *s1 = (uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VDECL_PTR);
+                uint32_t *s2 = (uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_FVF);
+                if (*s1 != v || *s2 != 0u) { *s1 = v; *s2 = 0u; d3d9_mark_dirty(D3D9_DIRTY_VB_IB_DECL); }
+                hle_stdcall_ret(c, 0u, 2u);
+            }
+            return;
+        }
+        case HLE_D3D_SET_FVF: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t v = mem_r32(c, esp + 8u);
+                uint32_t *s1 = (uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_FVF);
+                uint32_t *s2 = (uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VDECL_PTR);
+                if (*s1 != v || *s2 != 0u) { *s1 = v; *s2 = 0u; d3d9_mark_dirty(D3D9_DIRTY_VB_IB_DECL); }
+                hle_stdcall_ret(c, 0u, 2u);
+            }
+            return;
+        }
+        case HLE_D3D_SET_IB: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t v = mem_r32(c, esp + 8u);
+                uint32_t *slot = (uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_IB_PTR);
+                if (*slot != v) { *slot = v; d3d9_mark_dirty(D3D9_DIRTY_VB_IB_DECL); }
+                hle_stdcall_ret(c, 0u, 2u);
+            }
+            return;
+        }
+        case HLE_D3D_SET_STREAM: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t st = mem_r32(c, esp + 8u) & 15u;
+                uint32_t *dst = (uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_STREAMS) + st * 3u;
+                uint32_t vb = mem_r32(c, esp + 12u);
+                uint32_t off = mem_r32(c, esp + 16u);
+                uint32_t str = mem_r32(c, esp + 20u);
+                if (dst[0] != vb || dst[1] != off || dst[2] != str) {
+                    dst[0] = vb; dst[1] = off; dst[2] = str;
+                    d3d9_mark_dirty(D3D9_DIRTY_VB_IB_DECL);
+                }
+                hle_stdcall_ret(c, 0u, 5u);
+            }
+            return;
+        }
+        case HLE_D3D_SET_TEX: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t stage = mem_r32(c, esp + 8u);
+                if (stage < 16u) {
+                    uint32_t v = mem_r32(c, esp + 12u);
+                    uint32_t *slot = &((uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_TEXTURES))[stage];
+                    if (*slot != v) { *slot = v; d3d9_mark_dirty(D3D9_DIRTY_TEX); }
+                    hle_stdcall_ret(c, 0u, 3u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_RS: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t state = mem_r32(c, esp + 8u);
+                if (state < 256u) {
+                    uint32_t v = mem_r32(c, esp + 12u);
+                    uint32_t *slot = &((uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_RS))[state];
+                    if (*slot != v) {
+                        *slot = v;
+                        d3d9_mark_dirty((state == 15u || state == 25u) ? (D3D9_DIRTY_RS | D3D9_DIRTY_SHADER) : D3D9_DIRTY_RS);
+                    }
+                    hle_stdcall_ret(c, 0u, 3u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_SS: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t stage = mem_r32(c, esp + 8u);
+                uint32_t type  = mem_r32(c, esp + 12u);
+                if (stage < 16u && type < 16u) {
+                    uint32_t v = mem_r32(c, esp + 16u);
+                    uint32_t *slot = &((uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_SS))[(stage << 4) | type];
+                    if (*slot != v) { *slot = v; d3d9_mark_dirty(D3D9_DIRTY_SS); }
+                    hle_stdcall_ret(c, 0u, 4u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_VS_CONSTF: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t start = mem_r32(c, esp + 8u);
+                uint32_t ptr   = mem_r32(c, esp + 12u);
+                uint32_t cnt   = mem_r32(c, esp + 16u);
+                if (start < 256u) {
+                    uint32_t max_n = 256u - start;
+                    uint32_t n = cnt < max_n ? cnt : max_n;
+                    uint32_t bytes = n * 16u;
+                    if (bytes == 0u || check_addr(c, ptr, bytes)) {
+                        if (bytes > 0u) {
+                            __builtin_memcpy((void *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VS_CONST_F + start * 16u),
+                                             (const void *)(uintptr_t)ptr, bytes);
+                            (*(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VS_CONST_VER))++;
+                            d3d9_mark_dirty(D3D9_DIRTY_VS_CONST);
+                        }
+                        hle_stdcall_ret(c, 0u, 4u);
+                    }
+                } else {
+                    hle_stdcall_ret(c, 0u, 4u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_PS_CONSTF: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t start = mem_r32(c, esp + 8u);
+                uint32_t ptr   = mem_r32(c, esp + 12u);
+                uint32_t cnt   = mem_r32(c, esp + 16u);
+                if (start < 224u) {
+                    uint32_t max_n = 224u - start;
+                    uint32_t n = cnt < max_n ? cnt : max_n;
+                    uint32_t bytes = n * 16u;
+                    if (bytes == 0u || check_addr(c, ptr, bytes)) {
+                        if (bytes > 0u) {
+                            __builtin_memcpy((void *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_PS_CONST_F + start * 16u),
+                                             (const void *)(uintptr_t)ptr, bytes);
+                            (*(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_PS_CONST_VER))++;
+                            d3d9_mark_dirty(D3D9_DIRTY_PS_CONST);
+                        }
+                        hle_stdcall_ret(c, 0u, 4u);
+                    }
+                } else {
+                    hle_stdcall_ret(c, 0u, 4u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_TRANSFORM: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t type = mem_r32(c, esp + 8u);
+                uint32_t ptr  = mem_r32(c, esp + 12u);
+                int slot = -1;
+                if (type == 2u) slot = 0;        /* D3DTS_VIEW */
+                else if (type == 3u) slot = 1;   /* D3DTS_PROJECTION */
+                else if (type == 256u) slot = 2; /* D3DTS_WORLD */
+                else if (type >= 16u && type <= 23u) slot = (int)(3u + (type - 16u)); /* TEX0..7 */
+                if (slot >= 0 && check_addr(c, ptr, 64u)) {
+                    __builtin_memcpy((void *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_TRANSFORMS + (uint32_t)slot * 64u),
+                                     (const void *)(uintptr_t)ptr, 64);
+                    *(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_XFORM_MASK) |= (1u << (uint32_t)slot);
+                    d3d9_mark_dirty(D3D9_DIRTY_MISC);
+                    hle_stdcall_ret(c, 0u, 3u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_QUERY_ISSUE: {
+            uint32_t self = mem_r32(c, c->gpr[REG_ESP] + 4u);
+            if (check_addr(c, self, 8u) && mem_r32(c, self + 4u) == 9u) return; /* OCCLUSION -> JS WebGL2 query */
+            hle_stdcall_ret(c, 0u, 2u);
+            return;
+        }
+        case HLE_D3D_QUERY_GETDATA: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t self = mem_r32(c, esp + 4u);
+            if (check_addr(c, self, 8u) && mem_r32(c, self + 4u) == 9u) return; /* OCCLUSION -> JS WebGL2 query */
+            uint32_t p   = mem_r32(c, esp + 8u);
+            uint32_t sz  = mem_r32(c, esp + 12u);
+            if (p != 0u && sz >= 4u && check_addr(c, p, 4u)) {
+                mem_w32(c, p, 1u);
+            }
+            hle_stdcall_ret(c, 0u, 4u);
+            return;
+        }
+        case HLE_QPC: {
+            uint32_t ptr = mem_r32(c, c->gpr[REG_ESP] + 4u);
+            if (check_addr(c, ptr, 8u)) {
+                double ms = js_now();
+                uint64_t us = (ms > 0.0) ? (uint64_t)(ms * 1000.0) : 1ULL;
+                if (us == 0ULL) us = 1ULL;
+                mem_w64(c, ptr, us);
+            }
+            hle_stdcall_ret(c, 1u, 1u);
+            return;
+        }
+        /* ---- 42..45. Ultra-hot 3D culling & matrix math leaf functions (52% of PC3 in-car CPU!) ---- */
+        case HLE_GM_BOX_TEST_INTER: {
+            /* 0x00537530: GmBoxAligned::TestInter(const GmBoxAligned &other), __thiscall, ret 4 */
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t a = c->gpr[REG_ECX];
+            uint32_t b = mem_r32(c, esp + 4u);
+            if (!check_addr(c, a, 24u) || !check_addr(c, b, 24u)) return;
+            float fa[6], fb[6];
+            __builtin_memcpy(fa, (const void *)(uintptr_t)a, 24);
+            __builtin_memcpy(fb, (const void *)(uintptr_t)b, 24);
+            uint32_t res = 0u;
+            if ((fb[5] + fa[5]) >= __builtin_fabsf(fb[2] - fa[2]) &&
+                (fb[4] + fa[4]) >= __builtin_fabsf(fb[1] - fa[1]) &&
+                (fb[3] + fa[3]) >= __builtin_fabsf(fb[0] - fa[0])) {
+                res = 1u;
+            }
+            c->gpr[REG_EAX] = res;
+            c->gpr[REG_ESP] = esp + 8u;
+            c->eip = ret_eip;
+            return;
+        }
+        case HLE_GM_BOX_SET_MINMAX: {
+            /* 0x0052c600: GmBoxAligned::SetMinMax(const GmVec3 &min, const GmVec3 &max), __thiscall, ret 8 */
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t dst = c->gpr[REG_ECX];
+            uint32_t pmin = mem_r32(c, esp + 4u);
+            uint32_t pmax = mem_r32(c, esp + 8u);
+            if (!check_addr(c, dst, 24u) || !check_addr(c, pmin, 12u) || !check_addr(c, pmax, 12u)) return;
+            float mn[3], mx[3], out[6];
+            __builtin_memcpy(mn, (const void *)(uintptr_t)pmin, 12);
+            __builtin_memcpy(mx, (const void *)(uintptr_t)pmax, 12);
+            out[0] = (mn[0] + mx[0]) * 0.5f;
+            out[1] = (mn[1] + mx[1]) * 0.5f;
+            out[2] = (mn[2] + mx[2]) * 0.5f;
+            out[3] = (mx[0] - mn[0]) * 0.5f;
+            out[4] = (mx[1] - mn[1]) * 0.5f;
+            out[5] = (mx[2] - mn[2]) * 0.5f;
+            __builtin_memcpy((void *)(uintptr_t)dst, out, 24);
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            return;
+        }
+        case HLE_GM_ISO4_SET_MULT: {
+            /* 0x008e2750: GmIso4::SetMult(const GmIso4 &b, const GmIso4 &a), __thiscall, ret 8 (out = a * b) */
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t dst = c->gpr[REG_ECX];
+            uint32_t pb  = mem_r32(c, esp + 4u);
+            uint32_t pa  = mem_r32(c, esp + 8u);
+            if (!check_addr(c, dst, 48u) || !check_addr(c, pb, 48u) || !check_addr(c, pa, 48u)) return;
+            float a[12], b[12], o[12];
+            __builtin_memcpy(a, (const void *)(uintptr_t)pa, 48);
+            __builtin_memcpy(b, (const void *)(uintptr_t)pb, 48);
+            o[0]  = a[0]*b[0] + a[1]*b[3] + a[2]*b[6];
+            o[1]  = a[0]*b[1] + a[1]*b[4] + a[2]*b[7];
+            o[2]  = a[0]*b[2] + a[1]*b[5] + a[2]*b[8];
+            o[3]  = a[3]*b[0] + a[4]*b[3] + a[5]*b[6];
+            o[4]  = a[3]*b[1] + a[4]*b[4] + a[5]*b[7];
+            o[5]  = a[3]*b[2] + a[4]*b[5] + a[5]*b[8];
+            o[6]  = a[6]*b[0] + a[7]*b[3] + a[8]*b[6];
+            o[7]  = a[6]*b[1] + a[7]*b[4] + a[8]*b[7];
+            o[8]  = a[6]*b[2] + a[7]*b[5] + a[8]*b[8];
+            o[9]  = a[0]*b[9] + a[1]*b[10] + a[2]*b[11] + a[9];
+            o[10] = a[3]*b[9] + a[4]*b[10] + a[5]*b[11] + a[10];
+            o[11] = a[6]*b[9] + a[7]*b[10] + a[8]*b[11] + a[11];
+            __builtin_memcpy((void *)(uintptr_t)dst, o, 48);
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            return;
+        }
+        case HLE_GM_VEC3_SET_MULT: {
+            /* 0x004574a0: GmVec3::SetMult(const GmVec3 &v, const GmMat3 &m), __thiscall, ret 8 */
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t dst = c->gpr[REG_ECX];
+            uint32_t pv  = mem_r32(c, esp + 4u);
+            uint32_t pm  = mem_r32(c, esp + 8u);
+            if (!check_addr(c, dst, 12u) || !check_addr(c, pv, 12u) || !check_addr(c, pm, 36u)) return;
+            float v[3], m[9], o[3];
+            __builtin_memcpy(v, (const void *)(uintptr_t)pv, 12);
+            __builtin_memcpy(m, (const void *)(uintptr_t)pm, 36);
+            o[0] = m[0]*v[0] + m[1]*v[1] + m[2]*v[2];
+            o[1] = m[3]*v[0] + m[4]*v[1] + m[5]*v[2];
+            o[2] = m[6]*v[0] + m[7]*v[1] + m[8]*v[2];
+            __builtin_memcpy((void *)(uintptr_t)dst, o, 12);
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 46. Pierre Terdiman CFastRadixSort::Sort(const float *input, uint32_t nb) (0x0090f3a0, __thiscall, ret 8) ---- */
+        case HLE_RADIX_SORT_FLOAT: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t self = c->gpr[REG_ECX];
+            uint32_t in_va = mem_r32(c, esp + 4u);
+            uint32_t nb = mem_r32(c, esp + 8u);
+            if (!in_va || nb == 0u) {
+                c->gpr[REG_EAX] = self;
+                c->gpr[REG_ESP] = esp + 12u;
+                c->eip = ret_eip;
+                return;
+            }
+            if (!check_addr(c, self, 24u)) return;
+            uint32_t cur_sz  = mem_r32(c, self + 0u);
+            uint32_t prev_sz = mem_r32(c, self + 4u);
+            uint32_t r1_va   = mem_r32(c, self + 8u);
+            uint32_t r2_va   = mem_r32(c, self + 12u);
+            /* Only fast-path when already allocated (nb <= cur_sz); first-time Resize falls through! */
+            if (nb > cur_sz || !check_addr(c, in_va, nb * 4u) ||
+                !check_addr(c, r1_va, nb * 4u) || !check_addr(c, r2_va, nb * 4u)) {
+                return;
+            }
+            mem_w32(c, self + 16u, mem_r32(c, self + 16u) + 1u); /* mTotalCalls++ */
+            uint32_t *ranks  = (uint32_t *)(uintptr_t)r1_va;
+            uint32_t *ranks2 = (uint32_t *)(uintptr_t)r2_va;
+            if (nb != prev_sz) {
+                for (uint32_t i = 0; i < nb; i++) ranks[i] = i;
+                mem_w32(c, self + 4u, nb);
+            }
+            const uint32_t *in_u32 = (const uint32_t *)(uintptr_t)in_va;
+            const float    *in_f32 = (const float *)(uintptr_t)in_va;
+            uint32_t hist[1024];
+            __builtin_memset(hist, 0, sizeof(hist));
+            uint32_t *h0 = hist, *h1 = hist + 256, *h2 = hist + 512, *h3 = hist + 768;
+            int already_sorted = 1;
+            float prev_val = in_f32[ranks[0]];
+            for (uint32_t i = 0; i < nb; i++) {
+                if (already_sorted) {
+                    float cur_val = in_f32[ranks[i]];
+                    if (cur_val < prev_val) already_sorted = 0;
+                    else prev_val = cur_val;
+                }
+                uint32_t v = in_u32[i];
+                h0[v & 0xFFu]++;
+                h1[(v >> 8) & 0xFFu]++;
+                h2[(v >> 16) & 0xFFu]++;
+                h3[(v >> 24) & 0xFFu]++;
+            }
+            if (already_sorted) {
+                mem_w32(c, self + 20u, mem_r32(c, self + 20u) + 1u); /* mNbHits++ */
+                c->gpr[REG_EAX] = self;
+                c->gpr[REG_ESP] = esp + 12u;
+                c->eip = ret_eip;
+                return;
+            }
+            uint32_t nb_neg = 0u;
+            for (uint32_t i = 128u; i < 256u; i++) nb_neg += h3[i];
+            uint32_t offset[256];
+            for (uint32_t pass = 0u; pass < 4u; pass++) {
+                uint32_t *h = hist + (pass << 8);
+                uint32_t shift = pass << 3;
+                uint32_t first_b = (in_u32[0] >> shift) & 0xFFu;
+                if (h[first_b] == nb) {
+                    if (pass == 3u && first_b >= 128u) {
+                        for (uint32_t i = 0; i < nb; i++) ranks2[i] = ranks[nb - 1u - i];
+                        uint32_t *tmp = ranks; ranks = ranks2; ranks2 = tmp;
+                        uint32_t tv = r1_va; r1_va = r2_va; r2_va = tv;
+                    }
+                    continue;
+                }
+                if (pass < 3u) {
+                    uint32_t acc = 0u;
+                    for (uint32_t i = 0; i < 256u; i++) { offset[i] = acc; acc += h[i]; }
+                    for (uint32_t i = 0; i < nb; i++) {
+                        uint32_t idx = ranks[i];
+                        uint32_t b = (in_u32[idx] >> shift) & 0xFFu;
+                        ranks2[offset[b]++] = idx;
+                    }
+                } else {
+                    /* Pass 3: IEEE-754 sign-magnitude order (negatives reversed before positives) */
+                    offset[0] = nb_neg;
+                    for (uint32_t i = 1u; i < 128u; i++) offset[i] = offset[i - 1u] + h[i - 1u];
+                    offset[255] = 0u;
+                    for (uint32_t i = 254u; i >= 128u; i--) offset[i] = offset[i + 1u] + h[i + 1u];
+                    for (uint32_t i = 128u; i < 256u; i++) offset[i] += h[i];
+                    for (uint32_t i = 0; i < nb; i++) {
+                        uint32_t idx = ranks[i];
+                        uint32_t b = in_u32[idx] >> 24;
+                        if (b < 128u) ranks2[offset[b]++] = idx;
+                        else          ranks2[--offset[b]] = idx;
+                    }
+                }
+                uint32_t *tmp = ranks; ranks = ranks2; ranks2 = tmp;
+                uint32_t tv = r1_va; r1_va = r2_va; r2_va = tv;
+            }
+            mem_w32(c, self + 8u, r1_va);
+            mem_w32(c, self + 12u, r2_va);
+            c->gpr[REG_EAX] = self;
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 47. GmVec4::SetMult(const GmVec4 &v, const GmMat4 &m) (0x008e5c00, __thiscall, ret 8) ---- */
+        case HLE_GM_VEC4_SET_MULT: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t dst = c->gpr[REG_ECX];
+            uint32_t pv  = mem_r32(c, esp + 4u);
+            uint32_t pm  = mem_r32(c, esp + 8u);
+            if (!check_addr(c, dst, 16u) || !check_addr(c, pv, 16u) || !check_addr(c, pm, 64u)) return;
+            float v[4], m[16], o[4];
+            __builtin_memcpy(v, (const void *)(uintptr_t)pv, 16);
+            __builtin_memcpy(m, (const void *)(uintptr_t)pm, 64);
+            o[0] = m[0]*v[0]  + m[1]*v[1]  + m[2]*v[2]  + m[3]*v[3];
+            o[1] = m[4]*v[0]  + m[5]*v[1]  + m[6]*v[2]  + m[7]*v[3];
+            o[2] = m[8]*v[0]  + m[9]*v[1]  + m[10]*v[2] + m[11]*v[3];
+            o[3] = m[12]*v[0] + m[13]*v[1] + m[14]*v[2] + m[15]*v[3];
+            __builtin_memcpy((void *)(uintptr_t)dst, o, 16);
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 48. GmVec3::Mult(const GmIso4 &m) (0x0045bc60, __thiscall, ret 4, in-place) ---- */
+        case HLE_GM_VEC3_MULT: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t dst = c->gpr[REG_ECX];
+            uint32_t pm  = mem_r32(c, esp + 4u);
+            if (!check_addr(c, dst, 12u) || !check_addr(c, pm, 48u)) return;
+            float v[3], m[12], o[3];
+            __builtin_memcpy(v, (const void *)(uintptr_t)dst, 12);
+            __builtin_memcpy(m, (const void *)(uintptr_t)pm, 48);
+            o[0] = m[0]*v[0] + m[1]*v[1] + m[2]*v[2] + m[9];
+            o[1] = m[3]*v[0] + m[4]*v[1] + m[5]*v[2] + m[10];
+            o[2] = m[6]*v[0] + m[7]*v[1] + m[8]*v[2] + m[11];
+            __builtin_memcpy((void *)(uintptr_t)dst, o, 12);
+            c->gpr[REG_ESP] = esp + 8u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 49..52. Fast CRT x87 math helpers (__CIsqrt, __floor_default, __CIcos_default, __modf_default) ---- */
+        case HLE_CRT_CISQRT: {
+            double x = c->fpu_st[c->fpu_top & 7u];
+            if (x >= 0.0 && __builtin_isfinite(x)) {
+                c->fpu_st[c->fpu_top & 7u] = __builtin_sqrt(x);
+                uint32_t esp = c->gpr[REG_ESP];
+                c->eip = mem_r32(c, esp);
+                c->gpr[REG_ESP] = esp + 4u;
+            }
+            return;
+        }
+        case HLE_CRT_FLOOR: {
+            uint32_t esp = c->gpr[REG_ESP];
+            double x = mem_rf64(c, esp + 4u);
+            if (__builtin_isfinite(x)) {
+                c->fpu_top = (c->fpu_top - 1u) & 7u;
+                c->fpu_st[c->fpu_top] = __builtin_floor(x);
+                c->eip = mem_r32(c, esp);
+                c->gpr[REG_ESP] = esp + 4u;
+            }
+            return;
+        }
+        case HLE_CRT_CICOS: {
+            double x = c->fpu_st[c->fpu_top & 7u];
+            if (__builtin_isfinite(x)) {
+                c->fpu_st[c->fpu_top & 7u] = wasm_cos(x);
+                uint32_t esp = c->gpr[REG_ESP];
+                c->eip = mem_r32(c, esp);
+                c->gpr[REG_ESP] = esp + 4u;
+            }
+            return;
+        }
+        case HLE_CRT_CISIN: {
+            double x = c->fpu_st[c->fpu_top & 7u];
+            if (__builtin_isfinite(x)) {
+                c->fpu_st[c->fpu_top & 7u] = wasm_sin(x);
+                uint32_t esp = c->gpr[REG_ESP];
+                c->eip = mem_r32(c, esp);
+                c->gpr[REG_ESP] = esp + 4u;
+            }
+            return;
+        }
+        case HLE_CRT_MODF: {
+            uint32_t esp = c->gpr[REG_ESP];
+            double x = mem_rf64(c, esp + 4u);
+            uint32_t iptr = mem_r32(c, esp + 12u);
+            if (__builtin_isfinite(x) && check_addr(c, iptr, 8u)) {
+                double ip = __builtin_trunc(x);
+                mem_wf64(c, iptr, ip);
+                c->fpu_top = (c->fpu_top - 1u) & 7u;
+                c->fpu_st[c->fpu_top] = x - ip;
+                c->eip = mem_r32(c, esp);
+                c->gpr[REG_ESP] = esp + 4u;
+            }
+            return;
+        }
+        /* ---- 53..64. Zero-crossing VB Lock/Unlock, D3D9 ConstI/B/TSS/Viewport, Surface Ref, Tick ---- */
+        case HLE_VB_LOCK: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t obj = mem_r32(c, esp + 4u);
+            if (check_addr(c, obj, 28u) && *(const uint32_t *)(uintptr_t)(obj + 4u) == VB_MAGIC_FAST) {
+                uint32_t off  = mem_r32(c, esp + 8u);
+                uint32_t size = mem_r32(c, esp + 12u);
+                uint32_t out  = mem_r32(c, esp + 16u);
+                uint32_t buf  = *(const uint32_t *)(uintptr_t)(obj + 8u);
+                uint32_t len  = *(const uint32_t *)(uintptr_t)(obj + 12u);
+                uint32_t rem  = (off < len) ? (len - off) : 0u;
+                uint32_t sz   = (size == 0u || size > rem) ? rem : size;
+                uint32_t *pmin = (uint32_t *)(uintptr_t)(obj + 20u);
+                uint32_t *pmax = (uint32_t *)(uintptr_t)(obj + 24u);
+                if (off < *pmin) *pmin = off;
+                if (off + sz > *pmax) *pmax = off + sz;
+                if (check_addr(c, out, 4u)) mem_w32(c, out, buf + off);
+                hle_stdcall_ret(c, 0u, 5u);
+            }
+            return;
+        }
+        case HLE_VB_UNLOCK: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t obj = mem_r32(c, esp + 4u);
+            if (check_addr(c, obj, 28u) && *(const uint32_t *)(uintptr_t)(obj + 4u) == VB_MAGIC_FAST) {
+                *(uint32_t *)(uintptr_t)(obj + 16u) = 1u; /* dirtyFlag */
+                hle_stdcall_ret(c, 0u, 1u);
+            }
+            return;
+        }
+        case HLE_D3D_SET_VS_CONSTI: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t start = mem_r32(c, esp + 8u);
+                uint32_t ptr   = mem_r32(c, esp + 12u);
+                uint32_t cnt   = mem_r32(c, esp + 16u);
+                if (start < 16u) {
+                    uint32_t n = (start + cnt <= 16u) ? cnt : (16u - start);
+                    uint32_t bytes = n * 16u;
+                    if (bytes == 0u || check_addr(c, ptr, bytes)) {
+                        if (bytes > 0u) {
+                            __builtin_memcpy((void *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VS_CONST_I + start * 16u),
+                                             (const void *)(uintptr_t)ptr, bytes);
+                            (*(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VS_CONSTI_VER))++;
+                            d3d9_mark_dirty(D3D9_DIRTY_MISC);
+                        }
+                        hle_stdcall_ret(c, 0u, 4u);
+                    }
+                } else {
+                    hle_stdcall_ret(c, 0u, 4u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_VS_CONSTB: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t start = mem_r32(c, esp + 8u);
+                uint32_t ptr   = mem_r32(c, esp + 12u);
+                uint32_t cnt   = mem_r32(c, esp + 16u);
+                if (start < 16u) {
+                    uint32_t n = (start + cnt <= 16u) ? cnt : (16u - start);
+                    if (n == 0u || check_addr(c, ptr, n * 4u)) {
+                        int32_t *dst = (int32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VS_CONST_B);
+                        for (uint32_t i = 0; i < n; i++) dst[start + i] = mem_r32(c, ptr + i * 4u) ? 1 : 0;
+                        if (n > 0u) {
+                            (*(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VS_CONSTB_VER))++;
+                            d3d9_mark_dirty(D3D9_DIRTY_MISC);
+                        }
+                        hle_stdcall_ret(c, 0u, 4u);
+                    }
+                } else {
+                    hle_stdcall_ret(c, 0u, 4u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_PS_CONSTB: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t start = mem_r32(c, esp + 8u);
+                uint32_t ptr   = mem_r32(c, esp + 12u);
+                uint32_t cnt   = mem_r32(c, esp + 16u);
+                if (start < 16u) {
+                    uint32_t n = (start + cnt <= 16u) ? cnt : (16u - start);
+                    if (n == 0u || check_addr(c, ptr, n * 4u)) {
+                        int32_t *dst = (int32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_PS_CONST_B);
+                        for (uint32_t i = 0; i < n; i++) dst[start + i] = mem_r32(c, ptr + i * 4u) ? 1 : 0;
+                        if (n > 0u) {
+                            (*(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_PS_CONSTB_VER))++;
+                            d3d9_mark_dirty(D3D9_DIRTY_MISC);
+                        }
+                        hle_stdcall_ret(c, 0u, 4u);
+                    }
+                } else {
+                    hle_stdcall_ret(c, 0u, 4u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_TSS: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t stage = mem_r32(c, esp + 8u);
+                uint32_t type  = mem_r32(c, esp + 12u);
+                if (stage < 8u && type < 32u) {
+                    ((uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_TSS))[(stage << 5) | type] = mem_r32(c, esp + 16u);
+                    d3d9_mark_dirty(D3D9_DIRTY_MISC | D3D9_DIRTY_SHADER);
+                    hle_stdcall_ret(c, 0u, 4u);
+                }
+            }
+            return;
+        }
+        case HLE_D3D_SET_VIEWPORT: {
+            uint32_t esp = c->gpr[REG_ESP];
+            if (mem_r32(c, esp + 4u) == *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) {
+                uint32_t ptr = mem_r32(c, esp + 8u);
+                if (check_addr(c, ptr, 24u)) {
+                    __builtin_memcpy((void *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VIEWPORT),
+                                     (const void *)(uintptr_t)ptr, 24);
+                    (*(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_VP_VER))++;
+                    d3d9_mark_dirty(D3D9_DIRTY_VP_RT);
+                    hle_stdcall_ret(c, 0u, 2u);
+                }
+            }
+            return;
+        }
+        case HLE_STDCALL2_ZERO:
+            hle_stdcall_ret(c, 0u, 2u);
+            return;
+        case HLE_STDCALL3_ZERO:
+            hle_stdcall_ret(c, 0u, 3u);
+            return;
+        case HLE_GET_TICK_MS: {
+            double ms = js_now();
+            uint32_t t = (ms > 0.0) ? (uint32_t)ms : 0u;
+            hle_stdcall_ret(c, t, 0u);
+            return;
+        }
+        case HLE_SURF_ADDREF: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t obj = mem_r32(c, esp + 4u);
+            if (check_addr(c, obj, 12u) && *(const uint32_t *)(uintptr_t)(obj + 4u) == SURF_MAGIC_FAST) {
+                uint32_t *rc = (uint32_t *)(uintptr_t)(obj + 8u);
+                uint32_t nv = ++(*rc);
+                hle_stdcall_ret(c, nv, 1u);
+            }
+            return;
+        }
+        case HLE_SURF_RELEASE: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t obj = mem_r32(c, esp + 4u);
+            if (check_addr(c, obj, 12u) && *(const uint32_t *)(uintptr_t)(obj + 4u) == SURF_MAGIC_FAST) {
+                uint32_t *rc = (uint32_t *)(uintptr_t)(obj + 8u);
+                uint32_t nv = (*rc > 0u) ? --(*rc) : 0u;
+                hle_stdcall_ret(c, nv, 1u);
+            }
+            return;
+        }
+        /* ---- 66. CLoadGeomDynaSpriteGen<0,0,1,0,0,0>::LoadSprite (0x009778f0, __thiscall, ret 4) ---- */
+        case HLE_LOAD_SPRITE_GEN: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t self = c->gpr[REG_ECX];
+            uint32_t pv = mem_r32(c, esp + 4u);
+            if (!check_addr(c, self, 0x68u) || !check_addr(c, pv, 40u)) return;
+            uint32_t out_va = mem_r32(c, self + 0x60u);
+            uint32_t uv_arr = mem_r32(c, self + 0x64u);
+            if (!check_addr(c, out_va, 96u) || !check_addr(c, uv_arr, 8u)) return;
+            uint32_t uv_cnt  = mem_r32(c, uv_arr + 0u);
+            uint32_t uv_data = mem_r32(c, uv_arr + 4u);
+            uint32_t uv_idx  = mem_r32(c, pv + 0x10u);
+            if (uv_idx >= uv_cnt) uv_idx = 0u;
+            uint32_t uv_ptr = uv_data + uv_idx * 16u;
+            if (!check_addr(c, uv_ptr, 16u)) return;
+
+            float v[10], basis[6], uv[4];
+            __builtin_memcpy(v, (const void *)(uintptr_t)pv, 40);
+            __builtin_memcpy(basis, (const void *)(uintptr_t)(self + 8u), 24);
+            __builtin_memcpy(uv, (const void *)(uintptr_t)uv_ptr, 16);
+
+            /* Pack D3DCOLOR exactly matching fistp word [r,g,b,a]*255 + (d2<<8)|d1 */
+            int16_t ri = (int16_t)__builtin_rint((double)v[6] * 255.0);
+            int16_t gi = (int16_t)__builtin_rint((double)v[7] * 255.0);
+            int16_t bi = (int16_t)__builtin_rint((double)v[8] * 255.0);
+            int16_t ai = (int16_t)__builtin_rint((double)v[9] * 255.0);
+            uint32_t d1 = ((uint32_t)(uint16_t)ri << 16) | (uint32_t)(uint16_t)bi;
+            uint32_t d2 = ((uint32_t)(uint16_t)ai << 16) | (uint32_t)(uint16_t)gi;
+            uint32_t col = d1 | (d2 << 8);
+
+            float sx = v[3];
+            float sy = sx * v[5];
+            float ax0 = basis[0] * sx, ax1 = basis[1] * sx, ax2 = basis[2] * sx;
+            float ay0 = basis[3] * sy, ay1 = basis[4] * sy, ay2 = basis[5] * sy;
+            float px = v[0], py = v[1], pz = v[2];
+
+            struct { float x, y, z; uint32_t c; float u, v; } q[4];
+            /* v0: pos - ax + ay, (u0, v0) */
+            q[0].x = (px - ax0) + ay0; q[0].y = (py - ax1) + ay1; q[0].z = (pz - ax2) + ay2; q[0].c = col; q[0].u = uv[0]; q[0].v = uv[1];
+            /* v1: pos - ax - ay, (u1, v0) */
+            q[1].x = (px - ax0) - ay0; q[1].y = (py - ax1) - ay1; q[1].z = (pz - ax2) - ay2; q[1].c = col; q[1].u = uv[2]; q[1].v = uv[1];
+            /* v2: pos + ax + ay, (u0, v1) */
+            q[2].x = (px + ax0) + ay0; q[2].y = (py + ax1) + ay1; q[2].z = (pz + ax2) + ay2; q[2].c = col; q[2].u = uv[0]; q[2].v = uv[3];
+            /* v3: pos + ax - ay, (u1, v1) */
+            q[3].x = (px + ax0) - ay0; q[3].y = (py + ax1) - ay1; q[3].z = (pz + ax2) - ay2; q[3].c = col; q[3].u = uv[2]; q[3].v = uv[3];
+
+            __builtin_memcpy((void *)(uintptr_t)out_va, q, 96);
+            mem_w32(c, self + 0x60u, out_va + 96u);
+            c->gpr[REG_ESP] = esp + 8u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 67. GmIso4::NUScaleSetInverse(const GmIso4 &src) (0x008e2640, __thiscall, ret 4) ---- */
+        case HLE_GM_ISO4_NUSCALE_INV: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t dst = c->gpr[REG_ECX];
+            uint32_t src = mem_r32(c, esp + 4u);
+            if (!check_addr(c, dst, 48u) || !check_addr(c, src, 48u)) return;
+            float s[12], o[12];
+            __builtin_memcpy(s, (const void *)(uintptr_t)src, 48);
+            float m0 = s[0], m1 = s[3], m2 = s[6];
+            float m3 = s[1], m4 = s[4], m5 = s[7];
+            float m6 = s[2], m7 = s[5], m8 = s[8];
+            float i0 = 1.0f / (m0*m0 + m1*m1 + m2*m2);
+            float i1 = 1.0f / (m3*m3 + m4*m4 + m5*m5);
+            float i2 = 1.0f / (m6*m6 + m7*m7 + m8*m8);
+            o[0] = m0 * i0; o[1] = m1 * i0; o[2] = m2 * i0;
+            o[3] = m3 * i1; o[4] = m4 * i1; o[5] = m5 * i1;
+            o[6] = m6 * i2; o[7] = m7 * i2; o[8] = m8 * i2;
+            float nx = -s[9], ny = -s[10], nz = -s[11];
+            o[9]  = o[0]*nx + o[1]*ny + o[2]*nz;
+            o[10] = o[3]*nx + o[4]*ny + o[5]*nz;
+            o[11] = o[6]*nx + o[7]*ny + o[8]*nz;
+            __builtin_memcpy((void *)(uintptr_t)dst, o, 48);
+            c->gpr[REG_ESP] = esp + 8u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 68. GmFrustum::TestInter(const GmBoxAligned &box, uint32_t ignoreNear) (0x008dfe20, __thiscall, ret 8) ---- */
+        case HLE_GM_FRUSTUM_TEST_INTER: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t pf = c->gpr[REG_ECX];
+            uint32_t pb = mem_r32(c, esp + 4u);
+            uint32_t ign = mem_r32(c, esp + 8u);
+            if (!check_addr(c, pf, 28u) || !check_addr(c, pb, 24u)) return;
+            uint32_t fu[7];
+            float ff[7], b[6];
+            __builtin_memcpy(fu, (const void *)(uintptr_t)pf, 28);
+            __builtin_memcpy(ff, fu, 28);
+            __builtin_memcpy(b, (const void *)(uintptr_t)pb, 24);
+            uint32_t res = 0u;
+            if (fu[0] != 0u) {
+                if ((b[5] + ff[6]) >= __builtin_fabsf(b[2] - ff[3]) &&
+                    (b[4] + ff[5]) >= __builtin_fabsf(b[1] - ff[2]) &&
+                    (b[3] + ff[4]) >= __builtin_fabsf(b[0] - ff[1])) {
+                    res = 1u;
+                }
+            } else {
+                float zmax = b[2] + b[5];
+                if (!(ff[3] > zmax)) {
+                    float zmin = b[2] - b[5];
+                    if (ign != 0u || !(ff[6] < zmin)) {
+                        float zp[2] = { zmin, zmax };
+                        float r0 = zp[fu[1] >> 31] * ff[1];
+                        float r1 = zp[fu[2] >> 31] * ff[2];
+                        float r2 = zp[(~fu[4]) >> 31] * ff[4];
+                        float r3 = zp[(~fu[5]) >> 31] * ff[5];
+                        float b0 = b[0] - b[3], b1 = b[1] - b[4];
+                        float b2 = b[0] + b[3], b3 = b[1] + b[4];
+                        if ((b0 <= r2) && (b2 >= r0) && (b1 <= r3) && (b3 >= r1)) {
+                            res = 1u;
+                        }
+                    }
+                }
+            }
+            c->gpr[REG_EAX] = res;
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 69. GmFrustumLocated::TestInter(const GmBoxAligned &box, const GmIso4 &iso) (0x008f4650, __thiscall, ret 8) ---- */
+        case HLE_GM_FRUSTUM_LOCATED_TEST_INTER: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t self = c->gpr[REG_ECX];
+            uint32_t pb = mem_r32(c, esp + 4u);
+            uint32_t pi = mem_r32(c, esp + 8u);
+            if (!check_addr(c, self, 0x7Cu) || !check_addr(c, pb, 24u) || !check_addr(c, pi, 48u)) return;
+            uint32_t fu[7];
+            float ff[7], a[12], bi[12], iso[12], box[6], b[6];
+            __builtin_memcpy(fu, (const void *)(uintptr_t)self, 28);
+            __builtin_memcpy(ff, fu, 28);
+            __builtin_memcpy(a, (const void *)(uintptr_t)(self + 0x4Cu), 48);
+            __builtin_memcpy(bi, (const void *)(uintptr_t)pi, 48);
+            __builtin_memcpy(box, (const void *)(uintptr_t)pb, 24);
+            iso[0]  = a[0]*bi[0] + a[1]*bi[3] + a[2]*bi[6];
+            iso[1]  = a[0]*bi[1] + a[1]*bi[4] + a[2]*bi[7];
+            iso[2]  = a[0]*bi[2] + a[1]*bi[5] + a[2]*bi[8];
+            iso[3]  = a[3]*bi[0] + a[4]*bi[3] + a[5]*bi[6];
+            iso[4]  = a[3]*bi[1] + a[4]*bi[4] + a[5]*bi[7];
+            iso[5]  = a[3]*bi[2] + a[4]*bi[5] + a[5]*bi[8];
+            iso[6]  = a[6]*bi[0] + a[7]*bi[3] + a[8]*bi[6];
+            iso[7]  = a[6]*bi[1] + a[7]*bi[4] + a[8]*bi[7];
+            iso[8]  = a[6]*bi[2] + a[7]*bi[5] + a[8]*bi[8];
+            iso[9]  = a[0]*bi[9] + a[1]*bi[10] + a[2]*bi[11] + a[9];
+            iso[10] = a[3]*bi[9] + a[4]*bi[10] + a[5]*bi[11] + a[10];
+            iso[11] = a[6]*bi[9] + a[7]*bi[10] + a[8]*bi[11] + a[11];
+            b[0] = iso[0]*box[0] + iso[1]*box[1] + iso[2]*box[2] + iso[9];
+            b[1] = iso[3]*box[0] + iso[4]*box[1] + iso[5]*box[2] + iso[10];
+            b[2] = iso[6]*box[0] + iso[7]*box[1] + iso[8]*box[2] + iso[11];
+            b[3] = __builtin_fabsf(iso[0])*box[3] + __builtin_fabsf(iso[1])*box[4] + __builtin_fabsf(iso[2])*box[5];
+            b[4] = __builtin_fabsf(iso[3])*box[3] + __builtin_fabsf(iso[4])*box[4] + __builtin_fabsf(iso[5])*box[5];
+            b[5] = __builtin_fabsf(iso[6])*box[3] + __builtin_fabsf(iso[7])*box[4] + __builtin_fabsf(iso[8])*box[5];
+            uint32_t res = 0u;
+            if (fu[0] != 0u) {
+                if ((b[5] + ff[6]) >= __builtin_fabsf(b[2] - ff[3]) &&
+                    (b[4] + ff[5]) >= __builtin_fabsf(b[1] - ff[2]) &&
+                    (b[3] + ff[4]) >= __builtin_fabsf(b[0] - ff[1])) {
+                    res = 1u;
+                }
+            } else {
+                float zmax = b[2] + b[5];
+                if (!(ff[3] > zmax)) {
+                    float zmin = b[2] - b[5];
+                    float zp[2] = { zmin, zmax };
+                    float r0 = zp[fu[1] >> 31] * ff[1];
+                    float r1 = zp[fu[2] >> 31] * ff[2];
+                    float r2 = zp[(~fu[4]) >> 31] * ff[4];
+                    float r3 = zp[(~fu[5]) >> 31] * ff[5];
+                    float b0 = b[0] - b[3], b1 = b[1] - b[4];
+                    float b2 = b[0] + b[3], b3 = b[1] + b[4];
+                    if ((b0 <= r2) && (b2 >= r0) && (b1 <= r3) && (b3 >= r1)) {
+                        res = 1u;
+                    }
+                }
+            }
+            c->gpr[REG_EAX] = res;
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 70. CDx9StateBlock::SetShaderConstantF (0x0096a6c0, __cdecl, guarded: falls through on Resize) ---- */
+        case HLE_STATEBLOCK_SET_CONSTF: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t pipe  = mem_r32(c, esp + 4u);
+            uint32_t start = mem_r32(c, esp + 8u);
+            uint32_t src   = mem_r32(c, esp + 12u);
+            uint32_t cnt   = mem_r32(c, esp + 16u);
+            if (pipe > 1u) return;
+            uint32_t arr_va = 0x00d77054u + pipe * 12u;
+            uint32_t cap = mem_r32(c, arr_va);
+            uint32_t data = mem_r32(c, arr_va + 4u);
+            if (start + cnt > cap) return; /* fall through to Resize */
+            if (cnt == 0u) {
+                c->gpr[REG_ESP] = esp + 4u;
+                c->eip = ret_eip;
+                return;
+            }
+            uint32_t dev_ptr = mem_r32(c, 0x00d76f70u);
+            if (dev_ptr != *(const uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + D3D9_OFF_ACTIVE_DEV)) return;
+            uint32_t bytes_all = cnt * 16u;
+            if (!check_addr(c, src, bytes_all) || !check_addr(c, data + start * 16u, bytes_all)) return;
+            const uint64_t *s64 = (const uint64_t *)(uintptr_t)src;
+            uint64_t *d64 = (uint64_t *)(uintptr_t)(data + start * 16u);
+            uint32_t first = 0u;
+            while (first < cnt && d64[first * 2u] == s64[first * 2u] && d64[first * 2u + 1u] == s64[first * 2u + 1u]) {
+                first++;
+            }
+            if (first < cnt) {
+                uint32_t last = cnt - 1u;
+                while (last > first && d64[last * 2u] == s64[last * 2u] && d64[last * 2u + 1u] == s64[last * 2u + 1u]) {
+                    last--;
+                }
+                uint32_t rem = last - first + 1u;
+                uint32_t reg0 = start + first;
+                uint32_t nb = rem * 16u;
+                __builtin_memcpy((void *)(uintptr_t)(data + reg0 * 16u), (const void *)(uintptr_t)(src + first * 16u), nb);
+                uint32_t max_regs = (pipe == 0u) ? 256u : 224u;
+                if (reg0 < max_regs) {
+                    uint32_t n2 = (reg0 + rem <= max_regs) ? rem : (max_regs - reg0);
+                    uint32_t off = (pipe == 0u) ? D3D9_OFF_VS_CONST_F : D3D9_OFF_PS_CONST_F;
+                    uint32_t ver = (pipe == 0u) ? D3D9_OFF_VS_CONST_VER : D3D9_OFF_PS_CONST_VER;
+                    __builtin_memcpy((void *)(uintptr_t)(D3D9_STATE_ADDR + off + reg0 * 16u),
+                                     (const void *)(uintptr_t)(src + first * 16u), n2 * 16u);
+                    (*(uint32_t *)(uintptr_t)(D3D9_STATE_ADDR + ver))++;
+                    d3d9_mark_dirty(pipe == 0u ? D3D9_DIRTY_VS_CONST : D3D9_DIRTY_PS_CONST);
+                }
+            }
+            c->gpr[REG_ESP] = esp + 4u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 71. CVisionViewportDx9::ComputeDriverWorldMatrix (0x0095ab10, __thiscall, ret 4) ---- */
+        case HLE_COMPUTE_WORLD_MAT: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t loc = mem_r32(c, esp + 4u);
+            if (!check_addr(c, loc, 0xA4u)) return;
+            float s[12], d[16];
+            __builtin_memcpy(s, (const void *)(uintptr_t)loc, 48);
+            d[0] = s[0];  d[1] = s[3];  d[2] = s[6];   d[3] = 0.0f;
+            d[4] = s[1];  d[5] = s[4];  d[6] = s[7];   d[7] = 0.0f;
+            d[8] = s[2];  d[9] = s[5];  d[10] = s[8];  d[11] = 0.0f;
+            d[12] = s[9]; d[13] = s[10]; d[14] = s[11]; d[15] = 1.0f;
+            __builtin_memcpy((void *)(uintptr_t)(loc + 0x30u), d, 64);
+            uint32_t flags = (mem_r32(c, loc + 0xA0u) & ~2u) | 1u;
+            mem_w32(c, loc + 0xA0u, flags);
+            c->gpr[REG_EAX] = flags;
+            c->gpr[REG_ESP] = esp + 8u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 72. GmBoxAligned::SetMult(const GmBoxAligned &box, const GmIso4 &iso) (0x008e5230, __thiscall, ret 8) ---- */
+        case HLE_GM_BOX_SET_MULT: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t dst = c->gpr[REG_ECX];
+            uint32_t pb = mem_r32(c, esp + 4u);
+            uint32_t pi = mem_r32(c, esp + 8u);
+            if (!check_addr(c, dst, 24u) || !check_addr(c, pb, 24u) || !check_addr(c, pi, 48u)) return;
+            float box[6], iso[12], o[6];
+            __builtin_memcpy(box, (const void *)(uintptr_t)pb, 24);
+            __builtin_memcpy(iso, (const void *)(uintptr_t)pi, 48);
+            o[0] = iso[0]*box[0] + iso[1]*box[1] + iso[2]*box[2] + iso[9];
+            o[1] = iso[3]*box[0] + iso[4]*box[1] + iso[5]*box[2] + iso[10];
+            o[2] = iso[6]*box[0] + iso[7]*box[1] + iso[8]*box[2] + iso[11];
+            o[3] = __builtin_fabsf(iso[0])*box[3] + __builtin_fabsf(iso[1])*box[4] + __builtin_fabsf(iso[2])*box[5];
+            o[4] = __builtin_fabsf(iso[3])*box[3] + __builtin_fabsf(iso[4])*box[4] + __builtin_fabsf(iso[5])*box[5];
+            o[5] = __builtin_fabsf(iso[6])*box[3] + __builtin_fabsf(iso[7])*box[4] + __builtin_fabsf(iso[8])*box[5];
+            __builtin_memcpy((void *)(uintptr_t)dst, o, 24);
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 73. GmBoxAligned::Include(const GmBoxAligned &other) (0x008e5610, __thiscall, ret 4) ---- */
+        case HLE_GM_BOX_INCLUDE: {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_eip = mem_r32(c, esp);
+            uint32_t pa = c->gpr[REG_ECX];
+            uint32_t pb = mem_r32(c, esp + 4u);
+            if (!check_addr(c, pa, 24u) || !check_addr(c, pb, 24u)) return;
+            float a[6], b[6];
+            __builtin_memcpy(a, (const void *)(uintptr_t)pa, 24);
+            __builtin_memcpy(b, (const void *)(uintptr_t)pb, 24);
+            if (0.0f > a[3]) {
+                __builtin_memcpy((void *)(uintptr_t)pa, b, 24);
+            } else if (!(0.0f > b[3])) {
+                float minx = (a[0] - a[3] < b[0] - b[3]) ? (a[0] - a[3]) : (b[0] - b[3]);
+                float miny = (a[1] - a[4] < b[1] - b[4]) ? (a[1] - a[4]) : (b[1] - b[4]);
+                float minz = (a[2] - a[5] < b[2] - b[5]) ? (a[2] - a[5]) : (b[2] - b[5]);
+                float maxx = (a[0] + a[3] > b[0] + b[3]) ? (a[0] + a[3]) : (b[0] + b[3]);
+                float maxy = (a[1] + a[4] > b[1] + b[4]) ? (a[1] + a[4]) : (b[1] + b[4]);
+                float maxz = (a[2] + a[5] > b[2] + b[5]) ? (a[2] + a[5]) : (b[2] + b[5]);
+                a[0] = (minx + maxx) * 0.5f; a[3] = (maxx - minx) * 0.5f;
+                a[1] = (miny + maxy) * 0.5f; a[4] = (maxy - miny) * 0.5f;
+                a[2] = (minz + maxz) * 0.5f; a[5] = (maxz - minz) * 0.5f;
+                __builtin_memcpy((void *)(uintptr_t)pa, a, 24);
+            }
+            c->gpr[REG_ESP] = esp + 8u;
+            c->eip = ret_eip;
+            return;
+        }
+        /* ---- 74. __CIexp / __CIexp_default (0x009c26cc / 0x009c2711) ---- */
+        case HLE_CRT_CIEXP: {
+            double x = c->fpu_st[c->fpu_top & 7u];
+            if (x > -700.0 && x < 700.0) {
+                c->fpu_st[c->fpu_top & 7u] = wasm_exp(x);
+                uint32_t esp = c->gpr[REG_ESP];
+                c->eip = mem_r32(c, esp);
+                c->gpr[REG_ESP] = esp + 4u;
+            }
+            return;
+        }
+        default:
+            c->unimpl_opcode = 0x0F3Fu;
+            c->stop_reason = STOP_UNIMPL;
+            return;
+    }
+}
+
+#endif

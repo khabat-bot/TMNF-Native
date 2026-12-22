@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
     DEVELOPMENT_TEAM: ""
 targets:
   TMNF-Native:
@@ -20,8 +20,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: TMNF-Native
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
         UIRequiresFullScreen: true
         UILaunchScreen: {}
         UIApplicationSceneManifest:
@@ -33,4 +33,34 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.khabat.tmnf.native
+        PRODUCT_MODULE_NAME: TMNFNative
+        DEFINES_MODULE: "YES"
+        SWIFT_OBJC_BRIDGING_HEADER: App/TMNFNative-Bridging-Header.h
         TARGETED_DEVICE_FAMILY: "1"
+  TMNF-NativeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - AppTests
+    dependencies:
+      - target: TMNF-Native
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.khabat.tmnf.native.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/TMNF-Native.app/TMNF-Native"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  TMNF-Native:
+    build:
+      targets:
+        TMNF-Native: all
+        TMNF-NativeTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - TMNF-NativeTests
+    archive:
+      config: Release

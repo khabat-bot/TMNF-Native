@@ -17,6 +17,20 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Run arm64 simulator self-test
+        run: |
+          set -euo pipefail
+          UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/ {print $2; exit}')"
+          test -n "$UDID"
+          echo "Using simulator $UDID"
+          xcodebuild \
+            -project TMNF-Native.xcodeproj \
+            -scheme TMNF-Native \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath build-sim \
+            test
+
       - name: Build (no code signing)
         run: |
           set -o pipefail
@@ -39,8 +53,8 @@ jobs:
           test -x "$APP/TMNF-Native"
           plutil -lint "$APP/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" = "com.khabat.tmnf.native"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")" = "0.1.0"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" = "1"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")" = "0.2.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" = "2"
 
       - name: Package unsigned IPA
         run: |
