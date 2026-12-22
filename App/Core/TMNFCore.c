@@ -1,9 +1,11 @@
 #include "TMNFCore.h"
+#include "TMNFWin32.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
 #include "x86_mem.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +28,8 @@ static uint8_t *g_test_memory = NULL;
 static uint32_t g_test_memory_size = 0u;
 static char g_pe_log[2048];
 static TmnfPeSelfTestResult g_pe_result;
+static char g_startup_log[32768];
+static TmnfStartupResult g_startup_result;
 
 static uint8_t *ensure_test_memory(void) {
     if (!g_test_memory) {
@@ -322,4 +326,201 @@ const TmnfPeSelfTestResult *tmnf_pe_self_test_run(void) {
              "Bad PE refused: %s\n",
              refused ? "yes (missing PE\\0\\0 signature logged above)" : "NO");
     return &g_pe_result;
+}
+
+
+static uint32_t startup_resolve_import(void *context, const char *dll, const char *name) {
+    (void)context;
+    return tmnf_win32_register_import(dll, name);
+}
+
+static void startup_log_append(const char *fmt, ...) {
+    size_t used = strlen(g_startup_log);
+    if (used >= sizeof(g_startup_log) - 1u) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_startup_log + used, sizeof(g_startup_log) - used, fmt, ap);
+    va_end(ap);
+}
+
+static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t size,
+                                                  uint32_t force_base,
+                                                  const char *game_root,
+                                                  int synthetic) {
+    memset(&g_startup_result, 0, sizeof(g_startup_result));
+    g_startup_log[0] = '\0';
+    g_startup_result.used_synthetic = synthetic ? 1 : 0;
+    g_startup_result.pe_bytes = size;
+
+    uint8_t *memory = ensure_test_memory();
+    uint32_t memory_size = g_test_memory_size;
+    if (!memory) {
+        startup_log_append("Startup FAIL: no guest memory\n");
+        return &g_startup_result;
+    }
+    memset(memory, 0, memory_size);
+    if (!tmnf_core_init(memory, memory_size)) {
+        startup_log_append("Startup FAIL: core init failed\n");
+        return &g_startup_result;
+    }
+
+    tmnf_win32_reset(game_root);
+
+    TmnfPeInfo info;
+    if (!tmnf_pe_load_ex(memory, memory_size, bytes, size, force_base,
+                         startup_resolve_import, NULL, &info,
+                         g_startup_log, sizeof(g_startup_log))) {
+        g_startup_result.preferred_base = info.preferred_base;
+        g_startup_result.image_base = info.image_base;
+        startup_log_append("Startup FAIL: PE load failed\n");
+        return &g_startup_result;
+    }
+
+    g_startup_result.loaded = 1;
+    g_startup_result.preferred_base = info.preferred_base;
+    g_startup_result.image_base = info.image_base;
+    g_startup_result.entry_point = info.entry_point;
+    g_startup_result.section_count = info.section_count;
+    g_startup_result.relocations_applied = info.relocations_applied;
+    g_startup_result.imports_resolved = info.imports_resolved;
+
+    tmnf_win32_set_image_base(info.image_base);
+    tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
+
+    TmnfCoreCallbacks callbacks;
+    memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.thunk = tmnf_win32_thunk;
+    tmnf_core_set_callbacks(&callbacks);
+
+    CpuState *c = (CpuState *)(memory + CPU_STATE_ADDR);
+    c->gpr[REG_ESP] = TMNF_SELF_TEST_STACK_TOP - 4u;
+    c->gpr[REG_EBP] = TMNF_SELF_TEST_STACK_TOP - 4u;
+    mem_w32(c, TMNF_SELF_TEST_STACK_TOP - 4u, HOST_RETURN_ADDR);
+    c->eip = info.entry_point;
+
+    uint64_t start_insn = c->insn_count;
+    const uint64_t budget = 20ULL * 1000ULL * 1000ULL;
+    uint32_t stop = STOP_LIMIT;
+
+    for (int round = 0; round < 20000; round++) {
+        uint64_t used = c->insn_count - start_insn;
+        if (used >= budget) { stop = STOP_LIMIT; break; }
+        uint64_t remaining = budget - used;
+        uint32_t batch = remaining > 2000000ULL ? 2000000u : (uint32_t)remaining;
+        stop = x86_run(batch);
+        if (stop == STOP_YIELD) {
+            if (c->eip == HOST_RETURN_ADDR) {
+                stop = STOP_RET_HOST;
+                break;
+            }
+            c->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        if (stop == STOP_LIMIT) {
+            if (c->insn_count - start_insn >= budget) break;
+            c->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        break;
+    }
+
+    tmnf_core_set_callbacks(NULL);
+
+    TmnfWin32Stats stats;
+    tmnf_win32_get_stats(&stats);
+
+    g_startup_result.entry_reached = (c->insn_count > start_insn || stats.calls > 0) ? 1 : 0;
+    g_startup_result.implemented_imports = stats.implemented_imports;
+    g_startup_result.calls = stats.calls;
+    g_startup_result.missing_calls = stats.missing_calls;
+    g_startup_result.stop_reason = stop;
+    g_startup_result.stop_eip = c->eip;
+    g_startup_result.instructions = c->insn_count;
+
+    if (synthetic) {
+        g_startup_result.passed = (
+            info.ok &&
+            g_startup_result.entry_reached &&
+            info.imports_resolved == 2 &&
+            stats.implemented_imports == 1 &&
+            stats.calls >= 2 &&
+            stats.missing_calls == 1 &&
+            stop == STOP_UNIMPL
+        ) ? 1 : 0;
+    } else {
+        g_startup_result.passed = (
+            info.ok &&
+            g_startup_result.entry_reached &&
+            (stop == STOP_UNIMPL || stop == STOP_RET_HOST || stop == STOP_HLT)
+        ) ? 1 : 0;
+    }
+
+    startup_log_append("Startup %s (%s): imports=%d implemented=%d calls=%d missing=%d stop=%u eip=0x%08X instructions=%llu\n",
+                       g_startup_result.passed ? "PASS" : "FAIL",
+                       synthetic ? "synthetic import PE" : "imported exe",
+                       stats.imports, stats.implemented_imports,
+                       stats.calls, stats.missing_calls,
+                       stop, c->eip, (unsigned long long)c->insn_count);
+    return &g_startup_result;
+}
+
+const TmnfStartupResult *tmnf_startup_run_synthetic(void) {
+    uint8_t pe[0x800];
+    uint32_t pe_size = 0u;
+    memset(pe, 0, sizeof(pe));
+    g_startup_result.passed = 0;
+    g_startup_log[0] = '\0';
+    if (!tmnf_pe_build_import_test_image(pe, (uint32_t)sizeof(pe), &pe_size) || pe_size == 0u) {
+        startup_log_append("Startup FAIL: could not build synthetic import PE\n");
+        return &g_startup_result;
+    }
+    return startup_run_bytes(pe, pe_size, TMNF_PE_TEST_LOAD_BASE, NULL, 1);
+}
+
+const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root) {
+    memset(&g_startup_result, 0, sizeof(g_startup_result));
+    g_startup_log[0] = '\0';
+    if (!exe_path || !*exe_path) {
+        startup_log_append("Startup FAIL: no exe path\n");
+        return &g_startup_result;
+    }
+    FILE *fp = fopen(exe_path, "rb");
+    if (!fp) {
+        startup_log_append("Startup FAIL: cannot open %s\n", exe_path);
+        return &g_startup_result;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        startup_log_append("Startup FAIL: cannot seek %s\n", exe_path);
+        return &g_startup_result;
+    }
+    long end = ftell(fp);
+    if (end <= 0 || end > 64L * 1024L * 1024L) {
+        fclose(fp);
+        startup_log_append("Startup FAIL: bad exe size\n");
+        return &g_startup_result;
+    }
+    rewind(fp);
+    uint32_t size = (uint32_t)end;
+    uint8_t *bytes = (uint8_t *)malloc(size);
+    if (!bytes) {
+        fclose(fp);
+        startup_log_append("Startup FAIL: out of memory reading exe\n");
+        return &g_startup_result;
+    }
+    size_t got = fread(bytes, 1u, size, fp);
+    fclose(fp);
+    if (got != size) {
+        free(bytes);
+        startup_log_append("Startup FAIL: short read on exe\n");
+        return &g_startup_result;
+    }
+    startup_log_append("Imported exe: %s (%u bytes)\n", exe_path, size);
+    const TmnfStartupResult *r = startup_run_bytes(bytes, size, 0u, game_root, 0);
+    free(bytes);
+    return r;
+}
+
+const char *tmnf_startup_last_log(void) {
+    return g_startup_log;
 }

@@ -39,7 +39,10 @@ typedef struct TmnfPeInfo {
     uint32_t image_size;
     uint32_t section_count;
     uint32_t relocations_applied;
+    uint32_t imports_resolved;
 } TmnfPeInfo;
+
+typedef uint32_t (*TmnfPeImportResolve)(void *context, const char *dll, const char *name);
 
 typedef struct TmnfPeSelfTestResult {
     int passed;
@@ -64,6 +67,26 @@ typedef struct TmnfPeSelfTestResult {
     uint64_t instructions;
 } TmnfPeSelfTestResult;
 
+typedef struct TmnfStartupResult {
+    int passed;
+    int used_synthetic;
+    int loaded;
+    int entry_reached;
+    int imports_resolved;
+    int implemented_imports;
+    int calls;
+    int missing_calls;
+    uint32_t stop_reason;
+    uint32_t stop_eip;
+    uint32_t entry_point;
+    uint32_t image_base;
+    uint32_t preferred_base;
+    uint32_t section_count;
+    uint32_t relocations_applied;
+    uint32_t pe_bytes;
+    uint64_t instructions;
+} TmnfStartupResult;
+
 /* The host owns the guest memory and gives its base pointer to the core. */
 int tmnf_core_init(uint8_t *memory, uint32_t size);
 void tmnf_core_set_callbacks(const TmnfCoreCallbacks *callbacks);
@@ -76,10 +99,20 @@ int tmnf_pe_load(uint8_t *guest_memory, uint32_t guest_size,
                  const uint8_t *file, uint32_t file_size,
                  uint32_t force_base, TmnfPeInfo *info,
                  char *log, size_t log_cap);
+int tmnf_pe_load_ex(uint8_t *guest_memory, uint32_t guest_size,
+                    const uint8_t *file, uint32_t file_size,
+                    uint32_t force_base, TmnfPeImportResolve resolve,
+                    void *resolve_context, TmnfPeInfo *info,
+                    char *log, size_t log_cap);
 
 /* Runs the synthetic PE test and a bad-file refusal check. */
 const TmnfPeSelfTestResult *tmnf_pe_self_test_run(void);
 const char *tmnf_pe_last_log(void);
+
+/* Step 4 startup path: synthetic import test or an imported app-private exe. */
+const TmnfStartupResult *tmnf_startup_run_synthetic(void);
+const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root);
+const char *tmnf_startup_last_log(void);
 
 #ifdef __cplusplus
 }

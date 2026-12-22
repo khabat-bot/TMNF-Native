@@ -1,0 +1,21 @@
+#ifndef TMNFWIN32_H
+#define TMNFWIN32_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct TmnfWin32Stats {
+    int imports;
+    int implemented_imports;
+    int calls;
+    int missing_calls;
+} TmnfWin32Stats;
+
+void tmnf_win32_reset(const char *game_root);
+void tmnf_win32_set_image_base(uint32_t image_base);
+void tmnf_win32_set_log(char *buf, size_t cap);
+uint32_t tmnf_win32_register_import(const char *dll, const char *name);
+int tmnf_win32_thunk(void *context, void *cpu, uint32_t thunk_id);
+void tmnf_win32_get_stats(TmnfWin32Stats *out);
+
+#endif
