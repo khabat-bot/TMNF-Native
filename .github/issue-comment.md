@@ -1,21 +1,27 @@
-Step 3 is done on `main` in commit `036e6ae`. The arm64 simulator PE test passed, and **Build unsigned IPA** passed (job 157944842161). Artifact: **`TMNF-Native-unsigned-ipa`** (`TMNF-Native-unsigned.ipa`).
+Step 4 is done on `main` in commit `ba20685`. The arm64 simulator synthetic import-PE test passed, and **Build unsigned IPA** passed (job 157964806345). Artifact: **`TMNF-Native-unsigned-ipa`** (`TMNF-Native-unsigned.ipa`).
 
 **What I did**
-- Added a small PE32 x86 loader in C (`App/Core/TMNFPeLoader.c`): MZ/PE checks, i386 + PE32 checks with clear refusal messages, section mapping into guest memory, preferred-base handling, HIGHLOW base relocations, and entry-point lookup. There is no `TmForever.exe` or game content in the repo.
-- Fed the CPU from the loader: EIP is set to the entry point, the stack is set up, and the interpreter runs. An unimplemented Win32 thunk call stops cleanly with `STOP_YIELD` and logs its number and arguments.
-- Added a 2 KB hand-built synthetic PE (built in C, not a game blob) whose entry point does `mov eax,0x1111; mov ebx,0x2222; mov ecx,0x3333; mov edx,0x4444; call dword [win32 stub]; jmp $`. It is loaded at a forced base so the one HIGHLOW relocation is exercised, then the first Win32 stub call is logged.
-- Added the PE self-test to the XCTest target and the in-app Log panel. Version is now **0.3.0 (3)**.
+- Added **Import game files** in the app. It opens the iOS file picker for a file or a folder and copies the selection into the app's private `Application Support/TMNFNative/Game` folder. It never exposes that folder back to the Files app. The log shows the imported name, byte size and private destination. **Export log** writes the current log to a text file and opens the share sheet.
+- Added the Win32 startup layer in C under `App/Core/TMNFWin32.c`, following `vendor/tmnf-wasm/src/runtime/win32.js`: heap/virtual memory, file open/read/write, registry, timing/sleep, module/export lookup, thread basics, and a user32 subset for window creation and the message loop.
+- Extended the PE loader to parse import tables, resolve every import to a thunk, patch the IAT, and log each resolved import. The synthetic test PE now has a stubbed import table with `KERNEL32.dll!GetTickCount` (implemented) and `MISSING.dll!MissingCall` (unimplemented).
+- When a missing Win32 call is hit, the app logs the call name, its arguments and the last 20 calls, then stops cleanly with `STOP_UNIMPL`. It does not fake a return value.
+- If an imported `TmForever.exe` is found, the app loads and runs it through this path. With no imported file, it runs the synthetic import PE, so CI stays green. Version is now **0.4.0 (4)**.
 
-**What the log prints**
+**What the log prints (synthetic path)**
 ```
-PE parsed: i386 PE32, preferredBase=0x00400000, imageBase=0x00500000, entry=0x00501000, sections=3, imageSize=0x00004000, relocations=1
-HLE call #0 (unimplemented): eax=0x00001111 ebx=0x00002222 ecx=0x00003333 edx=0x00004444 return=0x0050101A esp=0x003FEFFC
-PE refused: missing PE\0\0 signature at 0x00000040
-PE self-test PASS: loaded=1 entry=reached HLE=#0 args=(0x00001111,0x00002222,0x00003333,0x00004444) stop=7 instructions=5
-Bad PE refused: yes (missing PE\0\0 signature logged above)
+PE parsed: i386 PE32, preferredBase=0x00400000, imageBase=0x00500000, entry=0x00501000, sections=3, imageSize=0x00004000, relocations=2
+import resolved: KERNEL32.dll!GetTickCount -> thunk 0x01800000
+import resolved: MISSING.dll!MissingCall -> thunk 0x01800008
+Win32 call #1 KERNEL32.dll!GetTickCount args=() eax=0x00001111
+Win32 call #2 MISSING.dll!MissingCall args=(0x00002222,0x00001111,0x019FFFF0,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000) eax=0x00001111
+missing Win32 call: MISSING.dll!MissingCall args=(...)
+last 20 calls:
+  #1 KERNEL32.dll!GetTickCount ...
+  #2 MISSING.dll!MissingCall ...
+Startup PASS (synthetic import PE): imports=2 implemented=1 calls=2 missing=1 stop=2 eip=0x01800008 instructions=6
 ```
 
-**What I need from you**
-Please install the new unsigned IPA and confirm it shows **Version 0.3.0 (3)** with the PE self-test PASS lines in the Log panel.
+**What you need to do with your game files**
+Install the new IPA, tap **Import game files**, and choose either `TmForever.exe` or the game folder. The app will copy it into its private `Game` folder. If it finds `TmForever.exe`, it will load and run it and log every resolved import and Win32 call it reaches; Export log lets you send that text file out.
 
-Next step: run the user-supplied `TmForever.exe` through this PE loader and log its first real Win32 imports.
+Next step: Direct3D 9 to Metal.
