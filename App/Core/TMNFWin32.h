@@ -17,5 +17,6 @@ void tmnf_win32_set_log(char *buf, size_t cap);
 uint32_t tmnf_win32_register_import(const char *dll, const char *name);
 int tmnf_win32_thunk(void *context, void *cpu, uint32_t thunk_id);
 void tmnf_win32_get_stats(TmnfWin32Stats *out);
+void tmnf_win32_log_line(const char *line);
 
 #endif

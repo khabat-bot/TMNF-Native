@@ -1,4 +1,5 @@
 #include "TMNFCore.h"
+#include "TMNFD3D9.h"
 #include "TMNFWin32.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
@@ -114,6 +115,7 @@ double js_now(void) {
 }
 
 int tmnf_core_dispatch_hle(void *cpu, uint8_t id) {
+    if (tmnf_d3d9_dispatch_hle(cpu, id)) return 1;
     if (!g_callbacks.hle) return 0;
     return g_callbacks.hle(g_callbacks.context, cpu, id);
 }

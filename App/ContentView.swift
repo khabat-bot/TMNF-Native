@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @State private var startup = StartupResult.failedRead()
+    @State private var renderTest = RenderTestResult.failedRead()
     @State private var logLines: [String] = []
     @State private var didRun = false
     @State private var showImportChoice = false
@@ -93,6 +94,15 @@ struct ContentView: View {
                         .foregroundStyle(.white.opacity(0.7))
                         .fixedSize(horizontal: false, vertical: true)
 
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(renderTest.passed ? Color.green : Color.red)
+                            .frame(width: 7, height: 7)
+                        Text("Metal triangle \(renderTest.passed ? "PASS" : "FAIL")")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+
                     InAppLogPanel(lines: logLines)
                         .frame(maxHeight: .infinity, alignment: .top)
                 }
@@ -146,6 +156,9 @@ struct ContentView: View {
         startup = result
         var lines = ["[launch] \(version)"]
         lines.append(contentsOf: result.logLines.map { "[startup] \($0)" })
+        let render = MetalRenderer.runSelfTest()
+        renderTest = render
+        lines.append(contentsOf: render.logLines.map { "[metal] \($0)" })
         logLines = lines
     }
 

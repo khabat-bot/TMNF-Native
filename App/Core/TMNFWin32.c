@@ -1,4 +1,5 @@
 #include "TMNFWin32.h"
+#include "TMNFD3D9.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
 #include "x86_mem.h"
@@ -801,6 +802,13 @@ static int win_get_system_metrics(CpuState *c) {
     return win_ret(c, 1u, r);
 }
 
+static int win_direct3d_create9(CpuState *c) {
+    uint32_t sdk = arg(c, 0);
+    uint32_t obj = tmnf_d3d9_direct3d_create9(sdk);
+    log_append("d3d9.dll!Direct3DCreate9(sdk=0x%08X) -> object 0x%08X\n", sdk, obj);
+    return win_ret(c, 1u, obj);
+}
+
 #define K_SIMPLE(name, nargs, ret) { "kernel32.dll", name, nargs, ret, NULL }
 #define K_FN(name, nargs, fn) { "kernel32.dll", name, nargs, 0u, fn }
 #define U_SIMPLE(name, nargs, ret) { "user32.dll", name, nargs, ret, NULL }
@@ -1028,6 +1036,8 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("GetClipboardData", 1, 0u),
     U_SIMPLE("SetClipboardData", 2, 0u),
     U_SIMPLE("IsClipboardFormatAvailable", 1, 0u),
+    { "d3d9.dll", "Direct3DCreate9", 1, 0u, win_direct3d_create9 },
+    { "d3d9.dll", "D3DPERF_SetOptions", 1, 0u, NULL },
     { NULL, NULL, 0, 0, NULL }
 };
 
@@ -1115,6 +1125,10 @@ void tmnf_win32_get_stats(TmnfWin32Stats *out) {
     out->implemented_imports = g_implemented_imports;
     out->calls = g_call_count;
     out->missing_calls = g_missing_calls;
+}
+
+void tmnf_win32_log_line(const char *line) {
+    if (line) log_append("%s", line);
 }
 
 static void remember_call(const char *line) {
