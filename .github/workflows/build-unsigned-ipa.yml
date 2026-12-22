@@ -1,0 +1,58 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (no code signing)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project TMNF-Native.xcodeproj \
+            -scheme TMNF-Native \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Check app bundle
+        run: |
+          set -euo pipefail
+          APP=build/Build/Products/Release-iphoneos/TMNF-Native.app
+          test -x "$APP/TMNF-Native"
+          plutil -lint "$APP/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" = "com.khabat.tmnf.native"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")" = "0.1.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" = "1"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          rm -rf Payload TMNF-Native-unsigned.ipa
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/TMNF-Native.app Payload/
+          zip -qry TMNF-Native-unsigned.ipa Payload
+          unzip -l TMNF-Native-unsigned.ipa | tail -3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TMNF-Native-unsigned-ipa
+          path: TMNF-Native-unsigned.ipa
+          if-no-files-found: error

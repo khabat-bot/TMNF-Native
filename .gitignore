@@ -1,0 +1,11 @@
+.DS_Store
+build/
+DerivedData/
+Payload/
+*.ipa
+*.xcuserstate
+xcuserdata/
+TMNF-Native.xcodeproj/
+App/Info.plist
+*.exe
+*.dll

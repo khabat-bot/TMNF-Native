@@ -1,0 +1,93 @@
+#ifndef X86_CORE_H
+#define X86_CORE_H
+
+#include <stdint.h>
+
+#define CPU_STATE_ADDR  0x00020000u
+#define TEB_DEFAULT_ADDR 0x00010000u
+#define THUNK_BASE_ADDR 0x01800000u
+#define THUNK_END_ADDR  0x01900000u
+#define THUNK_STRIDE    8u
+#define D3D9_STATE_ADDR 0x01920000u
+
+/* Stop reasons returned by x86_run() */
+#define STOP_LIMIT       0
+#define STOP_THUNK       1
+#define STOP_UNIMPL      2
+#define STOP_HLT         3
+#define STOP_FAULT       4
+#define STOP_INT3        5
+#define STOP_RET_HOST    6
+#define STOP_YIELD       7
+
+/* Special return sentinel address for host->guest calls (call_x86) */
+#define HOST_RETURN_ADDR 0x019FFFF0u
+
+/* EFLAGS bits */
+#define CF_MASK 0x0001u
+#define PF_MASK 0x0004u
+#define AF_MASK 0x0010u
+#define ZF_MASK 0x0040u
+#define SF_MASK 0x0080u
+#define DF_MASK 0x0400u
+#define OF_MASK 0x0800u
+
+/* Register indices matching x86 encoding */
+#define REG_EAX 0
+#define REG_ECX 1
+#define REG_EDX 2
+#define REG_EBX 3
+#define REG_ESP 4
+#define REG_EBP 5
+#define REG_ESI 6
+#define REG_EDI 7
+
+typedef union {
+    uint8_t  u8[16];
+    int8_t   i8[16];
+    uint16_t u16[8];
+    int16_t  i16[8];
+    uint32_t u32[4];
+    int32_t  i32[4];
+    uint64_t u64[2];
+    int64_t  i64[2];
+    float    f32[4];
+    double   f64[2];
+} XmmReg;
+
+typedef struct {
+    /* Offset 0: 8 GPRs (32 bytes) */
+    uint32_t gpr[8];
+    /* Offset 32 */
+    uint32_t eip;
+    uint32_t eflags;
+    uint32_t fs_base;
+    uint32_t gs_base;
+    /* Offset 48 */
+    uint32_t stop_reason;
+    uint32_t thunk_id;
+    uint32_t fault_addr;
+    uint32_t unimpl_opcode;
+    /* Offset 64 */
+    uint64_t insn_count;
+    uint64_t tsc;
+    /* Offset 80: x87 FPU state */
+    double   fpu_st[8];
+    uint32_t fpu_top;
+    uint32_t fpu_cw;
+    uint32_t fpu_sw;
+    uint32_t fpu_tw;
+    /* Offset 160: SSE/SSE2 registers (128 bytes) */
+    XmmReg   xmm[8];
+    /* Offset 288: MXCSR + MMX */
+    uint32_t mxcsr;
+    uint32_t mem_limit;
+    uint64_t mmx[8];
+    /* Offset 360: Debug / trace */
+    uint32_t last_eip;
+    uint32_t unimpl_eip;
+    uint32_t unimpl_prefix;
+    uint32_t trace_enabled;
+} CpuState;
+
+#endif

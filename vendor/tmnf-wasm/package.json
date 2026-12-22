@@ -1,0 +1,18 @@
+{
+  "name": "tmnf-wasm",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-server static browser WebAssembly + WebGL2 runtime for TrackMania Nations Forever (bring your own setup file)",
+  "scripts": {
+    "build:core": "/opt/homebrew/opt/llvm/bin/clang --target=wasm32 -O3 -msimd128 -mbulk-memory -mnontrapping-fptoint -msign-ext -nostdlib -fno-builtin-memcpy -fno-builtin-memset -fno-builtin-memmove -Wall -Wextra -c src/wasm/x86_core.c -o src/wasm/x86_core.o && /opt/homebrew/bin/wasm-ld --no-entry --import-memory --export-table --growable-table --global-base=262144 -z stack-size=65536 --export=x86_init --export=x86_get_state_ptr --export=x86_run --export=x86_set_recomp --export=x86_slab_free --export=x86_slab_size --export=x86_jit_register --export=x86_jit_blacklist --export=x86_jit_pop_hot --export=x86_jit_pending --export=x86_jit_clear --export=x86_jit_call --export=x86_exec_hle --export=x86_exec_until --export=x86_step_one --allow-undefined src/wasm/x86_core.o -o public/wasm/x86_core.wasm",
+    "build:lzma": "/opt/homebrew/opt/llvm/bin/clang --target=wasm32 -O3 -mbulk-memory -nostdlib -Wall -Wextra -c src/wasm/lzma_dec.c -o src/wasm/lzma_dec.o && /opt/homebrew/bin/wasm-ld --no-entry --export-memory -z stack-size=32768 --export=lzma_init --export=lzma_decode --export=lzma_get_in_ptr --export=lzma_get_in_cap --export=lzma_get_out_ptr --export=lzma_get_out_len --export=lzma_get_in_consumed src/wasm/lzma_dec.o -o public/wasm/lzma_dec.wasm",
+    "build:wasm": "npm run build:core && npm run build:lzma",
+    "build:pages": "node scripts/build_pages.mjs",
+    "build": "npm run build:wasm && npm run build:pages",
+    "preview": "node scripts/dev_static.mjs",
+    "relay": "node relay.mjs",
+    "build:relay": "node scripts/build_relay_exe.mjs",
+    "test": "node tests/run_tests.mjs"
+  }
+}

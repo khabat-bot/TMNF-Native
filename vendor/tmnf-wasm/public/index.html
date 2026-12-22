@@ -1,0 +1,1048 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TMNF" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0f1726" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
+  <title>TrackMania Nations Forever — Browser WASM</title>
+  <style>
+    :root {
+      --bg: #080d16;
+      --panel: #0f1726;
+      --border: #1e2d47;
+      --accent: #38bdf8;
+      --lime: #a3e635;
+      --text: #e2e8f0;
+      --muted: #8fa3bf;
+      --danger: #f87171;
+      --header-h: 54px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      height: 100dvh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      overscroll-behavior: none;
+      display: flex;
+      flex-direction: column;
+      -webkit-tap-highlight-color: transparent;
+    }
+    header {
+      min-height: var(--header-h);
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: env(safe-area-inset-top, 0px) max(14px, env(safe-area-inset-right, 0px)) 0 max(14px, env(safe-area-inset-left, 0px));
+      gap: 14px;
+      font-size: 13px;
+      flex-shrink: 0;
+      position: relative;
+      z-index: 40;
+    }
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      white-space: nowrap;
+    }
+    .brand {
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      font-size: 14px;
+    }
+    .fps-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      background: #0a1220;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 8px;
+    }
+    .fps-pill b { color: var(--lime); }
+    .controls {
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+      flex-wrap: nowrap;
+    }
+    .controls-actions {
+      display: contents;
+    }
+    .header-mobile-actions {
+      display: none;
+      align-items: center;
+      gap: 8px;
+    }
+    .burger-btn {
+      width: 36px;
+      height: 32px;
+      padding: 0;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      border-radius: 6px;
+    }
+    .burger-btn span {
+      display: block;
+      width: 16px;
+      height: 2px;
+      background: var(--text);
+      border-radius: 2px;
+      transition: transform 0.18s ease, opacity 0.18s ease;
+    }
+    .burger-btn.open span:nth-child(1) { transform: translateY(6px) rotate(45deg); }
+    .burger-btn.open span:nth-child(2) { opacity: 0; }
+    .burger-btn.open span:nth-child(3) { transform: translateY(-6px) rotate(-45deg); }
+    #menuBackdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 8, 15, 0.65);
+      backdrop-filter: blur(2px);
+      z-index: 35;
+    }
+    #menuBackdrop.open { display: block; }
+    .field {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .field label {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--muted);
+      line-height: 1;
+      padding-left: 2px;
+    }
+    button, select, input[type="text"], input[type="number"] {
+      background: #1a2740;
+      color: var(--text);
+      border: 1px solid #2b3f63;
+      border-radius: 5px;
+      padding: 5px 8px;
+      font-size: 12px;
+      height: 28px;
+    }
+    .custom-res-popover {
+      position: absolute;
+      top: calc(100% + 6px);
+      left: 0;
+      z-index: 30;
+      background: var(--panel);
+      border: 1px solid #334e7a;
+      border-radius: 8px;
+      padding: 10px 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 230px;
+    }
+    .custom-res-popover.hidden { display: none; }
+    .custom-res-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+    .custom-res-inputs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .custom-res-inputs input {
+      width: 84px;
+      text-align: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .custom-res-inputs span {
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .custom-res-actions {
+      display: flex;
+      gap: 6px;
+      justify-content: flex-end;
+    }
+    .custom-res-actions button,
+    .custom-res-actions button.primary {
+      height: 28px;
+      padding: 0 12px;
+      font-size: 12px;
+    }
+    .custom-res-err {
+      font-size: 11px;
+      color: var(--danger);
+    }
+    .custom-res-err:empty { display: none; }
+    button, select { cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+    button:hover, select:hover { background: #243656; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.active {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #fff;
+      font-weight: 600;
+      padding: 8px 14px;
+      font-size: 13px;
+      height: auto;
+    }
+    button.primary:hover:not(:disabled) { background: #0369a1; }
+    button.secondary {
+      background: #142036;
+      border-color: #2b3f63;
+      color: #cbd5e1;
+      font-weight: 600;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      height: auto;
+    }
+    button.secondary:hover:not(:disabled) { background: #1c2c4a; border-color: #3b5685; color: #fff; }
+    button.ghost {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--muted);
+    }
+    button.ghost:hover:not(:disabled) { color: var(--text); border-color: #334c78; }
+    main {
+      flex: 1;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at center, #0e1726 0%, #05080f 100%);
+      overflow: hidden;
+    }
+    #glCanvas {
+      width: min(100%, calc((100dvh - var(--header-h) - env(safe-area-inset-top, 0px)) * var(--aspect, 16 / 9)));
+      height: auto;
+      aspect-ratio: var(--aspect, 16 / 9);
+      max-height: calc(100dvh - var(--header-h) - env(safe-area-inset-top, 0px));
+      background: #000;
+      box-shadow: 0 12px 48px rgba(0, 0, 0, 0.75);
+      border: 1px solid var(--border);
+      cursor: crosshair;
+      display: block;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+    main:fullscreen #glCanvas,
+    main:-webkit-full-screen #glCanvas {
+      width: min(100vw, calc(100vh * var(--aspect, 16 / 9)));
+      max-height: 100vh;
+      border: none;
+    }
+    main:fullscreen #glCanvas.fs-fill,
+    main:-webkit-full-screen #glCanvas.fs-fill {
+      width: 100vw;
+      height: 100vh;
+      max-height: 100vh;
+      aspect-ratio: auto;
+    }
+    #statsOverlay {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      z-index: 5;
+      background: rgba(8, 13, 22, 0.84);
+      backdrop-filter: blur(6px);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+      display: grid;
+      grid-template-columns: auto auto;
+      gap: 4px 14px;
+      pointer-events: none;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    }
+    #statsOverlay.hidden { display: none; }
+    #statsOverlay b { color: var(--text); text-align: right; }
+    #overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(8, 13, 22, 0.94);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      z-index: 10;
+      padding: 20px;
+      overflow-y: auto;
+    }
+    #overlay.hidden { display: none; }
+    .loader-box {
+      width: 530px;
+      max-width: 94vw;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .loader-title { font-size: 18px; font-weight: 700; color: #fff; }
+    .about-copy {
+      font-size: 12.5px;
+      color: #cbd5e1;
+      line-height: 1.5;
+    }
+    .about-copy a, .online-panel a, .dropzone-dl a {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .about-copy a:hover, .online-panel a:hover, .dropzone-dl a:hover { text-decoration: underline; }
+    .dropzone-dl {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+      width: 100%;
+    }
+    .loader-sub { font-size: 12px; color: var(--muted); line-height: 1.45; }
+    .dropzone {
+      border: 1.5px dashed #334e7a;
+      background: #0a1220;
+      border-radius: 8px;
+      padding: 16px 14px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.08);
+    }
+    .dropzone-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .dropzone-actions button { height: auto; padding: 7px 12px; }
+    .installed-card {
+      background: rgba(163, 230, 53, 0.08);
+      border: 1px solid rgba(163, 230, 53, 0.35);
+      border-radius: 8px;
+      padding: 12px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+    }
+    .installed-card.hidden, .dropzone.hidden, .online-panel.hidden, .progress-wrap.hidden { display: none; }
+    .installed-card b { color: var(--lime); }
+    .online-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .online-status-pill {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .online-status-pill.connected { color: var(--lime); font-weight: 600; }
+    .online-panel {
+      background: #0a1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 12px;
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+    .online-downloads {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .dl-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #1a2740;
+      border: 1px solid #38bdf8;
+      color: #e0f2fe !important;
+      border-radius: 5px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none !important;
+    }
+    .dl-btn:hover { background: #243656; }
+    .relay-input-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .relay-input-row input { flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .relay-msg { font-size: 11.5px; color: var(--muted); }
+    .relay-msg.ok { color: var(--lime); }
+    .relay-msg.err { color: var(--danger); }
+    .progress-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .bar-bg {
+      height: 8px;
+      background: #080d16;
+      border-radius: 4px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--lime));
+      transition: width 0.12s linear;
+    }
+    .error-msg {
+      font-size: 12px;
+      color: var(--danger);
+      line-height: 1.45;
+    }
+    .error-msg.hidden { display: none; }
+
+    /* ---- Mobile Touch Controls Overlay (Bottom-Left Pedals + Bottom-Right Steering Joystick + Quick Actions) ---- */
+    #touchControls {
+      position: absolute;
+      inset: 0;
+      z-index: 8;
+      pointer-events: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+    #touchControls.hidden { display: none; }
+    .touch-actions {
+      position: absolute;
+      top: max(10px, env(safe-area-inset-top, 0px));
+      left: max(12px, env(safe-area-inset-left, 0px));
+      display: flex;
+      gap: 7px;
+      pointer-events: auto;
+      touch-action: none;
+    }
+    .touch-btn {
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 9px;
+      background: rgba(15, 23, 38, 0.56);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      color: rgba(241, 245, 249, 0.9);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.25px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      touch-action: none;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    }
+    .touch-btn.pressed, .touch-btn:active {
+      background: rgba(56, 189, 248, 0.38);
+      border-color: var(--accent);
+      color: #fff;
+      transform: scale(0.95);
+    }
+    .touch-pedals {
+      position: absolute;
+      left: max(16px, env(safe-area-inset-left, 0px));
+      bottom: max(18px, env(safe-area-inset-bottom, 0px));
+      display: flex;
+      align-items: flex-end;
+      gap: 12px;
+      pointer-events: auto;
+      touch-action: none;
+    }
+    .pedal-btn {
+      position: relative;
+      border-radius: 16px;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 6px 10px;
+      touch-action: none;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+      transition: transform 0.06s ease, background 0.06s ease, border-color 0.06s ease, box-shadow 0.06s ease;
+    }
+    .pedal-treads {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      width: 62%;
+      pointer-events: none;
+    }
+    .pedal-treads span {
+      display: block;
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.2);
+    }
+    .pedal-label {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.6px;
+      text-transform: uppercase;
+      pointer-events: none;
+    }
+    .pedal-brake {
+      width: 74px;
+      height: 102px;
+      background: linear-gradient(180deg, rgba(127, 29, 29, 0.58) 0%, rgba(15, 23, 38, 0.78) 100%);
+      border: 2px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+    }
+    .pedal-brake.pressed, .pedal-brake:active {
+      background: linear-gradient(180deg, rgba(239, 68, 68, 0.78) 0%, rgba(153, 27, 27, 0.85) 100%);
+      border-color: var(--danger);
+      color: #fff;
+      box-shadow: 0 0 22px rgba(248, 113, 113, 0.55);
+      transform: scale(0.95) translateY(2px);
+    }
+    .pedal-gas {
+      width: 80px;
+      height: 124px;
+      background: linear-gradient(180deg, rgba(54, 83, 20, 0.62) 0%, rgba(15, 23, 38, 0.78) 100%);
+      border: 2px solid rgba(163, 230, 53, 0.5);
+      color: #ecfccb;
+    }
+    .pedal-gas.pressed, .pedal-gas:active {
+      background: linear-gradient(180deg, rgba(132, 204, 22, 0.82) 0%, rgba(63, 98, 18, 0.88) 100%);
+      border-color: var(--lime);
+      color: #fff;
+      box-shadow: 0 0 24px rgba(163, 230, 53, 0.55);
+      transform: scale(0.95) translateY(2px);
+    }
+    .joystick-zone {
+      position: absolute;
+      right: max(18px, env(safe-area-inset-right, 0px));
+      bottom: max(22px, env(safe-area-inset-bottom, 0px));
+      width: 176px;
+      height: 86px;
+      border-radius: 999px;
+      background: linear-gradient(180deg, rgba(15, 23, 38, 0.58) 0%, rgba(15, 23, 38, 0.78) 100%);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 2px solid rgba(148, 163, 184, 0.36);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55), inset 0 0 18px rgba(56, 189, 248, 0.08);
+      pointer-events: auto;
+      touch-action: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .joystick-zone::before {
+      content: "";
+      position: absolute;
+      width: 2px;
+      height: 22px;
+      border-radius: 2px;
+      background: rgba(148, 163, 184, 0.28);
+      pointer-events: none;
+    }
+    .joystick-zone.active {
+      border-color: rgba(56, 189, 248, 0.72);
+    }
+    .joy-dir {
+      position: absolute;
+      font-size: 13px;
+      font-weight: 800;
+      color: rgba(148, 163, 184, 0.5);
+      pointer-events: none;
+      transition: color 0.06s ease, transform 0.06s ease;
+    }
+    .joy-dir.left  { left: 16px; top: 50%; transform: translateY(-50%); }
+    .joy-dir.right { right: 16px; top: 50%; transform: translateY(-50%); }
+    .joy-dir.left.on,
+    .joy-dir.right.on { color: var(--accent); text-shadow: 0 0 12px rgba(56, 189, 248, 0.9); }
+    .joystick-knob {
+      width: 58px;
+      height: 58px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #38bdf8 0%, #0284c7 62%, #0c4a6e 100%);
+      border: 2px solid rgba(224, 242, 254, 0.8);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.6), inset 0 2px 6px rgba(255, 255, 255, 0.35);
+      pointer-events: none;
+      will-change: transform;
+      transition: transform 0.08s ease-out;
+    }
+    .joystick-zone.active .joystick-knob {
+      transition: none;
+    }
+
+    /* ---- Responsive Mobile / Burger Drawer Layout ---- */
+    @media (max-width: 960px), (pointer: coarse) and (max-height: 540px) {
+      :root { --header-h: 44px; }
+      header {
+        padding: env(safe-area-inset-top, 0px) max(10px, env(safe-area-inset-right, 0px)) 0 max(10px, env(safe-area-inset-left, 0px));
+        gap: 8px;
+      }
+      .brand-group { gap: 8px; }
+      .brand { font-size: 13px; }
+      .fps-pill { font-size: 11px; padding: 3px 6px; }
+      .header-mobile-actions { display: flex; }
+      .controls {
+        position: fixed;
+        top: calc(var(--header-h) + env(safe-area-inset-top, 0px));
+        right: 0;
+        width: min(320px, 100vw);
+        max-height: calc(100dvh - var(--header-h) - env(safe-area-inset-top, 0px));
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        background: var(--panel);
+        border-left: 1px solid var(--border);
+        border-bottom: 1px solid var(--border);
+        border-bottom-left-radius: 12px;
+        padding: 14px max(14px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom, 0px)) 14px;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 12px;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72);
+        z-index: 45;
+        display: none;
+      }
+      .controls.open { display: flex; }
+      .controls .field { width: 100%; gap: 4px; }
+      .controls .field label { font-size: 10.5px; }
+      .controls select,
+      .controls input[type="number"],
+      .controls input[type="text"] {
+        width: 100%;
+        height: 38px;
+        font-size: 16px;
+        padding: 6px 10px;
+      }
+      .controls-actions {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        padding-top: 4px;
+        border-top: 1px solid var(--border);
+      }
+      .controls-actions button {
+        height: 38px;
+        font-size: 12.5px;
+        font-weight: 600;
+      }
+      .custom-res-popover {
+        position: static;
+        width: 100%;
+        min-width: 0;
+        margin-top: 4px;
+        box-shadow: none;
+      }
+      .custom-res-inputs input { flex: 1; width: auto; height: 36px; font-size: 16px; }
+      #overlay {
+        padding: max(12px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+        justify-content: flex-start;
+      }
+      .loader-box {
+        margin: auto 0;
+        padding: 16px;
+        gap: 10px;
+      }
+      .loader-title { font-size: 16px; }
+      .relay-input-row input { font-size: 16px; height: 36px; }
+      #statsOverlay {
+        top: 8px;
+        left: max(8px, env(safe-area-inset-left, 0px));
+        font-size: 10.5px;
+        padding: 7px 9px;
+      }
+    }
+
+    /* Portrait phone: anchor landscape game canvas near top so pedals & joystick sit cleanly below */
+    @media (max-width: 600px) and (orientation: portrait) {
+      main {
+        align-items: flex-start;
+        padding-top: 16px;
+      }
+      #glCanvas {
+        width: 100%;
+        max-height: calc(100dvh - var(--header-h) - 240px);
+        border-left: none;
+        border-right: none;
+      }
+      .touch-actions {
+        top: auto;
+        left: 50%;
+        transform: translateX(-50%);
+        bottom: calc(max(26px, env(safe-area-inset-bottom, 0px)) + 150px);
+      }
+      .touch-pedals {
+        left: max(14px, env(safe-area-inset-left, 0px));
+        bottom: max(26px, env(safe-area-inset-bottom, 0px));
+        gap: 10px;
+      }
+      .pedal-brake { width: 68px; height: 96px; }
+      .pedal-gas   { width: 74px; height: 118px; }
+      .joystick-zone {
+        right: max(14px, env(safe-area-inset-right, 0px));
+        bottom: max(38px, env(safe-area-inset-bottom, 0px));
+        width: 168px;
+        height: 82px;
+      }
+    }
+
+    /* Compact landscape phone (e.g. iPhone 852×393): keep controls sleek and fit full drawer without scrolling */
+    @media (max-height: 460px) and (orientation: landscape) {
+      :root { --header-h: 38px; }
+      #glCanvas {
+        border-top: none;
+        border-bottom: none;
+      }
+      .controls {
+        padding: 10px max(12px, env(safe-area-inset-right, 0px)) max(10px, env(safe-area-inset-bottom, 0px)) 12px;
+        gap: 8px;
+      }
+      .controls .field { gap: 2px; }
+      .controls .field label { font-size: 9.5px; }
+      .controls select,
+      .controls input[type="number"],
+      .controls input[type="text"] {
+        height: 32px;
+        font-size: 14px;
+        padding: 4px 8px;
+      }
+      .controls-actions { gap: 6px; padding-top: 2px; }
+      .controls-actions button { height: 32px; font-size: 12px; }
+      .touch-actions {
+        top: max(8px, env(safe-area-inset-top, 0px));
+        left: max(10px, env(safe-area-inset-left, 0px));
+        gap: 6px;
+      }
+      .touch-btn { height: 30px; padding: 0 9px; font-size: 10.5px; }
+      .touch-pedals {
+        left: max(12px, env(safe-area-inset-left, 0px));
+        bottom: max(12px, env(safe-area-inset-bottom, 0px));
+        gap: 10px;
+      }
+      .pedal-brake { width: 66px; height: 88px; border-radius: 14px; }
+      .pedal-gas   { width: 72px; height: 108px; border-radius: 14px; }
+      .joystick-zone {
+        width: 162px;
+        height: 78px;
+        right: max(14px, env(safe-area-inset-right, 0px));
+        bottom: max(18px, env(safe-area-inset-bottom, 0px));
+      }
+      .joystick-knob { width: 52px; height: 52px; }
+    }
+
+    /* ---- Mobile Immersive Edge-to-Edge Mode (hides top bar for true iPhone fullscreen) ---- */
+    #btnImmersive { display: none; }
+    @media (max-width: 960px), (pointer: coarse) and (max-height: 540px) {
+      #btnImmersive { display: inline-flex; align-items: center; justify-content: center; }
+    }
+    #btnImmersiveMenu {
+      display: none;
+      position: absolute;
+      top: max(8px, env(safe-area-inset-top, 0px));
+      right: max(10px, env(safe-area-inset-right, 0px));
+      z-index: 46;
+      background: rgba(15, 23, 38, 0.52);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid rgba(148, 163, 184, 0.34);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+      opacity: 0.72;
+    }
+    #btnImmersiveMenu.open { opacity: 1; background: rgba(15, 23, 38, 0.92); }
+    body.immersive {
+      --header-h: 0px;
+    }
+    body.immersive header {
+      min-height: 0;
+      height: 0;
+      padding: 0;
+      border-bottom: none;
+      overflow: visible;
+    }
+    body.immersive header .brand-group,
+    body.immersive header .header-mobile-actions {
+      display: none;
+    }
+    body.immersive #btnImmersiveMenu {
+      display: inline-flex;
+    }
+    body.immersive .controls {
+      top: calc(44px + env(safe-area-inset-top, 0px));
+      max-height: calc(100dvh - 44px - env(safe-area-inset-top, 0px));
+    }
+    body.immersive #glCanvas {
+      width: min(100vw, calc(100dvh * var(--aspect, 16 / 9)));
+      max-height: 100dvh;
+      border: none;
+    }
+    body.immersive #glCanvas.fs-fill {
+      width: 100vw;
+      height: 100dvh;
+      max-height: 100dvh;
+      aspect-ratio: auto;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand-group">
+      <div class="brand">TMNF WASM</div>
+      <div class="fps-pill">FPS: <b id="stFps">0</b></div>
+    </div>
+    <div class="header-mobile-actions">
+      <button type="button" id="btnMobilePause" class="ghost" style="height:32px; padding:0 10px; font-size:12px;">Pause</button>
+      <button type="button" id="btnMenu" class="burger-btn" aria-label="Settings menu" aria-expanded="false" aria-controls="controlsDrawer">
+        <span></span><span></span><span></span>
+      </button>
+    </div>
+    <div class="controls" id="controlsDrawer">
+      <div class="field" id="resField">
+        <label for="selRes">Resolution</label>
+        <select id="selRes" title="Render Resolution">
+          <option value="auto" id="optAutoRes" selected>Auto (Fit Screen)</option>
+          <optgroup label="Mobile / Phone">
+            <option value="1280x592">1280×592 (iPhone Landscape · 19.5:9)</option>
+            <option value="1138x640">1138×640 (Mobile HD · 16:9)</option>
+            <option value="960x540">960×540 (Mobile Fast · 16:9)</option>
+            <option value="854x480">854×480 (Mobile Battery · 16:9)</option>
+          </optgroup>
+          <optgroup label="MacBook Retina">
+            <option value="3456x2160">3456×2160 (16&quot; MacBook Pro Retina · 16:10)</option>
+            <option value="3024x1890">3024×1890 (14&quot; MacBook Pro Retina · 16:10)</option>
+            <option value="2880x1800">2880×1800 (15&quot; MacBook Air Retina · 16:10)</option>
+            <option value="2560x1600">2560×1600 (13&quot; MacBook Retina · 16:10)</option>
+            <option value="1728x1080">1728×1080 (16&quot; MacBook Pro · 16:10)</option>
+            <option value="1512x946">1512×946 (14&quot; MacBook Pro · 16:10)</option>
+          </optgroup>
+          <optgroup label="4K &amp; Ultrawide">
+            <option value="3840x2160">3840×2160 (4K UHD · 16:9)</option>
+            <option value="3440x1440">3440×1440 (UWQHD · 21:9)</option>
+            <option value="2560x1440">2560×1440 (1440p QHD · 16:9)</option>
+            <option value="2560x1080">2560×1080 (Ultrawide · 21:9)</option>
+          </optgroup>
+          <optgroup label="HD &amp; Standard">
+            <option value="1920x1200">1920×1200 (WUXGA · 16:10)</option>
+            <option value="1920x1080">1920×1080 (1080p Full HD · 16:9)</option>
+            <option value="1680x1050">1680×1050 (WSXGA+ · 16:10)</option>
+            <option value="1600x900">1600×900 (HD+ · 16:9)</option>
+            <option value="1440x900">1440×900 (WXGA+ · 16:10)</option>
+            <option value="1366x768">1366×768 (16:9)</option>
+            <option value="1280x800">1280×800 (WXGA · 16:10)</option>
+            <option value="1280x720">1280×720 (720p HD · 16:9)</option>
+          </optgroup>
+          <optgroup label="Classic (4:3 / 5:4)">
+            <option value="1600x1200">1600×1200 (UXGA · 4:3)</option>
+            <option value="1280x1024">1280×1024 (SXGA · 5:4)</option>
+            <option value="1280x960">1280×960 (4:3)</option>
+            <option value="1024x768">1024×768 (XGA · 4:3)</option>
+            <option value="800x600">800×600 (SVGA · 4:3)</option>
+            <option value="640x480">640×480 (VGA · 4:3)</option>
+          </optgroup>
+          <optgroup label="Custom" id="optCustomGroup">
+            <option value="custom" id="optCustomAction">Custom...</option>
+          </optgroup>
+        </select>
+        <div class="custom-res-popover hidden" id="customResPopover" role="dialog" aria-label="Custom Resolution">
+          <div class="custom-res-title">Custom Resolution</div>
+          <div class="custom-res-inputs">
+            <input type="number" id="inputCustomW" min="320" max="7680" step="2" placeholder="Width" aria-label="Width" />
+            <span>×</span>
+            <input type="number" id="inputCustomH" min="240" max="4320" step="2" placeholder="Height" aria-label="Height" />
+          </div>
+          <div class="custom-res-err" id="customResErr"></div>
+          <div class="custom-res-actions">
+            <button type="button" id="btnCancelCustomRes" class="ghost">Cancel</button>
+            <button type="button" id="btnApplyCustomRes" class="primary">Apply</button>
+          </div>
+        </div>
+      </div>
+      <div class="field">
+        <label for="selQuality">Quality</label>
+        <select id="selQuality" title="Graphics Quality">
+          <option value="pc0">Low</option>
+          <option value="pc1">Medium</option>
+          <option value="pc2" selected>High</option>
+          <option value="pc3">Ultra</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="selAA">Antialiasing</label>
+        <select id="selAA" title="Antialiasing">
+          <option value="auto" selected>Auto</option>
+          <option value="0">Off</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="selTouch">Touch Controls</label>
+        <select id="selTouch" title="On-Screen Joystick &amp; Touch Controls">
+          <option value="auto" selected>Auto</option>
+          <option value="on">On</option>
+          <option value="off">Off</option>
+        </select>
+      </div>
+      <div class="controls-actions">
+        <button id="btnStats" title="Toggle Advanced Stats Overlay">Advanced Stats</button>
+        <button id="btnAudio">Sound: On</button>
+        <button id="btnFullscreen">Fullscreen</button>
+        <button id="btnImmersive" title="Hide Top Bar for Fullscreen">Hide Top Bar</button>
+        <button id="btnPause">Pause</button>
+      </div>
+    </div>
+  </header>
+  <div id="menuBackdrop"></div>
+
+  <main id="stage">
+    <canvas id="glCanvas" width="1512" height="945"></canvas>
+    <button type="button" id="btnImmersiveMenu" class="burger-btn" aria-label="Settings menu" aria-expanded="false" aria-controls="controlsDrawer">
+      <span></span><span></span><span></span>
+    </button>
+
+    <div id="statsOverlay" class="hidden" aria-live="off">
+      <span>FPS</span><b id="stAdvFps" style="color:var(--lime);">0</b>
+      <span>MIPS</span><b id="stMips">0</b>
+      <span>Draws</span><b id="stDraws">0</b>
+      <span>Key Latency</span><b id="stLat">-</b>
+      <span>JIT Funcs</span><b id="stJit">0</b>
+      <span>Shaders</span><b id="stShaders">0/0</b>
+      <span>Textures</span><b id="stTex">0</b>
+      <span>Instructions</span><b id="stInsn">0.0M</b>
+    </div>
+
+    <div id="touchControls" class="hidden" aria-label="Touch driving controls">
+      <div class="touch-actions">
+        <button type="button" class="touch-btn" data-key="Enter" aria-label="Respawn">Respawn</button>
+        <button type="button" class="touch-btn" data-key="Delete" aria-label="Restart track">Restart</button>
+        <button type="button" class="touch-btn" id="btnTouchCam" aria-label="Switch camera">Cam 1</button>
+        <button type="button" class="touch-btn" data-key="Escape" aria-label="Menu or Back">Menu</button>
+      </div>
+      <div class="touch-pedals" id="touchPedals">
+        <button type="button" class="pedal-btn pedal-brake" id="btnPedalBrake" data-key="ArrowDown" aria-label="Brake or Reverse">
+          <span class="pedal-treads"><span></span><span></span><span></span></span>
+          <span class="pedal-label">Brake</span>
+        </button>
+        <button type="button" class="pedal-btn pedal-gas" id="btnPedalGas" data-key="ArrowUp" aria-label="Accelerate">
+          <span class="pedal-treads"><span></span><span></span><span></span><span></span></span>
+          <span class="pedal-label">Gas</span>
+        </button>
+      </div>
+      <div class="joystick-zone" id="touchJoystick" role="application" aria-label="Car steering joystick">
+        <span class="joy-dir left" id="joyDirLeft">◀</span>
+        <span class="joy-dir right" id="joyDirRight">▶</span>
+        <div class="joystick-knob" id="touchJoystickKnob"></div>
+      </div>
+    </div>
+
+    <div id="overlay">
+      <div class="loader-box">
+        <div class="loader-title">TrackMania Nations Forever</div>
+        <div class="about-copy">
+          Play TrackMania Nations Forever right in your browser. Select your own game installer once to get started — everything stays on your device.
+          <a href="https://github.com/rstreefland/tmnf-wasm" target="_blank" rel="noopener noreferrer">Learn more on GitHub ↗</a>
+        </div>
+
+        <div class="dropzone hidden" id="dropzone">
+          <div class="dropzone-dl">
+            <a href="https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe" target="_blank" rel="noopener noreferrer">Download <code>tmnationsforever_setup.exe</code> ↗</a>
+            from <a href="https://www.trackmaniaforever.com/" target="_blank" rel="noopener noreferrer">trackmaniaforever.com ↗</a>
+          </div>
+          <div style="font-size:13px; color:#cbd5e1; font-weight:600;">
+            Drop <code>tmnationsforever_setup.exe</code> here
+          </div>
+          <div class="dropzone-actions">
+            <button id="btnPickExe" class="primary">Choose Setup File</button>
+          </div>
+          <input type="file" id="inputExe" accept=".exe" hidden />
+        </div>
+
+        <div class="installed-card hidden" id="installedCard">
+          <div>
+            <b>Game Ready</b>
+            <div id="installedInfo" style="color:var(--muted); margin-top:2px;"></div>
+          </div>
+          <button id="btnReimport" class="ghost">Change / Remove</button>
+        </div>
+
+        <div class="online-bar">
+          <button id="btnSetupOnline" class="secondary">Set up online gameplay</button>
+          <span class="online-status-pill" id="onlineStatusPill">Offline</span>
+        </div>
+
+        <div class="online-panel hidden" id="onlinePanel">
+          <div>
+            To play online multiplayer, download and run our small helper app (works on <b>Windows, macOS &amp; Linux</b>), then paste the address it shows below:
+          </div>
+          <div class="online-downloads">
+            <a id="linkRelayDownload" class="dl-btn" href="https://github.com/rstreefland/tmnf-wasm/releases/latest/download/tmnf-relay.com" target="_blank" rel="noopener noreferrer">Download Online Helper ↗</a>
+            <a href="https://github.com/rstreefland/tmnf-wasm/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Release ↗</a>
+          </div>
+          <div style="font-size:11px; color:var(--muted);">
+            Windows: double-click <code>tmnf-relay.com</code> · macOS / Linux: run <code>chmod +x tmnf-relay.com &amp;&amp; ./tmnf-relay.com</code> in Terminal
+          </div>
+          <div class="relay-input-row">
+            <input type="text" id="inputRelay" placeholder="http://127.0.0.1:8090" />
+            <button id="btnVerifyRelay">Connect</button>
+            <button id="btnClearRelay" class="ghost" title="Play offline">Offline</button>
+          </div>
+          <div class="relay-msg" id="relayMsg"></div>
+        </div>
+
+        <div class="progress-wrap hidden" id="progressWrap">
+          <div class="loader-sub" id="loadStatus">Checking saved game files...</div>
+          <div class="bar-bg"><div class="bar-fill" id="loadBar"></div></div>
+        </div>
+        <div class="error-msg hidden" id="errorMsg"></div>
+
+        <button class="primary" id="btnStart" disabled>Play TrackMania</button>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
