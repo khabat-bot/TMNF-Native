@@ -145,7 +145,7 @@ void tmnf_audio_backend_log(NSString *text) {
     for (NSUInteger i = 0; i < count; i++) {
         AVAudioPCMBuffer *buffer = buffers[i];
         BOOL isLast = (i == count - 1);
-        [src.player scheduleBuffer:buffer at:nil options:(AVAudioPlayerNodeBufferOptions)0 completionHandler:^{
+        [src.player scheduleBuffer:buffer atTime:nil options:(AVAudioPlayerNodeBufferOptions)0 completionHandler:^{
             dispatch_async(dispatch_get_main_queue(), ^{
                 TmnfAudioBackend *strongBackend = weakBackend;
                 if (!strongBackend) return;
@@ -179,7 +179,7 @@ void tmnf_audio_backend_log(NSString *text) {
     TmnfBackendSource *src = self.sources[@(sid)];
     if (!src) return;
     __weak TmnfAudioBackend *weakBackend = self;
-    [src.player scheduleBuffer:buffer at:nil options:(AVAudioPlayerNodeBufferOptions)0 completionHandler:^{
+    [src.player scheduleBuffer:buffer atTime:nil options:(AVAudioPlayerNodeBufferOptions)0 completionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
             TmnfAudioBackend *strongBackend = weakBackend;
             if (!strongBackend) return;
