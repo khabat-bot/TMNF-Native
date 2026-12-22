@@ -6,4 +6,4 @@ The emulator behind it is the browser port by **rstreefland**: https://github.co
 
 The game itself is not in this repo. The user owns TrackMania Nations Forever on Steam and supplies their own TmForever.exe and game files at runtime. No Steam content is committed here.
 
-Status: step 5 done with Export log fix — D3D9 exports, DX9 shader translation and a Metal synthetic-triangle renderer are in the app; architecture in `ARCHITECTURE.md` (see issue #1).
+Status: step 5 with Inno Setup unpacking — installer import, D3D9 exports, DX9 shader translation and a Metal synthetic-triangle renderer are in the app; architecture in `ARCHITECTURE.md` (see issue #1).

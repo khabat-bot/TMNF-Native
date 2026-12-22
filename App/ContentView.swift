@@ -10,6 +10,9 @@ struct ContentView: View {
     @State private var showImportChoice = false
     @State private var showFileImporter = false
     @State private var showFolderImporter = false
+    @State private var unpacking = false
+    @State private var unpackProgress = 0.0
+    @State private var unpackText = ""
 
     private var version: String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
@@ -53,6 +56,7 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(unpacking)
 
                     HStack(spacing: 8) {
                         Button {
@@ -118,6 +122,23 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .padding(20)
+
+            if unpacking {
+                VStack(spacing: 6) {
+                    ProgressView(value: unpackProgress)
+                        .tint(.white)
+                    Text(unpackText)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                }
+                .padding(12)
+                .frame(width: 380)
+                .background(Color.black.opacity(0.88))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, 12)
+            }
         }
         .task {
             runStartupIfNeeded()
@@ -134,7 +155,9 @@ struct ContentView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                if let url = urls.first { handleImport(url) }
+                if let url = urls.first {
+                    Task { @MainActor in await handleImport(url) }
+                }
             case .failure(let error):
                 appendLog("[import] FAILED: \(error.localizedDescription)")
             }
@@ -146,7 +169,9 @@ struct ContentView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                if let url = urls.first { handleImport(url) }
+                if let url = urls.first {
+                    Task { @MainActor in await handleImport(url) }
+                }
             case .failure(let error):
                 appendLog("[import] FAILED: \(error.localizedDescription)")
             }
@@ -166,23 +191,77 @@ struct ContentView: View {
         logLines = lines
     }
 
-    private func handleImport(_ source: URL) {
+    @MainActor
+    private func handleImport(_ source: URL) async {
+        guard !unpacking else {
+            appendLog("[import] busy: already unpacking")
+            return
+        }
+        let isDir = (try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if !isDir && InnoExtractor.isInstaller(source) {
+            await unpackInstaller(source)
+            return
+        }
         do {
             let item = try GameFileStore.importItem(from: source)
             let kind = item.isDirectory ? "folder" : "file"
             appendLog("[import] \(kind) \(item.name) (\(item.bytes) bytes) -> \(item.destination)")
-
-            if let exe = GameFileStore.findExecutable() {
-                appendLog("[import] found TmForever.exe at Game/\(GameFileStore.relativePath(for: exe))")
-                let result = StartupRunner.runImported(exeURL: exe, gameRoot: GameFileStore.gameDirectory)
-                appendStartup(result)
-            } else {
-                appendLog("[import] TmForever.exe not found; running synthetic import PE instead")
-                let result = StartupRunner.runSynthetic()
-                appendStartup(result)
-            }
+            runStartupAfterImport()
         } catch {
             appendLog("[import] FAILED: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private func unpackInstaller(_ source: URL) async {
+        let didAccess = source.startAccessingSecurityScopedResource()
+        defer { if didAccess { source.stopAccessingSecurityScopedResource() } }
+
+        unpacking = true
+        unpackProgress = 0.0
+        unpackText = "Reading installer..."
+        appendLog("[import] unpacking Inno Setup installer \(source.lastPathComponent) (large file, please wait)...")
+
+        let gameRoot = GameFileStore.gameDirectory
+        let poller = Task {
+            while !Task.isCancelled {
+                let p = InnoExtractor.progress()
+                await MainActor.run {
+                    if p.total > 0 {
+                        unpackProgress = Double(p.done) / Double(p.total)
+                        unpackText = "Unpacking \(p.done)/\(p.total) files, \(p.bytes / 1_000_000) MB"
+                    } else {
+                        unpackText = "Reading installer..."
+                    }
+                }
+                if p.total > 0 && p.done >= p.total { break }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+
+        let result = await Task.detached(priority: .userInitiated) {
+            InnoExtractor.extract(setupURL: source, to: gameRoot)
+        }.value
+
+        poller.cancel()
+        unpacking = false
+        appendLog("[import] installer unpack \(result.ok ? "PASS" : "FAIL"): files=\(result.files) bytes=\(result.bytes)")
+        for line in result.logLines {
+            appendLog("[inno] \(line)")
+        }
+        runStartupAfterImport()
+    }
+
+    @MainActor
+    private func runStartupAfterImport() {
+        if let exe = GameFileStore.findExecutable() {
+            appendLog("[import] found TmForever.exe at Game/\(GameFileStore.relativePath(for: exe))")
+            let result = StartupRunner.runImported(exeURL: exe, gameRoot: GameFileStore.gameDirectory)
+            appendStartup(result)
+        } else {
+            appendLog("[import] TmForever.exe not found; running synthetic import PE instead")
+            let result = StartupRunner.runSynthetic()
+            appendStartup(result)
         }
     }
 
