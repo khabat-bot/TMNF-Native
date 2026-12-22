@@ -29,6 +29,14 @@ enum InnoExtractor {
         return tmnf_inno_is_installer(url.path) != 0
     }
 
+    static func describe(_ url: URL) -> String {
+        var buf = [CChar](repeating: 0, count: 512)
+        buf.withUnsafeMutableBufferPointer { buffer in
+            _ = tmnf_inno_describe(url.path, buffer.baseAddress, buffer.count)
+        }
+        return String(cString: buf)
+    }
+
     static func extract(setupURL: URL, to gameRoot: URL) -> InnoUnpackResult {
         guard let pointer = tmnf_inno_extract_setup(setupURL.path, gameRoot.path) else {
             return InnoUnpackResult(

@@ -420,6 +420,67 @@ static int read_inno_block(const uint8_t *exe, size_t exe_len, uint32_t pos,
     return ok;
 }
 
+static void hex_preview(const uint8_t *p, size_t n, char *out, size_t cap) {
+    size_t o = 0u;
+    for (size_t i = 0u; i < n && o + 3u < cap; i++) {
+        int m = snprintf(out + o, cap - o, "%02X", p[i]);
+        if (m < 0) break;
+        o += (size_t)m;
+    }
+    out[o] = '\0';
+}
+
+int tmnf_inno_describe(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0u) return 0;
+    out[0] = '\0';
+    if (!path) { snprintf(out, cap, "path is null"); return 0; }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        snprintf(out, cap, "open failed (errno=%d)", errno);
+        return 0;
+    }
+    if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); snprintf(out, cap, "seek end failed"); return 0; }
+    uint64_t size = (uint64_t)ftello(fp);
+    rewind(fp);
+    size_t head_len = (size_t)(size < 512u * 1024u ? size : 512u * 1024u);
+    uint8_t *head = (uint8_t *)malloc(head_len ? head_len : 1u);
+    if (!head) { fclose(fp); snprintf(out, cap, "out of memory"); return 0; }
+    size_t got = fread(head, 1u, head_len, fp);
+    uint8_t tail[16];
+    memset(tail, 0, sizeof(tail));
+    if (size >= 16u) read_slice(fp, size - 16u, 16u, tail);
+    char hh[64], th[64];
+    hex_preview(head, got < 16u ? got : 16u, hh, sizeof(hh));
+    hex_preview(tail, 16u, th, sizeof(th));
+    static const uint8_t sig7z[] = { 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C };
+    static const uint8_t sigId[] = "idska32\x1a";
+    static const uint8_t sigRdl[] = "rDlPtS";
+    int off7z = find_bytes(head, got, sig7z, sizeof(sig7z), 0u);
+    int rdl = find_bytes(head, got, sigRdl, 6u, 0u);
+    int idska = 0;
+    uint64_t slice_start = 0u;
+    uint32_t bin_size = 0u;
+    if (off7z >= 0) {
+        slice_start = (uint64_t)off7z + 32u;
+        uint8_t slice[16];
+        memset(slice, 0, sizeof(slice));
+        if (read_slice(fp, slice_start, 16u, slice)) {
+            idska = (memcmp(slice, sigId, 8u) == 0);
+            bin_size = rd32(slice, 8u);
+        }
+    }
+    const char *branch = "unknown";
+    if (off7z >= 0) branch = idska ? "7z-sfx+idska32" : "7z-sfx-no-idska32";
+    else if (rdl >= 0) branch = "standalone-rdlpts";
+    snprintf(out, cap,
+             "size=%llu first16=%s last16=%s 7zOff=%d rdlOff=%d idska=%d slice=0x%llX binSize=%u branch=%s",
+             (unsigned long long)size, hh, th, off7z, rdl, idska,
+             (unsigned long long)slice_start, bin_size, branch);
+    free(head);
+    fclose(fp);
+    return off7z >= 0 || rdl >= 0;
+}
+
 int tmnf_inno_is_installer(const char *path) {
     if (!path) return 0;
     FILE *fp = fopen(path, "rb");

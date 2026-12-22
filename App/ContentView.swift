@@ -197,10 +197,22 @@ struct ContentView: View {
             appendLog("[import] busy: already unpacking")
             return
         }
+        let didAccess = source.startAccessingSecurityScopedResource()
+        defer { if didAccess { source.stopAccessingSecurityScopedResource() } }
+
         let isDir = (try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-        if !isDir && InnoExtractor.isInstaller(source) {
-            await unpackInstaller(source)
-            return
+        let lowerName = source.lastPathComponent.lowercased()
+        let likelySetup = lowerName.contains("tmnationsforever_setup") ||
+                          lowerName.contains("inno") || lowerName.hasSuffix("setup.exe")
+        if !isDir {
+            let desc = InnoExtractor.describe(source)
+            appendLog("[import] detect \(source.lastPathComponent): \(desc)")
+            let detected = InnoExtractor.isInstaller(source)
+            appendLog("[import] detection: isInstaller=\(detected) likelySetup=\(likelySetup)")
+            if detected || likelySetup {
+                await unpackInstaller(source)
+                return
+            }
         }
         do {
             let item = try GameFileStore.importItem(from: source)
@@ -214,15 +226,19 @@ struct ContentView: View {
 
     @MainActor
     private func unpackInstaller(_ source: URL) async {
-        let didAccess = source.startAccessingSecurityScopedResource()
-        defer { if didAccess { source.stopAccessingSecurityScopedResource() } }
-
         unpacking = true
         unpackProgress = 0.0
         unpackText = "Reading installer..."
         appendLog("[import] unpacking Inno Setup installer \(source.lastPathComponent) (large file, please wait)...")
 
         let gameRoot = GameFileStore.gameDirectory
+        let oldCopy = gameRoot.appendingPathComponent(source.lastPathComponent)
+        if oldCopy.standardizedFileURL != source.standardizedFileURL,
+           FileManager.default.fileExists(atPath: oldCopy.path) {
+            try? FileManager.default.removeItem(at: oldCopy)
+            appendLog("[import] removed old copied installer from Game")
+        }
+
         let poller = Task {
             while !Task.isCancelled {
                 let p = InnoExtractor.progress()
@@ -245,7 +261,12 @@ struct ContentView: View {
 
         poller.cancel()
         unpacking = false
-        appendLog("[import] installer unpack \(result.ok ? "PASS" : "FAIL"): files=\(result.files) bytes=\(result.bytes)")
+        if result.ok {
+            appendLog("[import] unpack PASS: files=\(result.files) bytes=\(result.bytes)")
+        } else {
+            let reason = result.logLines.last ?? "unknown error"
+            appendLog("[import] unpack FAILED: \(reason)")
+        }
         for line in result.logLines {
             appendLog("[inno] \(line)")
         }
