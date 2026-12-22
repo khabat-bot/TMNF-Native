@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ContentView: View {
@@ -9,8 +10,6 @@ struct ContentView: View {
     @State private var showImportChoice = false
     @State private var showFileImporter = false
     @State private var showFolderImporter = false
-    @State private var showShareSheet = false
-    @State private var shareURL: URL?
 
     private var version: String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
@@ -41,7 +40,7 @@ struct ContentView: View {
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.9))
 
-                    Text("Step 4: game import and Win32 startup")
+                    Text("Step 5: D3D9 to Metal")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.65))
 
@@ -55,13 +54,23 @@ struct ContentView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    Button {
-                        exportLog()
-                    } label: {
-                        Label("Export log", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
+                    HStack(spacing: 8) {
+                        Button {
+                            exportLog()
+                        } label: {
+                            Label("Export log", systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            copyLog()
+                        } label: {
+                            Label("Copy log", systemImage: "doc.on.doc")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
 
                     Text("Emulator core by rstreefland (tmnf-wasm)")
                         .font(.footnote)
@@ -142,11 +151,6 @@ struct ContentView: View {
                 appendLog("[import] FAILED: \(error.localizedDescription)")
             }
         }
-        .sheet(isPresented: $showShareSheet) {
-            if let shareURL {
-                ShareSheet(items: [shareURL])
-            }
-        }
     }
 
     private func runStartupIfNeeded() {
@@ -192,11 +196,16 @@ struct ContentView: View {
     }
 
     private func exportLog() {
-        if let url = LogFileExporter.write(logLines) {
-            shareURL = url
-            showShareSheet = true
-        } else {
+        guard let url = LogFileExporter.write(logLines) else {
             appendLog("[export] FAILED: could not write log file")
+            return
         }
+        LogSharePresenter.present(fileURL: url)
+    }
+
+    private func copyLog() {
+        let text = logLines.joined(separator: "\n") + "\n"
+        UIPasteboard.general.string = text
+        appendLog("[export] Log copied to clipboard.")
     }
 }
