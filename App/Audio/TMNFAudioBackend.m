@@ -122,7 +122,7 @@ int tmnf_audio_backend_play_single(uint32_t source_id, const TmnfAudioClip *clip
                     ? AVAudioPlayerNodeBufferLoops
                     : (AVAudioPlayerNodeBufferOptions)0;
                 __weak TmnfAudioBackend *weakBackend = b;
-                [src.player scheduleBuffer:buffer at:nil options:options completionHandler:^{
+                [src.player scheduleBuffer:buffer atTime:nil options:options completionHandler:^{
                     dispatch_async(dispatch_get_main_queue(), ^{
                         TmnfAudioBackend *strongBackend = weakBackend;
                         if (!strongBackend) return;
