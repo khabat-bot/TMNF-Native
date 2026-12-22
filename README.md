@@ -6,4 +6,4 @@ The emulator behind it is the browser port by **rstreefland**: https://github.co
 
 The game itself is not in this repo. The user owns TrackMania Nations Forever on Steam and supplies their own TmForever.exe and game files at runtime. No Steam content is committed here.
 
-Status: step 2 done — the C x86 interpreter core and its self-test are in the app; Step 1 IPA and architecture in `ARCHITECTURE.md` (see issue #1).
+Status: step 3 done — synthetic PE32 loader and Win32 HLE hand-off self-test are in the app; architecture in `ARCHITECTURE.md` (see issue #1).

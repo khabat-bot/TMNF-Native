@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @State private var selfTest = SelfTestResult.failedRead()
+    @State private var peTest = PeSelfTestResult.failedRead()
     @State private var logLines: [String] = []
     @State private var didRun = false
 
@@ -34,7 +35,7 @@ struct ContentView: View {
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.9))
 
-                    Text("Step 2: C x86 core self-test")
+                    Text("Step 3: PE loader self-test")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.65))
 
@@ -53,23 +54,32 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Circle()
-                            .fill(selfTest.passed ? Color.green : Color.red)
+                            .fill(peTest.passed ? Color.green : Color.red)
                             .frame(width: 10, height: 10)
 
-                        Text(selfTest.passed ? "Self-test PASS" : "Self-test FAIL")
+                        Text(peTest.passed ? "PE self-test PASS" : "PE self-test FAIL")
                             .font(.headline)
                             .foregroundStyle(.white)
                     }
 
-                    Text(selfTest.registerLine)
+                    Text(peTest.summaryLine)
                         .font(.caption.monospaced())
                         .foregroundStyle(.white.opacity(0.9))
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Text(selfTest.executionLine)
+                    Text(peTest.detailLine)
                         .font(.caption2.monospaced())
                         .foregroundStyle(.white.opacity(0.7))
                         .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(selfTest.passed ? Color.green : Color.red)
+                            .frame(width: 7, height: 7)
+                        Text("x86 core self-test \(selfTest.passed ? "PASS" : "FAIL")")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
 
                     InAppLogPanel(lines: logLines)
                         .frame(maxHeight: .infinity, alignment: .top)
@@ -79,20 +89,23 @@ struct ContentView: View {
             .padding(20)
         }
         .task {
-            runSelfTestIfNeeded()
+            runSelfTestsIfNeeded()
         }
     }
 
-    private func runSelfTestIfNeeded() {
+    private func runSelfTestsIfNeeded() {
         guard !didRun else { return }
         didRun = true
 
-        let result = NativeCore.runSelfTest()
-        selfTest = result
-        logLines = [
-            "[launch] \(version)",
-            result.logLine,
-            result.detailsLine
-        ]
+        let x86 = NativeCore.runSelfTest()
+        let pe = PELoader.runSelfTest()
+        selfTest = x86
+        peTest = pe
+
+        var lines: [String] = ["[launch] \(version)"]
+        lines.append(contentsOf: pe.logLines.map { "[pe] \($0)" })
+        lines.append("[x86] \(x86.logLine)")
+        lines.append("[x86] \(x86.detailsLine)")
+        logLines = lines
     }
 }

@@ -30,12 +30,56 @@ typedef struct TmnfSelfTestResult {
     uint32_t code_bytes;
 } TmnfSelfTestResult;
 
+typedef struct TmnfPeInfo {
+    int ok;
+    int refused;
+    uint32_t image_base;
+    uint32_t preferred_base;
+    uint32_t entry_point;
+    uint32_t image_size;
+    uint32_t section_count;
+    uint32_t relocations_applied;
+} TmnfPeInfo;
+
+typedef struct TmnfPeSelfTestResult {
+    int passed;
+    int loaded;
+    int entry_reached;
+    int hle_called;
+    int refused_bad_pe;
+    uint32_t hle_number;
+    uint32_t call_eax;
+    uint32_t call_ebx;
+    uint32_t call_ecx;
+    uint32_t call_edx;
+    uint32_t call_return_eip;
+    uint32_t stop_reason;
+    uint32_t final_eip;
+    uint32_t entry_point;
+    uint32_t image_base;
+    uint32_t preferred_base;
+    uint32_t section_count;
+    uint32_t relocations_applied;
+    uint32_t pe_bytes;
+    uint64_t instructions;
+} TmnfPeSelfTestResult;
+
 /* The host owns the guest memory and gives its base pointer to the core. */
 int tmnf_core_init(uint8_t *memory, uint32_t size);
 void tmnf_core_set_callbacks(const TmnfCoreCallbacks *callbacks);
 
 /* Runs the hand-assembled x86 blob and returns the last result. */
 const TmnfSelfTestResult *tmnf_self_test_run(void);
+
+/* Loads a PE32 x86 image into guest memory. force_base == 0 uses its preferred base. */
+int tmnf_pe_load(uint8_t *guest_memory, uint32_t guest_size,
+                 const uint8_t *file, uint32_t file_size,
+                 uint32_t force_base, TmnfPeInfo *info,
+                 char *log, size_t log_cap);
+
+/* Runs the synthetic PE test and a bad-file refusal check. */
+const TmnfPeSelfTestResult *tmnf_pe_self_test_run(void);
+const char *tmnf_pe_last_log(void);
 
 #ifdef __cplusplus
 }
