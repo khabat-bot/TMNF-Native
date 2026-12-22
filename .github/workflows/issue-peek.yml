@@ -1,0 +1,37 @@
+name: Issue peek
+
+on:
+  push:
+    branches: [issue-poll]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  peek:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print newest issue comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsS \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/khabat-bot/TMNF-Native/issues/1/comments?per_page=100" \
+            -o comments.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open("comments.json"))
+          print("COMMENT_COUNT", len(data))
+          c = data[-1]
+          print("NEWEST_ID", c["id"])
+          print("NEWEST_CREATED_AT", c["created_at"])
+          print("BODY_START")
+          print(c["body"])
+          print("BODY_END")
+          PY
+          exit 1
