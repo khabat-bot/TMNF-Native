@@ -1,13 +1,13 @@
-Export log is fixed on `main` in its own commit `f1f88d3` (Step 5 is `35e3a4e`). **Build unsigned IPA** passed (job 157998962887). Version is now **0.5.1 (6)**.
+Inno Setup unpacking is in on `main` in commit `dab7819`. **Build unsigned IPA** passed (job 158011826131). Version is now **0.5.2 (7)**.
 
 **What changed**
-- Replaced the SwiftUI `.sheet` share sheet with a UIKit `UIActivityViewController` presented from the window's top-most view controller on the main thread. There is no blank presented controller.
-- If the log file cannot be written or its URL is nil, **Export log** does not open the share sheet; it appends `[export] FAILED: could not write log file` to the log.
-- Added **Copy log**: it puts the whole log text on `UIPasteboard.general.string` and appends `[export] Log copied to clipboard.` to the log as the confirmation.
-- The Log panel stays usable after the share sheet is dismissed.
+- Ported the Inno Setup 5.2.3 unpacker to C under `App/Core/TMNFInno.c` + `App/Core/lzma_dec.c`: detects the 7-Zip SFX + `idska32` slice (and direct Inno Setup installers), reads Block 0/Block 1, decompresses LZMA1, extracts the `{app}` file tree, extracts `d3dx9_30.dll` from the MSZIP CAB (using zlib), patches `nadeo.ini`, and builds `Config/checksum.txt`.
+- The import flow now detects an Inno Setup installer and unpacks it into `Application Support/TMNFNative/Game/` instead of only copying it. The old file/folder copy paths are unchanged.
+- A progress overlay is shown while unpacking: reading the installer, then done/total files and MB unpacked.
+- After unpacking, startup looks for `Game/TmForever.exe` first, so it should no longer log `TmForever.exe not found; running synthetic import PE instead`. The synthetic import PE only runs when no real `TmForever.exe` is present.
+- Existing x86, PE and Metal triangle simulator tests still pass, and CI is green.
 
-**How to get the log out now**
-- **Export log** opens the iOS share sheet with `TMNF-Native-log.txt`. If writing fails, the log says so and no sheet opens.
-- **Copy log** copies the whole log; paste it straight into chat.
+**What you should see**
+Import `tmnationsforever_setup.exe` again with **0.5.2 (7)**. The app should show the unpacking progress overlay, log `Inno Setup 5.2 installer detected`, the extracted file count and `Inno unpack PASS`, then `found TmForever.exe at Game/TmForever.exe` and run it. It should not say `TmForever.exe not found; running synthetic import PE instead`.
 
-Please install **0.5.1 (6)** and confirm both **Export log** and **Copy log** work.
+The 530 MB installer is not in CI, so the actual extraction still needs your iPhone check. If it fails, **Copy log** or **Export log** and paste it here.
