@@ -138,8 +138,37 @@ double js_now(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
+/* Little-endian guest dword read that never touches CpuState (so the fault
+ * report cannot overwrite the fault it is reporting). */
+static int startup_guest_read32(uint32_t addr, uint32_t *out) {
+    if (!out || !g_tmnf_guest_base || addr < 0x1000u || addr > g_tmnf_guest_size) return 0;
+    if (g_tmnf_guest_size - addr < 4u) return 0;
+    const uint8_t *p = g_tmnf_guest_base + addr;
+    *out = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return 1;
+}
+
 int tmnf_core_dispatch_hle(void *cpu, uint8_t id) {
-    if (tmnf_d3d9_dispatch_hle(cpu, id)) return 1;
+    CpuState *c = (CpuState *)cpu;
+    uint32_t esp = c ? c->gpr[REG_ESP] : 0u;
+    uint32_t ret_addr = 0u, this_ptr = 0u, obj_type = 0xFFFFFFFFu;
+    int have_ret = c ? startup_guest_read32(esp, &ret_addr) : 0;
+    if (have_ret && startup_guest_read32(esp + 4u, &this_ptr)) {
+        (void)startup_guest_read32(this_ptr + 8u, &obj_type);
+    }
+    if (tmnf_d3d9_dispatch_hle(cpu, id)) {
+        /* 0.15.8: remember D3D9 calls with their guest ret address so the
+         * fault report shows the last 4 Win32 or D3D9 calls. */
+        if (have_ret && id >= 0x80u) {
+            const char *iface = obj_type == 0u ? "IDirect3D9" :
+                                (obj_type == 1u ? "IDirect3DDevice9" : "object");
+            char line[160];
+            snprintf(line, sizeof(line), "D3D9 %s slot=%u ret=0x%08X",
+                     iface, (unsigned)(id - 0x80u), ret_addr);
+            tmnf_win32_note_hle_call(line);
+        }
+        return 1;
+    }
     if (tmnf_dinput8_dispatch_hle(cpu, id)) return 1;
     if (!g_callbacks.hle) return 0;
     return g_callbacks.hle(g_callbacks.context, cpu, id);
@@ -418,6 +447,9 @@ static void startup_log_append(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(g_startup_log + used, sizeof(g_startup_log) - used, fmt, ap);
     va_end(ap);
+    /* 0.15.8: TMNFWin32 keeps its own log length. Keep it at the true end so
+     * the D3D9/Win32 summaries (log_append) do not overwrite these lines. */
+    tmnf_win32_log_resync(g_startup_log, sizeof(g_startup_log));
 }
 
 static void startup_log_make_room(size_t reserve) {
@@ -458,6 +490,67 @@ static const char *fault_kind_name(uint32_t kind) {
         case FAULT_DATA: return "data";
         case FAULT_DIV0: return "div0";
         default: return "unknown";
+    }
+}
+
+/* 0.15.8: which module holds eip and its offset from the image base. */
+static void startup_log_fault_module(uint32_t eip, uint32_t image_base, uint32_t image_size) {
+    if (image_base && image_size && eip >= image_base && eip - image_base < image_size) {
+        startup_log_append("[game] fault: module=TmForever.exe base=0x%08X offset=0x%08X\n",
+                           image_base, eip - image_base);
+    } else {
+        startup_log_append("[game] fault: module=none (eip=0x%08X outside the exe image base=0x%08X size=0x%08X)\n",
+                           eip, image_base, image_size);
+    }
+}
+
+/* 0.15.8: the 8 dwords at esp (the guest stack when it faulted). */
+static void startup_log_fault_stack(const CpuState *c) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t dwords[8];
+    for (int i = 0; i < 8; i++) {
+        if (!startup_guest_read32(esp + (uint32_t)i * 4u, &dwords[i])) {
+            startup_log_append("[game] fault: esp=0x%08X stack=outside guest memory\n", esp);
+            return;
+        }
+    }
+    startup_log_append("[game] fault: esp=0x%08X dwords=%08X %08X %08X %08X %08X %08X %08X %08X\n",
+                       esp, dwords[0], dwords[1], dwords[2], dwords[3],
+                       dwords[4], dwords[5], dwords[6], dwords[7]);
+}
+
+/* 0.15.8: the last 4 Win32 or D3D9 calls with their ret addresses. */
+static void startup_log_fault_calls(void) {
+    char calls[1024];
+    int n = tmnf_win32_fault_calls(calls, sizeof(calls));
+    if (n <= 0) {
+        startup_log_append("[game] calls: none before the fault\n");
+        return;
+    }
+    startup_log_append("[game] calls: last %d before the fault:\n", n);
+    startup_log_append("%s", calls);
+}
+
+/* 0.15.8: one stop report for the game startup and the fault self-test.
+ * On a data fault it adds the fault address, the bytes at eip, the module
+ * offset, the stack dwords and the last Win32/D3D9 calls with rets. */
+static void startup_log_stop(const CpuState *c, uint64_t start_insn, uint32_t stop,
+                             uint32_t image_base, uint32_t image_size) {
+    if (stop == STOP_FAULT) {
+        startup_log_append("[game] stop: stop=%u (fault) eip=0x%08X fault_kind=%s fault_addr=0x%08X instructions=%llu\n",
+                           stop, c->eip, fault_kind_name(c->fault_kind), c->fault_addr,
+                           (unsigned long long)(c->insn_count - start_insn));
+        startup_log_append("[game] regs: eax=0x%08X ebx=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X eflags=0x%08X\n",
+                           c->gpr[REG_EAX], c->gpr[REG_EBX], c->gpr[REG_ECX], c->gpr[REG_EDX],
+                           c->gpr[REG_ESP], c->gpr[REG_EBP], c->gpr[REG_ESI], c->gpr[REG_EDI],
+                           c->eflags);
+        startup_log_append_code(c->eip);
+        startup_log_fault_module(c->eip, image_base, image_size);
+        startup_log_fault_stack(c);
+        startup_log_fault_calls();
+    } else {
+        startup_log_append("[game] stop: stop=%u eip=0x%08X instructions=%llu\n",
+                           stop, c->eip, (unsigned long long)(c->insn_count - start_insn));
     }
 }
 
@@ -580,20 +673,12 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         break;
     }
 
+    /* 0.15.8: make room BEFORE the stop report and summaries, so the fault
+     * lines always fit after truncation (fault report plus the biggest
+     * summaries stay under 64 KB). */
+    startup_log_make_room(65536u);
     if (!synthetic) {
-        if (stop == STOP_FAULT) {
-            startup_log_append("[game] stop: stop=%u (fault) eip=0x%08X fault_kind=%s fault_addr=0x%08X instructions=%llu\n",
-                               stop, c->eip, fault_kind_name(c->fault_kind), c->fault_addr,
-                               (unsigned long long)(c->insn_count - start_insn));
-            startup_log_append("[game] regs: eax=0x%08X ebx=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X eflags=0x%08X\n",
-                               c->gpr[REG_EAX], c->gpr[REG_EBX], c->gpr[REG_ECX], c->gpr[REG_EDX],
-                               c->gpr[REG_ESP], c->gpr[REG_EBP], c->gpr[REG_ESI], c->gpr[REG_EDI],
-                               c->eflags);
-            startup_log_append_code(c->eip);
-        } else {
-            startup_log_append("[game] stop: stop=%u eip=0x%08X instructions=%llu\n",
-                               stop, c->eip, (unsigned long long)(c->insn_count - start_insn));
-        }
+        startup_log_stop(c, start_insn, stop, info.image_base, info.image_size);
     }
     tmnf_core_set_callbacks(NULL);
 
@@ -626,7 +711,6 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         ) ? 1 : 0;
     }
 
-    startup_log_make_room(24576u);
     if (!synthetic && stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
         startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
     }
@@ -700,6 +784,76 @@ const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char 
     const TmnfStartupResult *r = startup_run_bytes(bytes, size, 0u, game_root, 0);
     free(bytes);
     return r;
+}
+
+/* 0.15.8: run a tiny guest snippet that reads outside guest memory
+ * (mov eax, [0xFFFFFFF0]) through the same fault report as startup, then the
+ * D3D9/Win32 summaries, so a test can check tmnf_startup_last_log(). */
+const TmnfStartupResult *tmnf_startup_fault_self_test(void) {
+    memset(&g_startup_result, 0, sizeof(g_startup_result));
+    g_startup_log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    const uint32_t mem_size = 8u * 1024u * 1024u;
+    uint8_t *memory = (uint8_t *)calloc(1u, mem_size);
+    if (!memory) {
+        startup_log_append("Fault self-test FAIL: no guest memory\n");
+        return &g_startup_result;
+    }
+    if (!tmnf_core_init(memory, mem_size)) {
+        startup_log_append("Fault self-test FAIL: core init failed\n");
+        free(memory);
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        return &g_startup_result;
+    }
+    tmnf_win32_reset(NULL);
+    tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
+
+    static const uint8_t code[] = {
+        0xA1, 0xF0, 0xFF, 0xFF, 0xFF,  /* mov eax, [0xFFFFFFF0] */
+        0xC3                            /* ret (not reached) */
+    };
+    memcpy(memory + TMNF_SELF_TEST_CODE_ADDR, code, sizeof(code));
+    CpuState *c = (CpuState *)(memory + CPU_STATE_ADDR);
+    const uint32_t stack = TMNF_SELF_TEST_STACK_TOP;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        mem_w32(c, stack + i * 4u, 0x5A5A0000u + i);
+    }
+    c->gpr[REG_EAX] = 0xAAAAAAAAu;
+    c->gpr[REG_EBX] = 0xBBBBBBBBu;
+    c->gpr[REG_ECX] = 0xCCCCCCCCu;
+    c->gpr[REG_EDX] = 0xDDDDDDDDu;
+    c->gpr[REG_ESI] = 0x51515151u;
+    c->gpr[REG_EDI] = 0x71717171u;
+    c->gpr[REG_EBP] = stack + 0x40u;
+    c->gpr[REG_ESP] = stack;
+    c->eflags = 0x00000202u;
+    c->eip = TMNF_SELF_TEST_CODE_ADDR;
+
+    uint64_t start_insn = c->insn_count;
+    uint32_t stop = x86_run(16u);
+    startup_log_stop(c, start_insn, stop, 0x00400000u, 0x00020000u);
+    /* The summaries use TMNFWin32's log_append; they must not overwrite the
+     * [game] fault lines written by startup_log_append. */
+    tmnf_d3d9_log_missing_summary();
+    tmnf_win32_log_summary();
+    g_startup_result.stop_reason = stop;
+    g_startup_result.stop_eip = c->eip;
+    g_startup_result.instructions = c->insn_count;
+    g_startup_result.passed = (stop == STOP_FAULT && c->fault_kind == FAULT_DATA &&
+                               c->fault_addr == 0xFFFFFFF0u) ? 1 : 0;
+    startup_log_append("Fault self-test %s: stop=%u eip=0x%08X fault_kind=%s fault_addr=0x%08X instructions=%llu\n",
+                       g_startup_result.passed ? "PASS" : "FAIL", stop, c->eip,
+                       fault_kind_name(c->fault_kind), c->fault_addr,
+                       (unsigned long long)(c->insn_count - start_insn));
+
+    tmnf_core_set_callbacks(NULL);
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(memory);
+    return &g_startup_result;
 }
 
 const char *tmnf_startup_last_log(void) {

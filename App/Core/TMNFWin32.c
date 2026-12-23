@@ -90,6 +90,12 @@ static int g_missing_calls = 0;
 static char g_last20[20][384];
 static int g_last20_count = 0;
 static int g_last20_next = 0;
+/* 0.15.8: last 4 Win32 or D3D9 calls with their guest ret addresses, copied
+ * into the startup log when the game stops on a fault. */
+#define WIN32_FAULT_CALLS 4
+static char g_fault_calls[WIN32_FAULT_CALLS][160];
+static int g_fault_call_count = 0;
+static int g_fault_call_next = 0;
 static uint32_t g_last_error = 0;
 static uint8_t g_tls_used[64];
 static uint32_t g_tls[64];
@@ -5427,6 +5433,8 @@ void tmnf_win32_reset(const char *game_root) {
     g_missing_calls = 0;
     memset(g_last20, 0, sizeof(g_last20));
     g_last20_count = 0; g_last20_next = 0;
+    memset(g_fault_calls, 0, sizeof(g_fault_calls));
+    g_fault_call_count = 0; g_fault_call_next = 0;
     g_last_error = 0;
     memset(g_tls_used, 0, sizeof(g_tls_used));
     memset(g_tls, 0, sizeof(g_tls));
@@ -5525,6 +5533,22 @@ void tmnf_win32_set_log(char *buf, size_t cap) {
     }
 }
 
+/* 0.15.8: TMNFCore's startup_log_append writes straight into g_startup_log
+ * (and truncates it in startup_log_make_room), which left g_log_len behind.
+ * The next log_append then wrote at the stale offset and overwrote the
+ * [game] fault lines. Recompute the length from the buffer. */
+void tmnf_win32_log_resync(char *buf, size_t cap) {
+    if (!buf) return;
+    g_log = buf;
+    g_log_cap = cap;
+    size_t len = 0u;
+    if (cap > 0u) {
+        while (len < cap - 1u && buf[len] != '\0') len++;
+        buf[cap - 1u] = '\0';
+    }
+    g_log_len = len;
+}
+
 uint32_t tmnf_win32_register_import(const char *dll, const char *name) {
     if (!dll || !name) return 0u;
     for (int i = 0; i < g_import_count; i++) {
@@ -5576,6 +5600,35 @@ static void remember_call(const char *line) {
     snprintf(g_last20[g_last20_next], sizeof(g_last20[0]), "%s", line);
     g_last20_next = (g_last20_next + 1) % 20;
     if (g_last20_count < 20) g_last20_count++;
+}
+
+static void remember_fault_call(const char *line) {
+    if (!line || !*line) return;
+    snprintf(g_fault_calls[g_fault_call_next], sizeof(g_fault_calls[0]), "%s", line);
+    g_fault_call_next = (g_fault_call_next + 1) % WIN32_FAULT_CALLS;
+    if (g_fault_call_count < WIN32_FAULT_CALLS) g_fault_call_count++;
+}
+
+void tmnf_win32_note_hle_call(const char *line) {
+    remember_fault_call(line);
+}
+
+/* Copies the last Win32 or D3D9 calls (oldest first, one per line) into out
+ * for the startup fault report. Returns how many lines were written. */
+int tmnf_win32_fault_calls(char *out, size_t cap) {
+    if (!out || cap == 0u) return 0;
+    out[0] = '\0';
+    int n = g_fault_call_count < WIN32_FAULT_CALLS ? g_fault_call_count : WIN32_FAULT_CALLS;
+    if (n <= 0) return 0;
+    int start = g_fault_call_count < WIN32_FAULT_CALLS ? 0 : g_fault_call_next;
+    size_t used = 0u;
+    for (int i = 0; i < n; i++) {
+        int k = snprintf(out + used, cap - used, "  %s\n",
+                         g_fault_calls[(start + i) % WIN32_FAULT_CALLS]);
+        if (k < 0 || (size_t)k >= cap - used) break;
+        used += (size_t)k;
+    }
+    return n;
 }
 
 static void log_args(CpuState *c, uint32_t nargs, char *buf, size_t cap) {
@@ -5633,6 +5686,7 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     }
     Win32Import *imp = &g_imports[thunk_id];
     g_call_count++;
+    uint32_t caller_ret = gr32(c->gpr[REG_ESP]);
     const Win32StubDef *stub = imp->def ? NULL : find_stub_def(imp->dll, imp->name);
     uint32_t nargs = imp->def ? imp->def->nargs : (stub ? stub->nargs : 4u);
     int is_cdecl = is_cdecl_name(imp->dll, imp->name);
@@ -5649,6 +5703,12 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
              argbuf, sizeof(argbuf));
     char line[320];
     snprintf(line, sizeof(line), "#%d %s!%s args=(%s)", g_call_count, imp->dll, imp->name, argbuf);
+    {
+        char fault_line[160];
+        snprintf(fault_line, sizeof(fault_line), "Win32 #%d %.40s!%.64s ret=0x%08X",
+                 g_call_count, imp->dll, imp->name, caller_ret);
+        remember_fault_call(fault_line);
+    }
     int should_log = 0;
     if (!imp->logged) {
         imp->logged = 1u;
