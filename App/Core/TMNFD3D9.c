@@ -2480,12 +2480,17 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
     uint8_t *temp = NULL;
     const uint32_t temp_size = 128u * 1024u * 1024u;
     temp = (uint8_t *)calloc(1u, temp_size);
     if (temp) {
         g_tmnf_guest_base = temp;
         g_tmnf_guest_size = temp_size;
+        /* The game's startup run leaves the guest heap cursor wherever it
+         * spent it (mapped .pak files, D3D9 surfaces). The temp memory only
+         * has a 16 MB heap window, so start it at WIN32_HEAP_START. */
+        tmnf_win32_heap_rewind(0u);
     } else if (!g_tmnf_guest_base) {
         if (log) snprintf(log, log_cap, "D3D9 synthetic draw FAIL: no guest memory");
         return 0;
@@ -2495,6 +2500,7 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     uint8_t p_center[4] = {0,0,0,0}, p_tri[4] = {0,0,0,0}, p_bg[4] = {0,0,0,0};
     int have_capture = 0;
     uint32_t cap_w = 0u;
+    const char *stage = "vtable";
 
     d3d9_init_if_needed();
     (void)tmnf_d3d9_direct3d_create9(0x20u);
@@ -2518,14 +2524,17 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     gw32(pp + 4u, 64u);
     uint32_t a[8];
     a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
     (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
     uint32_t dev = gr32(outDev);
     if (dev != D3D9_DEV_OBJ) goto done;
 
+    stage = "CreateVertexBuffer";
     a[0] = 7u * 24u; a[1] = 0u; a[2] = 0x142u; a[3] = 0u; a[4] = outVB; a[5] = 0u;
     (void)d3d9_st_call(dev, 26u, a, 6);
     uint32_t vb_obj = gr32(outVB);
     if (!vb_obj) goto done;
+    stage = "VB Lock";
     a[0] = 0u; a[1] = 0u; a[2] = vbDataPtr; a[3] = 0u;
     (void)d3d9_st_call(vb_obj, 11u, a, 4);
     uint32_t vb_data = gr32(vbDataPtr);
@@ -2542,10 +2551,12 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     }
     (void)d3d9_st_call(vb_obj, 12u, NULL, 0);
 
+    stage = "CreateIndexBuffer";
     a[0] = 12u; a[1] = 0u; a[2] = 101u; a[3] = 0u; a[4] = outIB; a[5] = 0u;
     (void)d3d9_st_call(dev, 27u, a, 6);
     uint32_t ib_obj = gr32(outIB);
     if (!ib_obj) goto done;
+    stage = "IB Lock";
     a[0] = 0u; a[1] = 0u; a[2] = ibDataPtr; a[3] = 0u;
     (void)d3d9_st_call(ib_obj, 11u, a, 4);
     uint32_t ib_data = gr32(ibDataPtr);
@@ -2556,10 +2567,12 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     }
     (void)d3d9_st_call(ib_obj, 12u, NULL, 0);
 
+    stage = "CreateTexture";
     a[0] = 8u; a[1] = 8u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
     (void)d3d9_st_call(dev, 23u, a, 8);
     uint32_t tex_obj = gr32(outTex);
     if (!tex_obj) goto done;
+    stage = "Texture LockRect";
     a[0] = 0u; a[1] = lockedRect; a[2] = 0u; a[3] = 0u;
     (void)d3d9_st_call(tex_obj, 19u, a, 4);
     uint32_t tex_bits = gr32(lockedRect + 4u);
@@ -2594,6 +2607,7 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     (void)d3d9_st_call(dev, 42u, NULL, 0);
     draws = g_d3d9_frame_draw_count;
     g_d3d9_capture_next = 1;
+    stage = "Present/capture";
     a[0] = 0u; a[1] = 0u; a[2] = 0u; a[3] = 0u;
     (void)d3d9_st_call(dev, 17u, a, 4);
     if (g_d3d9_capture && g_d3d9_capture_w >= 64u && g_d3d9_capture_h >= 64u) {
@@ -2626,12 +2640,14 @@ done:
                      vtable_ok ? "ok" : "bad");
         } else {
             snprintf(log, log_cap,
-                     "D3D9 synthetic draw FAIL: no Metal readback (draws=%u, cap_w=%u)", draws, cap_w);
+                     "D3D9 synthetic draw FAIL at %s: no Metal readback (draws=%u, cap_w=%u, heap_before=0x%08X heap_now=0x%08X)",
+                     stage, draws, cap_w, saved_heap, tmnf_win32_heap_mark());
         }
     }
     if (temp) {
         g_tmnf_guest_base = saved_base;
         g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
         free(temp);
     }
     return pass;
