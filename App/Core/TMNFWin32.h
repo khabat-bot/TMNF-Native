@@ -37,5 +37,6 @@ int tmnf_win32_rpc_self_test(char *log, size_t log_cap);
 int tmnf_win32_bink_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_assemble_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_dot_self_test(char *log, size_t log_cap);
 
 #endif
