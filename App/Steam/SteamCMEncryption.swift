@@ -157,6 +157,24 @@ enum SteamCMHandshake {
         0xE9, 0x63, 0xA2, 0xBB, 0x88, 0x19, 0x28, 0xE0, 0xE7, 0x14, 0xC0, 0x42, 0x89, 0x02, 0x01, 0x11
     ]
 
+    /// Some phone logs show the handshake with the bare message ids 1 and 3
+    /// (the frames are Multi batches, but a bare legacy request would use
+    /// those ids). Returns the message relabelled as 1303/1305 when the body
+    /// looks like a handshake payload.
+    static func coerceHandshakeEMsg(_ message: SteamIncomingMessage) -> SteamIncomingMessage? {
+        switch message.rawEMsg {
+        case 1 where message.body.count >= 24:
+            let version = message.body.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }.littleEndian
+            let universe = message.body.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }.littleEndian
+            guard version == 1, universe >= 1, universe <= 3 else { return nil }
+            return SteamIncomingMessage(rawEMsg: requestEMsg, isProtobuf: message.isProtobuf, header: message.header, body: message.body)
+        case 3 where message.body.count >= 4:
+            return SteamIncomingMessage(rawEMsg: resultEMsg, isProtobuf: message.isProtobuf, header: message.header, body: message.body)
+        default:
+            return nil
+        }
+    }
+
     /// Nonce at the end of a ChannelEncryptRequest body:
     /// u32 protocol, u32 universe, 16 byte nonce.
     static func nonce(fromRequestBody body: Data) -> Data? {

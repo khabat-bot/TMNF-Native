@@ -372,7 +372,7 @@ final class SteamCMClient {
     }
 
     private func handleMessageData(_ data: Data) {
-        guard let message = try? SteamMessageCodec.decode(data) else {
+        guard var message = try? SteamMessageCodec.decode(data) else {
             log("CM: dropped a frame that did not decode (\(data.count) bytes)")
             return
         }
@@ -381,6 +381,9 @@ final class SteamCMClient {
         if framesLogged < 8 {
             framesLogged += 1
             log("CM: frame EMsg=\(message.rawEMsg) (\(data.count) bytes)")
+        }
+        if let coerced = SteamCMHandshake.coerceHandshakeEMsg(message) {
+            message = coerced
         }
         if message.rawEMsg == SteamMessageCodec.multiEMsg {
             if let parts = try? SteamMessageCodec.unpackMulti(message.body) {
