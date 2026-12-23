@@ -5,3 +5,4 @@
 #include "Core/TMNFDInput8.h"
 #include "Core/TMNFInno.h"
 #include "Audio/TMNFAudio.h"
+#include "Steam/SteamPresence.h"
