@@ -22,6 +22,15 @@ struct GameTopBar: View {
 
             Spacer(minLength: 4)
 
+            if model.isGameActive {
+                pill("Stop", active: false) {
+                    model.commands.stop()
+                }
+            } else {
+                pill("Start", active: false) {
+                    model.commands.start()
+                }
+            }
             pill(inputModel.editing ? "Done" : "Edit", active: inputModel.editing) {
                 inputModel.setEditing(!inputModel.editing)
             }

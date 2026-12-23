@@ -13,7 +13,8 @@ enum GamePhase: Equatable {
 }
 
 /// Handlers the game layer installs later. They are called on the game queue,
-/// not on the main thread.
+/// not on the main thread. The Start/Stop commands use `session`
+/// (`GameSession` in `App/Game/`) instead.
 struct GameScreenHandlers {
     var start: (() -> Void)?
     var stop: (() -> Void)?
@@ -105,6 +106,7 @@ final class GameScreenBridge: @unchecked Sendable {
 @MainActor
 final class GameScreenModel: ObservableObject {
     @Published private(set) var phase: GamePhase = .idle
+    @Published private(set) var gameState: GameSessionState = .idle
     @Published var logLines: [String] = []
     @Published var showLog = false
     @Published private(set) var startupLine: String?
@@ -131,6 +133,10 @@ final class GameScreenModel: ObservableObject {
     /// Commands for the Win32/CPU layer (`start`, `stop`, `isRunning`).
     private(set) var commands: GameScreenCommands!
 
+    /// Game start glue (`App/Game/GameSession.swift`). It owns its own
+    /// background queue and runs the startup entry off the main thread.
+    let session: GameSession
+
     private let gameQueue = DispatchQueue(label: "com.khabat.tmnf.native.game", qos: .userInitiated)
     private let stateBox: GameScreenStateBox
     private var startupRequested = false
@@ -143,6 +149,8 @@ final class GameScreenModel: ObservableObject {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         self.versionLine = "\(short) (\(build))"
+        let session = GameSession()
+        self.session = session
         self.commands = GameScreenCommands(
             start: { [weak self] in
                 Task { @MainActor in self?.requestStart() }
@@ -154,16 +162,31 @@ final class GameScreenModel: ObservableObject {
         )
         GameScreenBridge.shared.commands = commands
         GameScreenBridge.shared.model = self
+        session.onStateChange = { [weak self] state in
+            Task { @MainActor [weak self] in self?.apply(state: state) }
+        }
+        session.onLogLine = { [weak self] line in
+            Task { @MainActor [weak self] in self?.appendLog(line) }
+        }
         appendLog("[screen] game screen ready, version \(versionLine)")
     }
 
     // MARK: Status
 
     var statusLine: String {
+        let game = "game: \(gameState.text)"
         if let startupLine, !startupLine.isEmpty {
-            return "v\(versionLine) · \(startupLine)"
+            return "v\(versionLine) · \(game) · \(startupLine)"
         }
-        return "v\(versionLine) · startup: not run"
+        return "v\(versionLine) · \(game) · startup: not run"
+    }
+
+    /// True while a game run is starting or running.
+    var isGameActive: Bool {
+        switch gameState {
+        case .starting, .running: return true
+        case .idle, .stopped: return false
+        }
     }
 
     /// Runs the startup check on the game queue and shows its last summary
@@ -207,40 +230,37 @@ final class GameScreenModel: ObservableObject {
     // MARK: Game start / stop
 
     private func requestStart() {
-        if phase == .starting || phase == .running { return }
-        guard let handler = handlers.start else {
-            appendLog("[game] start requested: no game start handler set yet")
-            return
-        }
-        phase = .starting
+        guard !isGameActive else { return }
         appendLog("[game] start requested")
-        gameQueue.async { [weak self] in
-            handler()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.stateBox.setRunning(true)
-                self.phase = .running
-                self.appendLog("[game] game running")
-            }
-        }
+        session.start()
     }
 
     private func requestStop() {
-        if phase == .idle || phase == .stopping { return }
-        guard let handler = handlers.stop else {
-            appendLog("[game] stop requested: no game stop handler set yet")
-            return
-        }
-        phase = .stopping
+        guard isGameActive else { return }
         appendLog("[game] stop requested")
-        gameQueue.async { [weak self] in
-            handler()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.stateBox.setRunning(false)
-                self.phase = .idle
-                self.appendLog("[game] game stopped")
-            }
+        session.stop()
+    }
+
+    /// Applies a `GameSession` state on the main actor: updates the phase,
+    /// the running flag and the log panel.
+    private func apply(state: GameSessionState) {
+        gameState = state
+        switch state {
+        case .idle:
+            phase = .idle
+            stateBox.setRunning(false)
+        case .starting:
+            phase = .starting
+            stateBox.setRunning(false)
+            appendLog("[game] starting")
+        case .running:
+            phase = .running
+            stateBox.setRunning(true)
+            appendLog("[game] game running")
+        case .stopped(let reason):
+            phase = .idle
+            stateBox.setRunning(false)
+            appendLog("[game] game stopped (\(reason))")
         }
     }
 }
