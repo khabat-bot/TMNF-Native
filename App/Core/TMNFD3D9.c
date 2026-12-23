@@ -2451,12 +2451,6 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     (void)d3d9_st_call(dev, 89u, a, 1);
     a[0] = ib_obj;
     (void)d3d9_st_call(dev, 104u, a, 1);
-    a[0] = 0u; a[1] = tex_obj;
-    (void)d3d9_st_call(dev, 65u, a, 2);
-    a[0] = 0u; a[1] = 1u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);
-    a[0] = 0u; a[1] = 2u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);
-    a[0] = 0u; a[1] = 5u; a[2] = 2u; (void)d3d9_st_call(dev, 69u, a, 3);
-    a[0] = 0u; a[1] = 6u; a[2] = 2u; (void)d3d9_st_call(dev, 69u, a, 3);
     gw32(viewportPtr + 0u, 0u); gw32(viewportPtr + 4u, 0u);
     gw32(viewportPtr + 8u, 64u); gw32(viewportPtr + 12u, 64u);
     gwf32(viewportPtr + 16u, 0.0f); gwf32(viewportPtr + 20u, 1.0f);
@@ -2466,6 +2460,12 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     (void)d3d9_st_call(dev, 41u, NULL, 0);
     a[0] = 4u; a[1] = 0u; a[2] = 1u;
     (void)d3d9_st_call(dev, 81u, a, 3);
+    a[0] = 0u; a[1] = tex_obj;
+    (void)d3d9_st_call(dev, 65u, a, 2);
+    a[0] = 0u; a[1] = 1u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);
+    a[0] = 0u; a[1] = 2u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);
+    a[0] = 0u; a[1] = 5u; a[2] = 2u; (void)d3d9_st_call(dev, 69u, a, 3);
+    a[0] = 0u; a[1] = 6u; a[2] = 2u; (void)d3d9_st_call(dev, 69u, a, 3);
     a[0] = 4u; a[1] = 0u; a[2] = 0u; a[3] = 7u; a[4] = 0u; a[5] = 2u;
     (void)d3d9_st_call(dev, 82u, a, 6);
     (void)d3d9_st_call(dev, 42u, NULL, 0);
