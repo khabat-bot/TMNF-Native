@@ -2916,6 +2916,164 @@ static int win_rpc_uuid_hash(CpuState *c) {
     return win_ret(c, 2u, h);
 }
 
+/* ---- binkw32: Bink 1.x video (RAD Game Tools) ----------------------------
+ * TmForever.exe imports these by their stdcall-decorated names (@N = args * 4).
+ * There is no video playback yet: every call logs one line and returns a
+ * harmless value (1 / 0 / NULL). The stack pops match the @N suffix exactly. */
+static void *g_bink_sound_open = NULL;
+static void *g_bink_sound_param = NULL;
+
+static int win_bink_set_sound_system(CpuState *c) {
+    uint32_t open = arg(c, 0), param = arg(c, 1);
+    g_bink_sound_open = (void *)(uintptr_t)open;
+    g_bink_sound_param = (void *)(uintptr_t)param;
+    log_append("BINK BinkSetSoundSystem(open=0x%08X, param=0x%08X) -> 1 (stored)\n", open, param);
+    return win_ret(c, 2u, 1u);
+}
+static int win_bink_open(CpuState *c) {
+    char name[260]; guest_cstr(arg(c, 0), name, sizeof(name));
+    log_append("BINK BinkOpen(\"%s\", flags=0x%08X) -> NULL\n", name, arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_close(CpuState *c) {
+    log_append("BINK BinkClose(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_wait(CpuState *c) {
+    log_append("BINK BinkWait(0x%08X) -> 0 (ready)\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_do_frame(CpuState *c) {
+    log_append("BINK BinkDoFrame(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_next_frame(CpuState *c) {
+    log_append("BINK BinkNextFrame(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_copy_to_buffer(CpuState *c) {
+    log_append("BINK BinkCopyToBuffer(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 7u, 0u);
+}
+static int win_bink_copy_to_buffer_rect(CpuState *c) {
+    log_append("BINK BinkCopyToBufferRect(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 11u, 0u);
+}
+static int win_bink_pause(CpuState *c) {
+    log_append("BINK BinkPause(0x%08X, %u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_set_volume(CpuState *c) {
+    log_append("BINK BinkSetVolume(0x%08X, %u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_set_pan(CpuState *c) {
+    log_append("BINK BinkSetPan(0x%08X, %u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_set_sound_on_off(CpuState *c) {
+    log_append("BINK BinkSetSoundOnOff(0x%08X, %u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_set_sound_track(CpuState *c) {
+    log_append("BINK BinkSetSoundTrack(count=%u, tracks=0x%08X) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_set_mix_bins(CpuState *c) {
+    log_append("BINK BinkSetMixBins(0x%08X, track=%u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 4u, 0u);
+}
+static int win_bink_set_mix_bin_volumes(CpuState *c) {
+    log_append("BINK BinkSetMixBinVolumes(0x%08X, track=%u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 4u, 0u);
+}
+static int win_bink_goto(CpuState *c) {
+    log_append("BINK BinkGoto(0x%08X, frame=%u, flags=0x%08X) -> 0\n", arg(c, 0), arg(c, 1), arg(c, 2));
+    return win_ret(c, 3u, 0u);
+}
+static int win_bink_set_frame_rate(CpuState *c) {
+    log_append("BINK BinkSetFrameRate(fps=%u, us_per_frame=%u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_set_memory(CpuState *c) {
+    log_append("BINK BinkSetMemory(open=0x%08X, close=0x%08X) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_get_error(CpuState *c) {
+    log_append("BINK BinkGetError -> 0\n");
+    return win_ret(c, 0u, 0u);
+}
+static int win_bink_version(CpuState *c) {
+    log_append("BINK BinkVersion -> 0\n");
+    return win_ret(c, 0u, 0u);
+}
+static int win_bink_set_io_size(CpuState *c) {
+    log_append("BINK BinkSetIOSize(%u) -> 0\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_should_skip(CpuState *c) {
+    log_append("BINK BinkShouldSkip(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_dd_surface_type(CpuState *c) {
+    log_append("BINK BinkDDSurfaceType(0x%08X) -> 0 (unknown)\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_set_video_on_off(CpuState *c) {
+    log_append("BINK BinkSetVideoOnOff(0x%08X, %u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_open_direct_sound(CpuState *c) {
+    log_append("BINK BinkOpenDirectSound(0x%08X) -> NULL\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_open_miles(CpuState *c) {
+    log_append("BINK BinkOpenMiles(0x%08X) -> NULL\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_open_wave_out(CpuState *c) {
+    log_append("BINK BinkOpenWaveOut(0x%08X) -> NULL\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_open_xaudio2(CpuState *c) {
+    log_append("BINK BinkOpenXAudio2(0x%08X) -> NULL\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_logo_address(CpuState *c) {
+    log_append("BINK BinkLogoAddress -> NULL\n");
+    return win_ret(c, 0u, 0u);
+}
+static int win_bink_service(CpuState *c) {
+    log_append("BINK BinkService(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_bink_get_summary(CpuState *c) {
+    uint32_t p = arg(c, 1);
+    if (p && gw_valid(p, 48u)) gzero(p, 48u);
+    log_append("BINK BinkGetSummary(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_get_rects(CpuState *c) {
+    log_append("BINK BinkGetRects(0x%08X, flags=0x%08X) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_register_frame_buffers(CpuState *c) {
+    log_append("BINK BinkRegisterFrameBuffers(0x%08X, count=%u) -> 0\n", arg(c, 0), arg(c, 1));
+    return win_ret(c, 3u, 0u);
+}
+static int win_bink_get_frame_buffers_info(CpuState *c) {
+    log_append("BINK BinkGetFrameBuffersInfo(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 2u, 0u);
+}
+static int win_bink_is_software_cursor(CpuState *c) {
+    log_append("BINK BinkIsSoftwareCursor(0x%08X, %u, %u) -> 0\n", arg(c, 0), arg(c, 1), arg(c, 2));
+    return win_ret(c, 3u, 0u);
+}
+static int win_bink_check_cursor(CpuState *c) {
+    log_append("BINK BinkCheckCursor(0x%08X) -> 0\n", arg(c, 0));
+    return win_ret(c, 5u, 0u);
+}
+
 /* OpenAL32 (cdecl) */
 static int win_al_gen_objects(CpuState *c) {
     uint32_t n = arg(c, 0), out = arg(c, 1);
@@ -3531,6 +3689,11 @@ static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u,
 #define O_SIMPLE(name, nargs, ret) { "OpenAL32.dll", name, nargs, ret, NULL }
 #define O_FN(name, nargs, fn) { "OpenAL32.dll", name, nargs, 0u, fn }
 #define R_FN(name, nargs, fn) { "rpcrt4.dll", name, nargs, 0u, fn }
+/* binkw32 exports are stdcall-decorated: the game imports them with and
+ * without the leading underscore. */
+#define B_FN(name, nargs, fn) \
+    { "binkw32.dll", name, nargs, 0u, fn }, \
+    { "binkw32.dll", "_" name, nargs, 0u, fn }
 /* WS2_32 imports arrive by ordinal (e.g. #115 for WSAStartup) or by name. */
 #define WS_SIMPLE(ord, name, nargs, ret) \
     { "ws2_32.dll", "ord_" #ord, nargs, ret, NULL }, \
@@ -4273,6 +4436,44 @@ static const Win32Def g_defs[] = {
     R_FN("UuidEqual", 3, win_rpc_uuid_equal),
     R_FN("UuidIsNil", 2, win_rpc_uuid_is_nil),
     R_FN("UuidHash", 2, win_rpc_uuid_hash),
+    /* binkw32: Bink 1.x video (0.15.0). Arg counts match the @N suffix
+     * exactly: @4 = 1 arg, @8 = 2, @12 = 3, @16 = 4, @20 = 5, @28 = 7, @44 = 11. */
+    B_FN("BinkSetSoundSystem@8", 2, win_bink_set_sound_system),
+    B_FN("BinkOpen@8", 2, win_bink_open),
+    B_FN("BinkClose@4", 1, win_bink_close),
+    B_FN("BinkWait@4", 1, win_bink_wait),
+    B_FN("BinkDoFrame@4", 1, win_bink_do_frame),
+    B_FN("BinkNextFrame@4", 1, win_bink_next_frame),
+    B_FN("BinkCopyToBuffer@28", 7, win_bink_copy_to_buffer),
+    B_FN("BinkCopyToBufferRect@44", 11, win_bink_copy_to_buffer_rect),
+    B_FN("BinkPause@8", 2, win_bink_pause),
+    B_FN("BinkSetVolume@8", 2, win_bink_set_volume),
+    B_FN("BinkSetPan@8", 2, win_bink_set_pan),
+    B_FN("BinkSetSoundOnOff@8", 2, win_bink_set_sound_on_off),
+    B_FN("BinkSetSoundTrack@8", 2, win_bink_set_sound_track),
+    B_FN("BinkSetMixBins@16", 4, win_bink_set_mix_bins),
+    B_FN("BinkSetMixBinVolumes@16", 4, win_bink_set_mix_bin_volumes),
+    B_FN("BinkGoto@12", 3, win_bink_goto),
+    B_FN("BinkSetFrameRate@8", 2, win_bink_set_frame_rate),
+    B_FN("BinkSetMemory@8", 2, win_bink_set_memory),
+    B_FN("BinkGetError@0", 0, win_bink_get_error),
+    B_FN("BinkVersion@0", 0, win_bink_version),
+    B_FN("BinkSetIOSize@4", 1, win_bink_set_io_size),
+    B_FN("BinkShouldSkip@4", 1, win_bink_should_skip),
+    B_FN("BinkDDSurfaceType@4", 1, win_bink_dd_surface_type),
+    B_FN("BinkSetVideoOnOff@8", 2, win_bink_set_video_on_off),
+    B_FN("BinkOpenDirectSound@4", 1, win_bink_open_direct_sound),
+    B_FN("BinkOpenMiles@4", 1, win_bink_open_miles),
+    B_FN("BinkOpenWaveOut@4", 1, win_bink_open_wave_out),
+    B_FN("BinkOpenXAudio2@4", 1, win_bink_open_xaudio2),
+    B_FN("BinkLogoAddress@0", 0, win_bink_logo_address),
+    B_FN("BinkService@4", 1, win_bink_service),
+    B_FN("BinkGetSummary@8", 2, win_bink_get_summary),
+    B_FN("BinkGetRects@8", 2, win_bink_get_rects),
+    B_FN("BinkRegisterFrameBuffers@12", 3, win_bink_register_frame_buffers),
+    B_FN("BinkGetFrameBuffersInfo@8", 2, win_bink_get_frame_buffers_info),
+    B_FN("BinkIsSoftwareCursor@12", 3, win_bink_is_software_cursor),
+    B_FN("BinkCheckCursor@20", 5, win_bink_check_cursor),
     { NULL, NULL, 0, 0, NULL }
 };
 
@@ -5045,6 +5246,24 @@ static uint32_t win32_missing_result(const char *dll, const char *name) {
     return 0u;
 }
 
+/* Stdcall imports carry the argument byte count in their decorated name:
+ * Foo@8 is 2 args, Foo@12 is 3. The guessed 4 popped 16 bytes and corrupted
+ * the caller's stack (binkw32.dll!BinkSetSoundSystem@8 was the 0.14.0 stop). */
+static int stdcall_nargs_from_name(const char *name, uint32_t *out) {
+    if (!name) return 0;
+    const char *at = strrchr(name, '@');
+    if (!at || !at[1]) return 0;
+    uint32_t bytes = 0u;
+    for (const char *p = at + 1; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        bytes = bytes * 10u + (uint32_t)(*p - '0');
+        if (bytes > 4096u) return 0;
+    }
+    if (bytes == 0u || (bytes % 4u) != 0u) return 0;
+    *out = bytes / 4u;
+    return 1;
+}
+
 int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     (void)context;
     CpuState *c = (CpuState *)cpu_ptr;
@@ -5057,8 +5276,18 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     g_call_count++;
     const Win32StubDef *stub = imp->def ? NULL : find_stub_def(imp->dll, imp->name);
     uint32_t nargs = imp->def ? imp->def->nargs : (stub ? stub->nargs : 4u);
+    int is_cdecl = is_cdecl_name(imp->dll, imp->name);
+    int name_nargs = 0;
+    if (!imp->def && !is_cdecl) {
+        uint32_t decorated = 0u;
+        if (stdcall_nargs_from_name(imp->name, &decorated)) {
+            nargs = decorated;
+            name_nargs = 1;
+        }
+    }
     char argbuf[160];
-    log_args(c, imp->def ? imp->def->nargs : (stub ? nargs : 8u), argbuf, sizeof(argbuf));
+    log_args(c, imp->def ? imp->def->nargs : (name_nargs ? nargs : (stub ? nargs : 8u)),
+             argbuf, sizeof(argbuf));
     char line[320];
     snprintf(line, sizeof(line), "#%d %s!%s args=(%s)", g_call_count, imp->dll, imp->name, argbuf);
     int should_log = 0;
@@ -5075,11 +5304,15 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         g_missing_calls++;
         g_missing_total++;
         record_missing(imp->dll, imp->name);
-        int is_cdecl = is_cdecl_name(imp->dll, imp->name);
         uint32_t fail = is_cdecl ? 0u : win32_missing_result(imp->dll, imp->name);
         log_append("WARNING missing Win32 call: %s!%s args=(%s) -> %s stub nargs=%u%s ret=0x%08X\n",
-                   imp->dll, imp->name, argbuf, is_cdecl ? "cdecl" : (stub ? "stdcall" : "stdcall-guessed"),
-                   nargs, (stub || is_cdecl) ? "" : " (guessed)", fail);
+                   imp->dll, imp->name, argbuf,
+                   is_cdecl ? "cdecl" : (name_nargs ? "stdcall-from-name" : (stub ? "stdcall" : "stdcall-guessed")),
+                   nargs, (stub || is_cdecl || name_nargs) ? "" : " (guessed)", fail);
+        if (name_nargs) {
+            log_append("Win32 call %s!%s: @%u in the name -> nargs=%u (corrected, not the guessed 4)\n",
+                       imp->dll, imp->name, nargs * 4u, nargs);
+        }
         if (is_cdecl) handled = win_ret_cdecl(c, fail);
         else handled = win_ret(c, nargs, fail);
     } else if (imp->def->fn) {
@@ -6091,6 +6324,63 @@ int tmnf_win32_rpc_self_test(char *log, size_t log_cap) {
                  "UuidFromStringA=%u bytes=%d UuidCreate=%u version=0x%02X variant=0x%02X esp_ok=%d",
                  pass ? "PASS" : "FAIL", to_ret, got, free_ret, ptr_after_free == 0u ? 1 : 0,
                  from_ret, from_ok, create_ret, ver, variant, esp_ok);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+int tmnf_win32_bink_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "BINK self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    uint32_t th_sound = tmnf_win32_register_import("binkw32.dll", "BinkSetSoundSystem@8");
+    uint32_t th_unknown = tmnf_win32_register_import("binkw32.dll", "UnknownThing@12");
+    uint32_t th_under = tmnf_win32_register_import("binkw32.dll", "_BinkSetSoundSystem@8");
+    uint32_t th_open = tmnf_win32_register_import("binkw32.dll", "BinkOpen@8");
+    uint32_t th_plain = tmnf_win32_register_import("foo.dll", "NoAtName");
+    CpuState c;
+    uint32_t args[8];
+    args[0] = 0x11112222u; args[1] = 0x33334444u;
+    uint32_t sound_ret = win_self_call(&c, th_sound, args, 2);
+    uint32_t sound_esp = c.gpr[REG_ESP];
+    args[0] = 0xAAAA0001u; args[1] = 0xAAAA0002u; args[2] = 0xAAAA0003u;
+    uint32_t unknown_ret = win_self_call(&c, th_unknown, args, 3);
+    uint32_t unknown_esp = c.gpr[REG_ESP];
+    args[0] = 0x11112222u; args[1] = 0x33334444u;
+    uint32_t under_ret = win_self_call(&c, th_under, args, 2);
+    uint32_t under_esp = c.gpr[REG_ESP];
+    uint32_t name_ptr = 0x00090000u;
+    guest_write_cstr(name_ptr, "intro.bik", 64u);
+    args[0] = name_ptr; args[1] = 0u;
+    uint32_t open_ret = win_self_call(&c, th_open, args, 2);
+    uint32_t open_esp = c.gpr[REG_ESP];
+    args[0] = 1u; args[1] = 2u; args[2] = 3u; args[3] = 4u;
+    uint32_t plain_ret = win_self_call(&c, th_plain, args, 4);
+    uint32_t plain_esp = c.gpr[REG_ESP];
+    int stack_ok = (sound_esp == 0x00100000u + 3u * 4u &&
+                    unknown_esp == 0x00100000u + 4u * 4u &&
+                    under_esp == 0x00100000u + 3u * 4u &&
+                    open_esp == 0x00100000u + 3u * 4u &&
+                    plain_esp == 0x00100000u + 5u * 4u) ? 1 : 0;
+    int pass = (sound_ret == 1u && unknown_ret == 0u && under_ret == 1u &&
+                open_ret == 0u && plain_ret == 0u && stack_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "BINK self-test %s: BinkSetSoundSystem=%u esp=0x%X UnknownThing@12=%u esp=0x%X "
+                 "underscore=%u esp=0x%X BinkOpen=%u esp=0x%X plain_guess=%u esp=0x%X stack_ok=%d",
+                 pass ? "PASS" : "FAIL", sound_ret, sound_esp, unknown_ret, unknown_esp,
+                 under_ret, under_esp, open_ret, open_esp, plain_ret, plain_esp, stack_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
