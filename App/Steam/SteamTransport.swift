@@ -81,12 +81,17 @@ final class URLSessionSteamSocket: SteamSocket, @unchecked Sendable {
     private var handler: ((Result<Data, Error>) -> Void)?
 
     func connect(url: URL, protocols: [String]) async throws {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 20
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        // Bound the WebSocket handshake: a CM that accepts TCP but never
+        // completes the upgrade must not hang an attempt forever.
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
         let session = URLSession(configuration: config)
         // "steamdataport" must be passed here: CM servers accept a WebSocket
         // without it but do not start a Steam session handler.
         let task = session.webSocketTask(with: url, protocols: protocols)
+        task.maximumMessageSize = 8 << 20
         lock.lock()
         self.session = session
         self.task = task
