@@ -72,6 +72,7 @@ final class GameSessionTests: XCTestCase {
             return GameRunResult(passed: false)
         })
         session.onStateChange = { recorder.add($0) }
+        session.onLogLine = { recorder.add($0) }
 
         session.start()
         waitUntil {
