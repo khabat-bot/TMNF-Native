@@ -8,6 +8,8 @@ struct GameTopBar: View {
     @ObservedObject var inputModel: InputOverlayModel
     @StateObject private var steamModel = SteamSignInModel()
     @State private var showSteamSheet = false
+    @StateObject private var filesModel = GameFilesModel()
+    @State private var showFilesSheet = false
 
     var body: some View {
         HStack(spacing: 5) {
@@ -53,6 +55,13 @@ struct GameTopBar: View {
             pill("Steam", active: steamModel.isActive) {
                 steamModel.refreshStatus()
                 showSteamSheet = true
+            }
+            pill("Files", active: filesModel.isUnpacking) {
+                filesModel.refreshStatusInBackground()
+                showFilesSheet = true
+            }
+            .sheet(isPresented: $showFilesSheet) {
+                GameFilesSheet(model: filesModel)
             }
         }
         .sheet(isPresented: $showSteamSheet) {
