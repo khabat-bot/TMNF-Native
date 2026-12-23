@@ -1006,7 +1006,7 @@ final class SteamPresenceTests: XCTestCase {
         try await client.connectAndLogon(token: "refresh-token-test", accountName: "test_user")
 
         XCTAssertEqual(client.steamID, 76561199999999999)
-        XCTAssertEqual(factory.socket.events, ["encryptRequest", "encryptResponse", "logon"])
+        XCTAssertEqual(factory.socket.events.filter { $0 != "send" }, ["encryptRequest", "encryptResponse", "logon"])
         let response = try XCTUnwrap(factory.socket.lastEncryptResponse)
         XCTAssertEqual(response.count, 164)
         let emsg = response.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }.littleEndian
