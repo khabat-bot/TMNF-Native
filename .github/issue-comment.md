@@ -1,13 +1,26 @@
-**JIT-ready hook added.** Commit `fb0440f` on `main`. **Build unsigned IPA** passed (job 158359670384). Version stays **0.10.0 (14)**.
+**0.11.0 complete.** Commit `046f393` on `main`. **Build unsigned IPA** passed (job 158379070083). Version is **0.11.0 (15)**.
 
 What changed:
-- `x86_core.h` / `x86_core.c` now expose an optional arm64 JIT hook: `x86_set_jit_hook(context, execute, clear)` installs callbacks with the shared `CpuState`, and `jit_try_exec_d` calls the execute hook at block entry and branch/call targets. Returning 1 means the hook executed the block; returning 0 (the current interpreter fallback) keeps the existing interpreter path. `x86_jit_clear()` notifies the hook's clear callback.
-- `AppTests/JitHookTests.swift` runs a tiny x86 blob through the interpreter with a probe hook installed: the hook is called at `0x00401000`, returns 0 so the interpreter runs `mov eax, 0x5A5A; hlt`, and the clear callback fires once when the hook is cleared.
-
-What the simulator test printed:
+- **WINMM.** `timeGetDevCaps` is wired for real (2 stdcall args; writes `wPeriodMin=1`, `wPeriodMax=1000000` into the TIMECAPS buffer and returns `TIMERR_NOERROR=0`). `timeBeginPeriod` and `timeEndPeriod` take their 1 arg and return 0. `timeGetTime` is unchanged.
+- **DDRAW.** `ddraw.dll!DirectDrawCreateEx` and `DirectDrawCreate` are now real entries in the Win32 table. `DirectDrawCreateEx` takes its real 4 stdcall args (`GUID *lpGUID, void **lplpDD, REFIID iid, IUnknown *pUnkOuter`; Windows' ddraw.h signature) and `DirectDrawCreate` its 3; both write `*lplpDD = 0` and return `0x80004005` (`E_FAIL` / `DDERR_GENERIC`), logging:
 ```
-JIT hook self-test PASS: execute_calls=1 last_eip=0x00401000 clear_calls=1 eax=0x00005A5A stop=3
+DDRAW DirectDrawCreateEx -> HRESULT 0x80004005 (no DirectDraw object; fallback to D3D9)
 ```
-All earlier tests (threads, file system, OpenAL, DirectInput8, message loop, D3D9/Metal, FLS, PE, startup, core) are still green.
+The game should now see failure and fall back to Direct3D 9 instead of getting a garbage null interface with `S_OK`.
+- **Path mapping.** `fs_normalize_winpath` now strips nested `TMNFNative/Game/`, `TrackMania Nations Forever/`, `Users/Player/Documents/`, `TmForever/`, and `TrackMania/` as prefixes, so `C:\TrackMania\Nadeo.ini`, `C:\Users\Player\Documents\TrackMania\Nadeo.ini`, and doubled container paths all resolve to `<game_root>/Nadeo.ini`; `C:\Users\Player\Documents` and `C:\Users\Player\Documents\TmForever` map to the Game root directory. Case-insensitive lookup still applies to every component. The filesystem test now also checks `nadeo=1`, `doubled=1`, `docs_dir=1`.
+- **Unknown Win32 stubs.** A missing call now logs a loud warning, uses the stub-table `nargs` when known and a guessed `nargs=4` for an unknown stdcall, pops that many args, and returns a failure code where it looks like an HRESULT/registry call (`Reg*` -> 2, `Direct*`/`D3D*`/COM init/`ddraw.dll`/`d3d9.dll`/`ole32.dll` -> `0x80004005`, otherwise 0), e.g.:
+```
+WARNING missing Win32 call: FOO.dll!Bar args=(...) -> stdcall-guessed stub nargs=4 (guessed) ret=0x80004005
+```
+- `PeekMessageA/W` still returns 0 immediately when empty (`PM_REMOVE`), verified by the 1000-iteration loop test.
 
-This is the hook point only; the actual arm64 code generator still needs to be added behind it and needs the phone (StikDebug-attached W^X pages) to run compiled blocks. Next: Steam presence.
+What the simulator tests printed:
+```
+Win32 compat self-test PASS: timeGetDevCaps=0/1/1000000 timeBeginPeriod=0 timeEndPeriod=0 DirectDrawCreateEx=0x80004005 out_ex=0 DirectDrawCreate=0x80004005 out_dd=0
+Win32 fs self-test PASS: ... nadeo=1 doubled=1 docs_dir=1
+```
+All earlier tests (threads, JIT hook, OpenAL, DirectInput8, message loop, D3D9/Metal, FLS, PE, startup, core) are green.
+
+What the next phone log needs to show: the `eip` where the new run stops, the last log lines, whether `DirectDrawCreateEx` failure makes the game fall back to D3D9, and where `Nadeo.ini`/`GetFileAttributesW` resolve now.
+
+Next (going on without waiting): wire `StartupBridge` to actually run the game entry after the startup/CRT path, then the window (`RegisterClassExW`, `CreateWindowExW`, message loop) so D3D9 device creation is reached.
