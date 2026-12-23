@@ -29,6 +29,17 @@ enum FpsCap: Int, CaseIterable, Identifiable, Sendable {
     var framesPerSecond: Int? {
         self == .uncapped ? nil : rawValue
     }
+
+    /// `MTKView.preferredFramesPerSecond` value: the cap, or 0 for no limit
+    /// (the display's own refresh rate).
+    var mtkPreferredFramesPerSecond: Int {
+        framesPerSecond ?? 0
+    }
+}
+
+extension Notification.Name {
+    /// Posted on the main thread when the user picks a new FPS cap.
+    static let fpsCapDidChange = Notification.Name("tmnf.display.fpsCapDidChange")
 }
 
 /// Persists the selected `FpsCap` in `UserDefaults`.
@@ -78,6 +89,7 @@ final class FpsCapSettingsModel: ObservableObject {
     func select(_ cap: FpsCap) {
         selected = cap
         store.save(cap)
+        NotificationCenter.default.post(name: .fpsCapDidChange, object: nil)
     }
 
     func reload() {

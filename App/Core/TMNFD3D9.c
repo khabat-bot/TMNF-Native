@@ -9,8 +9,51 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int g_d3d9_present_count = 0;
+/* Present pacing: the saved FPS cap (0 = uncapped). The Swift side sets it
+ * from tmnf.display.fpsCap at launch and when the user changes the setting. */
+static uint32_t g_d3d9_fps_cap = 0u;
+static uint64_t g_d3d9_present_next_us = 0u;
+
+static uint64_t d3d9_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+/* Sleeps until the next Present slot for the cap. The first Present after a
+ * cap change only sets the baseline. 0 (uncapped) never sleeps. */
+static void d3d9_pace_present(void) {
+    if (g_d3d9_fps_cap == 0u) { g_d3d9_present_next_us = 0u; return; }
+    uint64_t now = d3d9_now_us();
+    if (now == 0u) return;
+    uint64_t step = 1000000ULL / g_d3d9_fps_cap;
+    if (step == 0u) step = 1u;
+    if (g_d3d9_present_next_us == 0u) {
+        g_d3d9_present_next_us = now + step;
+        return;
+    }
+    if (now < g_d3d9_present_next_us) {
+        uint64_t wait_us = g_d3d9_present_next_us - now;
+        struct timespec req;
+        req.tv_sec = (time_t)(wait_us / 1000000ULL);
+        req.tv_nsec = (long)((wait_us % 1000000ULL) * 1000ULL);
+        nanosleep(&req, NULL);
+        now = d3d9_now_us();
+    }
+    uint64_t next = g_d3d9_present_next_us + step;
+    g_d3d9_present_next_us = next > now + step ? next : now + step;
+}
+
+void tmnf_d3d9_set_fps_cap(uint32_t fps) {
+    if (fps > 240u) fps = 240u;
+    g_d3d9_fps_cap = fps;
+    g_d3d9_present_next_us = 0u;
+    if (fps) log_line("D3D9 Present pacing: FPS cap=%u\n", fps);
+    else log_line("D3D9 Present pacing: FPS cap=0 (uncapped)\n");
+}
 
 #define D3D9_MAGIC       0x44334439u
 #define D3D9_OBJ         0x000A1400u
@@ -1604,6 +1647,7 @@ static void d3d9_clear_frame(void) {
 
 static int d3d9_present_device(void) {
     D3D9DeviceState *d = &g_d3d9_dev;
+    d3d9_pace_present();
     uint32_t dc = g_d3d9_frame_draw_count;
     if (g_d3d9_metal_draw_cap < dc) {
         TmnfMetalDrawCall *np = (TmnfMetalDrawCall *)realloc(g_d3d9_metal_draws, (size_t)(dc ? dc : 1u) * sizeof(TmnfMetalDrawCall));
