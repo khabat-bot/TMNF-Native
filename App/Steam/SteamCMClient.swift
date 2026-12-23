@@ -6,7 +6,9 @@ import Foundation
 //   1. GET the CM server list from ISteamDirectory/GetCMListForConnect
 //   2. open wss://host:port/cmsocket/ with protocol "steamdataport"
 //   3. send ClientHello, then ClientLogon with the refresh token as access_token
-//   4. wait for ClientLogonResponse (EMsg 5515, or legacy 751)
+//      (TLS carries the encryption; a WebSocket CM needs no channel handshake)
+//   4. wait for ClientLogonResponse (EMsg 5515, or legacy 751), which often
+//      arrives inside a CMsgMulti (EMsg 1) batch
 //   5. keep alive with ClientHeartBeat and send CMsgClientGamesPlayed for presence
 //   6. clear presence and send ClientLogOff before closing
 //
@@ -51,11 +53,19 @@ final class SteamCMClient {
     private let maxServers: Int
     private let log: @MainActor (String) -> Void
 
+    private struct PendingMatch {
+        let match: (SteamIncomingMessage) -> Bool
+        let continuation: CheckedContinuation<SteamIncomingMessage, Error>
+        let gate: SteamOnce
+    }
+
     private var socket: SteamSocket?
     private var socketToken = UUID()
     private var candidates: [SteamCMServer] = []
     private var framesLogged = 0
-    private var pendingLogon: (continuation: CheckedContinuation<SteamIncomingMessage, Error>, gate: SteamOnce)?
+    private var pendingMatch: PendingMatch?
+    private var earlyMessages: [SteamIncomingMessage] = []
+    private var innerLogged = 0
 
     private(set) var steamID: UInt64 = 0
     private(set) var sessionID: Int32 = 0
@@ -194,6 +204,7 @@ final class SteamCMClient {
     private func attempt(_ server: SteamCMServer, token: String, accountName: String) async throws {
         closeSocket()
         framesLogged = 0
+        innerLogged = 0
         log("CM: connecting \(server.host):\(server.port)")
         let socket = sockets.open()
         self.socket = socket
@@ -208,7 +219,7 @@ final class SteamCMClient {
         }
 
         let hello = SteamMessageCodec.encodeClientMessage(eMsg: .clientHello, body: SteamClientMessages.hello())
-        try await socket.send(hello)
+        try await sendFrame(hello, socket: socket)
 
         let logon = SteamClientMessages.logon(accountName: accountName, accessToken: token, machineName: deviceName)
         let logonData = SteamMessageCodec.encodeClientMessage(eMsg: .clientLogon, body: logon)
@@ -239,37 +250,71 @@ final class SteamCMClient {
     }
 
     private func waitForLogon(socket: SteamSocket, logonData: Data) async throws -> SteamIncomingMessage {
-        let gate = SteamOnce()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SteamIncomingMessage, Error>) in
-                pendingLogon = (continuation, gate)
+        try await withTaskCancellationHandler {
+            let response = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SteamIncomingMessage, Error>) in
+                pendingMatch = PendingMatch(
+                    match: { message in
+                        message.rawEMsg == SteamEMsg.clientLogonResponse.rawValue || message.rawEMsg == 751
+                    },
+                    continuation: continuation,
+                    gate: SteamOnce()
+                )
                 if Task.isCancelled {
-                    finishLogon(.failure(SteamPresenceError.cancelled))
+                    finishPending(.failure(SteamPresenceError.cancelled))
                     return
                 }
                 Task { @MainActor [weak self] in
                     do {
-                        try await socket.send(logonData)
+                        try await self?.sendFrame(logonData, socket: socket)
                     } catch {
-                        self?.finishLogon(.failure(SteamPresenceError.disconnected))
+                        self?.finishPending(.failure(SteamPresenceError.disconnected))
                     }
                 }
                 Task { @MainActor [weak self] in
                     let seconds = self?.logonTimeoutSeconds ?? 8
                     try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                    self?.finishLogon(.failure(SteamPresenceError.connectionTimeout))
+                    self?.finishPending(.failure(SteamPresenceError.connectionTimeout))
                 }
             }
+            return response
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.finishLogon(.failure(SteamPresenceError.cancelled))
+                self?.finishPending(.failure(SteamPresenceError.cancelled))
             }
         }
     }
 
-    private func finishLogon(_ result: Result<SteamIncomingMessage, Error>) {
-        guard let pending = pendingLogon, pending.gate.claim() else { return }
-        pendingLogon = nil
+    /// Waits for the next message that matches, using a message that arrived
+    /// earlier if one is buffered. Times out with `.connectionTimeout`.
+    private func waitForMessage(
+        timeoutSeconds: Double,
+        match: @escaping (SteamIncomingMessage) -> Bool
+    ) async throws -> SteamIncomingMessage {
+        if let index = earlyMessages.firstIndex(where: match) {
+            return earlyMessages.remove(at: index)
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SteamIncomingMessage, Error>) in
+                pendingMatch = PendingMatch(match: match, continuation: continuation, gate: SteamOnce())
+                if Task.isCancelled {
+                    finishPending(.failure(SteamPresenceError.cancelled))
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(max(0.05, timeoutSeconds) * 1_000_000_000))
+                    self?.finishPending(.failure(SteamPresenceError.connectionTimeout))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishPending(.failure(SteamPresenceError.cancelled))
+            }
+        }
+    }
+
+    private func finishPending(_ result: Result<SteamIncomingMessage, Error>) {
+        guard let pending = pendingMatch, pending.gate.claim() else { return }
+        pendingMatch = nil
         switch result {
         case .success(let message):
             pending.continuation.resume(returning: message)
@@ -284,33 +329,55 @@ final class SteamCMClient {
         guard token == socketToken else { return }
         switch result {
         case .success(let data):
-            guard let message = try? SteamMessageCodec.decode(data) else {
-                log("CM: dropped a frame that did not decode (\(data.count) bytes)")
-                return
-            }
-            // Log the first few message ids: the next phone log then shows
-            // whether the server answers at all, or only with other messages.
-            if framesLogged < 4 {
-                framesLogged += 1
-                log("CM: frame EMsg=\(message.rawEMsg) (\(data.count) bytes)")
-            }
-            switch message.rawEMsg {
-            case SteamEMsg.clientLogonResponse.rawValue, 751:
-                finishLogon(.success(message))
-            case SteamEMsg.clientLoggedOff.rawValue:
-                if pendingLogon != nil {
-                    finishLogon(.failure(SteamPresenceError.logonDenied(0)))
-                } else {
-                    socketClosed(nil)
-                }
-            default:
-                break
-            }
+            handleMessageData(data)
         case .failure(let error):
-            if pendingLogon != nil {
-                finishLogon(.failure(SteamPresenceError.disconnected))
+            if pendingMatch != nil {
+                finishPending(.failure(SteamPresenceError.disconnected))
             }
             socketClosed(error)
+        }
+    }
+
+    private func handleMessageData(_ data: Data, innerOfMulti: Bool = false) {
+        guard let message = try? SteamMessageCodec.decode(data) else {
+            log("CM: dropped a frame that did not decode (\(data.count) bytes)")
+            return
+        }
+        // Log the first frames: the next phone log then shows whether the
+        // server answers at all, and which message came inside a Multi.
+        if innerOfMulti {
+            if innerLogged < 8 {
+                innerLogged += 1
+                log("CM: frame EMsg=1 -> inner \(message.rawEMsg) (\(data.count) bytes)")
+            }
+        } else if framesLogged < 8 {
+            framesLogged += 1
+            log("CM: frame EMsg=\(message.rawEMsg) (\(data.count) bytes)")
+        }
+        if message.rawEMsg == SteamMessageCodec.multiEMsg {
+            if let parts = try? SteamMessageCodec.unpackMulti(message.body), !parts.isEmpty {
+                for part in parts {
+                    handleMessageData(part, innerOfMulti: true)
+                }
+            } else {
+                log("CM: dropped a multi frame that did not unpack")
+            }
+            return
+        }
+        if let pending = pendingMatch, pending.match(message) {
+            finishPending(.success(message))
+            return
+        }
+        switch message.rawEMsg {
+        case SteamEMsg.clientLoggedOff.rawValue:
+            socketClosed(nil)
+        default:
+            // Keep a few unmatched pushes in case a wait starts just after
+            // they arrive. A ChannelEncryptRequest here is logged, never
+            // waited for: wss needs no channel handshake.
+            if earlyMessages.count < 16 {
+                earlyMessages.append(message)
+            }
         }
     }
 
@@ -329,6 +396,11 @@ final class SteamCMClient {
         return socket
     }
 
+    /// Sends one frame. TLS on wss carries all encryption.
+    private func sendFrame(_ data: Data, socket: SteamSocket) async throws {
+        try await socket.send(data)
+    }
+
     func sendHeartbeat() async throws {
         let data = SteamMessageCodec.encodeClientMessage(
             eMsg: .clientHeartBeat,
@@ -336,7 +408,7 @@ final class SteamCMClient {
             steamID: steamID,
             sessionID: sessionID
         )
-        try await requireSocket().send(data)
+        try await sendFrame(data, socket: requireSocket())
     }
 
     /// Tell Steam the account is playing `appID` (or clear the status when nil).
@@ -348,7 +420,7 @@ final class SteamCMClient {
             steamID: steamID,
             sessionID: sessionID
         )
-        try await requireSocket().send(data)
+        try await sendFrame(data, socket: requireSocket())
     }
 
     /// Send ClientLogOff and close the socket.
@@ -362,7 +434,7 @@ final class SteamCMClient {
                 sessionID: sessionID
             )
             if let socket {
-                try? await socket.send(data)
+                try? await sendFrame(data, socket: socket)
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
@@ -383,6 +455,7 @@ final class SteamCMClient {
         socket?.close()
         socket = nil
         isAuthenticated = false
-        finishLogon(.failure(SteamPresenceError.cancelled))
+        earlyMessages.removeAll()
+        finishPending(.failure(SteamPresenceError.cancelled))
     }
 }

@@ -85,20 +85,77 @@ private final class StubHTTPTransport: SteamHTTPTransport, @unchecked Sendable {
     }
 }
 
+/// Wraps raw inner messages in a CMsgMulti (EMsg 1) frame, the way a CM
+/// batches pushes (length-prefixed entries in field 2, no compression).
+private func multiFrame(inner: Data) -> Data {
+    var payload = Data()
+    var length = UInt32(inner.count).littleEndian
+    withUnsafeBytes(of: &length) { payload.append(contentsOf: $0) }
+    payload.append(inner)
+
+    var body = Data()
+    body.append(contentsOf: [0x12])                       // field 2, length-delimited
+    var size = UInt32(payload.count)
+    var varint: [UInt8] = []
+    repeat {
+        var byte = UInt8(size & 0x7F)
+        size >>= 7
+        if size != 0 { byte |= 0x80 }
+        varint.append(byte)
+    } while size != 0
+    body.append(contentsOf: varint)
+    body.append(payload)
+
+    var frame = Data()
+    frame.append(contentsOf: [0x01, 0x00, 0x00, 0x80])    // EMsg 1 (protobuf)
+    frame.append(contentsOf: [36, 0, 0, 0])                // header length
+    frame.append(contentsOf: Array(repeating: 0, count: 36))
+    frame.append(body)
+    return frame
+}
+
+/// Legacy ClientLogonResponse (EMsg 751): eresult as the first body word.
+private func legacyLogonResponseFrame(eresult: UInt32 = 1) -> Data {
+    var frame = Data()
+    frame.append(contentsOf: [0xEF, 0x02, 0x00, 0x00])    // EMsg 751
+    frame.append(contentsOf: Array(repeating: 0xFF, count: 16))
+    var value = eresult.littleEndian
+    withUnsafeBytes(of: &value) { frame.append(contentsOf: $0) }
+    return frame
+}
+
 private final class FakeSteamSocket: SteamSocket, @unchecked Sendable {
     private let lock = NSLock()
     private var handler: ((Result<Data, Error>) -> Void)?
+    private let response: () -> Data
     private(set) var sentCount = 0
+    private(set) var events: [String] = []
+
+    init(response: @escaping () -> Data = { multiFrame(inner: logonResponseFrame()) }) {
+        self.response = response
+    }
 
     func connect(url: URL, protocols: [String]) async throws {}
 
     func send(_ data: Data) async throws {
         lock.lock()
         sentCount += 1
+        events.append("send")
+        let message = try? SteamMessageCodec.decode(data)
         lock.unlock()
-        guard let message = try? SteamMessageCodec.decode(data) else { return }
-        if message.rawEMsg == SteamEMsg.clientLogon.rawValue {
-            deliver(.success(logonResponseFrame()))
+        guard let message else { return }
+        switch message.rawEMsg {
+        case SteamEMsg.clientHello.rawValue:
+            lock.lock()
+            events.append("hello")
+            lock.unlock()
+        case SteamEMsg.clientLogon.rawValue:
+            lock.lock()
+            events.append("logon")
+            lock.unlock()
+            deliver(.success(response()))
+        default:
+            break
         }
     }
 
@@ -139,6 +196,7 @@ private final class SilentSteamSocket: SteamSocket, @unchecked Sendable {
     func receive(_ handler: @escaping (Result<Data, Error>) -> Void) {}
 
     func close() {}
+
 }
 
 /// A CM socket whose connect fails at once, like a blocked server.
@@ -150,6 +208,7 @@ private final class RefusingSteamSocket: SteamSocket, @unchecked Sendable {
     func send(_ data: Data) async throws {}
     func receive(_ handler: @escaping (Result<Data, Error>) -> Void) {}
     func close() {}
+
 }
 
 /// Opens a fresh socket per attempt and hands out the one `make` returns.
@@ -931,6 +990,95 @@ final class SteamPresenceTests: XCTestCase {
         XCTAssertFalse(text.contains("refresh-token-test"))
     }
 
+    // MARK: - Multi-wrapped logon responses
+
+    @MainActor
+    func testCMUnpacksLegacyLogonResponseFromMulti() async throws {
+        var logs: [String] = []
+        let socket = FakeSteamSocket(response: { multiFrame(inner: legacyLogonResponseFrame()) })
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+        }
+        let client = SteamCMClient(
+            http: stub,
+            sockets: SequenceSocketFactory { _ in socket },
+            deviceName: "TestDevice",
+            logonTimeoutSeconds: 1,
+            log: { logs.append($0) }
+        )
+
+        try await client.connectAndLogon(token: "refresh-token-test", accountName: "test_user")
+
+        XCTAssertEqual(socket.events.filter { $0 != "send" }, ["hello", "logon"])
+        XCTAssertTrue(logs.contains { $0.hasPrefix("CM: frame EMsg=1 -> inner 751") }, "logs: \(logs)")
+        XCTAssertTrue(logs.contains("CM: logged on as test_user"))
+        XCTAssertFalse(logs.joined(separator: "\n").contains("refresh-token-test"))
+    }
+
+    @MainActor
+    func testCMUnpacksProtobufLogonResponseFromMulti() async throws {
+        var logs: [String] = []
+        let socket = FakeSteamSocket()
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+        }
+        let client = SteamCMClient(
+            http: stub,
+            sockets: SequenceSocketFactory { _ in socket },
+            deviceName: "TestDevice",
+            logonTimeoutSeconds: 1,
+            log: { logs.append($0) }
+        )
+
+        try await client.connectAndLogon(token: "t", accountName: "test_user")
+
+        XCTAssertEqual(client.steamID, 76561199999999999)
+        XCTAssertTrue(logs.contains { $0.hasPrefix("CM: frame EMsg=1 -> inner 5515") }, "logs: \(logs)")
+    }
+
+    @MainActor
+    func testCMLogonDeniedInsideMultiReportsTheEresult() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+        }
+        let socket = FakeSteamSocket(response: { multiFrame(inner: legacyLogonResponseFrame(eresult: 5)) })
+        let client = SteamCMClient(
+            http: stub,
+            sockets: SequenceSocketFactory { _ in socket },
+            deviceName: "TestDevice",
+            logonTimeoutSeconds: 1
+        )
+
+        do {
+            try await client.connectAndLogon(token: "t", accountName: "u")
+            XCTFail("expected a logon denial")
+        } catch let error as SteamPresenceError {
+            XCTAssertEqual(error, .logonDenied(5))
+        }
+    }
+
+    func testMultiUnpackingKeepsInnerBytes() throws {
+        let inner = legacyLogonResponseFrame(eresult: 1)
+        let frame = multiFrame(inner: inner)
+        let message = try SteamMessageCodec.decode(frame)
+        XCTAssertEqual(message.rawEMsg, 1)
+        let parts = try SteamMessageCodec.unpackMulti(message.body)
+        XCTAssertEqual(parts, [inner])
+    }
+
+    // MARK: - CM connect fallback
     // MARK: - CM connect fallback
 
     @MainActor

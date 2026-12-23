@@ -165,6 +165,7 @@ final class URLSessionSteamSocket: SteamSocket, @unchecked Sendable {
         session = nil
         lock.unlock()
     }
+
 }
 
 /// Device name sent in the logon message and device details.

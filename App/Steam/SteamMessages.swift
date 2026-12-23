@@ -65,6 +65,61 @@ struct SteamIncomingMessage {
 }
 
 enum SteamMessageCodec {
+    /// CMsgMulti (EMsg 1): a batch of length-prefixed messages.
+    static let multiEMsg: UInt32 = 1
+
+    /// Unpacks a CMsgMulti body into the raw inner messages. The body holds
+    /// size_unzipped (1) and message_body (2); when size_unzipped is set the
+    /// body is zlib-compressed. Each inner entry is u32 length + message.
+    static func unpackMulti(_ body: Data) throws -> [Data] {
+        var reader = SteamProtoReader(body)
+        var sizeUnzipped: UInt32 = 0
+        var payload = Data()
+        while let tag = try reader.readTag() {
+            switch tag.field {
+            case 1: sizeUnzipped = UInt32(truncatingIfNeeded: try reader.readVarint())
+            case 2: payload = try reader.readBytes()
+            default: try reader.skip(tag.wire)
+            }
+        }
+        if sizeUnzipped > 0, !payload.isEmpty {
+            payload = try inflate(payload, expected: Int(sizeUnzipped))
+        }
+        var messages: [Data] = []
+        var offset = 0
+        while offset + 4 <= payload.count {
+            let raw = payload.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            }
+            let length = Int(UInt32(littleEndian: raw))
+            offset += 4
+            guard length >= 0, offset + length <= payload.count else { break }
+            messages.append(payload.subdata(in: offset..<(offset + length)))
+            offset += length
+        }
+        return messages
+    }
+
+    private static func inflate(_ data: Data, expected: Int) throws -> Data {
+        var output = Data(count: max(expected, 64))
+        var outputLength = uLongf(output.count)
+        let status = output.withUnsafeMutableBytes { outBuf in
+            data.withUnsafeBytes { inBuf in
+                uncompress(
+                    outBuf.baseAddress?.assumingMemoryBound(to: Bytef.self),
+                    &outputLength,
+                    inBuf.baseAddress?.assumingMemoryBound(to: Bytef.self),
+                    uLong(data.count)
+                )
+            }
+        }
+        guard status == Z_OK else {
+            throw SteamPresenceError.protobuf("multi inflate failed")
+        }
+        output.removeSubrange(Int(outputLength)..<output.count)
+        return output
+    }
+
     /// SteamID for pre-logon messages: universe Public, type Individual,
     /// instance Desktop, account 0. Some CM servers reject raw 0.
     static let preLogonSteamID: UInt64 = 76561197960265728

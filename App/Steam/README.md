@@ -60,7 +60,9 @@ Every sign-in step writes one short line to the game screen Log panel
 - `guard: sending code type=3 (Steam mobile app)`,
   `UpdateAuthSessionWithSteamGuardCode: HTTP 200 x-eresult=1`
 - `poll 1: no tokens yet`, `poll 2: tokens received account=...`
-- `CM: connecting host:port`, `CM: frame EMsg=...`, `CM: logged on as ...`, `CM: logging off`
+- `CM: connecting host:port`, `CM: socket open ...`, `CM: frame EMsg=...`,
+  `CM: frame EMsg=1 -> inner 751 (...)`, `CM: logged on as ...`,
+  `CM: logging off`
 - `CM: server N of M failed (reason)` for each server that does not answer,
   then `CM: connected on server N of M` when one does
 - `failed: ...` with Steam's error, for example "Steam did not accept the
@@ -92,7 +94,9 @@ and Steam Guard codes are never logged.
   encryption, begin, Steam Guard code, poll for tokens.
 - `SteamCMClient.swift`: Steam CM WebSocket session: server list, WebSocket
   with `steamdataport`, ClientHello, ClientLogon with the refresh token,
-  heartbeat, `CMsgClientGamesPlayed` (EMsg 742), ClientLogOff.
+  heartbeat, `CMsgClientGamesPlayed` (EMsg 742), ClientLogOff. TLS carries
+  the encryption; a wss CM needs no channel handshake. Logon answers and
+  other pushes arrive in `CMsgMulti` (EMsg 1) batches, which are unpacked.
 - `SteamPresenceSupport.swift`: status box, Keychain password store,
   reconnect loop and the Objective-C facade.
 - `SteamPresenceRuntime.swift`: credentials, start/stop, guard hook,
