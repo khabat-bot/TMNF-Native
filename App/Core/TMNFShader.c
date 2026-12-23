@@ -197,7 +197,7 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             idx = next;
             continue;
         }
-        if (op == 1 || op == 2 || op == 4 || op == 5 || op == 9 || op == 66) {
+        if (op == 1 || op == 2 || op == 4 || op == 5 || op == 9 || op == 20 || op == 66) {
             uint32_t dst = tokens[idx];
             char dstn[64], s0[96], s1[96], s2[96];
             if (!dest_name(dst, is_pixel, dstn, sizeof(dstn))) {
@@ -225,6 +225,15 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                 source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));
                 source_expr(tokens[idx + 2u], is_pixel, s1, sizeof(s1));
                 APPEND("    %s = float4(dot(%s, %s));\n", dstn, s0, s1);
+            } else if (op == 20) {
+                /* M4x4 (vs_1_1 / vs_2_0): dst = src * the 4x4 matrix held in
+                 * constants c#..c#+3, with the row vector on the left. */
+                if (pc < 3) { ok = 0; break; }
+                source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));
+                int cr = reg_num(tokens[idx + 2u]);
+                const char *cp = is_pixel ? "pc" : "vc";
+                APPEND("    %s = float4(dot(%s, %s[%d]), dot(%s, %s[%d]), dot(%s, %s[%d]), dot(%s, %s[%d]));\n",
+                       dstn, s0, cp, cr, s0, cp, cr + 1, s0, cp, cr + 2, s0, cp, cr + 3);
             } else { /* TEXLD */
                 if (pc < 3) { ok = 0; break; }
                 source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));

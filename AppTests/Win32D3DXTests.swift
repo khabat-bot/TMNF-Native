@@ -119,4 +119,40 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("mov oPos, v0"), log)
         XCTAssertTrue(log.contains("d3dx9_30.dll!D3DXAssembleShader -> S_OK"), log)
     }
+
+    func testD3DXAssembleShaderVs11DotVersion() {
+        // 0.15.7: the game's own shader starts with vs.1.1 (dot form) and
+        // uses dcl_position0 / dcl_texcoord0, m4x4, dp4 and mov. Assemble it
+        // and translate it with tmnf_translate_dx9_shader.
+        var logBuf = [CChar](repeating: 0, count: 32768)
+        var result = [CChar](repeating: 0, count: 1024)
+        let ok = logBuf.withUnsafeMutableBufferPointer { lp in
+            result.withUnsafeMutableBufferPointer { rp in
+                tmnf_win32_set_log(lp.baseAddress, lp.count)
+                let r = tmnf_win32_d3dx_dot_self_test(rp.baseAddress, rp.count)
+                return r
+            }
+        }
+        tmnf_win32_set_log(nil, 0)
+        let log = String(cString: logBuf)
+        let res = String(cString: result)
+        XCTAssertEqual(ok, 1, res)
+        XCTAssertTrue(res.contains("D3DX assemble dot self-test PASS"), res)
+        XCTAssertTrue(res.contains("first=0xFFFE0101"), res)
+        XCTAssertTrue(res.contains("end=0x0000FFFF"), res)
+        XCTAssertTrue(res.contains("dcl=2(v0=1,v1=1)"), res)
+        XCTAssertTrue(res.contains("m4x4=1"), res)
+        XCTAssertTrue(res.contains("dp4=3"), res)
+        XCTAssertTrue(res.contains("mov=1"), res)
+        XCTAssertTrue(res.contains("translated=1"), res)
+        XCTAssertTrue(res.contains("msl=1"), res)
+        XCTAssertTrue(res.contains("esp=0x100020"), res)
+        // The handler log line lists the shader source and returns S_OK.
+        XCTAssertTrue(log.contains("d3dx9_30.dll!D3DXAssembleShader"), log)
+        XCTAssertTrue(log.contains("vs.1.1"), log)
+        XCTAssertTrue(log.contains("dcl_position0 v0"), log)
+        XCTAssertTrue(log.contains("m4x4 oPos, v0, c0"), log)
+        XCTAssertTrue(log.contains("dp4 oT0.zw, v0, c6"), log)
+        XCTAssertTrue(log.contains("d3dx9_30.dll!D3DXAssembleShader -> S_OK"), log)
+    }
 }

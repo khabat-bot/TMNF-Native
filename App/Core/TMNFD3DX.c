@@ -140,6 +140,15 @@ static int lex_shader(const char *src, uint32_t len, D3dxTok *toks, int cap) {
                 if (k < 31) toks[n].text[k++] = src[i];
                 i++;
             }
+            /* Shader versions can use dots (vs.1.1, ps.1.4): keep the whole
+             * version as one word instead of splitting it at the dot. */
+            if (i + 1 < len && src[i] == '.' && isdigit((unsigned char)src[i + 1]) &&
+                k == 2 && (strncasecmp(toks[n].text, "vs", 2) == 0 || strncasecmp(toks[n].text, "ps", 2) == 0)) {
+                while (i < len && (isdigit((unsigned char)src[i]) || src[i] == '.')) {
+                    if (k < 31) toks[n].text[k++] = src[i];
+                    i++;
+                }
+            }
             toks[n].text[k] = '\0';
             toks[n].kind = 1;
             n++;
@@ -481,13 +490,19 @@ static int usage_from_name(const char *s, int *usage, int *index, int *is_sample
 static int parse_version(const char *w, int *ver, int *is_ps, int *major, int *minor) {
     int ps = 0;
     const char *p = w;
-    if (strncasecmp(p, "vs_", 3) == 0) { ps = 0; p += 3; }
-    else if (strncasecmp(p, "ps_", 3) == 0) { ps = 1; p += 3; }
+    if (strncasecmp(p, "vs", 2) == 0) { ps = 0; p += 2; }
+    else if (strncasecmp(p, "ps", 2) == 0) { ps = 1; p += 2; }
     else return 0;
-    if (!isdigit((unsigned char)p[0]) || p[1] != '_' || !isdigit((unsigned char)p[2])) return 0;
+    /* D3DX accepts both separators: vs.1.1 and vs_1_1 (any case), and
+     * likewise ps.1.4 / ps_1_4. */
+    if (p[0] != '.' && p[0] != '_') return 0;
+    p++;
+    if (!isdigit((unsigned char)p[0])) return 0;
     int ma = p[0] - '0';
+    if (p[1] != '.' && p[1] != '_') return 0;
+    if (!isdigit((unsigned char)p[2])) return 0;
     int mi = p[2] - '0';
-    if (ma < 1 || ma > 3) return 0;
+    if (ma < 1 || ma > 3 || mi > 9) return 0;
     *ver = (int)((ps ? 0xFFFF0000u : 0xFFFE0000u) | ((uint32_t)ma << 8) | (uint32_t)mi);
     *is_ps = ps;
     *major = ma;
