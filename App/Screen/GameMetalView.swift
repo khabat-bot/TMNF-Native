@@ -85,10 +85,9 @@ enum GameDisplayRate {
 /// display link, the D3D9 Present pacing and the game frame pacer, so the
 /// screen tick and the game frames respect the same cap. The coordinator
 /// drives the view with its own `CADisplayLink`: its preferred frame rate
-/// range asks for the cap (120 and Uncapped ask the display max, 90 asks for
-/// 80 to 120 because iPhone ProMotion has no 90 Hz rate), so 120 really ticks
-/// above 60 when `CADisableMinimumFrameDurationOnPhone` is set in the app's
-/// Info properties. The view is updated at once when the user changes the cap,
+/// range asks for the cap (120 and Uncapped ask the display max), so 120
+/// really ticks above 60 when `CADisableMinimumFrameDurationOnPhone` is set
+/// in the app's Info properties. The view is updated at once when the user changes the cap,
 /// and `framePacer` lets a game frame loop sleep to the same cap.
 final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     /// The game layer sets this later to the real Metal renderer.

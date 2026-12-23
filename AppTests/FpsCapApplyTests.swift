@@ -28,7 +28,6 @@ final class FpsCapApplyTests: XCTestCase {
     func testMtkFramesPerSecondMapping() {
         XCTAssertEqual(FpsCap.fps30.mtkPreferredFramesPerSecond, 30)
         XCTAssertEqual(FpsCap.fps60.mtkPreferredFramesPerSecond, 60)
-        XCTAssertEqual(FpsCap.fps90.mtkPreferredFramesPerSecond, 90)
         XCTAssertEqual(FpsCap.fps120.mtkPreferredFramesPerSecond, 120)
         XCTAssertEqual(FpsCap.uncapped.mtkPreferredFramesPerSecond, 0)
     }
@@ -43,11 +42,6 @@ final class FpsCapApplyTests: XCTestCase {
             FpsCap.fps60.frameRange(displayMax: 120),
             FpsFrameRange(minimum: 60, maximum: 60, preferred: 60)
         )
-        // 90 is not a ProMotion rate: ask for 80 to 120 so it lands on 120 or 80.
-        XCTAssertEqual(
-            FpsCap.fps90.frameRange(displayMax: 120),
-            FpsFrameRange(minimum: 80, maximum: 120, preferred: 90)
-        )
         XCTAssertEqual(
             FpsCap.fps120.frameRange(displayMax: 120),
             FpsFrameRange(minimum: 120, maximum: 120, preferred: 120)
@@ -60,7 +54,6 @@ final class FpsCapApplyTests: XCTestCase {
 
         XCTAssertEqual(FpsCap.fps30.activeDescription(displayMax: 120), "30 Hz")
         XCTAssertEqual(FpsCap.fps60.activeDescription(displayMax: 120), "60 Hz")
-        XCTAssertEqual(FpsCap.fps90.activeDescription(displayMax: 120), "80-120 Hz")
         XCTAssertEqual(FpsCap.fps120.activeDescription(displayMax: 120), "120 Hz")
         XCTAssertEqual(FpsCap.uncapped.activeDescription(displayMax: 120), "120 Hz")
     }
@@ -83,10 +76,6 @@ final class FpsCapApplyTests: XCTestCase {
             FpsFrameRange(minimum: 60, maximum: 60, preferred: 60)
         )
         XCTAssertEqual(
-            FpsCap.fps90.frameRange(displayMax: 60),
-            FpsFrameRange(minimum: 60, maximum: 60, preferred: 60)
-        )
-        XCTAssertEqual(
             FpsCap.fps120.frameRange(displayMax: 60),
             FpsFrameRange(minimum: 60, maximum: 60, preferred: 60)
         )
@@ -96,21 +85,20 @@ final class FpsCapApplyTests: XCTestCase {
         )
         XCTAssertEqual(FpsCap.fps30.activeDescription(displayMax: 60), "30 Hz")
         XCTAssertEqual(FpsCap.fps60.activeDescription(displayMax: 60), "60 Hz")
-        XCTAssertEqual(FpsCap.fps90.activeDescription(displayMax: 60), "60 Hz")
         XCTAssertEqual(FpsCap.fps120.activeDescription(displayMax: 60), "60 Hz")
         XCTAssertEqual(FpsCap.uncapped.activeDescription(displayMax: 60), "60 Hz")
     }
 
     func testCoordinatorAppliesSavedCapWhenViewIsCreated() {
         let store = FpsCapStore(defaults: defaults)
-        store.save(.fps90)
+        store.save(.fps120)
         let coordinator = GameMetalCoordinator(store: store)
         let view = MTKView(frame: .zero, device: coordinator.device)
         coordinator.attach(view: view)
-        XCTAssertEqual(view.preferredFramesPerSecond, 90)
+        XCTAssertEqual(view.preferredFramesPerSecond, 120)
         XCTAssertEqual(
             coordinator.appliedRange,
-            FpsCap.fps90.frameRange(displayMax: coordinator.appliedDisplayMax)
+            FpsCap.fps120.frameRange(displayMax: coordinator.appliedDisplayMax)
         )
         XCTAssertGreaterThanOrEqual(coordinator.appliedDisplayMax, 60)
     }
@@ -134,13 +122,6 @@ final class FpsCapApplyTests: XCTestCase {
         XCTAssertEqual(
             coordinator.appliedRange,
             FpsFrameRange(minimum: 60, maximum: 60, preferred: 60)
-        )
-
-        coordinator.apply(.fps90)
-        XCTAssertEqual(view.preferredFramesPerSecond, 90)
-        XCTAssertEqual(
-            coordinator.appliedRange,
-            FpsFrameRange(minimum: 80, maximum: 120, preferred: 90)
         )
 
         coordinator.apply(.fps120)
@@ -187,8 +168,6 @@ final class FpsCapApplyTests: XCTestCase {
 
         coordinator.apply(.fps30)
         XCTAssertEqual(view.preferredFramesPerSecond, 30)
-        coordinator.apply(.fps90)
-        XCTAssertEqual(view.preferredFramesPerSecond, 90)
         coordinator.apply(.fps120)
         XCTAssertEqual(view.preferredFramesPerSecond, 120)
         coordinator.apply(.uncapped)
