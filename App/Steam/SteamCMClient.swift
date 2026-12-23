@@ -5,13 +5,12 @@ import Foundation
 // Flow (the same as the old TMNF-iOS app):
 //   1. GET the CM server list from ISteamDirectory/GetCMListForConnect
 //   2. open wss://host:port/cmsocket/ with protocol "steamdataport"
-//   3. answer the server's ChannelEncryptRequest (EMsg 1303) with a session
-//      key (ChannelEncryptResponse, EMsg 1304), wait for ChannelEncryptResult
-//   4. from then on every frame is AES encrypted; send ClientHello, then
-//      ClientLogon with the refresh token as access_token
-//   5. wait for ClientLogonResponse (EMsg 5515, or legacy 751)
-//   6. keep alive with ClientHeartBeat and send CMsgClientGamesPlayed for presence
-//   7. clear presence and send ClientLogOff before closing
+//   3. send ClientHello, then ClientLogon with the refresh token as access_token
+//      (TLS carries the encryption; a WebSocket CM needs no channel handshake)
+//   4. wait for ClientLogonResponse (EMsg 5515, or legacy 751), which often
+//      arrives inside a CMsgMulti (EMsg 1) batch
+//   5. keep alive with ClientHeartBeat and send CMsgClientGamesPlayed for presence
+//   6. clear presence and send ClientLogOff before closing
 //
 // TLS (wss/https) carries every byte. No token, password or payload is logged.
 
@@ -66,7 +65,7 @@ final class SteamCMClient {
     private var framesLogged = 0
     private var pendingMatch: PendingMatch?
     private var earlyMessages: [SteamIncomingMessage] = []
-    private var cipher: SteamCMChannelCipher?
+    private var innerLogged = 0
 
     private(set) var steamID: UInt64 = 0
     private(set) var sessionID: Int32 = 0
@@ -205,6 +204,7 @@ final class SteamCMClient {
     private func attempt(_ server: SteamCMServer, token: String, accountName: String) async throws {
         closeSocket()
         framesLogged = 0
+        innerLogged = 0
         log("CM: connecting \(server.host):\(server.port)")
         let socket = sockets.open()
         self.socket = socket
@@ -217,31 +217,6 @@ final class SteamCMClient {
                 self?.handleFrame(result, token: frameToken)
             }
         }
-
-        // Channel encryption handshake first: a CM does not accept Steam
-        // messages until the encrypted channel is up.
-        let request = try await waitForMessage(
-            timeoutSeconds: logonTimeoutSeconds,
-            match: { $0.rawEMsg == SteamCMHandshake.requestEMsg }
-        )
-        guard let nonce = SteamCMHandshake.nonce(fromRequestBody: request.body),
-              let handshake = SteamCMHandshake.responseFrame(nonce: nonce) else {
-            throw SteamPresenceError.connectionFailed("bad channel encrypt request")
-        }
-        log("CM: channel encrypt request, sending session key")
-        try await socket.send(handshake.frame)
-        let result = try await waitForMessage(
-            timeoutSeconds: logonTimeoutSeconds,
-            match: { $0.rawEMsg == SteamCMHandshake.resultEMsg }
-        )
-        let encryptResult = result.body.count >= 4
-            ? result.body.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }.littleEndian
-            : 0
-        guard encryptResult == 1 else {
-            throw SteamPresenceError.connectionFailed("channel encrypt result \(encryptResult)")
-        }
-        cipher = socket.makeChannelCipher(sessionKey: Array(handshake.sessionKey))
-        log("CM: channel encrypted")
 
         let hello = SteamMessageCodec.encodeClientMessage(eMsg: .clientHello, body: SteamClientMessages.hello())
         try await sendFrame(hello, socket: socket)
@@ -354,15 +329,7 @@ final class SteamCMClient {
         guard token == socketToken else { return }
         switch result {
         case .success(let data):
-            if let cipher {
-                guard let plaintext = cipher.decrypt(data) else {
-                    log("CM: dropped a frame that did not decrypt (\(data.count) bytes)")
-                    return
-                }
-                handleMessageData(plaintext)
-            } else {
-                handleMessageData(data)
-            }
+            handleMessageData(data)
         case .failure(let error):
             if pendingMatch != nil {
                 finishPending(.failure(SteamPresenceError.disconnected))
@@ -371,24 +338,26 @@ final class SteamCMClient {
         }
     }
 
-    private func handleMessageData(_ data: Data) {
-        guard var message = try? SteamMessageCodec.decode(data) else {
+    private func handleMessageData(_ data: Data, innerOfMulti: Bool = false) {
+        guard let message = try? SteamMessageCodec.decode(data) else {
             log("CM: dropped a frame that did not decode (\(data.count) bytes)")
             return
         }
-        // Log the first few message ids: the next phone log then shows
-        // whether the server answers at all, or only with other messages.
-        if framesLogged < 8 {
+        // Log the first frames: the next phone log then shows whether the
+        // server answers at all, and which message came inside a Multi.
+        if innerOfMulti {
+            if innerLogged < 8 {
+                innerLogged += 1
+                log("CM: frame EMsg=1 -> inner \(message.rawEMsg) (\(data.count) bytes)")
+            }
+        } else if framesLogged < 8 {
             framesLogged += 1
             log("CM: frame EMsg=\(message.rawEMsg) (\(data.count) bytes)")
         }
-        if let coerced = SteamCMHandshake.coerceHandshakeEMsg(message) {
-            message = coerced
-        }
         if message.rawEMsg == SteamMessageCodec.multiEMsg {
-            if let parts = try? SteamMessageCodec.unpackMulti(message.body) {
+            if let parts = try? SteamMessageCodec.unpackMulti(message.body), !parts.isEmpty {
                 for part in parts {
-                    handleMessageData(part)
+                    handleMessageData(part, innerOfMulti: true)
                 }
             } else {
                 log("CM: dropped a multi frame that did not unpack")
@@ -404,7 +373,8 @@ final class SteamCMClient {
             socketClosed(nil)
         default:
             // Keep a few unmatched pushes in case a wait starts just after
-            // they arrive (for example ChannelEncryptRequest right at open).
+            // they arrive. A ChannelEncryptRequest here is logged, never
+            // waited for: wss needs no channel handshake.
             if earlyMessages.count < 16 {
                 earlyMessages.append(message)
             }
@@ -426,16 +396,9 @@ final class SteamCMClient {
         return socket
     }
 
-    /// Sends one frame, encrypting it when the channel cipher is active.
+    /// Sends one frame. TLS on wss carries all encryption.
     private func sendFrame(_ data: Data, socket: SteamSocket) async throws {
-        if let cipher {
-            guard let encrypted = cipher.encrypt(data) else {
-                throw SteamPresenceError.connectionFailed("could not encrypt a CM frame")
-            }
-            try await socket.send(encrypted)
-        } else {
-            try await socket.send(data)
-        }
+        try await socket.send(data)
     }
 
     func sendHeartbeat() async throws {
@@ -492,7 +455,6 @@ final class SteamCMClient {
         socket?.close()
         socket = nil
         isAuthenticated = false
-        cipher = nil
         earlyMessages.removeAll()
         finishPending(.failure(SteamPresenceError.cancelled))
     }
