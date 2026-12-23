@@ -4,6 +4,7 @@ import SwiftUI
 /// current app version.
 struct FpsCapSheet: View {
     @ObservedObject var model: FpsCapSettingsModel
+    @StateObject private var perfModel = PerfOverlaySettingsModel()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -46,6 +47,21 @@ struct FpsCapSheet: View {
                         .accessibilityIdentifier("fps.activeNote")
                 }
 
+                Section {
+                    Toggle(
+                        "Show performance overlay",
+                        isOn: Binding(
+                            get: { perfModel.isEnabled },
+                            set: { perfModel.setEnabled($0) }
+                        )
+                    )
+                    .accessibilityIdentifier("perf.overlay.toggle")
+                } header: {
+                    Text("Overlay")
+                } footer: {
+                    Text("Shows FPS, the active cap, late frames and the drawable size at the top left of the game screen.")
+                }
+
                 Section("App") {
                     LabeledContent("Version", value: model.versionLine)
                         .accessibilityIdentifier("fps.version")
@@ -63,6 +79,7 @@ struct FpsCapSheet: View {
         }
         .onAppear {
             model.reload()
+            perfModel.reload()
         }
     }
 }
