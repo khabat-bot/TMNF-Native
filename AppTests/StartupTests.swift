@@ -21,4 +21,61 @@ final class StartupTests: XCTestCase {
         XCTAssertTrue(result.logText.contains("last 20 calls:"))
         XCTAssertTrue(result.logText.contains("missing Win32 call summary"))
     }
+
+    func testFaultReportReachesExportedLog() {
+        // 0.15.8: a guest data read outside guest memory (mov eax,
+        // [0xFFFFFFF0]) must leave the stop, regs and code-bytes lines in
+        // the log text the app exports (tmnf_startup_last_log), after the
+        // D3D9 and Win32 summaries are appended.
+        guard let raw = tmnf_startup_fault_self_test() else {
+            XCTFail("no fault self-test result")
+            return
+        }
+        XCTAssertEqual(raw.pointee.passed, 1)
+        XCTAssertEqual(raw.pointee.stop_reason, 4)
+        guard let logPtr = tmnf_startup_last_log() else {
+            XCTFail("no startup log")
+            return
+        }
+        let log = String(cString: logPtr)
+        XCTAssertTrue(log.contains("[game] stop: stop=4 (fault) eip=0x00401000"), log)
+        XCTAssertTrue(log.contains("fault_kind=data fault_addr=0xFFFFFFF0 instructions=1"), log)
+        XCTAssertTrue(log.contains("[game] regs: eax=0xAAAAAAAA ebx=0xBBBBBBBB ecx=0xCCCCCCCC edx=0xDDDDDDDD esp=0x003FF000"), log)
+        XCTAssertTrue(log.contains("[game] code at eip=0x00401000: A1 F0 FF FF FF C3"), log)
+        XCTAssertTrue(log.contains("[game] fault: module=TmForever.exe base=0x00400000 offset=0x00001000"), log)
+        XCTAssertTrue(log.contains("[game] fault: esp=0x003FF000 dwords=5A5A0000 5A5A0001 5A5A0002 5A5A0003 5A5A0004 5A5A0005 5A5A0006 5A5A0007"), log)
+        XCTAssertTrue(log.contains("[game] calls: none before the fault"), log)
+        XCTAssertTrue(log.contains("Fault self-test PASS"), log)
+        guard let faultRange = log.range(of: "[game] code at eip=0x00401000"),
+              let d3d9Range = log.range(of: "missing D3D9 method summary"),
+              let win32Range = log.range(of: "missing Win32 call summary") else {
+            XCTFail("missing parts of the log: \(log)")
+            return
+        }
+        XCTAssertLessThan(faultRange.lowerBound, d3d9Range.lowerBound, log)
+        XCTAssertLessThan(d3d9Range.lowerBound, win32Range.lowerBound, log)
+    }
+
+    func testFaultCallsKeepOnlyLastFourWithRetAddresses() {
+        // 0.15.8: the fault report keeps the last 4 Win32 or D3D9 calls,
+        // oldest first, each with the guest ret address.
+        tmnf_win32_reset(nil)
+        tmnf_win32_note_hle_call("D3D9 IDirect3DDevice9 slot=1 ret=0x00401001")
+        tmnf_win32_note_hle_call("Win32 #2 KERNEL32.dll!GetTickCount ret=0x00401202")
+        tmnf_win32_note_hle_call("D3D9 IDirect3DDevice9 slot=3 ret=0x00401303")
+        tmnf_win32_note_hle_call("Win32 #4 KERNEL32.dll!HeapAlloc ret=0x00401404")
+        tmnf_win32_note_hle_call("D3D9 IDirect3DDevice9 slot=5 ret=0x00401505")
+        var out = [CChar](repeating: 0, count: 1024)
+        let n = out.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_fault_calls(ptr.baseAddress, ptr.count)
+        }
+        tmnf_win32_reset(nil)
+        let text = String(cString: out)
+        XCTAssertEqual(n, 4, text)
+        XCTAssertFalse(text.contains("slot=1"), text)
+        XCTAssertTrue(text.contains("  Win32 #2 KERNEL32.dll!GetTickCount ret=0x00401202\n"), text)
+        XCTAssertTrue(text.contains("  D3D9 IDirect3DDevice9 slot=3 ret=0x00401303\n"), text)
+        XCTAssertTrue(text.contains("  Win32 #4 KERNEL32.dll!HeapAlloc ret=0x00401404\n"), text)
+        XCTAssertTrue(text.contains("  D3D9 IDirect3DDevice9 slot=5 ret=0x00401505\n"), text)
+    }
 }

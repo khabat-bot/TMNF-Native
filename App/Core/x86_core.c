@@ -1346,7 +1346,13 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             return STOP_UNIMPL;
         }
 
-        if (c->stop_reason != STOP_LIMIT) return c->stop_reason;
+        if (c->stop_reason != STOP_LIMIT) {
+            /* 0.15.8: a data fault leaves eip after the decoded instruction.
+             * Report the faulting instruction, as x86 does on a page fault,
+             * so the 16 bytes at eip are the instruction that faulted. */
+            if (c->stop_reason == STOP_FAULT && c->fault_kind == FAULT_DATA) c->eip = start_eip;
+            return c->stop_reason;
+        }
     }
     return STOP_LIMIT;
 }

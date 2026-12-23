@@ -14,6 +14,11 @@ typedef struct TmnfWin32Stats {
 void tmnf_win32_reset(const char *game_root);
 void tmnf_win32_set_image_base(uint32_t image_base);
 void tmnf_win32_set_log(char *buf, size_t cap);
+/* Recomputed log length after TMNFCore writes the startup log directly. */
+void tmnf_win32_log_resync(char *buf, size_t cap);
+/* Last 4 Win32/D3D9 calls with their guest ret addresses (fault report). */
+void tmnf_win32_note_hle_call(const char *line);
+int tmnf_win32_fault_calls(char *out, size_t cap);
 uint32_t tmnf_win32_register_import(const char *dll, const char *name);
 int tmnf_win32_thunk(void *context, void *cpu, uint32_t thunk_id);
 void tmnf_win32_get_stats(TmnfWin32Stats *out);
