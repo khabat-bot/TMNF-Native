@@ -64,10 +64,9 @@ final class SettingsUITests: XCTestCase {
     }
 
     func testLabelsAndFramesPerSecondValues() {
-        XCTAssertEqual(FpsCap.allCases.map(\.label), ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "Uncapped"])
+        XCTAssertEqual(FpsCap.allCases.map(\.label), ["30 FPS", "60 FPS", "120 FPS", "Uncapped"])
         XCTAssertEqual(FpsCap.fps30.framesPerSecond, 30)
         XCTAssertEqual(FpsCap.fps60.framesPerSecond, 60)
-        XCTAssertEqual(FpsCap.fps90.framesPerSecond, 90)
         XCTAssertEqual(FpsCap.fps120.framesPerSecond, 120)
         XCTAssertNil(FpsCap.uncapped.framesPerSecond)
     }
@@ -84,11 +83,6 @@ final class SettingsUITests: XCTestCase {
         model.select(.fps60)
         XCTAssertEqual(model.activeCapText, "60 Hz")
         XCTAssertEqual(model.activeSummary, "Active cap: 60 Hz · Display max: 120 Hz")
-
-        // 90 FPS asks for 80 to 120 Hz on a ProMotion display.
-        model.select(.fps90)
-        XCTAssertEqual(model.activeCapText, "80-120 Hz")
-        XCTAssertEqual(model.activeSummary, "Active cap: 80-120 Hz · Display max: 120 Hz")
 
         model.select(.fps120)
         XCTAssertEqual(model.activeCapText, "120 Hz")
@@ -108,9 +102,6 @@ final class SettingsUITests: XCTestCase {
         XCTAssertEqual(model.activeCapText, "60 Hz")
         XCTAssertEqual(model.activeSummary, "Active cap: 60 Hz · Display max: 60 Hz")
 
-        model.select(.fps90)
-        XCTAssertEqual(model.activeCapText, "60 Hz")
-
         model.select(.uncapped)
         XCTAssertEqual(model.activeCapText, "60 Hz")
 
@@ -122,6 +113,15 @@ final class SettingsUITests: XCTestCase {
     func testDefaultModelReadsTheDisplayMax() {
         let model = FpsCapSettingsModel(defaults: defaults)
         XCTAssertEqual(model.displayMaxFramesPerSecond, max(1, UIScreen.main.maximumFramesPerSecond))
+    }
+
+    @MainActor
+    func testRetired90OptionLoadsAs60() {
+        defaults.set(FpsCap.retiredFps90RawValue, forKey: FpsCap.storageKey)
+
+        XCTAssertFalse(FpsCap.allCases.contains { $0.rawValue == 90 })
+        XCTAssertEqual(FpsCapStore(defaults: defaults).load(), .fps60)
+        XCTAssertEqual(FpsCapSettingsModel(defaults: defaults).selected, .fps60)
     }
 
     @MainActor

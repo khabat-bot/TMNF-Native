@@ -3,21 +3,22 @@ import UIKit
 
 /// Display frame rate cap options stored in app-private `UserDefaults`.
 ///
-/// The raw value is written to `tmnf.display.fpsCap`: `30`, `60`, `90`, `120`,
-/// or `0` for uncapped. Missing or unrecognized values fall back to `60`.
+/// The raw value is written to `tmnf.display.fpsCap`: `30`, `60`, `120`,
+/// or `0` for uncapped. Missing or unrecognized values fall back to `60`,
+/// and a saved `90` (a retired option) also loads as `60`.
 ///
 /// iPhone ProMotion displays support 24, 30, 40, 48, 60, 80 and 120 Hz (not
-/// 90). The 90 FPS option therefore asks for a range of 80 to 120 Hz so it
-/// lands on 120 or 80; every cap is clamped to the display's maximum rate.
+/// 90), so 90 FPS was removed. Every cap is clamped to the display's maximum.
 enum FpsCap: Int, CaseIterable, Identifiable, Sendable {
     case fps30 = 30
     case fps60 = 60
-    case fps90 = 90
     case fps120 = 120
     case uncapped = 0
 
     static let defaultCap: FpsCap = .fps60
     static let storageKey = "tmnf.display.fpsCap"
+    /// The retired 90 FPS raw value, mapped back to 60 on load.
+    static let retiredFps90RawValue = 90
 
     var id: Int { rawValue }
 
@@ -25,7 +26,6 @@ enum FpsCap: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .fps30: return "30 FPS"
         case .fps60: return "60 FPS"
-        case .fps90: return "90 FPS"
         case .fps120: return "120 FPS"
         case .uncapped: return "Uncapped"
         }
@@ -44,8 +44,7 @@ enum FpsCap: Int, CaseIterable, Identifiable, Sendable {
     /// The frame rate range to ask from the display link on a display that
     /// supports up to `displayMax` Hz.
     ///
-    /// 30, 60 and 120 ask for exactly that rate; 90 asks for 80 to 120 (no
-    /// iPhone ProMotion display has a 90 Hz rate); Uncapped asks for the
+    /// 30, 60 and 120 ask for exactly that rate; Uncapped asks for the
     /// display maximum (120 Hz on ProMotion). Every request is clamped to
     /// `displayMax` (Low Power Mode caps the display at 60).
     func frameRange(displayMax: Int) -> FpsFrameRange {
@@ -55,8 +54,6 @@ enum FpsCap: Int, CaseIterable, Identifiable, Sendable {
             return FpsFrameRange.clamped(minimum: 30, maximum: 30, preferred: 30, displayMax: maxRate)
         case .fps60:
             return FpsFrameRange.clamped(minimum: 60, maximum: 60, preferred: 60, displayMax: maxRate)
-        case .fps90:
-            return FpsFrameRange.clamped(minimum: 80, maximum: 120, preferred: 90, displayMax: maxRate)
         case .fps120:
             return FpsFrameRange.clamped(minimum: 120, maximum: 120, preferred: 120, displayMax: maxRate)
         case .uncapped:
@@ -108,6 +105,10 @@ struct FpsCapStore {
     func load() -> FpsCap {
         // Check object presence so an unset key returns 60 FPS instead of 0 (uncapped).
         guard let raw = defaults.object(forKey: key) as? Int else {
+            return .defaultCap
+        }
+        // The 90 FPS option was retired; a saved 90 loads as 60 so nobody is stuck.
+        if raw == FpsCap.retiredFps90RawValue {
             return .defaultCap
         }
         return FpsCap(rawValue: raw) ?? .defaultCap

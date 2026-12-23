@@ -42,7 +42,7 @@ struct FpsCapSheet: View {
                 } header: {
                     Text("Active")
                 } footer: {
-                    Text("Low Power Mode caps the display at 60 Hz. 90 FPS asks for 80 to 120 Hz because iPhone ProMotion has no 90 Hz rate.")
+                    Text("Low Power Mode caps the display at 60 Hz.")
                         .accessibilityIdentifier("fps.activeNote")
                 }
 
