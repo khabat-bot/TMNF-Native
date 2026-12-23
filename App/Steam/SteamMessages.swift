@@ -168,6 +168,7 @@ enum SteamAuthMessages {
         let refreshToken: String
         let accessToken: String
         let accountName: String
+        let hadRemoteInteraction: Bool
     }
 
     static func rsaRequest(accountName: String) -> Data {
@@ -280,16 +281,24 @@ enum SteamAuthMessages {
         var refresh = ""
         var access = ""
         var account = ""
+        var hadRemoteInteraction = false
         while let tag = try r.readTag() {
             switch tag.field {
             case 1: newClientID = try r.readVarint()
             case 3: refresh = try r.readString()
             case 4: access = try r.readString()
+            case 5: hadRemoteInteraction = try r.readVarint() != 0
             case 6: account = try r.readString()
             default: try r.skip(tag.wire)
             }
         }
-        return PollResponse(newClientID: newClientID, refreshToken: refresh, accessToken: access, accountName: account)
+        return PollResponse(
+            newClientID: newClientID,
+            refreshToken: refresh,
+            accessToken: access,
+            accountName: account,
+            hadRemoteInteraction: hadRemoteInteraction
+        )
     }
 }
 

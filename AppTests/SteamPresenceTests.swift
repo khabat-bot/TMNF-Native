@@ -20,12 +20,13 @@ private func rsaResponseData() -> Data {
 private func beginResponseData(
     confirmations: [(UInt32, String)] = [],
     clientID: UInt64 = 4242,
-    steamID: UInt64 = 76561198000000000
+    steamID: UInt64 = 76561198000000000,
+    interval: Float = 1.0
 ) -> Data {
     var w = SteamProtoWriter()
     w.uint64(1, clientID)
     w.bytes(2, Data(repeating: 0xAB, count: 16))
-    w.fixed32(3, UInt32(Float(1.0).bitPattern))
+    w.fixed32(3, UInt32(interval.bitPattern))
     for (type, message) in confirmations {
         var c = SteamProtoWriter()
         c.uint64(1, UInt64(type))
@@ -36,12 +37,30 @@ private func beginResponseData(
     return w.data
 }
 
-private func pollResponseData() -> Data {
+private func pollResponseData(remoteInteraction: Bool = false) -> Data {
     var w = SteamProtoWriter()
+    if remoteInteraction { w.bool(5, true) }
     w.string(3, "refresh-token-test")
     w.string(4, "access-token-test")
     w.string(6, "test_user")
     return w.data
+}
+
+private let directoryJSON = Data("{\"response\":{\"serverlist\":[{\"endpoint\":\"cm.example:443\"}]}}".utf8)
+
+private func logonResponseFrame(
+    steamID: UInt64 = 76561199999999999,
+    sessionID: Int32 = 7,
+    eresult: Int32 = 1,
+    heartbeat: UInt32 = 30
+) -> Data {
+    var header = SteamMessageHeader()
+    header.steamID = steamID
+    header.sessionID = sessionID
+    var body = SteamProtoWriter()
+    body.uint32(1, UInt32(max(0, eresult)))
+    body.uint32(3, heartbeat)
+    return SteamMessageCodec.encode(eMsg: .clientLogonResponse, header: header, body: body.data)
 }
 
 private final class StubHTTPTransport: SteamHTTPTransport, @unchecked Sendable {
@@ -66,10 +85,76 @@ private final class StubHTTPTransport: SteamHTTPTransport, @unchecked Sendable {
     }
 }
 
+private final class FakeSteamSocket: SteamSocket, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: ((Result<Data, Error>) -> Void)?
+    private(set) var sentCount = 0
+
+    func connect(url: URL, protocols: [String]) async throws {}
+
+    func send(_ data: Data) async throws {
+        lock.lock()
+        sentCount += 1
+        lock.unlock()
+        guard let message = try? SteamMessageCodec.decode(data) else { return }
+        if message.rawEMsg == SteamEMsg.clientLogon.rawValue {
+            deliver(.success(logonResponseFrame()))
+        }
+    }
+
+    func receive(_ handler: @escaping (Result<Data, Error>) -> Void) {
+        lock.lock()
+        self.handler = handler
+        lock.unlock()
+    }
+
+    func close() {}
+
+    private func deliver(_ result: Result<Data, Error>) {
+        lock.lock()
+        let handler = self.handler
+        lock.unlock()
+        handler?(result)
+    }
+}
+
+private final class FakeSocketFactory: SteamSocketFactory {
+    let socket = FakeSteamSocket()
+    func open() -> SteamSocket { socket }
+}
+
+/// Reads the input_protobuf_encoded form field back into protobuf bytes.
+private func requestProtobuf(_ request: SteamHTTPRequest) throws -> Data {
+    let body = try XCTUnwrap(request.body)
+    let form = try XCTUnwrap(String(data: body, encoding: .utf8))
+    XCTAssertTrue(form.hasPrefix("input_protobuf_encoded="))
+    let encoded = String(form.dropFirst("input_protobuf_encoded=".count))
+    let base64 = encoded.removingPercentEncoding ?? encoded
+    return try XCTUnwrap(Data(base64Encoded: base64))
+}
+
+/// Reads field 4 (code_type) and field 3 (code) from a guard code request.
+private func guardCodeFields(_ data: Data) throws -> (code: String, codeType: UInt32) {
+    var reader = SteamProtoReader(data)
+    var code = ""
+    var codeType: UInt32 = 0
+    while let tag = try reader.readTag() {
+        switch tag.field {
+        case 1: _ = try reader.readVarint()
+        case 2: _ = try reader.readFixed64()
+        case 3: code = try reader.readString()
+        case 4: codeType = UInt32(truncatingIfNeeded: try reader.readVarint())
+        default: try reader.skip(tag.wire)
+        }
+    }
+    return (code, codeType)
+}
+
 final class SteamPresenceTests: XCTestCase {
 
     // MARK: - Login request from a fixed user and password
 
+    @MainActor
     func testLoginRequestUsesFixedUserAndEncryptedPassword() async throws {
         let stub = StubHTTPTransport()
         stub.handler = { request in
@@ -235,6 +320,7 @@ final class SteamPresenceTests: XCTestCase {
 
     // MARK: - Wrong password and Steam Guard
 
+    @MainActor
     func testWrongPasswordIsReported() async {
         let stub = StubHTTPTransport()
         stub.handler = { request in
@@ -255,6 +341,7 @@ final class SteamPresenceTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testSteamGuardPromptIsReported() async throws {
         let stub = StubHTTPTransport()
         stub.handler = { request in
@@ -271,6 +358,523 @@ final class SteamPresenceTests: XCTestCase {
         let prompt = try await auth.begin(accountName: "test_user", password: "Secret123")
         XCTAssertEqual(prompt?.kind, .device)
         XCTAssertEqual(prompt?.canApprove, true)
+    }
+
+    // MARK: - Guard kind and code type come from what begin offered
+
+    @MainActor
+    func testBeginOffersEmailAndAppCodeKinds() async throws {
+        func makeStub(confirmations: [(UInt32, String)]) -> StubHTTPTransport {
+            let stub = StubHTTPTransport()
+            stub.handler = { request in
+                if request.url.path.contains("GetPasswordRSAPublicKey") {
+                    return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+                }
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: confirmations)
+                )
+            }
+            return stub
+        }
+
+        var emailLogs: [String] = []
+        var auth = SteamAuthClient(
+            http: makeStub(confirmations: [(2, "a***@example.com")]),
+            deviceName: "TestDevice",
+            log: { line in emailLogs.append(line) }
+        )
+        let email = try await auth.begin(accountName: "test_user", password: "Secret123")
+        XCTAssertEqual(email?.kind, .email)
+        XCTAssertEqual(email?.canApprove, false)
+        XCTAssertEqual(email?.hint, "a***@example.com")
+        XCTAssertTrue(emailLogs.contains { $0.contains("begin: confirmations=[2]") })
+        XCTAssertTrue(emailLogs.contains { $0.contains("guard kind=email (2)") })
+        XCTAssertFalse(emailLogs.joined().contains("Secret123"))
+
+        var deviceLogs: [String] = []
+        auth = SteamAuthClient(
+            http: makeStub(confirmations: [(3, "")]),
+            deviceName: "TestDevice",
+            log: { line in deviceLogs.append(line) }
+        )
+        let device = try await auth.begin(accountName: "test_user", password: "Secret123")
+        XCTAssertEqual(device?.kind, .device)
+        XCTAssertTrue(deviceLogs.contains { $0.contains("begin: confirmations=[3]") })
+        XCTAssertTrue(deviceLogs.contains { $0.contains("guard kind=Steam mobile app (3)") })
+
+        var approveLogs: [String] = []
+        auth = SteamAuthClient(
+            http: makeStub(confirmations: [(4, "")]),
+            deviceName: "TestDevice",
+            log: { line in approveLogs.append(line) }
+        )
+        let approve = try await auth.begin(accountName: "test_user", password: "Secret123")
+        XCTAssertNil(approve?.kind)
+        XCTAssertEqual(approve?.canApprove, true)
+        XCTAssertTrue(approveLogs.contains { $0.contains("begin: confirmations=[4]") })
+        XCTAssertTrue(approveLogs.contains { $0.contains("guard kind=none approve=yes") })
+
+        var bothLogs: [String] = []
+        auth = SteamAuthClient(
+            http: makeStub(confirmations: [(2, ""), (5, "")]),
+            deviceName: "TestDevice",
+            log: { line in bothLogs.append(line) }
+        )
+        let both = try await auth.begin(accountName: "test_user", password: "Secret123")
+        XCTAssertEqual(both?.kind, .email)
+        XCTAssertEqual(both?.canApprove, true)
+    }
+
+    @MainActor
+    func testSubmitGuardCodeSendsOfferedCodeType2ForEmail() async throws {
+        try await assertGuardCodeRequest(confirmations: [(2, "")], expectedCodeType: 2)
+    }
+
+    @MainActor
+    func testSubmitGuardCodeSendsOfferedCodeType3ForMobileApp() async throws {
+        try await assertGuardCodeRequest(confirmations: [(3, "")], expectedCodeType: 3)
+    }
+
+    @MainActor
+    private func assertGuardCodeRequest(
+        confirmations: [(UInt32, String)],
+        expectedCodeType: UInt32
+    ) async throws {
+        let stub = StubHTTPTransport()
+        var logs: [String] = []
+        stub.handler = { request in
+            if request.url.path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if request.url.path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: confirmations)
+                )
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], body: Data())
+        }
+        let auth = SteamAuthClient(
+            http: stub,
+            deviceName: "TestDevice",
+            log: { line in logs.append(line) }
+        )
+        _ = try await auth.begin(accountName: "test_user", password: "Secret123")
+        try await auth.submitGuardCode(" ab12c ")
+
+        let submitRequest = try XCTUnwrap(stub.requests.last)
+        XCTAssertTrue(submitRequest.url.path.contains("UpdateAuthSessionWithSteamGuardCode"))
+        let fields = try guardCodeFields(try requestProtobuf(submitRequest))
+        XCTAssertEqual(fields.code, "AB12C")
+        XCTAssertEqual(fields.codeType, expectedCodeType)
+
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("guard: sending code type=\(expectedCodeType)"))
+        XCTAssertTrue(text.contains("UpdateAuthSessionWithSteamGuardCode: HTTP 200 x-eresult=1"))
+        XCTAssertTrue(text.contains("guard: code accepted"))
+        // The code and the password never go into the log.
+        XCTAssertFalse(text.contains("AB12C"))
+        XCTAssertFalse(text.contains("ab12c"))
+        XCTAssertFalse(text.contains("Secret123"))
+    }
+
+    // MARK: - Steam's real errors show right away
+
+    @MainActor
+    func testWrongGuardCodeIsReportedRightAway() async throws {
+        let stub = StubHTTPTransport()
+        var logs: [String] = []
+        stub.handler = { request in
+            if request.url.path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if request.url.path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: [(3, "")])
+                )
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "65"], body: Data())
+        }
+        let auth = SteamAuthClient(
+            http: stub,
+            deviceName: "TestDevice",
+            log: { line in logs.append(line) }
+        )
+        let prompt = try await auth.begin(accountName: "test_user", password: "Secret123")
+        XCTAssertEqual(prompt?.kind, .device)
+        do {
+            try await auth.submitGuardCode("WRONG")
+            XCTFail("expected a rejected guard code")
+        } catch let error as SteamPresenceError {
+            XCTAssertEqual(error, .guardCodeRejected)
+            XCTAssertEqual(error.message, "Steam did not accept the code. Check the code and try again.")
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("UpdateAuthSessionWithSteamGuardCode: HTTP 200 x-eresult=65"))
+        XCTAssertTrue(text.contains("guard: sending code type=3 (Steam mobile app)"))
+        XCTAssertFalse(text.contains("WRONG"))
+        XCTAssertFalse(text.contains("Secret123"))
+    }
+
+    @MainActor
+    func testRateLimitIsReportedRightAway() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            if request.url.path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            return SteamHTTPResponse(
+                statusCode: 200,
+                headers: [:],
+                body: beginResponseData(confirmations: [(4, "")])
+            )
+        }
+        let auth = SteamAuthClient(http: stub, deviceName: "TestDevice")
+        _ = try await auth.begin(accountName: "test_user", password: "Secret123")
+        stub.handler = { request in
+            if request.url.path.contains("PollAuthSessionStatus") {
+                return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "84"], body: Data())
+            }
+            return SteamHTTPResponse(statusCode: 429, headers: [:], body: Data())
+        }
+        do {
+            _ = try await auth.pollForTokens()
+            XCTFail("expected a rate limit error")
+        } catch let error as SteamPresenceError {
+            XCTAssertEqual(error, .rateLimited)
+            XCTAssertEqual(error.message, "too many attempts, try again later")
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        stub.handler = { _ in SteamHTTPResponse(statusCode: 429, headers: [:], body: Data()) }
+        do {
+            _ = try await auth.pollForTokens()
+            XCTFail("expected an HTTP 429 rate limit error")
+        } catch let error as SteamPresenceError {
+            XCTAssertEqual(error, .rateLimited)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+    }
+
+    @MainActor
+    func testExpiredSessionIsReportedRightAway() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            if request.url.path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if request.url.path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: [(4, "")])
+                )
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "27"], body: Data())
+        }
+        let auth = SteamAuthClient(http: stub, deviceName: "TestDevice")
+        _ = try await auth.begin(accountName: "test_user", password: "Secret123")
+        do {
+            _ = try await auth.pollForTokens()
+            XCTFail("expected an expired session error")
+        } catch let error as SteamPresenceError {
+            XCTAssertEqual(error, .authSessionExpired)
+            XCTAssertEqual(error.message, "the sign-in request expired. Try again.")
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+    }
+
+    // MARK: - Pending approval and poll timeout
+
+    @MainActor
+    func testPendingApprovalPollReturnsTokensWhenApproved() async throws {
+        let stub = StubHTTPTransport()
+        var logs: [String] = []
+        var polls = 0
+        stub.handler = { request in
+            if request.url.path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if request.url.path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: [(4, "")])
+                )
+            }
+            polls += 1
+            let body = polls == 1 ? Data() : pollResponseData(remoteInteraction: true)
+            return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], body: body)
+        }
+        let auth = SteamAuthClient(
+            http: stub,
+            deviceName: "TestDevice",
+            pollTimeoutSeconds: 5,
+            log: { line in logs.append(line) }
+        )
+        let prompt = try await auth.begin(accountName: "test_user", password: "Secret123")
+        XCTAssertNil(prompt?.kind)
+        XCTAssertEqual(prompt?.canApprove, true)
+
+        let tokens = try await auth.pollForTokens()
+        XCTAssertEqual(tokens.accountName, "test_user")
+        XCTAssertEqual(tokens.refreshToken, "refresh-token-test")
+        XCTAssertEqual(tokens.accessToken, "access-token-test")
+        XCTAssertEqual(polls, 2)
+
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("begin: confirmations=[4]"))
+        XCTAssertTrue(text.contains("guard kind=none approve=yes"))
+        XCTAssertTrue(text.contains("poll 1: no tokens yet"))
+        XCTAssertTrue(text.contains("poll 2: tokens received account=test_user"))
+        // Tokens never go into the log.
+        XCTAssertFalse(text.contains("refresh-token-test"))
+        XCTAssertFalse(text.contains("access-token-test"))
+        XCTAssertFalse(text.contains("Secret123"))
+    }
+
+    @MainActor
+    func testPollTimeoutFailsWithClearLine() async throws {
+        let stub = StubHTTPTransport()
+        var logs: [String] = []
+        stub.handler = { request in
+            if request.url.path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if request.url.path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: [(4, "")])
+                )
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], body: Data())
+        }
+        let auth = SteamAuthClient(
+            http: stub,
+            deviceName: "TestDevice",
+            pollTimeoutSeconds: 0.3,
+            log: { line in logs.append(line) }
+        )
+        _ = try await auth.begin(accountName: "test_user", password: "Secret123")
+        do {
+            _ = try await auth.pollForTokens()
+            XCTFail("expected a poll timeout")
+        } catch let error as SteamPresenceError {
+            XCTAssertEqual(error, .connectionTimeout)
+            XCTAssertEqual(error.message, "Steam did not answer in time. Try again.")
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("poll 1: no tokens yet"))
+        XCTAssertTrue(text.contains("poll: no tokens after 1 tries"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+        XCTAssertFalse(text.contains("Secret123"))
+    }
+
+    // MARK: - Runtime sign-in flow with a fake Steam (stub HTTP + fake socket)
+
+    @MainActor
+    func testRuntimePendingApprovalShowsWaitingLineAndGoesOnline() async throws {
+        let stub = StubHTTPTransport()
+        let factory = FakeSocketFactory()
+        var logs: [String] = []
+        var polls = 0
+        stub.handler = { request in
+            let path = request.url.path
+            if path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: [(4, "")])
+                )
+            }
+            if path.contains("PollAuthSessionStatus") {
+                polls += 1
+                let body = polls == 1 ? Data() : pollResponseData(remoteInteraction: polls > 1)
+                return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], body: body)
+            }
+            if path.contains("GetCMListForConnect") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+            }
+            throw SteamPresenceError.authenticationFailed("unexpected request \(path)")
+        }
+
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: factory,
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            log: { line in logs.append(line) }
+        )
+        runtime.setRememberPassword(false)
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        defer { runtime.stop() }
+        runtime.start()
+
+        let sawWaiting = await waitUntil {
+            SteamPresenceStatusBox.shared.line == "Steam presence: Waiting for approval in the Steam mobile app"
+        }
+        XCTAssertTrue(sawWaiting, "waiting line was \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertEqual(SteamPresenceStatusBox.shared.state, SteamPresenceState.signingIn.rawValue)
+
+        let online = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.online.rawValue
+        }
+        XCTAssertTrue(online, "final line was \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertEqual(SteamPresenceStatusBox.shared.line, "Steam presence: online as test_user")
+        XCTAssertGreaterThan(polls, 1)
+
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("sign-in: starting"))
+        XCTAssertTrue(text.contains("begin: confirmations=[4]"))
+        XCTAssertTrue(text.contains("guard: waiting for approval in the Steam mobile app"))
+        XCTAssertTrue(text.contains("poll 1: no tokens yet"))
+        XCTAssertTrue(text.contains("poll 2: tokens received account=test_user"))
+        XCTAssertTrue(text.contains("CM: server list HTTP 200"))
+        XCTAssertTrue(text.contains("CM: connecting cm.example:443"))
+        XCTAssertTrue(text.contains("CM: logged on as test_user"))
+        XCTAssertFalse(text.contains("Secret123"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+        XCTAssertFalse(text.contains("access-token-test"))
+    }
+
+    @MainActor
+    func testRuntimeWrongGuardCodeFailsFast() async throws {
+        let stub = StubHTTPTransport()
+        let factory = FakeSocketFactory()
+        var logs: [String] = []
+        stub.handler = { request in
+            let path = request.url.path
+            if path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: [(3, "")])
+                )
+            }
+            if path.contains("UpdateAuthSessionWithSteamGuardCode") {
+                return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "65"], body: Data())
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], body: Data())
+        }
+
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: factory,
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            log: { line in logs.append(line) }
+        )
+        runtime.setRememberPassword(false)
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        defer { runtime.stop() }
+        runtime.start()
+
+        let asked = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.guardRequired.rawValue
+        }
+        XCTAssertTrue(asked)
+        XCTAssertEqual(
+            SteamPresenceStatusBox.shared.line,
+            "Steam presence: Steam Guard code required (Steam mobile app)"
+        )
+
+        runtime.submitGuardCode("ABCDE")
+        let failed = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.failed.rawValue
+        }
+        XCTAssertTrue(failed, "final line was \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertEqual(
+            SteamPresenceStatusBox.shared.line,
+            "Steam presence: Steam did not accept the code. Check the code and try again."
+        )
+
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("guard: code required from Steam mobile app"))
+        XCTAssertTrue(text.contains("guard: submitting code"))
+        XCTAssertTrue(text.contains("guard: sending code type=3 (Steam mobile app)"))
+        XCTAssertTrue(text.contains("UpdateAuthSessionWithSteamGuardCode: HTTP 200 x-eresult=65"))
+        XCTAssertTrue(text.contains("failed: Steam did not accept the code. Check the code and try again."))
+        XCTAssertFalse(text.contains("ABCDE"))
+        XCTAssertFalse(text.contains("Secret123"))
+    }
+
+    @MainActor
+    func testRuntimeTimeoutFailsWithClearLine() async throws {
+        let stub = StubHTTPTransport()
+        let factory = FakeSocketFactory()
+        var logs: [String] = []
+        stub.handler = { request in
+            let path = request.url.path
+            if path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    body: beginResponseData(confirmations: [(4, "")])
+                )
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], body: Data())
+        }
+
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: factory,
+            sleep: { _ in },
+            pollTimeoutSeconds: 0.3,
+            log: { line in logs.append(line) }
+        )
+        runtime.setRememberPassword(false)
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        defer { runtime.stop() }
+        runtime.start()
+
+        let failed = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.failed.rawValue
+        }
+        XCTAssertTrue(failed, "final line was \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertEqual(
+            SteamPresenceStatusBox.shared.line,
+            "Steam presence: Steam did not answer in time. Try again."
+        )
+
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("guard: waiting for approval in the Steam mobile app"))
+        XCTAssertTrue(text.contains("poll 1: no tokens yet"))
+        XCTAssertTrue(text.contains("poll: no tokens after 1 tries"))
+        XCTAssertTrue(text.contains("failed: Steam did not answer in time. Try again."))
+        XCTAssertFalse(text.contains("Secret123"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+    }
+
+    @MainActor
+    private func waitUntil(timeoutSeconds: Double = 5, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return condition()
     }
 
     // MARK: - C status getter

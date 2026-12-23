@@ -235,6 +235,22 @@ final class SteamSignInTests: XCTestCase {
     }
 
     @MainActor
+    func testWaitingForApprovalShowsConnectingWithoutGuardField() {
+        let fake = FakeSteamPresenceClient()
+        fake.state = .signingIn
+        fake.statusText = "Steam presence: Waiting for approval in the Steam mobile app"
+
+        let model = SteamSignInModel(client: fake)
+        XCTAssertEqual(model.statusText, "Steam presence: Waiting for approval in the Steam mobile app")
+        XCTAssertTrue(model.isConnecting)
+        XCTAssertFalse(model.isGuardRequired)
+        XCTAssertFalse(model.canSubmitGuardCode)
+        XCTAssertTrue(model.fieldsDisabled)
+        XCTAssertTrue(model.canDisconnect)
+        XCTAssertFalse(model.canConnect)
+    }
+
+    @MainActor
     func testDisconnectCallsStopAndClearsPasswordWhenNotRemembered() {
         let fake = FakeSteamPresenceClient()
         let secret = "SuperSecretPass!99"

@@ -44,8 +44,31 @@ steam_presence_stop();
 ```
 
 If Steam asks for a Steam Guard code, the state becomes `GUARD_REQUIRED`.
-Read the code from the user later, then call
-`steam_presence_submit_guard_code("ABCDE")`.
+The status line names the kind Steam offered (email code, code type 2, or
+Steam mobile app code, code type 3). Read the code from the user later, then
+call `steam_presence_submit_guard_code("ABCDE")`. The code is sent with the
+code type `begin` offered, while the poll keeps running. When Steam asks for
+approval in the Steam mobile app instead, the state stays `SIGNING_IN` and
+the status line shows "Waiting for approval in the Steam mobile app".
+
+## Log lines
+
+Every sign-in step writes one short line to the game screen Log panel
+(`GameScreenBridge.shared.model?.appendLog`, prefixed `[steam]`):
+
+- `begin: signing in as ...`, `begin: confirmations=[3,4] ...`, `begin: guard kind=...`
+- `guard: sending code type=3 (Steam mobile app)`,
+  `UpdateAuthSessionWithSteamGuardCode: HTTP 200 x-eresult=1`
+- `poll 1: no tokens yet`, `poll 2: tokens received account=...`
+- `CM: connecting host:port`, `CM: logged on as ...`, `CM: logging off`
+- `failed: ...` with Steam's error, for example "Steam did not accept the
+  code. Check the code and try again." or "Steam did not answer in time.
+  Try again."
+
+Steam's real error (wrong code, expired session, rate limit, HTTP status)
+fails the sign-in at once instead of leaving the status on "checking". The
+poll gives up after 5 minutes with the timeout line. The password, tokens
+and Steam Guard codes are never logged.
 
 ## Files
 
@@ -88,16 +111,23 @@ Nothing needs the user right now; the presence is not started by the app yet.
 - The account name is saved in UserDefaults to prefill the field (not a
   secret), as in the old app.
 - Status lines and logs never contain the password, tokens or Steam Guard
-  codes.
+  codes. The log does carry the sign-in steps (guard kinds offered, HTTP
+  status and `x-eresult` of the calls, each poll result, CM connect).
 
 ## Tests
 
-`AppTests/SteamPresenceTests.swift` uses stub transports; no test opens a
-socket. It checks: the login request is built from a fixed account name and
-password, the encrypted password is not the plain text, the playing message
-carries the app id and game name, wrong password is reported, the Steam Guard
-prompt is reported, and the reconnect loop waits 30 seconds and stops after 5
-tries.
+`AppTests/SteamPresenceTests.swift` uses stub transports (and a fake CM
+socket for the runtime flow); no test opens a socket. It checks: the login
+request is built from a fixed account name and password, the encrypted
+password is not the plain text, the playing message carries the app id and
+game name, wrong password is reported, the Steam Guard prompt is reported
+with the offered code kinds (email 2, Steam mobile app 3, app approval),
+the guard code request carries the offered code type, wrong code, rate limit
+and expired session are reported at once, pending approval returns tokens
+when approved, the poll times out with a clear line, the runtime shows
+"Waiting for approval in the Steam mobile app", the runtime fails fast on a
+wrong code, the log lines hold no password, tokens or code, and the
+reconnect loop waits 30 seconds and stops after 5 tries.
 
 ## Not wired yet
 

@@ -39,6 +39,7 @@ final class SteamCMClient {
     private let sockets: SteamSocketFactory
     private let deviceName: String
     private let logonTimeoutSeconds: Double
+    private let log: @MainActor (String) -> Void
 
     private var socket: SteamSocket?
     private var socketToken = UUID()
@@ -57,12 +58,14 @@ final class SteamCMClient {
         http: SteamHTTPTransport = URLSessionSteamHTTPTransport(),
         sockets: SteamSocketFactory = URLSessionSteamSocketFactory(),
         deviceName: String = SteamDevice.name,
-        logonTimeoutSeconds: Double = 20
+        logonTimeoutSeconds: Double = 20,
+        log: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.http = http
         self.sockets = sockets
         self.deviceName = deviceName
         self.logonTimeoutSeconds = logonTimeoutSeconds
+        self.log = log
     }
 
     // MARK: - Server list
@@ -73,14 +76,17 @@ final class SteamCMClient {
         do {
             response = try await http.send(SteamHTTPRequest(method: "GET", url: url, headers: [:], body: nil))
         } catch let error as SteamPresenceError {
+            log("CM: server list failed (\(error.logReason))")
             throw error
         } catch {
+            log("CM: server list failed (network error)")
             throw SteamPresenceError.connectionFailed("CM directory request failed")
         }
         guard response.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
               let serverResponse = json["response"] as? [String: Any],
               let list = serverResponse["serverlist"] as? [[String: Any]] else {
+            log("CM: server list HTTP \(response.statusCode) (no servers)")
             throw SteamPresenceError.connectionFailed("CM directory returned HTTP \(response.statusCode)")
         }
         let servers = list.compactMap { entry -> SteamCMServer? in
@@ -89,7 +95,11 @@ final class SteamCMClient {
             guard parts.count == 2, let port = UInt16(parts[1]) else { return nil }
             return SteamCMServer(host: String(parts[0]), port: port)
         }
-        guard !servers.isEmpty else { throw SteamPresenceError.noServers }
+        guard !servers.isEmpty else {
+            log("CM: server list empty")
+            throw SteamPresenceError.noServers
+        }
+        log("CM: server list HTTP 200, \(servers.count) servers")
         return servers
     }
 
@@ -103,7 +113,8 @@ final class SteamCMClient {
             candidates = try await fetchServerList()
         }
         var lastError: Error = SteamPresenceError.noServers
-        for server in candidates.prefix(3) {
+        let tries = Array(candidates.prefix(3))
+        for (index, server) in tries.enumerated() {
             try Task.checkCancellation()
             do {
                 try await attempt(server, token: token, accountName: accountName)
@@ -115,6 +126,8 @@ final class SteamCMClient {
                 closeSocket()
                 throw CancellationError()
             } catch {
+                let reason = (error as? SteamPresenceError)?.logReason ?? "error"
+                log("CM: server \(index + 1) of \(tries.count) failed (\(reason))")
                 lastError = error
                 closeSocket()
             }
@@ -125,11 +138,13 @@ final class SteamCMClient {
 
     private func attempt(_ server: SteamCMServer, token: String, accountName: String) async throws {
         closeSocket()
+        log("CM: connecting \(server.host):\(server.port)")
         let socket = sockets.open()
         self.socket = socket
         let frameToken = UUID()
         socketToken = frameToken
         try await socket.connect(url: server.url, protocols: ["steamdataport"])
+        log("CM: socket open \(server.host):\(server.port)")
         socket.receive { [weak self] result in
             Task { @MainActor [weak self] in
                 self?.handleFrame(result, token: frameToken)
@@ -156,6 +171,7 @@ final class SteamCMClient {
             eresult = Int32(bitPattern: UInt32(littleEndian: raw))
             heartbeat = 30
         }
+        log("CM: logon answer eresult=\(eresult) heartbeat=\(heartbeat > 0 ? heartbeat : 30)s")
         if eresult == 48 { throw SteamPresenceError.connectionFailed("TryAnotherCM") }
         guard eresult == 1 else { throw SteamPresenceError.logonDenied(UInt32(bitPattern: eresult)) }
 
@@ -163,6 +179,7 @@ final class SteamCMClient {
         sessionID = response.header.sessionID
         heartbeatSeconds = heartbeat > 0 ? heartbeat : 30
         isAuthenticated = true
+        log("CM: logged on as \(accountName)")
     }
 
     private func waitForLogon(socket: SteamSocket, logonData: Data) async throws -> SteamIncomingMessage {
@@ -272,6 +289,7 @@ final class SteamCMClient {
     /// Send ClientLogOff and close the socket.
     func logoffAndClose() async {
         if isAuthenticated {
+            log("CM: logging off")
             let data = SteamMessageCodec.encodeClientMessage(
                 eMsg: .clientLogOff,
                 body: Data(),
