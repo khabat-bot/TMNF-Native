@@ -974,28 +974,50 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
     const char *drive = norm;
     if (isalpha((unsigned char)drive[0]) && drive[1] == ':') drive += 2;
     while (*drive == '/') drive++;
-    const char *r = NULL;
-    const char *tm = find_case(drive, "TrackMania Nations Forever/");
-    if (tm) r = tm + strlen("TrackMania Nations Forever/");
-    if (!r) {
+    const char *r = drive;
+    for (int pass = 0; pass < 4; pass++) {
+        const char *p;
+        if ((p = find_case(r, "TMNFNative/Game/")) != NULL) {
+            r = p + strlen("TMNFNative/Game/");
+            continue;
+        }
+        if ((p = find_case(r, "TrackMania Nations Forever/")) != NULL) {
+            r = p + strlen("TrackMania Nations Forever/");
+            continue;
+        }
+        if ((p = find_case(r, "Users/Player/Documents/")) != NULL) {
+            const char *q = p + strlen("Users/Player/Documents/");
+            if (strncasecmp(q, "TmForever/", 10u) == 0) q += 10;
+            else if (strcasecmp(q, "TmForever") == 0) q += strlen(q);
+            r = q;
+            continue;
+        }
+        if ((p = find_case(r, "TrackMania/")) != NULL) {
+            r = p + strlen("TrackMania/");
+            continue;
+        }
+        break;
+    }
+    if (strcasecmp(r, "TrackMania Nations Forever") == 0 ||
+        strcasecmp(r, "TrackMania") == 0 ||
+        strcasecmp(r, "Users/Player/Documents") == 0 ||
+        strcasecmp(r, "Users/Player/Documents/TmForever") == 0 ||
+        strcasecmp(r, "TmForever") == 0 ||
+        strcasecmp(r, "TMNFNative/Game") == 0 || r[0] == '\0') {
+        r += strlen(r);
+    } else {
+        int has_marker = 0;
         static const char *const markers[] = {
             "GameData/", "Packs/", "Skins/", "Videos/", "Config/", "Temp/",
             "Profiles/", "Profile/", "Saves/", "Save/", "Tracks/", "Replays/",
-            "Screenshots/", "Logs/", "Cache/", "UserData/", "Players/", "TrackMania/", NULL
+            "Screenshots/", "Logs/", "Cache/", "UserData/", "Players/", NULL
         };
         for (int i = 0; markers[i]; i++) {
-            const char *p = find_case(drive, markers[i]);
-            if (p) { r = p; break; }
+            const char *p = find_case(r, markers[i]);
+            if (p) { r = p; has_marker = 1; break; }
         }
-    }
-    if (!r) {
-        if (strcasecmp(drive, "TrackMania Nations Forever") == 0 ||
-            strcasecmp(drive, "TrackMania") == 0 || drive[0] == '\0') {
-            r = drive + strlen(drive);
-        } else if (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':')) {
-            r = module_base_name(drive);
-        } else {
-            r = drive;
+        if (!has_marker && (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':'))) {
+            r = module_base_name(r);
         }
     }
     char comps[32][128];
@@ -3061,9 +3083,26 @@ static int win_time_get_dev_caps(CpuState *c) {
     if (p) { gw32(p, 1u); gw32(p + 4u, 1000000u); }
     return win_ret(c, 2u, 0u);
 }
+static int win_time_begin_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
+static int win_time_end_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
 static int win_direct_input8_create(CpuState *c) {
     (void)tmnf_dinput8_direct_input8_create(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
     return win_ret(c, 5u, 0u);
+}
+
+/* DDRAW: the game queries DirectDraw first. Return a clean HRESULT failure so
+ * it falls back to Direct3D 9; always clear *lplpDD. */
+static int win_direct_draw_create_ex(CpuState *c) {
+    uint32_t out = arg(c, 1);
+    if (out) gw32(out, 0u);
+    log_append("DDRAW DirectDrawCreateEx -> HRESULT 0x80004005 (no DirectDraw object; fallback to D3D9)\n");
+    return win_ret(c, 4u, 0x80004005u);
+}
+static int win_direct_draw_create(CpuState *c) {
+    uint32_t out = arg(c, 1);
+    if (out) gw32(out, 0u);
+    log_append("DDRAW DirectDrawCreate -> HRESULT 0x80004005 (no DirectDraw object)\n");
+    return win_ret(c, 3u, 0x80004005u);
 }
 
 static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
@@ -3675,6 +3714,9 @@ static const Win32Def g_defs[] = {
     A_SIMPLE("RegSetValueExW", 6, 0u),
     A_SIMPLE("RegCloseKey", 1, 0u),
     W_FN("timeGetTime", 0, win_time_get_time),
+    W_FN("timeGetDevCaps", 2, win_time_get_dev_caps),
+    W_FN("timeBeginPeriod", 1, win_time_begin_period),
+    W_FN("timeEndPeriod", 1, win_time_end_period),
     U_FN("GetSystemMetrics", 1, win_get_system_metrics),
     U_FN("RegisterClassExW", 1, win_register_class),
     U_SIMPLE("UnregisterClassW", 2, 1u),
@@ -3737,6 +3779,8 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("SetClipboardData", 2, 0u),
     U_SIMPLE("IsClipboardFormatAvailable", 1, 0u),
     { "dinput8.dll", "DirectInput8Create", 5, 0u, win_direct_input8_create },
+    { "ddraw.dll", "DirectDrawCreateEx", 4, 0u, win_direct_draw_create_ex },
+    { "ddraw.dll", "DirectDrawCreate", 3, 0u, win_direct_draw_create },
     { "d3d9.dll", "Direct3DCreate9", 1, 0u, win_direct3d_create9 },
     { "d3d9.dll", "D3DPERF_SetOptions", 1, 0u, NULL },
     { "d3d9.dll", "D3DPERF_BeginEvent", 2, 0u, NULL },
@@ -4499,6 +4543,22 @@ static void log_args(CpuState *c, uint32_t nargs, char *buf, size_t cap) {
     }
 }
 
+static uint32_t win32_missing_result(const char *dll, const char *name) {
+    if (!name) return 0u;
+    if (strncasecmp(name, "Reg", 3u) == 0) return 2u;
+    if (strncasecmp(name, "Direct", 6u) == 0 || strncasecmp(name, "D3D", 3u) == 0 ||
+        strncasecmp(name, "CoInitialize", 12u) == 0 || strncasecmp(name, "CoCreate", 8u) == 0 ||
+        strncasecmp(name, "CoTask", 6u) == 0 || strncasecmp(name, "CoUninitialize", 14u) == 0 ||
+        strncasecmp(name, "CoGet", 5u) == 0 || strncasecmp(name, "CoSet", 5u) == 0) {
+        return 0x80004005u;
+    }
+    if (dll && (strcasecmp(dll, "ddraw.dll") == 0 || strcasecmp(dll, "d3d9.dll") == 0 ||
+                strcasecmp(dll, "ole32.dll") == 0)) {
+        return 0x80004005u;
+    }
+    return 0u;
+}
+
 int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     (void)context;
     CpuState *c = (CpuState *)cpu_ptr;
@@ -4510,7 +4570,7 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     Win32Import *imp = &g_imports[thunk_id];
     g_call_count++;
     const Win32StubDef *stub = imp->def ? NULL : find_stub_def(imp->dll, imp->name);
-    uint32_t nargs = imp->def ? imp->def->nargs : (stub ? stub->nargs : 0u);
+    uint32_t nargs = imp->def ? imp->def->nargs : (stub ? stub->nargs : 4u);
     char argbuf[160];
     log_args(c, imp->def ? imp->def->nargs : (stub ? nargs : 8u), argbuf, sizeof(argbuf));
     char line[320];
@@ -4529,11 +4589,13 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         g_missing_calls++;
         g_missing_total++;
         record_missing(imp->dll, imp->name);
-        const char *conv = is_cdecl_name(imp->dll, imp->name) ? "cdecl" : (stub ? "stdcall" : "unknown-stdcall");
-        log_append("missing Win32 call: %s!%s args=(%s) -> %s stub nargs=%u ret=0\n",
-                   imp->dll, imp->name, argbuf, conv, nargs);
-        if (is_cdecl_name(imp->dll, imp->name)) handled = win_ret_cdecl(c, 0u);
-        else handled = win_ret(c, nargs, 0u);
+        int is_cdecl = is_cdecl_name(imp->dll, imp->name);
+        uint32_t fail = is_cdecl ? 0u : win32_missing_result(imp->dll, imp->name);
+        log_append("WARNING missing Win32 call: %s!%s args=(%s) -> %s stub nargs=%u%s ret=0x%08X\n",
+                   imp->dll, imp->name, argbuf, is_cdecl ? "cdecl" : (stub ? "stdcall" : "stdcall-guessed"),
+                   nargs, (stub || is_cdecl) ? "" : " (guessed)", fail);
+        if (is_cdecl) handled = win_ret_cdecl(c, fail);
+        else handled = win_ret(c, nargs, fail);
     } else if (imp->def->fn) {
         handled = imp->def->fn(c);
     } else if (is_cdecl_name(imp->dll, imp->name)) {
@@ -4899,6 +4961,13 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     }
     fwrite("UnpackedGameData", 1u, 16u, setup);
     fclose(setup);
+    char nadeo_file[1400];
+    snprintf(nadeo_file, sizeof(nadeo_file), "%s/Nadeo.ini", game_root);
+    FILE *nsetup = fopen(nadeo_file, "wb");
+    if (nsetup) {
+        fwrite("NadeoIniData", 1u, 12u, nsetup);
+        fclose(nsetup);
+    }
 
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
@@ -4942,6 +5011,10 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t p_wrote = 0x00094104u;
     uint32_t p_prefix = 0x00094108u;
     uint32_t p_findout = 0x00095000u;
+    uint32_t p_nadeo_docs = 0x00095280u;
+    uint32_t p_nadeo_doubled = 0x00095400u;
+    uint32_t p_docs_dir = 0x00095800u;
+    uint32_t p_buf3 = 0x00096000u;
     const char *payload = "SavedConfigData-123";
 
     guest_write_wstr(p_gamedata, "C:\\TrackMania\\GAMEDATA\\SKINS\\demo case file.gbx", 260u);
@@ -4952,6 +5025,11 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     guest_write_wstr(p_tempdir, "C:\\Users\\Player\\AppData\\Local\\Temp", 260u);
     guest_write_wstr(p_prefix, "tmn", 16u);
     guest_write_cstr(p_payload, payload, 32u);
+    guest_write_wstr(p_nadeo_docs, "C:\\Users\\Player\\Documents\\TrackMania\\Nadeo.ini", 260u);
+    guest_write_wstr(p_nadeo_doubled,
+                     "C:\\var\\mobile\\Containers\\Data\\Application\\abc\\Documents\\Data\\Application\\def\\"
+                     "Library\\Application Support\\TMNFNative\\Game\\TrackMania\\Nadeo.ini", 260u);
+    guest_write_wstr(p_docs_dir, "C:\\Users\\Player\\Documents", 260u);
 
     CpuState c;
     uint32_t args[8];
@@ -5067,17 +5145,45 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     if (mod_ret && mod_ret < 260u) guest_wstr(p_modbuf, mod, sizeof(mod));
     int module_ok = (mod_ret > 0u && find_case(mod, "TmForever.exe") != NULL) ? 1 : 0;
 
+    int nadeo_read = 0;
+    args[0] = p_nadeo_docs; args[1] = 0x80000000u; args[2] = 1u; args[3] = 0u;
+    args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
+    uint32_t nh = win_self_call(&c, th_cf_w, args, 7);
+    if (nh != 0xFFFFFFFFu && nh != 0u) {
+        args[0] = nh; args[1] = p_buf3; args[2] = 64u; args[3] = p_read; args[4] = 0u;
+        (void)win_self_call(&c, th_read, args, 5);
+        uint32_t nb = gr32(p_read);
+        args[0] = nh; (void)win_self_call(&c, th_close, args, 1);
+        nadeo_read = (nb == 12u && memcmp(temp + p_buf3, "NadeoIniData", 12) == 0) ? 1 : 0;
+    }
+    int doubled_read = 0;
+    args[0] = p_nadeo_doubled; args[1] = 0x80000000u; args[2] = 1u; args[3] = 0u;
+    args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
+    uint32_t dh = win_self_call(&c, th_cf_w, args, 7);
+    if (dh != 0xFFFFFFFFu && dh != 0u) {
+        args[0] = dh; args[1] = p_buf3; args[2] = 64u; args[3] = p_read; args[4] = 0u;
+        (void)win_self_call(&c, th_read, args, 5);
+        uint32_t db = gr32(p_read);
+        args[0] = dh; (void)win_self_call(&c, th_close, args, 1);
+        doubled_read = (db == 12u && memcmp(temp + p_buf3, "NadeoIniData", 12) == 0) ? 1 : 0;
+    }
+    args[0] = p_docs_dir;
+    uint32_t docs_attr = win_self_call(&c, th_attr_w, args, 1);
+    int docs_dir = ((docs_attr & 0x10u) != 0u) ? 1 : 0;
+
     int pass = (ci_open && data_match && size_val == 16u && seek_val == 0u &&
                 readonly_ok && ro_blocked && config_roundtrip && case_open &&
-                dir_ok && find_ok && temp_ok && current_ok && module_ok) ? 1 : 0;
+                dir_ok && find_ok && temp_ok && current_ok && module_ok &&
+                nadeo_read && doubled_read && docs_dir) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 fs self-test %s: game_data_read=%d bytes=%u size=%u ci_open=%d "
                  "readonly=0x%02X ro_write_blocked=%d case_open=%d config_roundtrip=%u "
-                 "dir=%d find=%d find_name=\"%s\" temp_file=%d current_ok=%d module_ok=%d",
+                 "dir=%d find=%d find_name=\"%s\" temp_file=%d current_ok=%d module_ok=%d "
+                 "nadeo=%d doubled=%d docs_dir=%d",
                  pass ? "PASS" : "FAIL", data_match, read_bytes, size_val, ci_open,
                  gattr, ro_blocked, case_open, cfg_bytes, dir_ok, find_ok, found,
-                 temp_ok, current_ok, module_ok);
+                 temp_ok, current_ok, module_ok, nadeo_read, doubled_read, docs_dir);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -5297,5 +5403,60 @@ int tmnf_jit_hook_self_test(char *log, size_t log_cap) {
     g_tmnf_guest_base = saved_base;
     g_tmnf_guest_size = saved_size;
     free(mem);
+    return pass;
+}
+
+int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 compat self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    uint32_t th_caps = tmnf_win32_register_import("winmm.dll", "timeGetDevCaps");
+    uint32_t th_begin = tmnf_win32_register_import("winmm.dll", "timeBeginPeriod");
+    uint32_t th_end = tmnf_win32_register_import("winmm.dll", "timeEndPeriod");
+    uint32_t th_dd_ex = tmnf_win32_register_import("ddraw.dll", "DirectDrawCreateEx");
+    uint32_t th_dd = tmnf_win32_register_import("ddraw.dll", "DirectDrawCreate");
+    CpuState c;
+    uint32_t args[8];
+    uint32_t p_caps = 0x00090000u;
+    uint32_t p_out = 0x00090100u;
+    args[0] = p_caps; args[1] = 8u;
+    uint32_t caps_ret = win_self_call(&c, th_caps, args, 2);
+    uint32_t caps_min = gr32(p_caps), caps_max = gr32(p_caps + 4u);
+    args[0] = 1u;
+    uint32_t begin_ret = win_self_call(&c, th_begin, args, 1);
+    args[0] = 1u;
+    uint32_t end_ret = win_self_call(&c, th_end, args, 1);
+    gw32(p_out, 0xDEADBEEFu);
+    args[0] = 0u; args[1] = p_out; args[2] = 0u; args[3] = 0u;
+    uint32_t ddex = win_self_call(&c, th_dd_ex, args, 4);
+    uint32_t out_ex = gr32(p_out);
+    gw32(p_out, 0xDEADBEEFu);
+    args[0] = 0u; args[1] = p_out; args[2] = 0u;
+    uint32_t dd = win_self_call(&c, th_dd, args, 3);
+    uint32_t out_dd = gr32(p_out);
+    int pass = (caps_ret == 0u && caps_min == 1u && caps_max == 1000000u &&
+                begin_ret == 0u && end_ret == 0u &&
+                ddex == 0x80004005u && out_ex == 0u &&
+                dd == 0x80004005u && out_dd == 0u) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Win32 compat self-test %s: timeGetDevCaps=%u/%u/%u timeBeginPeriod=%u "
+                 "timeEndPeriod=%u DirectDrawCreateEx=0x%08X out_ex=%u "
+                 "DirectDrawCreate=0x%08X out_dd=%u",
+                 pass ? "PASS" : "FAIL", caps_ret, caps_min, caps_max, begin_ret,
+                 end_ret, ddex, out_ex, dd, out_dd);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
     return pass;
 }

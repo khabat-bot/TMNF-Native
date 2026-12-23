@@ -30,6 +30,9 @@ final class Win32FsTests: XCTestCase {
         XCTAssertTrue(log.contains("temp_file=1"), log)
         XCTAssertTrue(log.contains("current_ok=1"), log)
         XCTAssertTrue(log.contains("module_ok=1"), log)
+        XCTAssertTrue(log.contains("nadeo=1"), log)
+        XCTAssertTrue(log.contains("doubled=1"), log)
+        XCTAssertTrue(log.contains("docs_dir=1"), log)
         print(log)
     }
 }
