@@ -1,6 +1,7 @@
 import Foundation
 import MetalKit
 import SwiftUI
+import UIKit
 
 /// Phases of the game worker. The game layer starts and stops it through
 /// `commands`; the heavy work runs on a background queue.
@@ -166,16 +167,27 @@ final class GameScreenModel: ObservableObject {
         return "v\(versionLine) · startup: not run"
     }
 
-    /// Runs the startup check on the game queue and shows its last summary
-    /// line. The version always comes from the app bundle.
+    /// Runs the launch startup check on the game queue and keeps its whole
+    /// log, the same lines the old launch screen showed: the version line,
+    /// the import lines, every Win32 call, the stop line with reason/eip,
+    /// the last 20 calls, the missing summary, and the Metal lines. The log
+    /// stays in memory after the run so it can be copied or exported. The
+    /// version always comes from the app bundle.
     func prepareStartupLineIfNeeded() {
         guard !startupRequested else { return }
         startupRequested = true
+        appendLog("[launch] Version \(versionLine)")
+        appendLog("[startup] running launch check...")
         gameQueue.async { [weak self] in
             let result = StartupRunner.runAtLaunch()
+            let lines = result.logLines.map { "[startup] \($0)" }
             let line = result.summaryLine
             Task { @MainActor [weak self] in
-                self?.startupLine = line
+                guard let self else { return }
+                self.startupLine = line
+                for l in lines { self.appendLog(l) }
+                let render = MetalRenderer.runSelfTest()
+                for l in render.logLines { self.appendLog("[metal] \(l)") }
             }
         }
     }
@@ -184,13 +196,35 @@ final class GameScreenModel: ObservableObject {
 
     func appendLog(_ line: String) {
         logLines.append(line)
-        if logLines.count > 400 {
-            logLines.removeFirst(logLines.count - 400)
+        if logLines.count > 20000 {
+            logLines.removeFirst(logLines.count - 20000)
         }
     }
 
     func toggleLog() {
         showLog.toggle()
+    }
+
+    /// Whole log as text (oldest first, newest last), kept in memory after
+    /// the run so it can be copied at any time.
+    var logText: String {
+        logLines.joined(separator: "\n") + "\n"
+    }
+
+    /// Copies the whole log to the clipboard.
+    func copyLog() {
+        UIPasteboard.general.string = logText
+        appendLog("[export] Log copied to clipboard.")
+    }
+
+    /// Writes the whole log to `TMNF-Native-log.txt` and opens the share
+    /// sheet with the file.
+    func exportLog() {
+        guard let url = LogFileExporter.write(logLines) else {
+            appendLog("[export] FAILED: could not write log file")
+            return
+        }
+        LogSharePresenter.present(fileURL: url)
     }
 
     /// Runs the 440 Hz self test from `App/Audio/` and prints its result line

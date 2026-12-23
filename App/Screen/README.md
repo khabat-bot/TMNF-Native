@@ -38,6 +38,18 @@ Sound.
 `AudioSelfTestRunner.run()` and prints the result line and the audio log lines
 into the log panel. The log panel opens after the test.
 
+**Log panel.** On appear, the shell runs the launch startup check on the game
+queue (once) and adds `[launch] Version <version> (<build>)`,
+`[startup] running launch check...`, then the whole `StartupResult` log
+(`[startup] ...`: import lines, every Win32 call, `[game] stop` with the stop
+reason, eip and fault details, the last 20 calls, the missing summary) and the
+Metal self-test lines (`[metal] ...`). The full log stays in `logLines` after
+the run, so it can be copied at any time. The panel has a **Copy** button
+(whole log text to the clipboard) and an **Export** button
+(`TMNF-Native-log.txt` through `LogFileExporter` and the share sheet from
+`LogSharePresenter`). The Log button in the top bar opens and closes the
+panel.
+
 **Input.** `GameInputRouter` is the single input event source.
 `ControlPadRepresentable`, `CursorTouchRepresentable` and
 `OnScreenKeyboardPanel` report to it in their usual way. The shell does not
@@ -56,6 +68,8 @@ disappears and when the app leaves the active state.
   `com.khabat.tmnf.native.game` (qos userInitiated), never on the main thread.
 - `commands` — `GameScreenCommands { start(), stop(), isRunning }`.
 - `phase`, `logLines`, `showLog`, `startupLine`, `versionLine`, `statusLine`.
+- `logText`, `copyLog()`, `exportLog()` — the whole log as text, clipboard
+  copy and share sheet for `TMNF-Native-log.txt`.
 - UI updates after background work are posted back to the main actor.
 
 **`GameScreenBridge.shared`** is the process-wide access point for the

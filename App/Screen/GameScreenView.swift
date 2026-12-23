@@ -69,10 +69,14 @@ struct GameOverlayView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if model.showLog {
-                        InAppLogPanel(lines: model.logLines)
-                            .frame(width: 360)
-                            .frame(maxHeight: 230)
-                            .padding(.top, 2)
+                        InAppLogPanel(
+                            lines: model.logLines,
+                            onCopy: { model.copyLog() },
+                            onExport: { model.exportLog() }
+                        )
+                        .frame(width: 360)
+                        .frame(maxHeight: 230)
+                        .padding(.top, 2)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
