@@ -462,16 +462,213 @@ static int win_interlocked_cmpxchg(CpuState *c) {
     if (old == comp) gw32(p, exch);
     return win_ret(c, 3u, old);
 }
+#define WIN32_MAX_THREADS 8
+#define WIN32_THREAD_HANDLE_BASE 0x00070000u
+#define WIN32_THREAD_READY 1
+#define WIN32_THREAD_SUSPENDED 2
+#define WIN32_THREAD_EXITED 3
+#define WIN32_THREAD_WAITING 4
+#define WIN32_THREAD_STACK_SIZE (64u * 1024u)
+#define WIN32_THREAD_STACK_FALLBACK 0x000D0000u
+#define WIN32_STILL_ACTIVE 259u
+
+typedef struct {
+    int used;
+    int state;
+    int suspend_count;
+    uint32_t handle;
+    uint32_t id;
+    uint32_t wait_target;
+    uint32_t exit_code;
+    CpuState cpu;
+} WinThread;
+
+static WinThread g_threads[WIN32_MAX_THREADS];
+static int g_current_thread = 0;
+static uint32_t g_next_thread_id = 1005u;
+
+static int win_thread_index_for_handle(uint32_t handle) {
+    for (int i = 1; i < WIN32_MAX_THREADS; i++) {
+        if (g_threads[i].used && g_threads[i].handle == handle) return i;
+    }
+    return -1;
+}
+
+static void win_thread_wake_waiters(int target) {
+    for (int i = 0; i < WIN32_MAX_THREADS; i++) {
+        if (g_threads[i].used && g_threads[i].state == WIN32_THREAD_WAITING &&
+            g_threads[i].wait_target == (uint32_t)target) {
+            g_threads[i].state = WIN32_THREAD_READY;
+            g_threads[i].wait_target = 0xFFFFFFFFu;
+        }
+    }
+}
+
+static int win_thread_schedule(CpuState *c) {
+    int cur = g_current_thread;
+    if (cur < 0 || cur >= WIN32_MAX_THREADS || !g_threads[cur].used) {
+        cur = 0;
+        g_current_thread = 0;
+        g_threads[0].used = 1;
+    }
+    g_threads[cur].cpu = *c;
+    for (int off = 1; off < WIN32_MAX_THREADS; off++) {
+        int idx = (cur + off) % WIN32_MAX_THREADS;
+        if (g_threads[idx].used && g_threads[idx].state == WIN32_THREAD_READY) {
+            g_current_thread = idx;
+            *c = g_threads[idx].cpu;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int win_thread_exit(CpuState *c) {
+    int cur = g_current_thread;
+    if (cur > 0 && cur < WIN32_MAX_THREADS && g_threads[cur].used) {
+        g_threads[cur].exit_code = c->gpr[REG_EAX];
+        g_threads[cur].state = WIN32_THREAD_EXITED;
+        g_threads[cur].suspend_count = 0;
+        win_thread_wake_waiters(cur);
+    }
+    if (!win_thread_schedule(c)) {
+        c->eip = HOST_RETURN_ADDR;
+        c->stop_reason = STOP_YIELD;
+    }
+    return 1;
+}
+
+static int win_exit_thread(CpuState *c) {
+    uint32_t code = arg(c, 0);
+    int cur = g_current_thread;
+    if (cur > 0 && cur < WIN32_MAX_THREADS && g_threads[cur].used) {
+        g_threads[cur].exit_code = code;
+        g_threads[cur].state = WIN32_THREAD_EXITED;
+        g_threads[cur].suspend_count = 0;
+        win_thread_wake_waiters(cur);
+    }
+    if (!win_thread_schedule(c)) {
+        c->gpr[REG_EAX] = code;
+        c->eip = HOST_RETURN_ADDR;
+        c->stop_reason = STOP_YIELD;
+    }
+    return 1;
+}
+
+static int win_wait_for_single_impl(CpuState *c, uint32_t nargs) {
+    uint32_t h = arg(c, 0), timeout = arg(c, 1);
+    int t = win_thread_index_for_handle(h);
+    if (t < 0) return win_ret(c, nargs, 0u);
+    if (g_threads[t].state == WIN32_THREAD_EXITED) return win_ret(c, nargs, 0u);
+    if (timeout == 0u) return win_ret(c, nargs, 0x102u);
+    int cur = g_current_thread;
+    if (cur < 0 || cur >= WIN32_MAX_THREADS || !g_threads[cur].used) cur = 0;
+    (void)win_ret(c, nargs, 0u);
+    g_threads[cur].wait_target = (uint32_t)t;
+    g_threads[cur].state = WIN32_THREAD_WAITING;
+    if (!win_thread_schedule(c)) {
+        g_threads[cur].state = WIN32_THREAD_READY;
+        g_threads[cur].wait_target = 0xFFFFFFFFu;
+    }
+    return 1;
+}
+
+static int win_sleep_impl(CpuState *c, uint32_t nargs) {
+    (void)win_ret(c, nargs, 0u);
+    int cur = g_current_thread;
+    if (cur >= 0 && cur < WIN32_MAX_THREADS && g_threads[cur].used) {
+        if (g_threads[cur].state == WIN32_THREAD_WAITING) g_threads[cur].state = WIN32_THREAD_READY;
+        (void)win_thread_schedule(c);
+    }
+    return 1;
+}
+
 static int win_create_thread(CpuState *c) {
-    uint32_t start = arg(c, 2), param = arg(c, 3), tid_ptr = arg(c, 5);
-    uint32_t h = 0x00020003u;
-    if (tid_ptr) gw32(tid_ptr, h);
-    log_append("CreateThread start=0x%08X param=0x%08X\n", start, param);
-    return win_ret(c, 6u, h);
+    uint32_t start = arg(c, 2), param = arg(c, 3), flags = arg(c, 4), tid_ptr = arg(c, 5);
+    int slot = -1;
+    for (int i = 1; i < WIN32_MAX_THREADS; i++) {
+        if (!g_threads[i].used) { slot = i; break; }
+    }
+    if (slot < 0) { g_last_error = 8u; return win_ret(c, 6u, 0u); }
+    uint32_t stack_base = 0u;
+    if (g_tmnf_guest_size > WIN32_HEAP_START + 0x00200000u) {
+        stack_base = heap_alloc_size(WIN32_THREAD_STACK_SIZE, 1);
+    }
+    if (!stack_base) stack_base = WIN32_THREAD_STACK_FALLBACK + (uint32_t)slot * WIN32_THREAD_STACK_SIZE;
+    if (!gw_valid(stack_base, WIN32_THREAD_STACK_SIZE)) {
+        g_last_error = 8u;
+        return win_ret(c, 6u, 0u);
+    }
+    uint32_t exit_thunk = tmnf_win32_register_import("tmnf-internal.dll", "ThreadExit");
+    if (!exit_thunk) { g_last_error = 8u; return win_ret(c, 6u, 0u); }
+    WinThread *t = &g_threads[slot];
+    memset(t, 0, sizeof(*t));
+    t->used = 1;
+    t->handle = WIN32_THREAD_HANDLE_BASE + (uint32_t)slot;
+    t->id = g_next_thread_id++;
+    t->suspend_count = (flags & 4u) ? 1 : 0;
+    t->state = (flags & 4u) ? WIN32_THREAD_SUSPENDED : WIN32_THREAD_READY;
+    t->wait_target = 0xFFFFFFFFu;
+    t->cpu.eflags = 0x00000202u;
+    t->cpu.fs_base = TEB_DEFAULT_ADDR;
+    t->cpu.mem_limit = g_tmnf_guest_size;
+    t->cpu.fpu_cw = 0x037Fu;
+    t->cpu.fpu_tw = 0xFFFFu;
+    t->cpu.mxcsr = 0x1F80u;
+    uint32_t top = (stack_base + WIN32_THREAD_STACK_SIZE) & ~15u;
+    gw32(top - 8u, exit_thunk);
+    gw32(top - 4u, param);
+    t->cpu.gpr[REG_ESP] = top - 8u;
+    t->cpu.gpr[REG_EBP] = top - 8u;
+    t->cpu.eip = start;
+    if (tid_ptr) gw32(tid_ptr, t->id);
+    log_append("CreateThread start=0x%08X param=0x%08X handle=0x%08X id=%u%s\n",
+               start, param, t->handle, t->id, (flags & 4u) ? " suspended" : "");
+    return win_ret(c, 6u, t->handle);
 }
 static int win_get_exit_code_thread(CpuState *c) {
-    uint32_t p = arg(c, 1);
-    if (p) gw32(p, 0u);
+    uint32_t h = arg(c, 0), p = arg(c, 1);
+    int t = win_thread_index_for_handle(h);
+    if (t < 0) { g_last_error = 6u; if (p) gw32(p, 0u); return win_ret(c, 2u, 0u); }
+    if (p) gw32(p, g_threads[t].state == WIN32_THREAD_EXITED ? g_threads[t].exit_code : WIN32_STILL_ACTIVE);
+    return win_ret(c, 2u, 1u);
+}
+static int win_get_current_thread_id(CpuState *c) {
+    int cur = g_current_thread;
+    uint32_t id = (cur >= 0 && cur < WIN32_MAX_THREADS && g_threads[cur].used)
+                      ? g_threads[cur].id : 1004u;
+    return win_ret_noargs(c, id);
+}
+static int win_suspend_thread(CpuState *c) {
+    uint32_t h = arg(c, 0);
+    int t = win_thread_index_for_handle(h);
+    if (t < 0) { g_last_error = 6u; return win_ret(c, 1u, 0xFFFFFFFFu); }
+    uint32_t prev = (uint32_t)g_threads[t].suspend_count;
+    g_threads[t].suspend_count++;
+    if (g_threads[t].state == WIN32_THREAD_READY) g_threads[t].state = WIN32_THREAD_SUSPENDED;
+    return win_ret(c, 1u, prev);
+}
+static int win_resume_thread(CpuState *c) {
+    uint32_t h = arg(c, 0);
+    int t = win_thread_index_for_handle(h);
+    if (t < 0) { g_last_error = 6u; return win_ret(c, 1u, 0xFFFFFFFFu); }
+    uint32_t prev = (uint32_t)g_threads[t].suspend_count;
+    if (g_threads[t].suspend_count > 0) g_threads[t].suspend_count--;
+    if (g_threads[t].suspend_count == 0 && g_threads[t].state == WIN32_THREAD_SUSPENDED) {
+        g_threads[t].state = WIN32_THREAD_READY;
+    }
+    return win_ret(c, 1u, prev);
+}
+static int win_terminate_thread(CpuState *c) {
+    uint32_t h = arg(c, 0), code = arg(c, 1);
+    int t = win_thread_index_for_handle(h);
+    if (t < 0) { g_last_error = 6u; return win_ret(c, 2u, 0u); }
+    if (g_threads[t].state != WIN32_THREAD_EXITED) {
+        g_threads[t].exit_code = code;
+        g_threads[t].state = WIN32_THREAD_EXITED;
+        g_threads[t].suspend_count = 0;
+        win_thread_wake_waiters(t);
+    }
     return win_ret(c, 2u, 1u);
 }
 
@@ -2237,16 +2434,10 @@ static int win_send_message(CpuState *c) {
     return win_ret(c, 4u, r);
 }
 
-static int win_sleep(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
-static int win_sleep_ex(CpuState *c) { (void)arg(c, 0); (void)arg(c, 1); return win_ret(c, 2u, 0u); }
-static int win_wait_for_single(CpuState *c) {
-    (void)arg(c, 0); (void)arg(c, 1);
-    return win_ret(c, 2u, 0u);
-}
-static int win_wait_for_single_ex(CpuState *c) {
-    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2);
-    return win_ret(c, 3u, 0u);
-}
+static int win_sleep(CpuState *c) { return win_sleep_impl(c, 1u); }
+static int win_sleep_ex(CpuState *c) { return win_sleep_impl(c, 2u); }
+static int win_wait_for_single(CpuState *c) { return win_wait_for_single_impl(c, 2u); }
+static int win_wait_for_single_ex(CpuState *c) { return win_wait_for_single_impl(c, 3u); }
 static int win_msg_wait_multi(CpuState *c) {
     for (int i = 0; i < 5; i++) (void)arg(c, i);
     return win_ret(c, 5u, 0u);
@@ -3329,7 +3520,7 @@ static const Win32Def g_defs[] = {
     K_SIMPLE("GetCurrentProcess", 0, 0xFFFFFFFFu),
     K_SIMPLE("GetCurrentProcessId", 0, 1000u),
     K_SIMPLE("GetCurrentThread", 0, 0xFFFFFFFEu),
-    K_SIMPLE("GetCurrentThreadId", 0, 1004u),
+    K_FN("GetCurrentThreadId", 0, win_get_current_thread_id),
     K_FN("GetLastError", 0, win_last_error),
     K_FN("SetLastError", 1, win_set_last_error),
     K_SIMPLE("IsDebuggerPresent", 0, 0u),
@@ -3383,9 +3574,10 @@ static const Win32Def g_defs[] = {
     K_FN("Sleep", 1, win_sleep),
     K_FN("SleepEx", 2, win_sleep_ex),
     K_FN("CreateThread", 6, win_create_thread),
-    K_SIMPLE("ResumeThread", 1, 1u),
-    K_SIMPLE("SuspendThread", 1, 0u),
-    K_SIMPLE("TerminateThread", 2, 1u),
+    K_FN("ExitThread", 1, win_exit_thread),
+    K_FN("ResumeThread", 1, win_resume_thread),
+    K_FN("SuspendThread", 1, win_suspend_thread),
+    K_FN("TerminateThread", 2, win_terminate_thread),
     K_FN("GetExitCodeThread", 2, win_get_exit_code_thread),
     K_SIMPLE("GetThreadPriority", 1, 0u),
     K_SIMPLE("SetThreadPriority", 2, 1u),
@@ -3553,6 +3745,7 @@ static const Win32Def g_defs[] = {
     { "d3d9.dll", "D3DPERF_QueryRepeatFrame", 0, 0u, NULL },
     { "d3d9.dll", "D3DPERF_SetMarker", 2, 0u, NULL },
     { "d3d9.dll", "D3DPERF_SetRegion", 2, 0u, NULL },
+    { "tmnf-internal.dll", "ThreadExit", 0, 0u, win_thread_exit },
     { NULL, NULL, 0, 0, NULL }
 };
 
@@ -4178,6 +4371,14 @@ void tmnf_win32_reset(const char *game_root) {
     g_main_hwnd = WIN32_MAIN_HWND;
     g_quit_posted = 0;
     g_quit_delivered = 0;
+    memset(g_threads, 0, sizeof(g_threads));
+    g_current_thread = 0;
+    g_threads[0].used = 1;
+    g_threads[0].state = WIN32_THREAD_READY;
+    g_threads[0].handle = 0xFFFFFFFEu;
+    g_threads[0].id = 1004u;
+    g_threads[0].wait_target = 0xFFFFFFFFu;
+    g_next_thread_id = 1005u;
     memset(g_timers, 0, sizeof(g_timers));
     g_next_timer_id = 1u;
     g_oa_device = NULL;
@@ -4882,5 +5083,147 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     g_tmnf_guest_base = saved_base;
     g_tmnf_guest_size = saved_size;
     free(temp);
+    return pass;
+}
+
+uint32_t x86_run(uint32_t max_steps);
+
+static void thread_emit8(uint8_t *mem, uint32_t *pc, uint8_t b) {
+    mem[(*pc)++] = b;
+}
+static void thread_emit32(uint8_t *mem, uint32_t *pc, uint32_t v) {
+    mem[(*pc)++] = (uint8_t)v;
+    mem[(*pc)++] = (uint8_t)(v >> 8);
+    mem[(*pc)++] = (uint8_t)(v >> 16);
+    mem[(*pc)++] = (uint8_t)(v >> 24);
+}
+
+int tmnf_win32_thread_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    const uint32_t mem_size = 8u * 1024u * 1024u;
+    uint8_t *mem = (uint8_t *)calloc(1u, mem_size);
+    if (!mem) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 thread self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    if (!tmnf_core_init(mem, mem_size)) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 thread self-test FAIL: core init failed");
+        free(mem);
+        return 0;
+    }
+    tmnf_win32_reset(NULL);
+
+    const uint32_t MAIN_CODE = 0x00401000u;
+    const uint32_t WORKER_CODE = 0x00401100u;
+    const uint32_t p_marker = 0x00402000u;
+    const uint32_t p_marker_snap = 0x00402004u;
+    const uint32_t p_code_before = 0x00402008u;
+    const uint32_t p_code_after = 0x0040200Cu;
+    const uint32_t p_wait_ret = 0x00402010u;
+    const uint32_t p_resume_ret = 0x00402014u;
+    const uint32_t p_before_ret = 0x00402018u;
+    const uint32_t p_after_ret = 0x0040201Cu;
+    const uint32_t p_tid = 0x00402020u;
+
+    uint32_t th_create = tmnf_win32_register_import("kernel32.dll", "CreateThread");
+    uint32_t th_wait = tmnf_win32_register_import("kernel32.dll", "WaitForSingleObject");
+    uint32_t th_exitcode = tmnf_win32_register_import("kernel32.dll", "GetExitCodeThread");
+    uint32_t th_resume = tmnf_win32_register_import("kernel32.dll", "ResumeThread");
+
+    uint32_t pc = MAIN_CODE;
+    thread_emit8(mem, &pc, 0x68); thread_emit32(mem, &pc, p_tid);
+    thread_emit8(mem, &pc, 0x6A); thread_emit8(mem, &pc, 0x04);
+    thread_emit8(mem, &pc, 0x68); thread_emit32(mem, &pc, p_marker);
+    thread_emit8(mem, &pc, 0x68); thread_emit32(mem, &pc, WORKER_CODE);
+    thread_emit8(mem, &pc, 0x6A); thread_emit8(mem, &pc, 0x00);
+    thread_emit8(mem, &pc, 0x6A); thread_emit8(mem, &pc, 0x00);
+    thread_emit8(mem, &pc, 0xB8); thread_emit32(mem, &pc, th_create);
+    thread_emit8(mem, &pc, 0xFF); thread_emit8(mem, &pc, 0xD0);
+    thread_emit8(mem, &pc, 0x89); thread_emit8(mem, &pc, 0xC3);
+    thread_emit8(mem, &pc, 0xA1); thread_emit32(mem, &pc, p_marker);
+    thread_emit8(mem, &pc, 0xA3); thread_emit32(mem, &pc, p_marker_snap);
+    thread_emit8(mem, &pc, 0x68); thread_emit32(mem, &pc, p_code_before);
+    thread_emit8(mem, &pc, 0x53);
+    thread_emit8(mem, &pc, 0xB8); thread_emit32(mem, &pc, th_exitcode);
+    thread_emit8(mem, &pc, 0xFF); thread_emit8(mem, &pc, 0xD0);
+    thread_emit8(mem, &pc, 0xA3); thread_emit32(mem, &pc, p_before_ret);
+    thread_emit8(mem, &pc, 0x53);
+    thread_emit8(mem, &pc, 0xB8); thread_emit32(mem, &pc, th_resume);
+    thread_emit8(mem, &pc, 0xFF); thread_emit8(mem, &pc, 0xD0);
+    thread_emit8(mem, &pc, 0xA3); thread_emit32(mem, &pc, p_resume_ret);
+    thread_emit8(mem, &pc, 0x6A); thread_emit8(mem, &pc, 0xFF);
+    thread_emit8(mem, &pc, 0x53);
+    thread_emit8(mem, &pc, 0xB8); thread_emit32(mem, &pc, th_wait);
+    thread_emit8(mem, &pc, 0xFF); thread_emit8(mem, &pc, 0xD0);
+    thread_emit8(mem, &pc, 0xA3); thread_emit32(mem, &pc, p_wait_ret);
+    thread_emit8(mem, &pc, 0x68); thread_emit32(mem, &pc, p_code_after);
+    thread_emit8(mem, &pc, 0x53);
+    thread_emit8(mem, &pc, 0xB8); thread_emit32(mem, &pc, th_exitcode);
+    thread_emit8(mem, &pc, 0xFF); thread_emit8(mem, &pc, 0xD0);
+    thread_emit8(mem, &pc, 0xA3); thread_emit32(mem, &pc, p_after_ret);
+    thread_emit8(mem, &pc, 0xB8); thread_emit32(mem, &pc, 0x600Du);
+    thread_emit8(mem, &pc, 0xF4);
+
+    pc = WORKER_CODE;
+    thread_emit8(mem, &pc, 0x8B); thread_emit8(mem, &pc, 0x44);
+    thread_emit8(mem, &pc, 0x24); thread_emit8(mem, &pc, 0x04);
+    thread_emit8(mem, &pc, 0xC7); thread_emit8(mem, &pc, 0x00);
+    thread_emit32(mem, &pc, 0x12345678u);
+    thread_emit8(mem, &pc, 0xB8); thread_emit32(mem, &pc, 2u);
+    thread_emit8(mem, &pc, 0xC2); thread_emit8(mem, &pc, 0x04);
+    thread_emit8(mem, &pc, 0x00);
+
+    CpuState *cpu = (CpuState *)(mem + CPU_STATE_ADDR);
+    cpu->eflags = 0x00000202u;
+    cpu->fs_base = TEB_DEFAULT_ADDR;
+    cpu->gpr[REG_ESP] = 0x003FF000u;
+    cpu->gpr[REG_EBP] = 0x003FF000u;
+    cpu->eip = MAIN_CODE;
+
+    TmnfCoreCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.thunk = tmnf_win32_thunk;
+    tmnf_core_set_callbacks(&cbs);
+    tmnf_core_clear_frame_stop();
+    uint32_t stop = STOP_LIMIT;
+    for (int round = 0; round < 64; round++) {
+        stop = x86_run(2000000u);
+        if (stop == STOP_YIELD || stop == STOP_LIMIT) {
+            cpu->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        break;
+    }
+    tmnf_core_set_callbacks(NULL);
+
+    uint32_t final_eax = cpu->gpr[REG_EAX];
+    uint32_t marker = gr32(p_marker);
+    uint32_t marker_snap = gr32(p_marker_snap);
+    uint32_t code_before = gr32(p_code_before);
+    uint32_t code_after = gr32(p_code_after);
+    uint32_t wait_ret = gr32(p_wait_ret);
+    uint32_t resume_ret = gr32(p_resume_ret);
+    uint32_t before_ret = gr32(p_before_ret);
+    uint32_t after_ret = gr32(p_after_ret);
+    uint32_t tid = gr32(p_tid);
+    int pass = (stop == STOP_HLT && final_eax == 0x600Du &&
+                marker == 0x12345678u && marker_snap == 0u &&
+                code_before == WIN32_STILL_ACTIVE && code_after == 2u &&
+                wait_ret == 0u && resume_ret == 1u &&
+                before_ret == 1u && after_ret == 1u && tid != 0u) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Win32 thread self-test %s: marker=0x%08X before_marker=0x%08X "
+                 "before_code=%u after_code=%u wait_ret=%u resume_ret=%u "
+                 "eax=0x%08X stop=%u tid=%u",
+                 pass ? "PASS" : "FAIL", marker, marker_snap, code_before, code_after,
+                 wait_ret, resume_ret, final_eax, stop, tid);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(mem);
     return pass;
 }

@@ -25,5 +25,6 @@ int tmnf_win32_fls_self_test(char *log, size_t log_cap);
 int tmnf_win32_openal_self_test(char *log, size_t log_cap);
 int tmnf_win32_loop_self_test(char *log, size_t log_cap);
 int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap);
+int tmnf_win32_thread_self_test(char *log, size_t log_cap);
 
 #endif
