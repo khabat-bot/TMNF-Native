@@ -368,7 +368,7 @@ static int scene_init(char *log, size_t cap) {
     g_scene_vd.attributes[1].offset = 16;
     g_scene_vd.attributes[1].bufferIndex = 0;
     g_scene_vd.attributes[2].format = MTLVertexFormatFloat4;
-    g_scene_vd.attributes[2].offset = 24;
+    g_scene_vd.attributes[2].offset = 32;
     g_scene_vd.attributes[2].bufferIndex = 0;
     g_scene_vd.layouts[0].stride = sizeof(TmnfMetalVertex);
     g_scene_vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
