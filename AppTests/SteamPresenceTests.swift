@@ -123,6 +123,70 @@ private final class FakeSocketFactory: SteamSocketFactory {
     func open() -> SteamSocket { socket }
 }
 
+/// A CM socket that accepts the connection and never answers.
+private final class SilentSteamSocket: SteamSocket, @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var sentCount = 0
+
+    func connect(url: URL, protocols: [String]) async throws {}
+
+    func send(_ data: Data) async throws {
+        lock.lock()
+        sentCount += 1
+        lock.unlock()
+    }
+
+    func receive(_ handler: @escaping (Result<Data, Error>) -> Void) {}
+
+    func close() {}
+}
+
+/// A CM socket whose connect fails at once, like a blocked server.
+private final class RefusingSteamSocket: SteamSocket, @unchecked Sendable {
+    func connect(url: URL, protocols: [String]) async throws {
+        throw SteamPresenceError.disconnected
+    }
+
+    func send(_ data: Data) async throws {}
+    func receive(_ handler: @escaping (Result<Data, Error>) -> Void) {}
+    func close() {}
+}
+
+/// Opens a fresh socket per attempt and hands out the one `make` returns.
+private final class SequenceSocketFactory: SteamSocketFactory, @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = 0
+    private let make: (Int) -> SteamSocket
+
+    init(_ make: @escaping (Int) -> SteamSocket) {
+        self.make = make
+    }
+
+    var openCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return opened
+    }
+
+    func open() -> SteamSocket {
+        lock.lock()
+        let index = opened
+        opened += 1
+        lock.unlock()
+        return make(index)
+    }
+}
+
+private let sixServerDirectoryJSON = Data("""
+{"response":{"serverlist":[
+{"endpoint":"cmp1-fra2.steamserver.net:27018"},
+{"endpoint":"cmp2-fra2.steamserver.net:27019"},
+{"endpoint":"cmp1-ams1.steamserver.net:27017"},
+{"endpoint":"cmp2-ams1.steamserver.net:27018"},
+{"endpoint":"cmp1-lax1.steamserver.net:27019"},
+{"endpoint":"cmp1-sin1.steamserver.net:27017"}]}}
+""".utf8)
+
 /// Reads the input_protobuf_encoded form field back into protobuf bytes.
 private func requestProtobuf(_ request: SteamHTTPRequest) throws -> Data {
     let body = try XCTUnwrap(request.body)
@@ -863,6 +927,162 @@ final class SteamPresenceTests: XCTestCase {
         XCTAssertTrue(text.contains("poll 1: no tokens yet"))
         XCTAssertTrue(text.contains("poll: no tokens after 1 tries"))
         XCTAssertTrue(text.contains("failed: Steam did not answer in time. Try again."))
+        XCTAssertFalse(text.contains("Secret123"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+    }
+
+    // MARK: - CM connect fallback
+
+    @MainActor
+    func testCMTriesEveryServerThenFailsWithClearLine() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected request \(request.url.path)")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: sixServerDirectoryJSON)
+        }
+        var logs: [String] = []
+        let factory = SequenceSocketFactory { _ in SilentSteamSocket() }
+        let client = SteamCMClient(
+            http: stub,
+            sockets: factory,
+            deviceName: "TestDevice",
+            logonTimeoutSeconds: 0.05,
+            log: { logs.append($0) }
+        )
+
+        do {
+            try await client.connectAndLogon(token: "refresh-token-test", accountName: "test_user")
+            XCTFail("expected every server to time out")
+        } catch let error as SteamPresenceError {
+            XCTAssertEqual(error, .noServerAnswered(6))
+            XCTAssertEqual(
+                error.message,
+                "could not reach a Steam connection server (tried 6). Check your network and try again."
+            )
+            XCTAssertEqual(error.logReason, "no-answer")
+        }
+
+        XCTAssertEqual(factory.openCount, 6)
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("CM: trying up to 6 of 6 servers"))
+        XCTAssertTrue(text.contains("CM: server 1 of 6 failed (timeout)"))
+        XCTAssertTrue(text.contains("CM: server 6 of 6 failed (timeout)"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+    }
+
+    @MainActor
+    func testCMConnectsWhenALaterServerAnswers() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected request \(request.url.path)")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: sixServerDirectoryJSON)
+        }
+        var logs: [String] = []
+        let factory = SequenceSocketFactory { index in
+            index < 2 ? SilentSteamSocket() : FakeSteamSocket()
+        }
+        let client = SteamCMClient(
+            http: stub,
+            sockets: factory,
+            deviceName: "TestDevice",
+            logonTimeoutSeconds: 0.2,
+            log: { logs.append($0) }
+        )
+
+        try await client.connectAndLogon(token: "refresh-token-test", accountName: "test_user")
+
+        XCTAssertEqual(client.steamID, 76561199999999999)
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("CM: server 1 of 6 failed (timeout)"))
+        XCTAssertTrue(text.contains("CM: server 2 of 6 failed (timeout)"))
+        XCTAssertTrue(text.contains("CM: connected on server 3 of 6"))
+        XCTAssertTrue(text.contains("CM: logged on as test_user"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+    }
+
+    @MainActor
+    func testCMOrderSpreadsAttemptsOverDatacenters() async throws {
+        let stub = StubHTTPTransport()
+        var connectingHosts: [String] = []
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected request \(request.url.path)")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: sixServerDirectoryJSON)
+        }
+        let factory = SequenceSocketFactory { _ in
+            let socket = SilentSteamSocket()
+            return socket
+        }
+        var logs: [String] = []
+        let client = SteamCMClient(
+            http: stub,
+            sockets: factory,
+            deviceName: "TestDevice",
+            logonTimeoutSeconds: 0.02,
+            log: { line in
+                logs.append(line)
+                if line.hasPrefix("CM: connecting ") {
+                    connectingHosts.append(line)
+                }
+            }
+        )
+        try? await client.connectAndLogon(token: "t", accountName: "u")
+
+        // The two fra2 servers must not both come first: spread the datacenters.
+        let firstTwo = Array(connectingHosts.prefix(2))
+        XCTAssertEqual(firstTwo.count, 2)
+        XCTAssertTrue(firstTwo[0].contains("cmp1-fra2"), "first was \(firstTwo[0])")
+        XCTAssertFalse(firstTwo[1].contains("fra2"), "first two both in fra2: \(firstTwo)")
+    }
+
+    @MainActor
+    func testRuntimeCMTotalFailureShowsClearStatus() async throws {
+        let stub = StubHTTPTransport()
+        var logs: [String] = []
+        stub.handler = { request in
+            let path = request.url.path
+            if path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: beginResponseData())
+            }
+            if path.contains("PollAuthSessionStatus") {
+                return SteamHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], body: pollResponseData())
+            }
+            if path.contains("GetCMListForConnect") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: sixServerDirectoryJSON)
+            }
+            throw SteamPresenceError.authenticationFailed("unexpected request \(path)")
+        }
+        let factory = SequenceSocketFactory { _ in RefusingSteamSocket() }
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: factory,
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            log: { line in logs.append(line) }
+        )
+        runtime.setRememberPassword(false)
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        defer { runtime.stop() }
+        runtime.start()
+
+        let failed = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.failed.rawValue
+        }
+        XCTAssertTrue(failed, "final line was \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertEqual(
+            SteamPresenceStatusBox.shared.line,
+            "Steam presence: could not reach a Steam connection server (tried 6). Check your network and try again."
+        )
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("CM: server 6 of 6 failed"))
         XCTAssertFalse(text.contains("Secret123"))
         XCTAssertFalse(text.contains("refresh-token-test"))
     }

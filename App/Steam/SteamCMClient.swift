@@ -17,6 +17,15 @@ struct SteamCMServer: Equatable {
     let port: UInt16
 
     var url: URL { URL(string: "wss://\(host):\(port)/cmsocket/")! }
+
+    /// Datacenter tag of the endpoint (the part after the first dash, for
+    /// example "fra2" in "cmp2-fra2.steamserver.net"). Used to spread the
+    /// attempts over several datacenters instead of retrying one.
+    var datacenterKey: String {
+        guard let name = host.split(separator: ".").first,
+              let dash = name.firstIndex(of: "-") else { return host }
+        return String(name[name.index(after: dash)...])
+    }
 }
 
 /// Lock-protected once flag: lets only the first caller resume a continuation.
@@ -39,11 +48,13 @@ final class SteamCMClient {
     private let sockets: SteamSocketFactory
     private let deviceName: String
     private let logonTimeoutSeconds: Double
+    private let maxServers: Int
     private let log: @MainActor (String) -> Void
 
     private var socket: SteamSocket?
     private var socketToken = UUID()
     private var candidates: [SteamCMServer] = []
+    private var framesLogged = 0
     private var pendingLogon: (continuation: CheckedContinuation<SteamIncomingMessage, Error>, gate: SteamOnce)?
 
     private(set) var steamID: UInt64 = 0
@@ -58,13 +69,15 @@ final class SteamCMClient {
         http: SteamHTTPTransport = URLSessionSteamHTTPTransport(),
         sockets: SteamSocketFactory = URLSessionSteamSocketFactory(),
         deviceName: String = SteamDevice.name,
-        logonTimeoutSeconds: Double = 20,
+        logonTimeoutSeconds: Double = 8,
+        maxServers: Int = 8,
         log: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.http = http
         self.sockets = sockets
         self.deviceName = deviceName
         self.logonTimeoutSeconds = logonTimeoutSeconds
+        self.maxServers = max(1, maxServers)
         self.log = log
     }
 
@@ -106,18 +119,26 @@ final class SteamCMClient {
     // MARK: - Connect and log on
 
     /// Connect to a CM server and log on with the refresh token.
-    /// Tries up to 3 CM servers from the directory.
+    /// Tries several CM servers from the directory (spread over datacenters)
+    /// with a short per-server logon timeout, so one slow or dead datacenter
+    /// cannot keep the status on "connecting to Steam".
     func connectAndLogon(token: String, accountName: String) async throws {
         isAuthenticated = false
         if candidates.isEmpty {
             candidates = try await fetchServerList()
         }
-        var lastError: Error = SteamPresenceError.noServers
-        let tries = Array(candidates.prefix(3))
+        let tries = orderedServers(candidates, limit: maxServers)
+        var lastError: SteamPresenceError = .connectionTimeout
+        guard !tries.isEmpty else {
+            candidates.removeAll()
+            throw SteamPresenceError.noServers
+        }
+        log("CM: trying up to \(tries.count) of \(candidates.count) servers")
         for (index, server) in tries.enumerated() {
             try Task.checkCancellation()
             do {
                 try await attempt(server, token: token, accountName: accountName)
+                log("CM: connected on server \(index + 1) of \(tries.count)")
                 return
             } catch let error as SteamPresenceError where error == .cancelled {
                 closeSocket()
@@ -126,18 +147,53 @@ final class SteamCMClient {
                 closeSocket()
                 throw CancellationError()
             } catch {
-                let reason = (error as? SteamPresenceError)?.logReason ?? "error"
-                log("CM: server \(index + 1) of \(tries.count) failed (\(reason))")
-                lastError = error
+                let failure = (error as? SteamPresenceError) ?? .disconnected
+                log("CM: server \(index + 1) of \(tries.count) failed (\(failure.logReason))")
+                lastError = failure
                 closeSocket()
             }
         }
         candidates.removeAll()
-        throw lastError
+        // Keep a real Steam answer (a refused logon) when there was one;
+        // otherwise the summary is "no server answered".
+        switch lastError {
+        case .connectionTimeout, .disconnected, .cancelled:
+            throw SteamPresenceError.noServerAnswered(tries.count)
+        default:
+            throw lastError
+        }
+    }
+
+    /// Interleave the directory list by datacenter, so the first attempts do
+    /// not all land on the same (possibly broken) datacenter. Keeps the
+    /// directory order inside one datacenter.
+    private func orderedServers(_ servers: [SteamCMServer], limit: Int) -> [SteamCMServer] {
+        var groups: [String: [SteamCMServer]] = [:]
+        var order: [String] = []
+        for server in servers {
+            let key = server.datacenterKey
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(server)
+        }
+        var result: [SteamCMServer] = []
+        var depth = 0
+        while result.count < limit {
+            var added = false
+            for key in order where result.count < limit {
+                if let list = groups[key], depth < list.count {
+                    result.append(list[depth])
+                    added = true
+                }
+            }
+            if !added { break }
+            depth += 1
+        }
+        return result
     }
 
     private func attempt(_ server: SteamCMServer, token: String, accountName: String) async throws {
         closeSocket()
+        framesLogged = 0
         log("CM: connecting \(server.host):\(server.port)")
         let socket = sockets.open()
         self.socket = socket
@@ -199,7 +255,7 @@ final class SteamCMClient {
                     }
                 }
                 Task { @MainActor [weak self] in
-                    let seconds = self?.logonTimeoutSeconds ?? 20
+                    let seconds = self?.logonTimeoutSeconds ?? 8
                     try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
                     self?.finishLogon(.failure(SteamPresenceError.connectionTimeout))
                 }
@@ -228,7 +284,16 @@ final class SteamCMClient {
         guard token == socketToken else { return }
         switch result {
         case .success(let data):
-            guard let message = try? SteamMessageCodec.decode(data) else { return }
+            guard let message = try? SteamMessageCodec.decode(data) else {
+                log("CM: dropped a frame that did not decode (\(data.count) bytes)")
+                return
+            }
+            // Log the first few message ids: the next phone log then shows
+            // whether the server answers at all, or only with other messages.
+            if framesLogged < 4 {
+                framesLogged += 1
+                log("CM: frame EMsg=\(message.rawEMsg) (\(data.count) bytes)")
+            }
             switch message.rawEMsg {
             case SteamEMsg.clientLogonResponse.rawValue, 751:
                 finishLogon(.success(message))

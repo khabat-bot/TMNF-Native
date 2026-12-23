@@ -24,6 +24,7 @@ enum SteamPresenceError: Error, Equatable {
     case connectionTimeout
     case disconnected
     case logonDenied(UInt32)
+    case noServerAnswered(Int)
     case cancelled
 
     /// Short text for the status line. Never contains credentials.
@@ -42,6 +43,8 @@ enum SteamPresenceError: Error, Equatable {
         case .connectionTimeout: return "Steam did not answer in time. Try again."
         case .disconnected: return "disconnected from Steam"
         case .logonDenied(let code): return "Steam refused the logon (code \(code))"
+        case .noServerAnswered(let count):
+            return "could not reach a Steam connection server (tried \(count)). Check your network and try again."
         case .cancelled: return "cancelled"
         }
     }
@@ -62,6 +65,7 @@ enum SteamPresenceError: Error, Equatable {
         case .connectionTimeout: return "timeout"
         case .disconnected: return "disconnected"
         case .logonDenied(let code): return "logon-\(code)"
+        case .noServerAnswered: return "no-answer"
         case .cancelled: return "cancelled"
         }
     }

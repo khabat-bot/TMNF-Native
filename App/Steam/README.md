@@ -60,10 +60,19 @@ Every sign-in step writes one short line to the game screen Log panel
 - `guard: sending code type=3 (Steam mobile app)`,
   `UpdateAuthSessionWithSteamGuardCode: HTTP 200 x-eresult=1`
 - `poll 1: no tokens yet`, `poll 2: tokens received account=...`
-- `CM: connecting host:port`, `CM: logged on as ...`, `CM: logging off`
+- `CM: connecting host:port`, `CM: frame EMsg=...`, `CM: logged on as ...`, `CM: logging off`
+- `CM: server N of M failed (reason)` for each server that does not answer,
+  then `CM: connected on server N of M` when one does
 - `failed: ...` with Steam's error, for example "Steam did not accept the
   code. Check the code and try again." or "Steam did not answer in time.
   Try again."
+
+The CM step tries up to 8 directory servers, spread over datacenters (so the
+first tries are not all in one), with an 8 second logon timeout per server.
+When none answer, the sign-in fails with "could not reach a Steam connection
+server (tried N). Check your network and try again." instead of staying on
+"connecting to Steam". Every incoming frame id is logged for the first few
+frames, so the next phone log shows whether a server answers at all.
 
 Steam's real error (wrong code, expired session, rate limit, HTTP status)
 fails the sign-in at once instead of leaving the status on "checking". The
