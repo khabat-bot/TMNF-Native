@@ -139,6 +139,9 @@ static uint32_t g_missing_counts[WIN32_MAX_MISSING];
 static int g_missing_distinct = 0;
 static uint32_t g_rand_seed = 1u;
 static uint32_t g_temp_seq = 0u;
+static int g_wsa_started = 0;
+static uint32_t g_wsa_last_error = 0u;
+static uint32_t g_wsa_ntoa_ptr = 0u;
 static uint32_t g_window_userdata = 0u;
 static uint32_t g_window_style = 0u;
 static uint32_t g_pointer_cookie = 0u;
@@ -996,6 +999,19 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
             r = p + strlen("TrackMania/");
             continue;
         }
+        /* iOS app container path (a host path or an old saved one):
+         * .../Data/Application/<uuid>/{Library/Application Support/|Documents/} */
+        if ((p = find_case(r, "Data/Application/")) != NULL) {
+            const char *q = p + strlen("Data/Application/");
+            const char *slash = strchr(q, '/');
+            if (slash) {
+                q = slash + 1;
+                if (strncasecmp(q, "Library/Application Support/", 28u) == 0) q += 28;
+                else if (strncasecmp(q, "Documents/", 10u) == 0) q += 10;
+                r = q;
+                continue;
+            }
+        }
         break;
     }
     if (strcasecmp(r, "TrackMania Nations Forever") == 0 ||
@@ -1176,7 +1192,8 @@ static uint32_t file_open_handle(const char *winpath, uint32_t access, uint32_t 
         if (!g_files[i]) {
             g_files[i] = fp;
             g_file_readonly[i] = readonly;
-            log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
+            if (rel[0]) log_append("file open: Game/%s (%s%s)\n", rel, mode, readonly ? ", read-only" : "");
+            else log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
             return 0x100u + (uint32_t)i;
         }
     }
@@ -3115,6 +3132,193 @@ static int win_direct_draw_create(CpuState *c) {
     return win_ret(c, 3u, 0x80004005u);
 }
 
+/* ---- WS2_32: Winsock 2 (the game imports it by ordinal, #115/#116) ---------
+ * No real sockets: the game runs offline. WSAStartup and WSACleanup are real
+ * so the game gets a filled WSADATA (32-bit layout: wVersion 0x0202,
+ * wHighVersion 0x0202, szDescription, szSystemStatus, iMaxSockets 16,
+ * iMaxUdpDg 1472, lpVendorInfo 0) and the right stack pop. Every socket call
+ * logs a line and returns a fast failure (WSAENETDOWN 10050 / WSAEOPNOTSUPP
+ * 10045 / INVALID_SOCKET / NULL) so single-player never waits on the net. */
+#define WS2_INVALID_SOCKET      0xFFFFFFFFu
+#define WS2_SOCKET_ERROR        0xFFFFFFFFu
+#define WS2_WSAEOPNOTSUPP       10045u
+#define WS2_WSAENETDOWN         10050u
+#define WS2_WSANOTINITIALISED   10093u
+
+static int win_wsa_startup(CpuState *c) {
+    uint32_t requested = arg(c, 0);
+    uint32_t lp = arg(c, 1);
+    g_wsa_started = 1;
+    g_wsa_last_error = 0u;
+    if (lp && gw_valid(lp, 400u)) {
+        gzero(lp, 400u);
+        gw16(lp + 0u, 0x0202u);   /* wVersion */
+        gw16(lp + 2u, 0x0202u);   /* wHighVersion */
+        guest_write_cstr(lp + 4u, "WinSock 2.0", 257u);  /* szDescription[257] */
+        guest_write_cstr(lp + 261u, "Running", 129u);    /* szSystemStatus[129] */
+        gw16(lp + 390u, 16u);     /* iMaxSockets */
+        gw16(lp + 392u, 1472u);   /* iMaxUdpDg */
+        gw32(lp + 396u, 0u);      /* lpVendorInfo */
+    }
+    log_append("WS2_32 WSAStartup(0x%04X) -> 0 (WSA v2.2, \"WinSock 2.0\", maxSockets=16, maxUdp=1472, handles=257)\n",
+               requested & 0xFFFFu);
+    return win_ret(c, 2u, 0u);
+}
+static int win_wsa_cleanup(CpuState *c) {
+    if (!g_wsa_started) {
+        g_wsa_last_error = WS2_WSANOTINITIALISED;
+        log_append("WS2_32 WSACleanup -> SOCKET_ERROR (WSANOTINITIALISED 10093)\n");
+        return win_ret(c, 0u, WS2_SOCKET_ERROR);
+    }
+    g_wsa_started = 0;
+    g_wsa_last_error = 0u;
+    log_append("WS2_32 WSACleanup -> 0\n");
+    return win_ret(c, 0u, 0u);
+}
+static int win_wsa_get_last_error(CpuState *c) {
+    return win_ret(c, 0u, g_wsa_last_error);
+}
+static int win_wsa_set_last_error(CpuState *c) {
+    g_wsa_last_error = arg(c, 0);
+    return win_ret(c, 1u, 0u);
+}
+static int win_wsa_sock_fail(CpuState *c, const char *name, uint32_t nargs) {
+    g_wsa_last_error = WS2_WSAENETDOWN;
+    log_append("WS2_32 %s(s=0x%X) -> SOCKET_ERROR (WSAENETDOWN 10050)\n", name, arg(c, 0));
+    return win_ret(c, nargs, WS2_SOCKET_ERROR);
+}
+static int win_wsa_socket(CpuState *c) {
+    uint32_t af = arg(c, 0), type = arg(c, 1), proto = arg(c, 2);
+    g_wsa_last_error = WS2_WSAEOPNOTSUPP;
+    log_append("WS2_32 socket(af=%u, type=%u, proto=%u) -> INVALID_SOCKET (WSAEOPNOTSUPP 10045)\n",
+               af, type, proto);
+    return win_ret(c, 3u, WS2_INVALID_SOCKET);
+}
+static int win_wsa_accept(CpuState *c) {
+    g_wsa_last_error = WS2_WSAEOPNOTSUPP;
+    log_append("WS2_32 accept(s=0x%X) -> INVALID_SOCKET (WSAEOPNOTSUPP 10045)\n", arg(c, 0));
+    return win_ret(c, 3u, WS2_INVALID_SOCKET);
+}
+static int win_wsa_bind(CpuState *c) { return win_wsa_sock_fail(c, "bind", 3u); }
+static int win_wsa_connect(CpuState *c) { return win_wsa_sock_fail(c, "connect", 3u); }
+static int win_wsa_listen(CpuState *c) { return win_wsa_sock_fail(c, "listen", 2u); }
+static int win_wsa_closesocket(CpuState *c) { return win_wsa_sock_fail(c, "closesocket", 1u); }
+static int win_wsa_send(CpuState *c) { return win_wsa_sock_fail(c, "send", 4u); }
+static int win_wsa_recv(CpuState *c) { return win_wsa_sock_fail(c, "recv", 4u); }
+static int win_wsa_sendto(CpuState *c) { return win_wsa_sock_fail(c, "sendto", 6u); }
+static int win_wsa_recvfrom(CpuState *c) { return win_wsa_sock_fail(c, "recvfrom", 6u); }
+static int win_wsa_ioctlsocket(CpuState *c) { return win_wsa_sock_fail(c, "ioctlsocket", 3u); }
+static int win_wsa_getsockopt(CpuState *c) { return win_wsa_sock_fail(c, "getsockopt", 5u); }
+static int win_wsa_setsockopt(CpuState *c) { return win_wsa_sock_fail(c, "setsockopt", 5u); }
+static int win_wsa_getpeername(CpuState *c) { return win_wsa_sock_fail(c, "getpeername", 3u); }
+static int win_wsa_getsockname(CpuState *c) { return win_wsa_sock_fail(c, "getsockname", 3u); }
+static int win_wsa_shutdown(CpuState *c) { return win_wsa_sock_fail(c, "shutdown", 2u); }
+static int win_wsa_select(CpuState *c) {
+    g_wsa_last_error = WS2_WSAENETDOWN;
+    log_append("WS2_32 select(nfds=%u) -> SOCKET_ERROR (WSAENETDOWN 10050)\n", arg(c, 0));
+    return win_ret(c, 5u, WS2_SOCKET_ERROR);
+}
+static int win_wsa_gethostbyname(CpuState *c) {
+    char name[256]; guest_cstr(arg(c, 0), name, sizeof(name));
+    g_wsa_last_error = WS2_WSAENETDOWN;
+    log_append("WS2_32 gethostbyname(\"%s\") -> NULL (WSAENETDOWN 10050)\n", name);
+    return win_ret(c, 1u, 0u);
+}
+static int win_wsa_gethostbyaddr(CpuState *c) {
+    g_wsa_last_error = WS2_WSAENETDOWN;
+    log_append("WS2_32 gethostbyaddr() -> NULL (WSAENETDOWN 10050)\n");
+    return win_ret(c, 3u, 0u);
+}
+static int win_wsa_gethostname(CpuState *c) {
+    uint32_t buf = arg(c, 0), len = arg(c, 1);
+    const char *name = "tmnf";
+    if (buf && len > 0u) guest_write_cstr(buf, name, len);
+    log_append("WS2_32 gethostname() -> 0 (\"%s\")\n", name);
+    return win_ret(c, 2u, 0u);
+}
+static int win_wsa_inet_addr(CpuState *c) {
+    char s[64]; guest_cstr(arg(c, 0), s, sizeof(s));
+    log_append("WS2_32 inet_addr(\"%s\") -> INADDR_NONE\n", s);
+    return win_ret(c, 1u, 0xFFFFFFFFu);
+}
+static int win_wsa_inet_ntoa(CpuState *c) {
+    if (!g_wsa_ntoa_ptr) g_wsa_ntoa_ptr = heap_alloc_size(16u, 1);
+    if (g_wsa_ntoa_ptr) guest_write_cstr(g_wsa_ntoa_ptr, "0.0.0.0", 16u);
+    log_append("WS2_32 inet_ntoa(0x%08X) -> \"0.0.0.0\"\n", arg(c, 0));
+    return win_ret(c, 1u, g_wsa_ntoa_ptr);
+}
+static int win_wsa_htonl(CpuState *c) {
+    uint32_t v = arg(c, 0);
+    return win_ret(c, 1u, (v >> 24) | ((v >> 8) & 0x0000FF00u) |
+                          ((v << 8) & 0x00FF0000u) | (v << 24));
+}
+static int win_wsa_htons(CpuState *c) {
+    uint32_t v = arg(c, 0) & 0xFFFFu;
+    return win_ret(c, 1u, ((v & 0xFFu) << 8) | ((v >> 8) & 0xFFu));
+}
+static int win_wsa_ntohl(CpuState *c) { return win_wsa_htonl(c); }
+static int win_wsa_ntohs(CpuState *c) { return win_wsa_htons(c); }
+static int win_wsa_getprotobyname(CpuState *c) {
+    char name[64]; guest_cstr(arg(c, 0), name, sizeof(name));
+    log_append("WS2_32 getprotobyname(\"%s\") -> NULL\n", name);
+    return win_ret(c, 1u, 0u);
+}
+static int win_wsa_getprotobynumber(CpuState *c) {
+    log_append("WS2_32 getprotobynumber(%u) -> NULL\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_wsa_getservbyname(CpuState *c) {
+    char name[64], proto[32];
+    guest_cstr(arg(c, 0), name, sizeof(name));
+    guest_cstr(arg(c, 1), proto, sizeof(proto));
+    log_append("WS2_32 getservbyname(\"%s\", \"%s\") -> NULL\n", name, proto);
+    return win_ret(c, 2u, 0u);
+}
+static int win_wsa_getservbyport(CpuState *c) {
+    log_append("WS2_32 getservbyport(%u) -> NULL\n", arg(c, 0));
+    return win_ret(c, 2u, 0u);
+}
+static int win_wsa_async_fail(CpuState *c, const char *name, uint32_t nargs) {
+    g_wsa_last_error = WS2_WSAENETDOWN;
+    log_append("WS2_32 %s() -> 0 (WSAENETDOWN 10050)\n", name);
+    return win_ret(c, nargs, 0u);
+}
+static int win_wsa_async_select(CpuState *c) {
+    g_wsa_last_error = WS2_WSAENETDOWN;
+    log_append("WS2_32 WSAAsyncSelect(s=0x%X) -> SOCKET_ERROR (WSAENETDOWN 10050)\n", arg(c, 0));
+    return win_ret(c, 4u, WS2_SOCKET_ERROR);
+}
+static int win_wsa_async_get_host_by_addr(CpuState *c) { return win_wsa_async_fail(c, "WSAAsyncGetHostByAddr", 7u); }
+static int win_wsa_async_get_host_by_name(CpuState *c) { return win_wsa_async_fail(c, "WSAAsyncGetHostByName", 5u); }
+static int win_wsa_async_get_proto_by_number(CpuState *c) { return win_wsa_async_fail(c, "WSAAsyncGetProtoByNumber", 5u); }
+static int win_wsa_async_get_proto_by_name(CpuState *c) { return win_wsa_async_fail(c, "WSAAsyncGetProtoByName", 5u); }
+static int win_wsa_async_get_serv_by_port(CpuState *c) { return win_wsa_async_fail(c, "WSAAsyncGetServByPort", 6u); }
+static int win_wsa_async_get_serv_by_name(CpuState *c) { return win_wsa_async_fail(c, "WSAAsyncGetServByName", 6u); }
+static int win_wsa_async_cancel(CpuState *c) {
+    log_append("WS2_32 WSACancelAsyncRequest(0x%X) -> 0\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_wsa_set_blocking_hook(CpuState *c) {
+    log_append("WS2_32 WSASetBlockingHook(0x%08X) -> NULL\n", arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
+static int win_wsa_unhook_blocking_hook(CpuState *c) {
+    log_append("WS2_32 WSAUnhookBlockingHook -> 0\n");
+    return win_ret(c, 0u, 0u);
+}
+static int win_wsa_cancel_blocking_call(CpuState *c) {
+    log_append("WS2_32 WSACancelBlockingCall -> 0\n");
+    return win_ret(c, 0u, 0u);
+}
+static int win_wsa_is_blocking(CpuState *c) {
+    log_append("WS2_32 WSAIsBlocking -> 0\n");
+    return win_ret(c, 0u, 0u);
+}
+static int win_wsa_fd_is_set(CpuState *c) {
+    log_append("WS2_32 __WSAFDIsSet(s=0x%X) -> 0\n", arg(c, 0));
+    return win_ret(c, 2u, 0u);
+}
+
 static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
 
 #define K_SIMPLE(name, nargs, ret) { "kernel32.dll", name, nargs, ret, NULL }
@@ -3129,6 +3333,13 @@ static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u,
 #define G_FN(name, nargs, fn) { "gdi32.dll", name, nargs, 0u, fn }
 #define O_SIMPLE(name, nargs, ret) { "OpenAL32.dll", name, nargs, ret, NULL }
 #define O_FN(name, nargs, fn) { "OpenAL32.dll", name, nargs, 0u, fn }
+/* WS2_32 imports arrive by ordinal (e.g. #115 for WSAStartup) or by name. */
+#define WS_SIMPLE(ord, name, nargs, ret) \
+    { "ws2_32.dll", "ord_" #ord, nargs, ret, NULL }, \
+    { "ws2_32.dll", name, nargs, ret, NULL }
+#define WS_FN(ord, name, nargs, fn) \
+    { "ws2_32.dll", "ord_" #ord, nargs, 0u, fn }, \
+    { "ws2_32.dll", name, nargs, 0u, fn }
 
 static const Win32Def g_defs[] = {
     /* Step 7: WebAssembly-port compatibility layer. */
@@ -3800,6 +4011,56 @@ static const Win32Def g_defs[] = {
     { "d3d9.dll", "D3DPERF_SetMarker", 2, 0u, NULL },
     { "d3d9.dll", "D3DPERF_SetRegion", 2, 0u, NULL },
     { "tmnf-internal.dll", "ThreadExit", 0, 0u, win_thread_exit },
+    /* WS2_32: Winsock 2, ordinals 1..23, 51..57, 101..116 and 151 (the
+     * winsock 1.1 exports the game imports by ordinal: #115 WSAStartup and
+     * #116 WSACleanup were the 0.12.1 stop). */
+    WS_FN(115, "WSAStartup", 2, win_wsa_startup),
+    WS_FN(116, "WSACleanup", 0, win_wsa_cleanup),
+    WS_FN(111, "WSAGetLastError", 0, win_wsa_get_last_error),
+    WS_FN(112, "WSASetLastError", 1, win_wsa_set_last_error),
+    WS_FN(23, "socket", 3, win_wsa_socket),
+    WS_FN(2, "bind", 3, win_wsa_bind),
+    WS_FN(4, "connect", 3, win_wsa_connect),
+    WS_FN(13, "listen", 2, win_wsa_listen),
+    WS_FN(1, "accept", 3, win_wsa_accept),
+    WS_FN(3, "closesocket", 1, win_wsa_closesocket),
+    WS_FN(16, "recv", 4, win_wsa_recv),
+    WS_FN(19, "send", 4, win_wsa_send),
+    WS_FN(17, "recvfrom", 6, win_wsa_recvfrom),
+    WS_FN(20, "sendto", 6, win_wsa_sendto),
+    WS_FN(18, "select", 5, win_wsa_select),
+    WS_FN(10, "ioctlsocket", 3, win_wsa_ioctlsocket),
+    WS_FN(7, "getsockopt", 5, win_wsa_getsockopt),
+    WS_FN(21, "setsockopt", 5, win_wsa_setsockopt),
+    WS_FN(5, "getpeername", 3, win_wsa_getpeername),
+    WS_FN(6, "getsockname", 3, win_wsa_getsockname),
+    WS_FN(22, "shutdown", 2, win_wsa_shutdown),
+    WS_FN(52, "gethostbyname", 1, win_wsa_gethostbyname),
+    WS_FN(51, "gethostbyaddr", 3, win_wsa_gethostbyaddr),
+    WS_FN(57, "gethostname", 2, win_wsa_gethostname),
+    WS_FN(11, "inet_addr", 1, win_wsa_inet_addr),
+    WS_FN(12, "inet_ntoa", 1, win_wsa_inet_ntoa),
+    WS_FN(8, "htonl", 1, win_wsa_htonl),
+    WS_FN(9, "htons", 1, win_wsa_htons),
+    WS_FN(14, "ntohl", 1, win_wsa_ntohl),
+    WS_FN(15, "ntohs", 1, win_wsa_ntohs),
+    WS_FN(53, "getprotobyname", 1, win_wsa_getprotobyname),
+    WS_FN(54, "getprotobynumber", 1, win_wsa_getprotobynumber),
+    WS_FN(55, "getservbyname", 2, win_wsa_getservbyname),
+    WS_FN(56, "getservbyport", 2, win_wsa_getservbyport),
+    WS_FN(101, "WSAAsyncSelect", 4, win_wsa_async_select),
+    WS_FN(102, "WSAAsyncGetHostByAddr", 7, win_wsa_async_get_host_by_addr),
+    WS_FN(103, "WSAAsyncGetHostByName", 5, win_wsa_async_get_host_by_name),
+    WS_FN(104, "WSAAsyncGetProtoByNumber", 5, win_wsa_async_get_proto_by_number),
+    WS_FN(105, "WSAAsyncGetProtoByName", 5, win_wsa_async_get_proto_by_name),
+    WS_FN(106, "WSAAsyncGetServByPort", 6, win_wsa_async_get_serv_by_port),
+    WS_FN(107, "WSAAsyncGetServByName", 6, win_wsa_async_get_serv_by_name),
+    WS_FN(108, "WSACancelAsyncRequest", 1, win_wsa_async_cancel),
+    WS_FN(109, "WSASetBlockingHook", 1, win_wsa_set_blocking_hook),
+    WS_FN(110, "WSAUnhookBlockingHook", 0, win_wsa_unhook_blocking_hook),
+    WS_FN(113, "WSACancelBlockingCall", 0, win_wsa_cancel_blocking_call),
+    WS_FN(114, "WSAIsBlocking", 0, win_wsa_is_blocking),
+    WS_FN(151, "__WSAFDIsSet", 2, win_wsa_fd_is_set),
     { NULL, NULL, 0, 0, NULL }
 };
 
@@ -4449,6 +4710,9 @@ void tmnf_win32_reset(const char *game_root) {
     g_window_style = 0u;
     g_rand_seed = 1u;
     g_temp_seq = 0u;
+    g_wsa_started = 0;
+    g_wsa_last_error = 0u;
+    g_wsa_ntoa_ptr = 0u;
     g_gdi_bits_ptr = 0u;
     g_gdi_bits_size = 0u;
     g_missing_total = 0;
@@ -5463,6 +5727,87 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
                  "DirectDrawCreate=0x%08X out_dd=%u",
                  pass ? "PASS" : "FAIL", caps_ret, caps_min, caps_max, begin_ret,
                  end_ret, ddex, out_ex, dd, out_dd);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "WS2 self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    uint32_t th_startup = tmnf_win32_register_import("WS2_32.dll", "#115");
+    uint32_t th_cleanup = tmnf_win32_register_import("WS2_32.dll", "#116");
+    uint32_t th_socket = tmnf_win32_register_import("WS2_32.dll", "#23");
+    uint32_t th_bind = tmnf_win32_register_import("WS2_32.dll", "#2");
+    uint32_t th_gethost = tmnf_win32_register_import("WS2_32.dll", "#52");
+    uint32_t th_last_error = tmnf_win32_register_import("WS2_32.dll", "#111");
+    uint32_t th_htons = tmnf_win32_register_import("WS2_32.dll", "#9");
+    uint32_t th_htonl = tmnf_win32_register_import("WS2_32.dll", "#8");
+    CpuState c;
+    uint32_t args[8];
+    uint32_t wsa = 0x00090000u;
+    memset(temp + wsa, 0xFF, 400u);
+    args[0] = 0x0202u; args[1] = wsa;
+    uint32_t startup_ret = win_self_call(&c, th_startup, args, 2);
+    uint32_t esp_after_startup = c.gpr[REG_ESP];
+    uint32_t wVersion = gr16(wsa + 0u), wHigh = gr16(wsa + 2u);
+    char desc[64], status[64];
+    guest_cstr(wsa + 4u, desc, sizeof(desc));
+    guest_cstr(wsa + 261u, status, sizeof(status));
+    uint32_t maxSockets = gr16(wsa + 390u), maxUdp = gr16(wsa + 392u);
+    uint32_t vendor = gr32(wsa + 396u);
+    int cleared = 1;
+    for (uint32_t i = 0u; i < 400u; i++) {
+        if (temp[wsa + i] == 0xFFu) { cleared = 0; break; }
+    }
+    uint32_t cleanup_ret = win_self_call(&c, th_cleanup, NULL, 0);
+    uint32_t esp_after_cleanup = c.gpr[REG_ESP];
+    uint32_t cleanup_again = win_self_call(&c, th_cleanup, NULL, 0);
+    args[0] = 2u; args[1] = 1u; args[2] = 0u;
+    uint32_t sock = win_self_call(&c, th_socket, args, 3);
+    uint32_t last_err = win_self_call(&c, th_last_error, NULL, 0);
+    args[0] = 0xFFFFFFFFu; args[1] = 0x00090200u; args[2] = 16u;
+    uint32_t bind_ret = win_self_call(&c, th_bind, args, 3);
+    args[0] = 0x00090300u;
+    uint32_t host_ret = win_self_call(&c, th_gethost, args, 1);
+    args[0] = 0x1234u;
+    uint32_t htons_ret = win_self_call(&c, th_htons, args, 1);
+    args[0] = 0x12345678u;
+    uint32_t htonl_ret = win_self_call(&c, th_htonl, args, 1);
+
+    int esp_ok = (esp_after_startup == 0x00100000u + (2u + 1u) * 4u &&
+                  esp_after_cleanup == 0x00100000u + (0u + 1u) * 4u) ? 1 : 0;
+    int pass = (startup_ret == 0u && wVersion == 0x0202u && wHigh == 0x0202u &&
+                strcmp(desc, "WinSock 2.0") == 0 && strcmp(status, "Running") == 0 &&
+                maxSockets == 16u && maxUdp == 1472u && vendor == 0u && cleared &&
+                cleanup_ret == 0u && esp_ok &&
+                cleanup_again == 0xFFFFFFFFu &&
+                sock == 0xFFFFFFFFu && last_err == 10045u &&
+                bind_ret == 0xFFFFFFFFu &&
+                host_ret == 0u &&
+                htons_ret == 0x3412u &&
+                htonl_ret == 0x78563412u) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "WS2 self-test %s: WSAStartup=%u v=%04X/%04X desc=\"%s\" status=\"%s\" "
+                 "maxSockets=%u maxUdp=%u vendor=%u cleared=%d WSACleanup=%u again=0x%08X "
+                 "esp_ok=%d socket=0x%08X lastError=%u bind=0x%08X gethostbyname=%u "
+                 "htons=0x%04X htonl=0x%08X",
+                 pass ? "PASS" : "FAIL", startup_ret, wVersion, wHigh, desc, status,
+                 maxSockets, maxUdp, vendor, cleared, cleanup_ret, cleanup_again,
+                 esp_ok, sock, last_err, bind_ret, host_ret, htons_ret, htonl_ret);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
