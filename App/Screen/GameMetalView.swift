@@ -105,6 +105,13 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     private(set) var appliedRange: FpsFrameRange?
     /// The display maximum seen by the last `apply`.
     private(set) var appliedDisplayMax: Int = 60
+    /// The cap passed to the view and the D3D9 pacer by the last `apply`
+    /// (0 = uncapped).
+    private(set) var appliedCap: Int = 60
+    /// Frame timing for the performance overlay.
+    private(set) var perfMeter = PerfMeter()
+    /// Last drawable size in pixels (the Metal view reports it).
+    private(set) var drawablePixelSize = CGSize.zero
 
     init(store: FpsCapStore = FpsCapStore(), displayMaxFramesPerSecond: Int? = nil) {
         self.fpsStore = store
@@ -143,6 +150,9 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     /// whose preferred frame rate range can ask for rates above 60 Hz.
     func attach(view: MTKView) {
         metalView = view
+        if view.drawableSize.width > 0, view.drawableSize.height > 0 {
+            drawablePixelSize = view.drawableSize
+        }
         view.isPaused = true
         view.enableSetNeedsDisplay = false
         if displayLink == nil {
@@ -176,6 +186,7 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
             )
         }
         let fps = cap.mtkPreferredFramesPerSecond
+        appliedCap = fps
         metalView?.preferredFramesPerSecond = fps
         tmnf_d3d9_set_fps_cap(UInt32(fps))
         framePacer.reset()
@@ -193,10 +204,14 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     /// is on screen.
     func displayLinkTick(_ link: CADisplayLink) {
         guard let view = metalView, view.window != nil else { return }
+        perfMeter.record(at: link.timestamp, cap: appliedCap)
         view.draw()
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        if size.width > 0, size.height > 0 {
+            drawablePixelSize = size
+        }
         renderer?.mtkView(view, drawableSizeWillChange: size)
     }
 
