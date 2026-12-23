@@ -21,6 +21,10 @@ void tmnf_win32_log_line(const char *line);
 void tmnf_win32_log_summary(void);
 uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero);
 void tmnf_win32_heap_free(uint32_t ptr);
+/* Guest heap cursor, for self-tests that swap in their own guest memory.
+ * rewind(0) starts at WIN32_HEAP_START; a saved mark restores the cursor. */
+uint32_t tmnf_win32_heap_mark(void);
+void tmnf_win32_heap_rewind(uint32_t mark);
 int tmnf_win32_fls_self_test(char *log, size_t log_cap);
 int tmnf_win32_openal_self_test(char *log, size_t log_cap);
 int tmnf_win32_loop_self_test(char *log, size_t log_cap);
@@ -31,5 +35,6 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap);
 int tmnf_win32_ws2_self_test(char *log, size_t log_cap);
 int tmnf_win32_rpc_self_test(char *log, size_t log_cap);
 int tmnf_win32_bink_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_self_test(char *log, size_t log_cap);
 
 #endif
