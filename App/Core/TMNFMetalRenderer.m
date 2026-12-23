@@ -434,7 +434,7 @@ static id<MTLRenderPipelineState> scene_pipeline(uint32_t blend_state, char *log
 static MTLSamplerAddressMode scene_address_mode(uint32_t m) {
     switch (m) {
         case 1u: return MTLSamplerAddressModeRepeat;
-        case 2u: return MTLSamplerAddressModeMirror;
+        case 2u: return MTLSamplerAddressModeMirrorRepeat;
         case 3u: return MTLSamplerAddressModeClampToEdge;
         case 4u: return MTLSamplerAddressModeClampToBorderColor;
         case 5u: return MTLSamplerAddressModeMirrorClampToEdge;
