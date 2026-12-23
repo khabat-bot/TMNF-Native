@@ -1,0 +1,73 @@
+import SwiftUI
+
+/// Small top bar: the status line (bundle version and build, plus the last
+/// startup line) on the left and small pill buttons on the right. Every
+/// button is compact so the game view stays visible.
+struct GameTopBar: View {
+    @ObservedObject var model: GameScreenModel
+    @ObservedObject var inputModel: InputOverlayModel
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(model.statusLine)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.white.opacity(0.9))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.black.opacity(0.6)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                .accessibilityLabel("Status")
+
+            Spacer(minLength: 4)
+
+            pill(inputModel.editing ? "Done" : "Edit", active: inputModel.editing) {
+                inputModel.setEditing(!inputModel.editing)
+            }
+            pill("Keys", active: inputModel.buttonsVisible) {
+                inputModel.buttonsVisible.toggle()
+            }
+            pill("Type", active: inputModel.keyboardOpen) {
+                if inputModel.keyboardOpen {
+                    inputModel.keyboardOpen = false
+                } else {
+                    inputModel.setEditing(false)
+                    inputModel.keyboardOpen = true
+                }
+            }
+            pill("Cursor", active: inputModel.cursorMode) {
+                inputModel.cursorMode.toggle()
+                if inputModel.cursorMode {
+                    inputModel.setEditing(false)
+                }
+            }
+            pill("Log", active: model.showLog) {
+                model.toggleLog()
+            }
+            pill("Sound", active: false) {
+                model.runSoundTest()
+            }
+        }
+    }
+
+    private func pill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(active ? Color.green.opacity(0.55) : Color.black.opacity(0.6))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(Color.white.opacity(0.3), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+}

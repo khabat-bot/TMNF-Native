@@ -4,7 +4,11 @@ import SwiftUI
 struct TMNFNativeApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            if GameScreenFeature.isEnabled {
+                GameScreenView()
+            } else {
+                ContentView()
+            }
         }
     }
 }
