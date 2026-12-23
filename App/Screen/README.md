@@ -60,7 +60,8 @@ disappears and when the app leaves the active state.
 
 - `router`, `inputModel` — input router and overlay layout state (editing,
   button visibility, cursor mode, keyboard text).
-- `inputDelegate` — the `GameInputDelegate` sink; sets `router.delegate`.
+- `inputDelegate` — replaces the built-in `GameInputBridge`, which turns the
+  on-screen keys, text, cursor and mouse into DirectInput state.
 - `rendererDelegate` — the `MTKViewDelegate` passthrough; sets
   `GameMetalCoordinator.renderer`. While it is `nil` the Metal view clears to
   a dark colour.
@@ -108,9 +109,9 @@ if let model = GameScreenBridge.shared.model {
   the startup entry returns.
 - **Real renderer delegate.** `rendererDelegate` is `nil`, so the screen shows
   a dark clear frame. `TMNFMetalRenderer` is not connected to the `MTKView`.
-- **Input sink.** `inputDelegate` is `nil`, so control events stay in the
-  router (`router.heldKeys`, `router.pointerPosition`, `router.isDown(...)`)
-  and are not sent to Win32 or DirectInput.
+- **Input sink.** Wired: `GameInputBridge` (`App/Game/`) feeds key scan
+  codes, typed text, normalized pointer positions and mouse buttons to
+  `tmnf_dinput8_*` while the session runs, and releases everything on Stop.
 - **Old screen.** While the flag is on, `ContentView` (import and log screen,
   startup check and Metal triangle self test) is not shown. It stays in the
   project unchanged.

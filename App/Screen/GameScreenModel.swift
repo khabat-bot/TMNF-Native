@@ -119,7 +119,8 @@ final class GameScreenModel: ObservableObject {
     /// Game layer hooks, called on the game queue (not the main thread).
     var handlers = GameScreenHandlers()
 
-    /// Input sink: the game layer sets its `GameInputDelegate` here.
+    /// Input sink: set to replace the built-in `GameInputBridge`. The bridge
+    /// is the default delegate, so the on-screen controls reach the game.
     weak var inputDelegate: GameInputDelegate? {
         get { router.delegate }
         set { router.delegate = newValue }
@@ -143,7 +144,11 @@ final class GameScreenModel: ObservableObject {
     /// can never run at once) and reports its state and log lines back here.
     let session: GameSession
 
-    init(session: GameSession? = nil) {
+    /// Turns on-screen key, text, cursor and mouse events into the DirectInput
+    /// state the game reads (`App/Game/GameInputBridge.swift`).
+    let inputBridge: GameInputBridge
+
+    init(session: GameSession? = nil, inputSink: GameInputSink? = nil) {
         let box = GameScreenStateBox()
         self.stateBox = box
         self.router = GameInputRouter()
@@ -154,6 +159,15 @@ final class GameScreenModel: ObservableObject {
         let queue = gameQueue
         let session = session ?? GameSession(queue: queue)
         self.session = session
+        let bridge = GameInputBridge(
+            sink: inputSink ?? DirectInputSink(),
+            isRunning: { box.isRunning },
+            log: { line in
+                GameScreenBridge.shared.model?.appendLog(line)
+            }
+        )
+        self.inputBridge = bridge
+        self.router.delegate = bridge
         self.commands = GameScreenCommands(
             start: { [weak self] in
                 Task { @MainActor in self?.requestStart() }
@@ -287,6 +301,7 @@ final class GameScreenModel: ObservableObject {
         case .idle:
             phase = .idle
             stateBox.setRunning(false)
+            inputBridge.releaseAll()
         case .starting:
             phase = .starting
             stateBox.setRunning(false)
@@ -298,6 +313,7 @@ final class GameScreenModel: ObservableObject {
         case .stopped(let reason):
             phase = .idle
             stateBox.setRunning(false)
+            inputBridge.releaseAll()
             appendLog("[game] game stopped (\(reason))")
         }
     }
