@@ -982,7 +982,7 @@ final class SteamPresenceTests: XCTestCase {
             return SteamHTTPResponse(statusCode: 200, headers: [:], body: sixServerDirectoryJSON)
         }
         var logs: [String] = []
-        let factory = SequenceSocketFactory { index in
+        let factory = SequenceSocketFactory { index -> SteamSocket in
             index < 2 ? SilentSteamSocket() : FakeSteamSocket()
         }
         let client = SteamCMClient(
