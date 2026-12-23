@@ -72,6 +72,10 @@ static int guest_ok(uint32_t addr, uint32_t len) {
     return g_tmnf_guest_base && addr < g_tmnf_guest_size &&
            len <= g_tmnf_guest_size - addr;
 }
+static uint8_t gr8(uint32_t a) {
+    if (!guest_ok(a, 1u)) return 0u;
+    return guest_base()[a];
+}
 static uint32_t gr32(uint32_t a) {
     if (!guest_ok(a, 4u)) return 0u;
     uint8_t *p = guest_base() + a;
