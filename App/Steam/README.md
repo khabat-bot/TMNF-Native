@@ -60,7 +60,9 @@ Every sign-in step writes one short line to the game screen Log panel
 - `guard: sending code type=3 (Steam mobile app)`,
   `UpdateAuthSessionWithSteamGuardCode: HTTP 200 x-eresult=1`
 - `poll 1: no tokens yet`, `poll 2: tokens received account=...`
-- `CM: connecting host:port`, `CM: frame EMsg=...`, `CM: logged on as ...`, `CM: logging off`
+- `CM: connecting host:port`, `CM: socket open ...`, `CM: channel encrypt
+  request, sending session key`, `CM: channel encrypted`, `CM: frame
+  EMsg=...`, `CM: logged on as ...`, `CM: logging off`
 - `CM: server N of M failed (reason)` for each server that does not answer,
   then `CM: connected on server N of M` when one does
 - `failed: ...` with Steam's error, for example "Steam did not accept the
@@ -91,8 +93,13 @@ and Steam Guard codes are never logged.
   (`IAuthenticationService` on `api.steampowered.com`): RSA key, password
   encryption, begin, Steam Guard code, poll for tokens.
 - `SteamCMClient.swift`: Steam CM WebSocket session: server list, WebSocket
-  with `steamdataport`, ClientHello, ClientLogon with the refresh token,
-  heartbeat, `CMsgClientGamesPlayed` (EMsg 742), ClientLogOff.
+  with `steamdataport`, the channel encryption handshake, ClientHello,
+  ClientLogon with the refresh token, heartbeat, `CMsgClientGamesPlayed`
+  (EMsg 742), ClientLogOff.
+- `SteamCMEncryption.swift`: ChannelEncryptRequest/Response/Result (EMsg
+  1303/1304/1305, RSA-OAEP-SHA1 with Valve's public universe key, CRC32 of
+  the key blob) and the AES-256 netfilter cipher used afterwards (HMAC-SHA1
+  IV, AES-ECB IV + AES-CBC payload).
 - `SteamPresenceSupport.swift`: status box, Keychain password store,
   reconnect loop and the Objective-C facade.
 - `SteamPresenceRuntime.swift`: credentials, start/stop, guard hook,

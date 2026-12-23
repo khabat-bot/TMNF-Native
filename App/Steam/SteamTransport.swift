@@ -63,6 +63,9 @@ protocol SteamSocket: AnyObject {
     func send(_ data: Data) async throws
     func receive(_ handler: @escaping (Result<Data, Error>) -> Void)
     func close()
+    /// Cipher for the frames after the channel handshake. Tests return a
+    /// pass-through cipher so fake servers can speak plaintext.
+    func makeChannelCipher(sessionKey: [UInt8]) -> SteamCMChannelCipher
 }
 
 protocol SteamSocketFactory {
@@ -164,6 +167,10 @@ final class URLSessionSteamSocket: SteamSocket, @unchecked Sendable {
         task = nil
         session = nil
         lock.unlock()
+    }
+
+    func makeChannelCipher(sessionKey: [UInt8]) -> SteamCMChannelCipher {
+        SteamCMSessionCipher(key: sessionKey)
     }
 }
 

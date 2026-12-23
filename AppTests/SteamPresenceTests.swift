@@ -85,30 +85,73 @@ private final class StubHTTPTransport: SteamHTTPTransport, @unchecked Sendable {
     }
 }
 
+private func channelEncryptRequestFrame() -> Data {
+    var body = Data()
+    body.append(contentsOf: [1, 0, 0, 0])                 // protocol version
+    body.append(contentsOf: [1, 0, 0, 0])                 // public universe
+    body.append(contentsOf: Array(repeating: 0x42, count: 16)) // nonce
+    var frame = Data()
+    frame.append(contentsOf: [0x17, 0x05, 0, 0])          // EMsg 1303
+    frame.append(contentsOf: Array(repeating: 0xFF, count: 16))
+    frame.append(body)
+    return frame
+}
+
+private func channelEncryptResultFrame(eresult: UInt32 = 1) -> Data {
+    var frame = Data()
+    frame.append(contentsOf: [0x19, 0x05, 0, 0])          // EMsg 1305
+    frame.append(contentsOf: Array(repeating: 0xFF, count: 16))
+    var value = eresult.littleEndian
+    withUnsafeBytes(of: &value) { frame.append(contentsOf: $0) }
+    return frame
+}
+
 private final class FakeSteamSocket: SteamSocket, @unchecked Sendable {
     private let lock = NSLock()
     private var handler: ((Result<Data, Error>) -> Void)?
     private(set) var sentCount = 0
+    private(set) var events: [String] = []
+    private(set) var lastEncryptResponse: Data?
 
     func connect(url: URL, protocols: [String]) async throws {}
 
     func send(_ data: Data) async throws {
         lock.lock()
         sentCount += 1
+        events.append("send")
+        let message = try? SteamMessageCodec.decode(data)
         lock.unlock()
-        guard let message = try? SteamMessageCodec.decode(data) else { return }
-        if message.rawEMsg == SteamEMsg.clientLogon.rawValue {
+        guard let message else { return }
+        switch message.rawEMsg {
+        case SteamCMHandshake.responseEMsg:
+            lock.lock()
+            lastEncryptResponse = data
+            events.append("encryptResponse")
+            lock.unlock()
+            deliver(.success(channelEncryptResultFrame()))
+        case SteamEMsg.clientLogon.rawValue:
+            lock.lock()
+            events.append("logon")
+            lock.unlock()
             deliver(.success(logonResponseFrame()))
+        default:
+            break
         }
     }
 
     func receive(_ handler: @escaping (Result<Data, Error>) -> Void) {
         lock.lock()
         self.handler = handler
+        events.append("encryptRequest")
         lock.unlock()
+        deliver(.success(channelEncryptRequestFrame()))
     }
 
     func close() {}
+
+    func makeChannelCipher(sessionKey: [UInt8]) -> SteamCMChannelCipher {
+        SteamCMIdentityCipher()
+    }
 
     private func deliver(_ result: Result<Data, Error>) {
         lock.lock()
@@ -139,6 +182,10 @@ private final class SilentSteamSocket: SteamSocket, @unchecked Sendable {
     func receive(_ handler: @escaping (Result<Data, Error>) -> Void) {}
 
     func close() {}
+
+    func makeChannelCipher(sessionKey: [UInt8]) -> SteamCMChannelCipher {
+        SteamCMIdentityCipher()
+    }
 }
 
 /// A CM socket whose connect fails at once, like a blocked server.
@@ -150,6 +197,10 @@ private final class RefusingSteamSocket: SteamSocket, @unchecked Sendable {
     func send(_ data: Data) async throws {}
     func receive(_ handler: @escaping (Result<Data, Error>) -> Void) {}
     func close() {}
+
+    func makeChannelCipher(sessionKey: [UInt8]) -> SteamCMChannelCipher {
+        SteamCMIdentityCipher()
+    }
 }
 
 /// Opens a fresh socket per attempt and hands out the one `make` returns.
@@ -929,6 +980,94 @@ final class SteamPresenceTests: XCTestCase {
         XCTAssertTrue(text.contains("failed: Steam did not answer in time. Try again."))
         XCTAssertFalse(text.contains("Secret123"))
         XCTAssertFalse(text.contains("refresh-token-test"))
+    }
+
+    // MARK: - CM channel encryption handshake
+
+    @MainActor
+    func testCMAnswersEncryptRequestBeforeSendingLogon() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected request \(request.url.path)")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+        }
+        let factory = FakeSocketFactory()
+        var logs: [String] = []
+        let client = SteamCMClient(
+            http: stub,
+            sockets: factory,
+            deviceName: "TestDevice",
+            logonTimeoutSeconds: 1,
+            log: { logs.append($0) }
+        )
+
+        try await client.connectAndLogon(token: "refresh-token-test", accountName: "test_user")
+
+        XCTAssertEqual(client.steamID, 76561199999999999)
+        XCTAssertEqual(factory.socket.events, ["encryptRequest", "encryptResponse", "logon"])
+        let response = try XCTUnwrap(factory.socket.lastEncryptResponse)
+        XCTAssertEqual(response.count, 164)
+        let emsg = response.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }.littleEndian
+        let protocolVersion = response.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: UInt32.self) }.littleEndian
+        let keySize = response.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self) }.littleEndian
+        let trailing = response.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 160, as: UInt32.self) }.littleEndian
+        XCTAssertEqual(emsg, SteamCMHandshake.responseEMsg)
+        XCTAssertEqual(protocolVersion, 1)
+        XCTAssertEqual(keySize, 128)
+        XCTAssertEqual(trailing, 0)
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("CM: channel encrypt request"))
+        XCTAssertTrue(text.contains("CM: channel encrypted"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+    }
+
+    @MainActor
+    func testCMWithoutEncryptRequestTimesOutClearly() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected request \(request.url.path)")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+        }
+        var logs: [String] = []
+        let factory = SequenceSocketFactory { _ in SilentSteamSocket() }
+        let client = SteamCMClient(
+            http: stub,
+            sockets: factory,
+            deviceName: "TestDevice",
+            logonTimeoutSeconds: 0.05,
+            log: { logs.append($0) }
+        )
+
+        do {
+            try await client.connectAndLogon(token: "t", accountName: "u")
+            XCTFail("expected a timeout without a channel encrypt request")
+        } catch let error as SteamPresenceError {
+            XCTAssertEqual(error, .noServerAnswered(1))
+            XCTAssertEqual(
+                error.message,
+                "could not reach a Steam connection server (tried 1). Check your network and try again."
+            )
+        }
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("CM: server 1 of 1 failed (timeout)"))
+    }
+
+    func testEncryptResponseCarriesAKeyAndItsCRC() throws {
+        let nonce = Data((0..<16).map { UInt8($0) })
+        let handshake = try XCTUnwrap(SteamCMHandshake.responseFrame(nonce: nonce))
+        XCTAssertEqual(handshake.sessionKey.count, 32)
+        let frame = handshake.frame
+        XCTAssertEqual(frame.count, 164)
+        let blob = frame.subdata(in: 28..<156)
+        XCTAssertEqual(blob.count, 128)
+        let crc = frame.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 156, as: UInt32.self) }.littleEndian
+        XCTAssertEqual(crc, SteamCMHandshake.crc32(blob))
+        let protocolVersion = frame.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: UInt32.self) }.littleEndian
+        XCTAssertEqual(protocolVersion, 1)
     }
 
     // MARK: - CM connect fallback

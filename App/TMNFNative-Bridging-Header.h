@@ -1,3 +1,4 @@
+#include <zlib.h>
 #include "Core/TMNFCore.h"
 #include "Core/TMNFMetalRenderer.h"
 #include "Core/TMNFWin32.h"
