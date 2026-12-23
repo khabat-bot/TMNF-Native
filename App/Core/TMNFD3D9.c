@@ -47,6 +47,8 @@ static void d3d9_pace_present(void) {
     g_d3d9_present_next_us = next > now + step ? next : now + step;
 }
 
+static void log_line(const char *fmt, ...);
+
 void tmnf_d3d9_set_fps_cap(uint32_t fps) {
     if (fps > 240u) fps = 240u;
     g_d3d9_fps_cap = fps;
