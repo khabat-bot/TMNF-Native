@@ -83,12 +83,13 @@ static void d3d9_init_if_needed(void) {
         build_stub(D3D9_DEV_STUB + slot * D3D9_STUB_STRIDE, (uint8_t)(0x80u + slot));
         gw32(D3D9_DEV_VTABLE + slot * 4u, D3D9_DEV_STUB + slot * D3D9_STUB_STRIDE);
     }
-    gw32(D3D9_OBJ + 0u, D3D9_MAGIC);
-    gw32(D3D9_OBJ + 4u, 0u);
-    gw32(D3D9_OBJ + 8u, D3D9_VTABLE);
-    gw32(D3D9_DEV_OBJ + 0u, D3D9_MAGIC);
-    gw32(D3D9_DEV_OBJ + 4u, 1u);
-    gw32(D3D9_DEV_OBJ + 8u, D3D9_DEV_VTABLE);
+    gw32(D3D9_OBJ + 0u, D3D9_VTABLE);
+    gw32(D3D9_OBJ + 4u, D3D9_MAGIC);
+    gw32(D3D9_OBJ + 8u, 0u);
+    gw32(D3D9_OBJ + 12u, 0u);
+    gw32(D3D9_DEV_OBJ + 0u, D3D9_DEV_VTABLE);
+    gw32(D3D9_DEV_OBJ + 4u, D3D9_MAGIC);
+    gw32(D3D9_DEV_OBJ + 8u, 1u);
     gw32(D3D9_DEV_OBJ + 12u, D3D9_OBJ);
     gzero(D3D9_OBJ + 16u, 16u);
 }
@@ -131,7 +132,7 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
     CpuState *c = (CpuState *)cpu;
     uint32_t esp = c->gpr[REG_ESP];
     uint32_t this_ptr = gr32(esp + 4u);
-    if (gr32(this_ptr + 0u) != D3D9_MAGIC) return 0;
+    if (gr32(this_ptr + 4u) != D3D9_MAGIC) return 0;
     uint32_t slot = (uint32_t)id - 0x80u;
     return d3d9_dispatch_impl(c, this_ptr, slot);
 }
@@ -370,9 +371,9 @@ static uint32_t surface_row_pitch(uint32_t w, uint32_t fmt) {
 
 static void d3d9_init_res_obj(uint32_t obj, uint32_t type, uint32_t index) {
     gzero(obj, D3D9_RES_STRIDE);
-    gw32(obj + 0u, D3D9_MAGIC);
-    gw32(obj + 4u, type);
-    gw32(obj + 8u, D3D9_DEV_VTABLE);
+    gw32(obj + 0u, D3D9_DEV_VTABLE);
+    gw32(obj + 4u, D3D9_MAGIC);
+    gw32(obj + 8u, type);
     gw32(obj + 12u, index);
 }
 
@@ -915,7 +916,7 @@ static int d3d9_base_resource_slot(CpuState *c, uint32_t this_ptr, uint32_t slot
 }
 
 static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot) {
-    uint32_t type = gr32(this_ptr + 4u);
+    uint32_t type = gr32(this_ptr + 8u);
     if (type == D3D9_TYPE_TEX) {
         D3D9Texture *t = d3d9_tex_from_obj(this_ptr);
         if (!t) return 0;
@@ -1551,7 +1552,7 @@ static D3D9StateBlock g_d3d9_sb[D3D9_MAX_STATEMB];
 static D3D9Query g_d3d9_query[D3D9_MAX_QUERY];
 
 static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot) {
-    uint32_t type = gr32(this_ptr + 4u);
+    uint32_t type = gr32(this_ptr + 8u);
     if (type == D3D9_TYPE_STATEMB) {
         if (this_ptr < D3D9_STATEMB_BASE) return 0;
         uint32_t off = this_ptr - D3D9_STATEMB_BASE;
@@ -2285,21 +2286,88 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
 
 static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
     switch (slot) {
-        case 0u: { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, D3D9_OBJ); com_ret(c, 2u, 0u); return 1; }
-        case 1u: case 2u: com_ret(c, 0u, 1u); return 1;
+        case 0u: {
+            uint32_t riid = com_arg(c, 0), ppv = com_arg(c, 1);
+            if (ppv) gw32(ppv, D3D9_OBJ);
+            log_line("D3D9 IDirect3D9::QueryInterface(riid=0x%08X) -> this 0x%08X\n", riid, D3D9_OBJ);
+            com_ret(c, 2u, 0u);
+            return 1;
+        }
+        case 1u: log_line("D3D9 IDirect3D9::AddRef -> 1\n"); com_ret(c, 0u, 1u); return 1;
+        case 2u: log_line("D3D9 IDirect3D9::Release -> 1\n"); com_ret(c, 0u, 1u); return 1;
         case 3u: com_ret(c, 1u, 0u); return 1;
         case 4u: com_ret(c, 0u, 1u); return 1;
-        case 5u: { uint32_t p = com_arg(c, 2); if (p) gzero(p, 1100u); com_ret(c, 3u, 0u); return 1; }
-        case 6u: com_ret(c, 2u, 1u); return 1;
-        case 7u: { uint32_t p = com_arg(c, 3); if (p) { gw32(p, 800u); gw32(p + 4u, 600u); gw32(p + 8u, 60u); gw32(p + 12u, 22u); } com_ret(c, 4u, 0u); return 1; }
-        case 8u: { uint32_t p = com_arg(c, 1); if (p) { gw32(p, 800u); gw32(p + 4u, 600u); gw32(p + 8u, 60u); gw32(p + 12u, 22u); } com_ret(c, 2u, 0u); return 1; }
-        case 9u: com_ret(c, 5u, 0u); return 1;
-        case 10u: com_ret(c, 6u, 0u); return 1;
-        case 11u: { uint32_t q = com_arg(c, 5); if (q) gw32(q, 1u); com_ret(c, 6u, 0u); return 1; }
-        case 12u: com_ret(c, 5u, 0u); return 1;
-        case 13u: com_ret(c, 4u, 0u); return 1;
-        case 14u: d3d9_fill_caps(com_arg(c, 2)); com_ret(c, 3u, 0u); return 1;
-        case 15u: com_ret(c, 1u, 0x00010001u); return 1;
+        case 5u: {
+            uint32_t p = com_arg(c, 2);
+            uint32_t adapter = com_arg(c, 0);
+            if (p) gzero(p, 1100u);
+            log_line("D3D9 IDirect3D9::GetAdapterIdentifier(adapter=%u) -> ok\n", adapter);
+            com_ret(c, 3u, 0u);
+            return 1;
+        }
+        case 6u: {
+            uint32_t adapter = com_arg(c, 0), fmt = com_arg(c, 1);
+            log_line("D3D9 IDirect3D9::GetAdapterModeCount(adapter=%u, format=%u) -> 1\n", adapter, fmt);
+            com_ret(c, 2u, 1u);
+            return 1;
+        }
+        case 7u: {
+            uint32_t adapter = com_arg(c, 0), fmt = com_arg(c, 1), mode = com_arg(c, 2), p = com_arg(c, 3);
+            if (mode == 0u && p) {
+                gw32(p + 0u, 800u);
+                gw32(p + 4u, 600u);
+                gw32(p + 8u, 60u);
+                gw32(p + 12u, fmt ? fmt : 22u);
+            }
+            log_line("D3D9 IDirect3D9::EnumAdapterModes(adapter=%u, format=%u, mode=%u) -> %s\n",
+                     adapter, fmt, mode, mode == 0u ? "800x600@60" : "0x8876086C");
+            com_ret(c, 4u, mode == 0u ? 0u : 0x8876086Cu);
+            return 1;
+        }
+        case 8u: {
+            uint32_t adapter = com_arg(c, 0), p = com_arg(c, 1);
+            if (p) {
+                gw32(p + 0u, 800u); gw32(p + 4u, 600u);
+                gw32(p + 8u, 60u); gw32(p + 12u, 22u);
+            }
+            log_line("D3D9 IDirect3D9::GetAdapterDisplayMode(adapter=%u) -> 800x600@60\n", adapter);
+            com_ret(c, 2u, 0u);
+            return 1;
+        }
+        case 9u: {
+            uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1);
+            log_line("D3D9 IDirect3D9::CheckDeviceType(adapter=%u, type=%u) -> ok\n", adapter, devtype);
+            com_ret(c, 5u, 0u);
+            return 1;
+        }
+        case 10u: {
+            uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1), fmt = com_arg(c, 2);
+            log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, type=%u, format=%u) -> ok\n", adapter, devtype, fmt);
+            com_ret(c, 6u, 0u);
+            return 1;
+        }
+        case 11u: {
+            uint32_t q = com_arg(c, 5);
+            if (q) gw32(q, 1u);
+            log_line("D3D9 IDirect3D9::CheckDeviceMultiSampleType -> ok (quality levels 1)\n");
+            com_ret(c, 6u, 0u);
+            return 1;
+        }
+        case 12u: log_line("D3D9 IDirect3D9::CheckDepthStencilMatch -> ok\n"); com_ret(c, 5u, 0u); return 1;
+        case 13u: log_line("D3D9 IDirect3D9::CheckDeviceFormatConversion -> ok\n"); com_ret(c, 4u, 0u); return 1;
+        case 14u: {
+            uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1), p = com_arg(c, 2);
+            d3d9_fill_caps(p);
+            log_line("D3D9 IDirect3D9::GetDeviceCaps(adapter=%u, type=%u) -> caps 0x%08X\n", adapter, devtype, p);
+            com_ret(c, 3u, 0u);
+            return 1;
+        }
+        case 15u: {
+            uint32_t adapter = com_arg(c, 0);
+            log_line("D3D9 IDirect3D9::GetAdapterMonitor(adapter=%u) -> 0x00010001\n", adapter);
+            com_ret(c, 1u, 0x00010001u);
+            return 1;
+        }
         case 16u: d3d9_create_device_impl(c); return 1;
         default: break;
     }
@@ -2312,7 +2380,7 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
 }
 
 static int d3d9_dispatch_impl(CpuState *c, uint32_t this_ptr, uint32_t slot) {
-    uint32_t type = gr32(this_ptr + 4u);
+    uint32_t type = gr32(this_ptr + 8u);
     if (this_ptr == D3D9_OBJ && type == 0u) return d3d9_direct3d_dispatch(c, slot);
     if (this_ptr == D3D9_DEV_OBJ && type == 1u) return d3d9_device_dispatch(c, slot);
     int r = d3d9_resource_dispatch(c, this_ptr, slot);
@@ -2384,6 +2452,15 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
 
     d3d9_init_if_needed();
     (void)tmnf_d3d9_direct3d_create9(0x20u);
+    int vtable_ok = (gr32(D3D9_OBJ + 0u) == D3D9_VTABLE &&
+                     gr32(D3D9_VTABLE + 0u) == D3D9_STUB_BASE &&
+                     gr32(D3D9_DEV_OBJ + 0u) == D3D9_DEV_VTABLE &&
+                     gr32(D3D9_DEV_VTABLE + 0u) == D3D9_DEV_STUB &&
+                     guest_ok(D3D9_STUB_BASE, 4u) &&
+                     guest_base()[D3D9_STUB_BASE + 0u] == 0x0Fu &&
+                     guest_base()[D3D9_STUB_BASE + 1u] == 0x3Fu &&
+                     guest_base()[D3D9_STUB_BASE + 2u] == 0x80u &&
+                     guest_base()[D3D9_STUB_BASE + 3u] == 0xC3u) ? 1 : 0;
 
     uint32_t outDev = 0x00310000u, pp = 0x00311000u;
     uint32_t outVB = 0x00310010u, vbDataPtr = 0x00310020u;
@@ -2489,17 +2566,18 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
         for (uint32_t i = 0u; i < draws && i < g_d3d9_metal_draw_cap; i++) {
             tris += g_d3d9_metal_draws[i].vertex_count / 3u;
         }
-        pass = (draws >= 2u && tris >= 3u && ok_c && ok_t && ok_b) ? 1 : 0;
+        pass = (draws >= 2u && tris >= 3u && ok_c && ok_t && ok_b && vtable_ok) ? 1 : 0;
     }
 done:
     if (log && log_cap > 0u) {
         if (have_capture) {
             snprintf(log, log_cap,
-                     "D3D9 synthetic draw %s: centre(32,32)=(%u,%u,%u,%u) tri(6,32)=(%u,%u,%u,%u) bg(56,56)=(%u,%u,%u,%u) draws=%u triangles=%u",
+                     "D3D9 synthetic draw %s: centre(32,32)=(%u,%u,%u,%u) tri(6,32)=(%u,%u,%u,%u) bg(56,56)=(%u,%u,%u,%u) draws=%u triangles=%u vtable=%s",
                      pass ? "PASS" : "FAIL",
                      p_center[0], p_center[1], p_center[2], p_center[3],
                      p_tri[0], p_tri[1], p_tri[2], p_tri[3],
-                     p_bg[0], p_bg[1], p_bg[2], p_bg[3], draws, tris);
+                     p_bg[0], p_bg[1], p_bg[2], p_bg[3], draws, tris,
+                     vtable_ok ? "ok" : "bad");
         } else {
             snprintf(log, log_cap,
                      "D3D9 synthetic draw FAIL: no Metal readback (draws=%u, cap_w=%u)", draws, cap_w);

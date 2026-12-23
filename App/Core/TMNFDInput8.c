@@ -152,20 +152,20 @@ static void dinput_init_if_needed(void) {
         build_stub(DINPUT_STUB_DEV + slot * DINPUT_STUB_STRIDE, (uint8_t)(0x80u + slot));
         gw32(DINPUT_DEV_VTABLE + slot * 4u, DINPUT_STUB_DEV + slot * DINPUT_STUB_STRIDE);
     }
-    gw32(DINPUT_OBJ + 0u, DINPUT_MAGIC);
-    gw32(DINPUT_OBJ + 4u, 0u);
-    gw32(DINPUT_OBJ + 8u, 1u);
-    gw32(DINPUT_OBJ + 12u, DINPUT_VTABLE);
-    gw32(DINPUT_OBJ_MOUSE + 0u, DINPUT_MAGIC);
-    gw32(DINPUT_OBJ_MOUSE + 4u, 1u);
+    gw32(DINPUT_OBJ + 0u, DINPUT_VTABLE);
+    gw32(DINPUT_OBJ + 4u, DINPUT_MAGIC);
+    gw32(DINPUT_OBJ + 8u, 0u);
+    gw32(DINPUT_OBJ + 12u, 0u);
+    gw32(DINPUT_OBJ_MOUSE + 0u, DINPUT_DEV_VTABLE);
+    gw32(DINPUT_OBJ_MOUSE + 4u, DINPUT_MAGIC);
     gw32(DINPUT_OBJ_MOUSE + 8u, 1u);
-    gw32(DINPUT_OBJ_MOUSE + 12u, DINPUT_DEV_VTABLE);
+    gw32(DINPUT_OBJ_MOUSE + 12u, 0u);
     gw32(DINPUT_OBJ_MOUSE + 16u, 1u);
     gw32(DINPUT_OBJ_MOUSE + 20u, 0u);
-    gw32(DINPUT_OBJ_KEYBOARD + 0u, DINPUT_MAGIC);
-    gw32(DINPUT_OBJ_KEYBOARD + 4u, 1u);
+    gw32(DINPUT_OBJ_KEYBOARD + 0u, DINPUT_DEV_VTABLE);
+    gw32(DINPUT_OBJ_KEYBOARD + 4u, DINPUT_MAGIC);
     gw32(DINPUT_OBJ_KEYBOARD + 8u, 1u);
-    gw32(DINPUT_OBJ_KEYBOARD + 12u, DINPUT_DEV_VTABLE);
+    gw32(DINPUT_OBJ_KEYBOARD + 12u, 0u);
     gw32(DINPUT_OBJ_KEYBOARD + 16u, 0u);
     gw32(DINPUT_OBJ_KEYBOARD + 20u, 1u);
 }
@@ -296,7 +296,7 @@ int tmnf_dinput8_dispatch_hle(void *cpu, uint8_t id) {
     uint32_t this_ptr = gr32(esp + 4u);
     uint32_t slot = (uint32_t)id - 0x80u;
     if (this_ptr == DINPUT_OBJ) {
-        if (gr32(this_ptr) != DINPUT_MAGIC) return 0;
+        if (gr32(this_ptr + 4u) != DINPUT_MAGIC) return 0;
         if (slot == 0u) { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, DINPUT_OBJ); com_ret(c, 2u, 0u); return 1; }
         if (slot == 1u) { com_ret(c, 0u, 1u); return 1; }
         if (slot == 2u) { com_ret(c, 0u, 1u); return 1; }
@@ -321,7 +321,7 @@ int tmnf_dinput8_dispatch_hle(void *cpu, uint8_t id) {
         return 0;
     }
     if (this_ptr == DINPUT_OBJ_MOUSE || this_ptr == DINPUT_OBJ_KEYBOARD) {
-        if (gr32(this_ptr) != DINPUT_MAGIC) return 0;
+        if (gr32(this_ptr + 4u) != DINPUT_MAGIC) return 0;
         if (slot >= 32u) return 0;
         dinput_dev_method(c, this_ptr, slot);
         return 1;
@@ -379,6 +379,17 @@ int tmnf_dinput8_self_test(char *log, size_t log_cap) {
     (void)di_self_call(0x80u + 3u, dinput, args, 3);
     uint32_t mouse = gr32(dev_out);
 
+    int vtable_ok = (gr32(dinput + 0u) == DINPUT_VTABLE &&
+                     gr32(DINPUT_VTABLE + 0u) == DINPUT_STUB_BASE &&
+                     gr32(kbd + 0u) == DINPUT_DEV_VTABLE &&
+                     gr32(mouse + 0u) == DINPUT_DEV_VTABLE &&
+                     gr32(DINPUT_DEV_VTABLE + 0u) == DINPUT_STUB_DEV &&
+                     guest_ok(DINPUT_STUB_BASE, 4u) &&
+                     guest_base()[DINPUT_STUB_BASE + 0u] == 0x0Fu &&
+                     guest_base()[DINPUT_STUB_BASE + 1u] == 0x3Fu &&
+                     guest_base()[DINPUT_STUB_BASE + 2u] == 0x80u &&
+                     guest_base()[DINPUT_STUB_BASE + 3u] == 0xC3u) ? 1 : 0;
+
     uint32_t kbuf = 0x00091000u;
     tmnf_dinput8_set_key(0x1Eu, 1); /* DIK_A */
     tmnf_dinput8_set_key(0x11u, 1); /* DIK_W */
@@ -427,7 +438,7 @@ int tmnf_dinput8_self_test(char *log, size_t log_cap) {
                 lx2 == 0 && ly2 == 0 && mb0b == 0x80u &&
                 g_di_pointer_x > 0.2499f && g_di_pointer_x < 0.2501f &&
                 g_di_pointer_y > 0.7499f && g_di_pointer_y < 0.7501f &&
-                rel_a == 0x00u && rel_btn == 0x00u && lx3 == 0) ? 1 : 0;
+                rel_a == 0x00u && rel_btn == 0x00u && lx3 == 0 && vtable_ok) ? 1 : 0;
 
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
@@ -435,13 +446,14 @@ int tmnf_dinput8_self_test(char *log, size_t log_cap) {
                  "DIK_A=0x%02X DIK_W=0x%02X DIK_ESCAPE=0x%02X DIK_NONE=0x%02X "
                  "mouse_buttons=0x%02X,0x%02X,0x%02X lX=%d lY=%d "
                  "second_lX=%d second_lY=%d pointer=%.2f,%.2f "
-                 "released_A=0x%02X released_button0=0x%02X",
+                 "released_A=0x%02X released_button0=0x%02X vtable=%s",
                  pass ? "PASS" : "FAIL", kbd, mouse,
                  (unsigned)dik_a, (unsigned)dik_w, (unsigned)dik_esc, (unsigned)dik_none,
                  (unsigned)mb0, (unsigned)mb1, (unsigned)mb2,
                  (int)lx1, (int)ly1, (int)lx2, (int)ly2,
                  (double)g_di_pointer_x, (double)g_di_pointer_y,
-                 (unsigned)rel_a, (unsigned)rel_btn);
+                 (unsigned)rel_a, (unsigned)rel_btn,
+                 vtable_ok ? "ok" : "bad");
     }
 
     tmnf_dinput8_reset();

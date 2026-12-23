@@ -435,6 +435,32 @@ static void startup_log_make_room(size_t reserve) {
     }
 }
 
+static void startup_log_append_code(uint32_t eip) {
+    if (!g_tmnf_guest_base || eip < 0x1000u || eip >= g_tmnf_guest_size) return;
+    uint32_t avail = g_tmnf_guest_size - eip;
+    if (avail > 16u) avail = 16u;
+    char hex[16u * 3u + 1u];
+    static const char digits[] = "0123456789ABCDEF";
+    size_t o = 0u;
+    for (uint32_t i = 0u; i < avail; i++) {
+        uint8_t b = g_tmnf_guest_base[eip + i];
+        if (i) hex[o++] = ' ';
+        hex[o++] = digits[b >> 4];
+        hex[o++] = digits[b & 15u];
+    }
+    hex[o] = '\0';
+    startup_log_append("[game] code at eip=0x%08X: %s\n", eip, hex);
+}
+
+static const char *fault_kind_name(uint32_t kind) {
+    switch (kind) {
+        case FAULT_FETCH: return "fetch";
+        case FAULT_DATA: return "data";
+        case FAULT_DIV0: return "div0";
+        default: return "unknown";
+    }
+}
+
 static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t size,
                                                   uint32_t force_base,
                                                   const char *game_root,
@@ -555,8 +581,19 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     }
 
     if (!synthetic) {
-        startup_log_append("[game] stop: stop=%u eip=0x%08X instructions=%llu\n",
-                           stop, c->eip, (unsigned long long)(c->insn_count - start_insn));
+        if (stop == STOP_FAULT) {
+            startup_log_append("[game] stop: stop=%u (fault) eip=0x%08X fault_kind=%s fault_addr=0x%08X instructions=%llu\n",
+                               stop, c->eip, fault_kind_name(c->fault_kind), c->fault_addr,
+                               (unsigned long long)(c->insn_count - start_insn));
+            startup_log_append("[game] regs: eax=0x%08X ebx=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X eflags=0x%08X\n",
+                               c->gpr[REG_EAX], c->gpr[REG_EBX], c->gpr[REG_ECX], c->gpr[REG_EDX],
+                               c->gpr[REG_ESP], c->gpr[REG_EBP], c->gpr[REG_ESI], c->gpr[REG_EDI],
+                               c->eflags);
+            startup_log_append_code(c->eip);
+        } else {
+            startup_log_append("[game] stop: stop=%u eip=0x%08X instructions=%llu\n",
+                               stop, c->eip, (unsigned long long)(c->insn_count - start_insn));
+        }
     }
     tmnf_core_set_callbacks(NULL);
 

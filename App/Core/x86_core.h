@@ -20,6 +20,12 @@
 #define STOP_RET_HOST    6
 #define STOP_YIELD       7
 
+/* Fault kinds stored in CpuState.fault_kind when STOP_FAULT fires */
+#define FAULT_NONE        0u
+#define FAULT_FETCH       1u  /* instruction fetch outside guest memory */
+#define FAULT_DATA        2u  /* data read/write outside guest memory */
+#define FAULT_DIV0        3u  /* divide by zero */
+
 /* Special return sentinel address for host->guest calls (call_x86) */
 #define HOST_RETURN_ADDR 0x019FFFF0u
 
@@ -88,6 +94,7 @@ typedef struct {
     uint32_t unimpl_eip;
     uint32_t unimpl_prefix;
     uint32_t trace_enabled;
+    uint32_t fault_kind;
 } CpuState;
 
 /* Optional arm64 JIT hook: return 1 when the hook executed the block and

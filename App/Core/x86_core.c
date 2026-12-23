@@ -405,6 +405,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
         /* Single per-instruction EIP bounds check (allows unchecked fast fetch8/16/32) */
         if (__builtin_expect((start_eip - 0x1000u) > (c->mem_limit - 0x1010u), 0)) {
             c->stop_reason = STOP_FAULT;
+            c->fault_kind = FAULT_FETCH;
             c->fault_addr = start_eip;
             return STOP_FAULT;
         }
@@ -968,7 +969,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                     break;
                 }
                 case 6: { /* DIV r/m8 */
-                    if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_addr = 0; return STOP_FAULT; }
+                    if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return STOP_FAULT; }
                     uint16_t ax = get_r16(c, 0);
                     set_r8(c, 0, (uint8_t)(ax / v));
                     set_r8(c, 4, (uint8_t)(ax % v));
@@ -976,7 +977,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                 }
                 case 7: { /* IDIV r/m8 */
                     int8_t d = (int8_t)v;
-                    if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_addr = 0; return STOP_FAULT; }
+                    if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return STOP_FAULT; }
                     int16_t ax = (int16_t)get_r16(c, 0);
                     set_r8(c, 0, (uint8_t)(int8_t)(ax / d));
                     set_r8(c, 4, (uint8_t)(int8_t)(ax % d));
@@ -1007,14 +1008,14 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                         break;
                     }
                     case 6: {
-                        if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_addr = 0; return STOP_FAULT; }
+                        if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return STOP_FAULT; }
                         uint32_t n = ((uint32_t)get_r16(c, REG_EDX) << 16) | get_r16(c, 0);
                         set_r16(c, 0, (uint16_t)(n / v)); set_r16(c, REG_EDX, (uint16_t)(n % v));
                         break;
                     }
                     case 7: {
                         int16_t d = (int16_t)v;
-                        if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_addr = 0; return STOP_FAULT; }
+                        if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return STOP_FAULT; }
                         int32_t n = (int32_t)(((uint32_t)get_r16(c, REG_EDX) << 16) | get_r16(c, 0));
                         set_r16(c, 0, (uint16_t)(int16_t)(n / d)); set_r16(c, REG_EDX, (uint16_t)(int16_t)(n % d));
                         break;
@@ -1040,14 +1041,14 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                         break;
                     }
                     case 6: {
-                        if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_addr = 0; return STOP_FAULT; }
+                        if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return STOP_FAULT; }
                         uint64_t n = ((uint64_t)c->gpr[REG_EDX] << 32) | c->gpr[0];
                         c->gpr[0] = (uint32_t)(n / v); c->gpr[REG_EDX] = (uint32_t)(n % v);
                         break;
                     }
                     case 7: {
                         int32_t d = (int32_t)v;
-                        if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_addr = 0; return STOP_FAULT; }
+                        if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return STOP_FAULT; }
                         int64_t n = (int64_t)(((uint64_t)c->gpr[REG_EDX] << 32) | c->gpr[0]);
                         c->gpr[0] = (uint32_t)(int32_t)(n / d); c->gpr[REG_EDX] = (uint32_t)(int32_t)(n % d);
                         break;

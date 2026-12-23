@@ -98,6 +98,7 @@ static inline int check_addr(CpuState * __restrict c, uint32_t addr, uint32_t si
     /* Single unsigned range check catching null guard (< 0x1000), wraparound, and >= mem_limit */
     if (__builtin_expect((addr - 0x1000u) > (c->mem_limit - 0x1000u - size), 0)) {
         c->stop_reason = STOP_FAULT;
+        c->fault_kind = FAULT_DATA;
         c->fault_addr = addr;
         return 0;
     }
