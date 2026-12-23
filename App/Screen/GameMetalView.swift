@@ -1,5 +1,7 @@
 import MetalKit
+import QuartzCore
 import SwiftUI
+import UIKit
 
 /// Paces a game frame loop to the saved FPS cap. Reads the cap on every frame
 /// so a change applies at once; Uncapped never waits.
@@ -56,14 +58,38 @@ final class GameFramePacer {
     }
 }
 
+/// Weak target for the display link, so the run loop does not keep the
+/// coordinator alive after its view is gone.
+private final class GameDisplayLinkTarget: NSObject {
+    weak var coordinator: GameMetalCoordinator?
+
+    @objc func tick(_ link: CADisplayLink) {
+        coordinator?.displayLinkTick(link)
+    }
+}
+
+/// The display's maximum refresh rate in Hz. Low Power Mode reports 60.
+enum GameDisplayRate {
+    static func maximum(for view: UIView?) -> Int {
+        if let screen = view?.window?.windowScene?.screen {
+            return max(1, screen.maximumFramesPerSecond)
+        }
+        return max(1, UIScreen.main.maximumFramesPerSecond)
+    }
+}
+
 /// Forwards the `MTKView` callbacks to the real renderer delegate, or clears
 /// the view with a plain dark colour when no renderer is set yet.
 ///
-/// The saved FPS cap (`tmnf.display.fpsCap`, default 60) drives
-/// `MTKView.preferredFramesPerSecond` (0 = uncapped) and the D3D9 Present
-/// pacing, so the screen tick and the game frames respect the same cap. The
-/// view is updated at once when the user changes the cap, and `framePacer`
-/// lets a game frame loop sleep to the same cap.
+/// The saved FPS cap (`tmnf.display.fpsCap`, default 60) drives the view, the
+/// display link, the D3D9 Present pacing and the game frame pacer, so the
+/// screen tick and the game frames respect the same cap. The coordinator
+/// drives the view with its own `CADisplayLink`: its preferred frame rate
+/// range asks for the cap (120 and Uncapped ask the display max, 90 asks for
+/// 80 to 120 because iPhone ProMotion has no 90 Hz rate), so 120 really ticks
+/// above 60 when `CADisableMinimumFrameDurationOnPhone` is set in the app's
+/// Info properties. The view is updated at once when the user changes the cap,
+/// and `framePacer` lets a game frame loop sleep to the same cap.
 final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     /// The game layer sets this later to the real Metal renderer.
     weak var renderer: MTKViewDelegate?
@@ -73,11 +99,20 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     private var queue: MTLCommandQueue?
     private weak var metalView: MTKView?
     private let fpsStore: FpsCapStore
+    private let displayMaxOverride: Int?
+    private var displayLink: CADisplayLink?
+    private let displayLinkTarget = GameDisplayLinkTarget()
+    /// The range asked from the display link by the last `apply`.
+    private(set) var appliedRange: FpsFrameRange?
+    /// The display maximum seen by the last `apply`.
+    private(set) var appliedDisplayMax: Int = 60
 
-    init(store: FpsCapStore = FpsCapStore()) {
+    init(store: FpsCapStore = FpsCapStore(), displayMaxFramesPerSecond: Int? = nil) {
         self.fpsStore = store
+        self.displayMaxOverride = displayMaxFramesPerSecond
         self.framePacer = GameFramePacer(store: store)
         super.init()
+        displayLinkTarget.coordinator = self
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(fpsCapDidChange(_:)),
@@ -88,6 +123,7 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        displayLink?.invalidate()
     }
 
     /// The saved cap mapped to `MTKView.preferredFramesPerSecond` (0 = uncapped).
@@ -95,9 +131,29 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
         fpsStore.load().mtkPreferredFramesPerSecond
     }
 
+    /// The display's maximum refresh rate in Hz (Low Power Mode reports 60).
+    func maximumDisplayFramesPerSecond() -> Int {
+        if let override = displayMaxOverride {
+            return max(1, override)
+        }
+        return GameDisplayRate.maximum(for: metalView)
+    }
+
     /// Called from `makeUIView`: keeps the view and applies the saved cap.
+    /// The view is paused and drawn by the coordinator's own display link,
+    /// whose preferred frame rate range can ask for rates above 60 Hz.
     func attach(view: MTKView) {
         metalView = view
+        view.isPaused = true
+        view.enableSetNeedsDisplay = false
+        if displayLink == nil {
+            let link = CADisplayLink(
+                target: displayLinkTarget,
+                selector: #selector(GameDisplayLinkTarget.tick(_:))
+            )
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
         applySavedCap()
     }
 
@@ -106,8 +162,20 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
         apply(fpsStore.load())
     }
 
-    /// Sets the cap on the live view and the D3D9 Present pacing right away.
+    /// Sets the cap on the live view, the display link range and the D3D9
+    /// Present pacing right away.
     func apply(_ cap: FpsCap) {
+        let displayMax = maximumDisplayFramesPerSecond()
+        appliedDisplayMax = displayMax
+        let range = cap.frameRange(displayMax: displayMax)
+        appliedRange = range
+        if let link = displayLink {
+            link.preferredFrameRateRange = CAFrameRateRange(
+                minimum: range.minimum,
+                maximum: range.maximum,
+                preferred: range.preferred
+            )
+        }
         let fps = cap.mtkPreferredFramesPerSecond
         metalView?.preferredFramesPerSecond = fps
         tmnf_d3d9_set_fps_cap(UInt32(fps))
@@ -120,6 +188,13 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
         } else {
             DispatchQueue.main.async { [weak self] in self?.applySavedCap() }
         }
+    }
+
+    /// One frame from the coordinator's display link: draws the view when it
+    /// is on screen.
+    func displayLinkTick(_ link: CADisplayLink) {
+        guard let view = metalView, view.window != nil else { return }
+        view.draw()
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -160,7 +235,8 @@ struct GameMetalView: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1.0)
         view.preferredFramesPerSecond = coordinator.preferredFramesPerSecond
-        view.isPaused = false
+        // The coordinator's display link draws the view at the chosen cap.
+        view.isPaused = true
         view.enableSetNeedsDisplay = false
         view.framebufferOnly = true
         view.isUserInteractionEnabled = false

@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import TMNFNative
 
 // FPS cap settings tests. Uses an isolated UserDefaults suite so nothing
@@ -69,6 +70,58 @@ final class SettingsUITests: XCTestCase {
         XCTAssertEqual(FpsCap.fps90.framesPerSecond, 90)
         XCTAssertEqual(FpsCap.fps120.framesPerSecond, 120)
         XCTAssertNil(FpsCap.uncapped.framesPerSecond)
+    }
+
+    @MainActor
+    func testActiveCapLineShowsRealCapAndDisplayMax() {
+        let model = FpsCapSettingsModel(defaults: defaults, displayMaxFramesPerSecond: 120)
+        XCTAssertEqual(model.displayMaxFramesPerSecond, 120)
+
+        model.select(.fps30)
+        XCTAssertEqual(model.activeCapText, "30 Hz")
+        XCTAssertEqual(model.activeSummary, "Active cap: 30 Hz · Display max: 120 Hz")
+
+        model.select(.fps60)
+        XCTAssertEqual(model.activeCapText, "60 Hz")
+        XCTAssertEqual(model.activeSummary, "Active cap: 60 Hz · Display max: 120 Hz")
+
+        // 90 FPS asks for 80 to 120 Hz on a ProMotion display.
+        model.select(.fps90)
+        XCTAssertEqual(model.activeCapText, "80-120 Hz")
+        XCTAssertEqual(model.activeSummary, "Active cap: 80-120 Hz · Display max: 120 Hz")
+
+        model.select(.fps120)
+        XCTAssertEqual(model.activeCapText, "120 Hz")
+        XCTAssertEqual(model.activeSummary, "Active cap: 120 Hz · Display max: 120 Hz")
+
+        model.select(.uncapped)
+        XCTAssertEqual(model.activeCapText, "120 Hz")
+        XCTAssertEqual(model.activeSummary, "Active cap: 120 Hz · Display max: 120 Hz")
+    }
+
+    @MainActor
+    func testActiveCapLineShows60OnALowPowerOr60HzDisplay() {
+        let model = FpsCapSettingsModel(defaults: defaults, displayMaxFramesPerSecond: 60)
+        XCTAssertEqual(model.displayMaxFramesPerSecond, 60)
+
+        model.select(.fps120)
+        XCTAssertEqual(model.activeCapText, "60 Hz")
+        XCTAssertEqual(model.activeSummary, "Active cap: 60 Hz · Display max: 60 Hz")
+
+        model.select(.fps90)
+        XCTAssertEqual(model.activeCapText, "60 Hz")
+
+        model.select(.uncapped)
+        XCTAssertEqual(model.activeCapText, "60 Hz")
+
+        model.select(.fps30)
+        XCTAssertEqual(model.activeCapText, "30 Hz")
+    }
+
+    @MainActor
+    func testDefaultModelReadsTheDisplayMax() {
+        let model = FpsCapSettingsModel(defaults: defaults)
+        XCTAssertEqual(model.displayMaxFramesPerSecond, max(1, UIScreen.main.maximumFramesPerSecond))
     }
 
     @MainActor

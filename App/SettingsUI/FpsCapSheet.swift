@@ -34,6 +34,18 @@ struct FpsCapSheet: View {
                     Text("Saved in app-private settings for the game layer. Default is 60 FPS.")
                 }
 
+                Section {
+                    LabeledContent("Active cap", value: model.activeCapText)
+                        .accessibilityIdentifier("fps.activeCap")
+                    LabeledContent("Display max", value: "\(model.displayMaxFramesPerSecond) Hz")
+                        .accessibilityIdentifier("fps.displayMax")
+                } header: {
+                    Text("Active")
+                } footer: {
+                    Text("Low Power Mode caps the display at 60 Hz. 90 FPS asks for 80 to 120 Hz because iPhone ProMotion has no 90 Hz rate.")
+                        .accessibilityIdentifier("fps.activeNote")
+                }
+
                 Section("App") {
                     LabeledContent("Version", value: model.versionLine)
                         .accessibilityIdentifier("fps.version")

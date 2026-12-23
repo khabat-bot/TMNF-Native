@@ -1,9 +1,14 @@
 import Foundation
+import UIKit
 
 /// Display frame rate cap options stored in app-private `UserDefaults`.
 ///
 /// The raw value is written to `tmnf.display.fpsCap`: `30`, `60`, `90`, `120`,
 /// or `0` for uncapped. Missing or unrecognized values fall back to `60`.
+///
+/// iPhone ProMotion displays support 24, 30, 40, 48, 60, 80 and 120 Hz (not
+/// 90). The 90 FPS option therefore asks for a range of 80 to 120 Hz so it
+/// lands on 120 or 80; every cap is clamped to the display's maximum rate.
 enum FpsCap: Int, CaseIterable, Identifiable, Sendable {
     case fps30 = 30
     case fps60 = 60
@@ -34,6 +39,54 @@ enum FpsCap: Int, CaseIterable, Identifiable, Sendable {
     /// (the display's own refresh rate).
     var mtkPreferredFramesPerSecond: Int {
         framesPerSecond ?? 0
+    }
+
+    /// The frame rate range to ask from the display link on a display that
+    /// supports up to `displayMax` Hz.
+    ///
+    /// 30, 60 and 120 ask for exactly that rate; 90 asks for 80 to 120 (no
+    /// iPhone ProMotion display has a 90 Hz rate); Uncapped asks for the
+    /// display maximum (120 Hz on ProMotion). Every request is clamped to
+    /// `displayMax` (Low Power Mode caps the display at 60).
+    func frameRange(displayMax: Int) -> FpsFrameRange {
+        let maxRate = Float(max(1, displayMax))
+        switch self {
+        case .fps30:
+            return FpsFrameRange.clamped(minimum: 30, maximum: 30, preferred: 30, displayMax: maxRate)
+        case .fps60:
+            return FpsFrameRange.clamped(minimum: 60, maximum: 60, preferred: 60, displayMax: maxRate)
+        case .fps90:
+            return FpsFrameRange.clamped(minimum: 80, maximum: 120, preferred: 90, displayMax: maxRate)
+        case .fps120:
+            return FpsFrameRange.clamped(minimum: 120, maximum: 120, preferred: 120, displayMax: maxRate)
+        case .uncapped:
+            return FpsFrameRange.clamped(minimum: 120, maximum: 120, preferred: 120, displayMax: maxRate)
+        }
+    }
+
+    /// Short text of the cap that is really active on a display with
+    /// `displayMax` Hz, for example "120 Hz" or "80-120 Hz".
+    func activeDescription(displayMax: Int) -> String {
+        let range = frameRange(displayMax: displayMax)
+        if range.minimum == range.maximum {
+            return "\(Int(range.preferred)) Hz"
+        }
+        return "\(Int(range.minimum))-\(Int(range.maximum)) Hz"
+    }
+}
+
+/// Frame rate range asked from `CADisplayLink.preferredFrameRateRange`.
+struct FpsFrameRange: Equatable, Sendable {
+    let minimum: Float
+    let maximum: Float
+    let preferred: Float
+
+    /// Clamps the request to `displayMax`, keeping minimum <= preferred <= maximum.
+    static func clamped(minimum: Float, maximum: Float, preferred: Float, displayMax: Float) -> FpsFrameRange {
+        let upper = min(maximum, displayMax)
+        let lower = min(minimum, upper)
+        let want = min(max(preferred, lower), upper)
+        return FpsFrameRange(minimum: lower, maximum: upper, preferred: want)
     }
 }
 
@@ -70,13 +123,16 @@ struct FpsCapStore {
 final class FpsCapSettingsModel: ObservableObject {
     @Published private(set) var selected: FpsCap
     let versionLine: String
+    /// The display's maximum refresh rate in Hz. Low Power Mode reports 60.
+    let displayMaxFramesPerSecond: Int
 
     private let store: FpsCapStore
 
     init(
         defaults: UserDefaults = .standard,
         key: String = FpsCap.storageKey,
-        bundle: Bundle = .main
+        bundle: Bundle = .main,
+        displayMaxFramesPerSecond: Int? = nil
     ) {
         let store = FpsCapStore(defaults: defaults, key: key)
         self.store = store
@@ -84,6 +140,18 @@ final class FpsCapSettingsModel: ObservableObject {
         let short = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         self.versionLine = "\(short) (\(build))"
+        self.displayMaxFramesPerSecond = max(1, displayMaxFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond)
+    }
+
+    /// The cap the selected option really allows on this display, for
+    /// example "120 Hz" or "80-120 Hz".
+    var activeCapText: String {
+        selected.activeDescription(displayMax: displayMaxFramesPerSecond)
+    }
+
+    /// One line for the sheet: the active cap and the display maximum.
+    var activeSummary: String {
+        "Active cap: \(activeCapText) · Display max: \(displayMaxFramesPerSecond) Hz"
     }
 
     func select(_ cap: FpsCap) {
