@@ -31,13 +31,13 @@ final class GameFilesModel: ObservableObject {
         inspector: GameFilesInspector = LiveGameFilesInspector(),
         importer: GameFileImporter = LiveGameFileImporter(),
         extractor: GameInstallerExtractor = LiveGameInstallerExtractor(),
-        logger: GameFilesLogger = LiveGameFilesLogger(),
+        logger: GameFilesLogger? = nil,
         pollIntervalNanoseconds: UInt64 = 250_000_000
     ) {
         self.inspector = inspector
         self.importer = importer
         self.extractor = extractor
-        self.logger = logger
+        self.logger = logger ?? LiveGameFilesLogger()
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
     }
 
