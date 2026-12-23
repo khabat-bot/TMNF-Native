@@ -95,6 +95,7 @@ static uint8_t g_fls_used[1024];
 static uint32_t g_fls[1024];
 static uint32_t g_heap_next = WIN32_HEAP_START;
 static FILE *g_files[WIN32_MAX_FILES];
+static int g_file_readonly[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
 static uint32_t g_next_module_handle = 0x70000000u;
 static uint32_t g_main_hwnd = WIN32_MAIN_HWND;
@@ -748,60 +749,220 @@ static int win_lstrcmp_w(CpuState *c) {
     return win_ret(c, 2u, (uint32_t)(r < 0 ? -1 : (r > 0 ? 1 : 0)));
 }
 static int win_get_current_directory_w(CpuState *c) {
-    uint32_t buf = arg(c, 0), cap = arg(c, 1);
+    uint32_t cap = arg(c, 0), buf = arg(c, 1);
     const char *path = "C:\\TrackMania";
     guest_write_wstr(buf, path, cap);
     return win_ret(c, 2u, (uint32_t)strlen(path));
 }
 
-static void resolve_game_path(const char *winpath, char *out, size_t out_cap) {
-    char norm[512];
+static int fs_path_is_sep(char ch) { return ch == '\\' || ch == '/'; }
+
+static int fs_rel_name_eq(const char *name, const char *rel, size_t rel_len) {
+    return strlen(name) == rel_len && strncasecmp(name, rel, rel_len) == 0;
+}
+
+static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap) {
+    if (!rel || rel_cap == 0u) return;
+    rel[0] = '\0';
+    if (!winpath || !*winpath) return;
+    char norm[1024];
     size_t n = 0u;
-    if (winpath) {
-        for (size_t i = 0u; winpath[i] && n < sizeof(norm) - 1u; i++) {
-            char ch = winpath[i];
-            if (ch == '\\') ch = '/';
-            norm[n++] = ch;
-        }
+    for (size_t i = 0u; winpath[i] && n + 1u < sizeof(norm); i++) {
+        char ch = winpath[i];
+        if (fs_path_is_sep(ch)) ch = '/';
+        if (ch == '/' && n > 0u && norm[n - 1u] == '/') continue;
+        norm[n++] = ch;
     }
     norm[n] = '\0';
-    const char *rel = norm;
-    const char *game_prefix = find_case(norm, "TrackMania Nations Forever/");
-    if (game_prefix) rel = game_prefix + strlen("TrackMania Nations Forever/");
-    const char *folder_markers[] = {
-        "Config/", "Packs/", "GameData/", "Skins/", "Videos/", NULL
-    };
-    for (int i = 0; folder_markers[i]; i++) {
-        const char *p = find_case(norm, folder_markers[i]);
-        if (p) { rel = p; break; }
+    const char *drive = norm;
+    if (isalpha((unsigned char)drive[0]) && drive[1] == ':') drive += 2;
+    while (*drive == '/') drive++;
+    const char *r = NULL;
+    const char *tm = find_case(drive, "TrackMania Nations Forever/");
+    if (tm) r = tm + strlen("TrackMania Nations Forever/");
+    if (!r) {
+        static const char *const markers[] = {
+            "GameData/", "Packs/", "Skins/", "Videos/", "Config/", "Temp/",
+            "Profiles/", "Profile/", "Saves/", "Save/", "Tracks/", "Replays/",
+            "Screenshots/", "Logs/", "Cache/", "UserData/", "Players/", "TrackMania/", NULL
+        };
+        for (int i = 0; markers[i]; i++) {
+            const char *p = find_case(drive, markers[i]);
+            if (p) { r = p; break; }
+        }
     }
-    if (rel == norm && (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':'))) {
-        const char *base = module_base_name(norm);
-        rel = base;
+    if (!r) {
+        if (strcasecmp(drive, "TrackMania Nations Forever") == 0 ||
+            strcasecmp(drive, "TrackMania") == 0 || drive[0] == '\0') {
+            r = drive + strlen(drive);
+        } else if (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':')) {
+            r = module_base_name(drive);
+        } else {
+            r = drive;
+        }
     }
-    if (g_game_root[0]) {
-        snprintf(out, out_cap, "%s/%s", g_game_root, rel);
-    } else {
-        snprintf(out, out_cap, "%s", rel);
+    char comps[32][128];
+    int count = 0;
+    const char *p = r;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 1u && start[0] == '.') continue;
+        if (len == 2u && start[0] == '.' && start[1] == '.') {
+            if (count > 0) count--;
+            continue;
+        }
+        if (count < 32) {
+            if (len > 127u) len = 127u;
+            memcpy(comps[count], start, len);
+            comps[count][len] = '\0';
+            count++;
+        }
+    }
+    size_t used = 0u;
+    for (int i = 0; i < count; i++) {
+        size_t len = strlen(comps[i]);
+        if (i > 0) {
+            if (used + 1u >= rel_cap) break;
+            rel[used++] = '/';
+        }
+        if (used + len >= rel_cap) len = rel_cap - used - 1u;
+        memcpy(rel + used, comps[i], len);
+        used += len;
+    }
+    rel[used] = '\0';
+}
+
+static void fs_ci_lookup(const char *dir, const char *want, char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return;
+    snprintf(out, out_cap, "%s", want ? want : "");
+    if (!dir || !want || !*want) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    char exact[300];
+    char fuzzy[300];
+    exact[0] = '\0';
+    fuzzy[0] = '\0';
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (strcmp(de->d_name, want) == 0) {
+            snprintf(exact, sizeof(exact), "%s", de->d_name);
+            break;
+        }
+        if (!fuzzy[0] && strcasecmp(de->d_name, want) == 0) {
+            snprintf(fuzzy, sizeof(fuzzy), "%s", de->d_name);
+        }
+    }
+    closedir(d);
+    if (exact[0]) snprintf(out, out_cap, "%s", exact);
+    else if (fuzzy[0]) snprintf(out, out_cap, "%s", fuzzy);
+}
+
+/* Existing unpacked game files (GameData/Packs/Skins/Videos and root files)
+ * are read-only; Config, Temp and new files are writable. */
+static int fs_path_readonly(const char *rel, int exists, int is_dir) {
+    if (!rel || !*rel) return 1;
+    const char *slash = strchr(rel, '/');
+    size_t top_len = slash ? (size_t)(slash - rel) : strlen(rel);
+    static const char *const ro_dirs[] = { "GameData", "Packs", "Skins", "Videos", NULL };
+    for (int i = 0; ro_dirs[i]; i++) {
+        if (fs_rel_name_eq(ro_dirs[i], rel, top_len)) return 1;
+    }
+    if (!slash) return (exists && !is_dir) ? 1 : 0;
+    return 0;
+}
+
+static int fs_resolve_host(const char *winpath, char *host, size_t host_cap,
+                           char *rel_out, size_t rel_cap, int create_dirs) {
+    char rel[768];
+    fs_normalize_winpath(winpath, rel, sizeof(rel));
+    if (rel_out && rel_cap > 0u) snprintf(rel_out, rel_cap, "%s", rel);
+    if (!host || host_cap == 0u) return 0;
+    if (!g_game_root[0]) {
+        snprintf(host, host_cap, "%s", rel);
+        return 1;
+    }
+    size_t root_len = strlen(g_game_root);
+    while (root_len > 1u && g_game_root[root_len - 1u] == '/') root_len--;
+    if (root_len >= host_cap) return 0;
+    memcpy(host, g_game_root, root_len);
+    host[root_len] = '\0';
+    size_t used = root_len;
+    if (!rel[0]) return 1;
+    const char *p = rel;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len > 0u) {
+            char comp[256];
+            if (len >= sizeof(comp)) len = sizeof(comp) - 1u;
+            memcpy(comp, p, len);
+            comp[len] = '\0';
+            int last = (slash == NULL || slash[1] == '\0');
+            char actual[300];
+            fs_ci_lookup(host, comp, actual, sizeof(actual));
+            const char *use = (actual[0] && !strchr(comp, '*') && !strchr(comp, '?')) ? actual : comp;
+            if (used + 1u + strlen(use) >= host_cap) return 0;
+            host[used] = '/';
+            snprintf(host + used + 1u, host_cap - used - 1u, "%s", use);
+            struct stat st;
+            int exists = (stat(host, &st) == 0);
+            if (!exists && !last && create_dirs) mkdir(host, 0755);
+            used = strlen(host);
+        }
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 1;
+}
+
+static void resolve_game_path(const char *winpath, char *out, size_t out_cap) {
+    if (!fs_resolve_host(winpath, out, out_cap, NULL, 0u, 0)) {
+        if (out && out_cap > 0u) out[0] = '\0';
     }
 }
 
 static uint32_t file_open_handle(const char *winpath, uint32_t access, uint32_t creation) {
-    char path[1024]; resolve_game_path(winpath, path, sizeof(path));
+    char path[1400], rel[768];
     int writable = (access & 0x40000000u) != 0u;
+    int create_dirs = (writable && creation != 3u) ? 1 : 0;
+    if (!fs_resolve_host(winpath, path, sizeof(path), rel, sizeof(rel), create_dirs)) {
+        g_last_error = 3u;
+        return 0xFFFFFFFFu;
+    }
+    struct stat st;
+    int exists = (stat(path, &st) == 0);
+    if (exists && S_ISDIR(st.st_mode)) { g_last_error = 5u; return 0xFFFFFFFFu; }
+    int readonly = fs_path_readonly(rel, exists, exists && S_ISDIR(st.st_mode)) ? 1 : 0;
+    if (writable && exists && creation == 1u) { g_last_error = 80u; return 0xFFFFFFFFu; }
+    if (creation == 3u && !exists) { g_last_error = 2u; return 0xFFFFFFFFu; }
+    if (creation == 5u && !exists) { g_last_error = 2u; return 0xFFFFFFFFu; }
     const char *mode = "rb";
-    if (writable) mode = (creation == 2u) ? "wb+" : ((creation == 4u) ? "a+b" : "rb+");
+    if (writable && !readonly) {
+        if (creation == 2u || creation == 5u || creation == 1u) mode = "wb+";
+        else if (creation == 4u) mode = exists ? "rb+" : "wb+";
+        else mode = "rb+";
+    }
     FILE *fp = fopen(path, mode);
-    if (!fp && writable && creation != 3u) fp = fopen(path, "wb+");
-    if (!fp) return 0xFFFFFFFFu;
+    if (!fp && writable && !readonly && creation == 4u) fp = fopen(path, "wb+");
+    if (!fp) {
+        g_last_error = (creation == 3u || creation == 4u) ? (exists ? 5u : 2u) : 5u;
+        return 0xFFFFFFFFu;
+    }
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (!g_files[i]) {
             g_files[i] = fp;
-            log_append("file open: %s (%s)\n", path, mode);
+            g_file_readonly[i] = readonly;
+            log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
             return 0x100u + (uint32_t)i;
         }
     }
     fclose(fp);
+    g_last_error = 18u;
     return 0xFFFFFFFFu;
 }
 static FILE *file_for_handle(uint32_t h) {
@@ -820,85 +981,158 @@ static int win_create_file_w(CpuState *c) {
     return win_ret(c, 7u, h);
 }
 static int win_read_file(CpuState *c) {
-    FILE *fp = file_for_handle(arg(c, 0));
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h);
     uint32_t buf = arg(c, 1), n = arg(c, 2), read_ptr = arg(c, 3);
-    if (!fp) return win_ret(c, 5u, 0u);
-    uint8_t tmp[4096]; uint32_t total = 0u; uint32_t want = n < sizeof(tmp) ? n : sizeof(tmp);
-    size_t got = fread(tmp, 1u, want, fp);
-    if (got > 0u && gw_valid(buf, (uint32_t)got)) {
-        memcpy(g_tmnf_guest_base + buf, tmp, got);
-        total = (uint32_t)got;
+    if (read_ptr) gw32(read_ptr, 0u);
+    if (!fp) { g_last_error = 6u; return win_ret(c, 5u, 0u); }
+    size_t got = 0u;
+    if (n > 0u) {
+        if (gw_valid(buf, n)) {
+            got = fread(g_tmnf_guest_base + buf, 1u, n, fp);
+        } else {
+            uint8_t tmp[4096];
+            while (got < n) {
+                uint32_t remain = n - (uint32_t)got;
+                uint32_t chunk = remain < sizeof(tmp) ? remain : (uint32_t)sizeof(tmp);
+                size_t r = fread(tmp, 1u, chunk, fp);
+                if (r > 0u && gw_valid(buf + (uint32_t)got, (uint32_t)r)) {
+                    memcpy(g_tmnf_guest_base + buf + got, tmp, r);
+                }
+                got += r;
+                if (r < chunk) break;
+            }
+        }
     }
-    if (read_ptr) gw32(read_ptr, total);
+    if (read_ptr) gw32(read_ptr, (uint32_t)got);
+    if (ferror(fp)) { g_last_error = 5u; clearerr(fp); return win_ret(c, 5u, 0u); }
     return win_ret(c, 5u, 1u);
 }
 static int win_write_file(CpuState *c) {
-    FILE *fp = file_for_handle(arg(c, 0));
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h);
     uint32_t buf = arg(c, 1), n = arg(c, 2), wrote_ptr = arg(c, 3);
-    if (!fp) return win_ret(c, 5u, 0u);
-    uint32_t total = 0u;
-    for (uint32_t i = 0u; i < n; i++) {
-        uint8_t b = gr8(buf + i);
-        if (fwrite(&b, 1u, 1u, fp) == 1u) total++; else break;
+    if (wrote_ptr) gw32(wrote_ptr, 0u);
+    if (!fp) { g_last_error = 6u; return win_ret(c, 5u, 0u); }
+    uint32_t slot = h - 0x100u;
+    if (slot < WIN32_MAX_FILES && g_file_readonly[slot]) {
+        g_last_error = 5u;
+        return win_ret(c, 5u, 0u);
     }
-    if (wrote_ptr) gw32(wrote_ptr, total);
+    if (n == 0u) return win_ret(c, 5u, 1u);
+    size_t wrote = 0u;
+    if (gw_valid(buf, n)) {
+        wrote = fwrite(g_tmnf_guest_base + buf, 1u, n, fp);
+    } else {
+        uint8_t tmp[4096];
+        while (wrote < n) {
+            uint32_t remain = n - (uint32_t)wrote;
+            uint32_t chunk = remain < sizeof(tmp) ? remain : (uint32_t)sizeof(tmp);
+            for (uint32_t i = 0u; i < chunk; i++) tmp[i] = gr8(buf + (uint32_t)wrote + i);
+            size_t w = fwrite(tmp, 1u, chunk, fp);
+            wrote += w;
+            if (w < chunk) break;
+        }
+    }
+    if (wrote_ptr) gw32(wrote_ptr, (uint32_t)wrote);
+    if (wrote != n) { g_last_error = 5u; return win_ret(c, 5u, 0u); }
     return win_ret(c, 5u, 1u);
 }
 static int win_set_file_pointer(CpuState *c) {
-    FILE *fp = file_for_handle(arg(c, 0)); int32_t dist = (int32_t)arg(c, 1);
-    uint32_t high = arg(c, 3);
-    if (!fp) return win_ret(c, 4u, 0xFFFFFFFFu);
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h);
+    int32_t dist = (int32_t)arg(c, 1);
+    uint32_t method = arg(c, 3);
+    if (!fp) { g_last_error = 6u; return win_ret(c, 4u, 0xFFFFFFFFu); }
     int whence = SEEK_SET;
-    if (high == 1u) whence = SEEK_CUR;
-    else if (high == 2u) whence = SEEK_END;
-    fseek(fp, dist, whence);
+    if (method == 1u) whence = SEEK_CUR;
+    else if (method == 2u) whence = SEEK_END;
+    else if (method != 0u) { g_last_error = 87u; return win_ret(c, 4u, 0xFFFFFFFFu); }
+    if (fseek(fp, dist, whence) != 0) { g_last_error = 25u; return win_ret(c, 4u, 0xFFFFFFFFu); }
     long pos = ftell(fp);
-    return win_ret(c, 4u, (uint32_t)(pos < 0 ? 0 : pos));
+    if (pos < 0) { g_last_error = 25u; return win_ret(c, 4u, 0xFFFFFFFFu); }
+    return win_ret(c, 4u, (uint32_t)pos);
 }
 static int win_get_file_size(CpuState *c) {
-    FILE *fp = file_for_handle(arg(c, 0)); uint32_t high = arg(c, 1);
-    if (!fp) return win_ret(c, 2u, 0xFFFFFFFFu);
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h); uint32_t high = arg(c, 1);
+    if (!fp) { g_last_error = 6u; if (high) gw32(high, 0u); return win_ret(c, 2u, 0xFFFFFFFFu); }
     long cur = ftell(fp); fseek(fp, 0, SEEK_END); long end = ftell(fp); fseek(fp, cur, SEEK_SET);
-    if (high) gw32(high, 0u);
-    return win_ret(c, 2u, (uint32_t)(end < 0 ? 0 : end));
+    if (end < 0) end = 0;
+    if (high) gw32(high, (uint32_t)((uint64_t)end >> 32));
+    return win_ret(c, 2u, (uint32_t)end);
 }
 static int win_set_end_of_file(CpuState *c) {
-    FILE *fp = file_for_handle(arg(c, 0));
-    if (fp) { fflush(fp); }
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h);
+    if (!fp) { g_last_error = 6u; return win_ret(c, 1u, 0u); }
+    uint32_t slot = h - 0x100u;
+    if (slot < WIN32_MAX_FILES && g_file_readonly[slot]) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    fflush(fp);
+    long pos = ftell(fp);
+    if (pos < 0 || ftruncate(fileno(fp), (off_t)pos) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
     return win_ret(c, 1u, 1u);
 }
 static int win_close_handle(CpuState *c) {
     uint32_t h = arg(c, 0);
+    if (h < 0x100u) return win_ret(c, 1u, 1u);
     FILE *fp = file_for_handle(h);
-    if (fp) { fclose(fp); g_files[h - 0x100u] = NULL; }
-    return win_ret(c, 1u, 1u);
+    if (fp) {
+        uint32_t i = h - 0x100u;
+        fclose(fp);
+        g_files[i] = NULL;
+        g_file_readonly[i] = 0;
+        return win_ret(c, 1u, 1u);
+    }
+    g_last_error = 6u;
+    return win_ret(c, 1u, 0u);
+}
+static uint32_t fs_file_attributes(const char *winpath) {
+    char path[1400], rel[768];
+    if (!fs_resolve_host(winpath, path, sizeof(path), rel, sizeof(rel), 0)) return 0xFFFFFFFFu;
+    struct stat st;
+    if (stat(path, &st) != 0) { g_last_error = 2u; return 0xFFFFFFFFu; }
+    uint32_t attr = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
+    if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) attr |= 0x01u;
+    return attr;
 }
 static int win_get_file_attributes_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
-    struct stat st;
-    uint32_t r = 0xFFFFFFFFu;
-    if (stat(path, &st) == 0) r = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
-    return win_ret(c, 1u, r);
+    return win_ret(c, 1u, fs_file_attributes(name));
 }
 static int win_get_file_attributes_a(CpuState *c) {
     char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
-    struct stat st;
-    uint32_t r = 0xFFFFFFFFu;
-    if (stat(path, &st) == 0) r = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
-    return win_ret(c, 1u, r);
+    return win_ret(c, 1u, fs_file_attributes(name));
 }
 static int win_create_directory_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
-    mkdir(path, 0755);
-    return win_ret(c, 2u, 1u);
+    char path[1400], rel[768];
+    if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 1)) { g_last_error = 3u; return win_ret(c, 2u, 0u); }
+    struct stat st;
+    if (stat(path, &st) == 0) return win_ret(c, 2u, S_ISDIR(st.st_mode) ? 1u : 0u);
+    if (mkdir(path, 0755) == 0) return win_ret(c, 2u, 1u);
+    g_last_error = (errno == EEXIST) ? 183u : 5u;
+    return win_ret(c, 2u, 0u);
 }
 static int win_delete_file_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
-    return win_ret(c, 1u, remove(path) == 0 ? 1u : 0u);
+    char path[1400], rel[768];
+    if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 0)) { g_last_error = 3u; return win_ret(c, 1u, 0u); }
+    struct stat st;
+    if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
+    if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    if (remove(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    return win_ret(c, 1u, 1u);
+}
+static int win_delete_file_a(CpuState *c) {
+    char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
+    char path[1400], rel[768];
+    if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 0)) { g_last_error = 3u; return win_ret(c, 1u, 0u); }
+    struct stat st;
+    if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
+    if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    if (remove(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    return win_ret(c, 1u, 1u);
 }
 static int win_get_file_time(CpuState *c) {
     uint32_t p = arg(c, 1);
@@ -1167,35 +1401,34 @@ static int win_lstrcat_w(CpuState *c) {
     return win_ret(c, 2u, arg(c, 0));
 }
 
-static void write_win32_file_attributes(uint32_t p, const struct stat *st, int ok) {
+static void write_win32_file_attributes(uint32_t p, const struct stat *st, int ok, int readonly) {
     if (!gw_valid(p, 36u)) return;
     memset(g_tmnf_guest_base + p, 0, 36u);
     if (!ok) return;
-    gw32(p + 0u, S_ISDIR(st->st_mode) ? 0x10u : 0x80u);
+    uint32_t attr = S_ISDIR(st->st_mode) ? 0x10u : 0x80u;
+    if (readonly) attr |= 0x01u;
+    gw32(p + 0u, attr);
     uint64_t ft = filetime_from_time(st->st_mtime);
     gw64(p + 4u, ft); gw64(p + 12u, ft); gw64(p + 20u, ft);
     gw32(p + 28u, (uint32_t)((uint64_t)st->st_size >> 32));
     gw32(p + 32u, (uint32_t)st->st_size);
 }
 
-static int win_get_file_attributes_ex_w(CpuState *c) {
-    char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
+static int win_file_attributes_ex(CpuState *c, int wide) {
+    char name[512];
+    if (wide) guest_wstr(arg(c, 0), name, sizeof(name));
+    else guest_cstr(arg(c, 0), name, sizeof(name));
+    char path[1400], rel[768];
     struct stat st;
-    int ok = (stat(path, &st) == 0);
-    write_win32_file_attributes(arg(c, 2), &st, ok);
+    int ok = fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 0);
+    if (ok) ok = (stat(path, &st) == 0);
+    int readonly = (ok && fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) ? 1 : 0;
+    write_win32_file_attributes(arg(c, 2), &st, ok, readonly);
     if (!ok) g_last_error = 2u;
     return win_ret(c, 3u, ok ? 1u : 0u);
 }
-static int win_get_file_attributes_ex_a(CpuState *c) {
-    char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
-    struct stat st;
-    int ok = (stat(path, &st) == 0);
-    write_win32_file_attributes(arg(c, 2), &st, ok);
-    if (!ok) g_last_error = 2u;
-    return win_ret(c, 3u, ok ? 1u : 0u);
-}
+static int win_get_file_attributes_ex_w(CpuState *c) { return win_file_attributes_ex(c, 1); }
+static int win_get_file_attributes_ex_a(CpuState *c) { return win_file_attributes_ex(c, 0); }
 
 static int wildcard_ci(const char *pat, const char *name) {
     while (*pat) {
@@ -1259,22 +1492,51 @@ static int find_slot_for_handle(uint32_t h) {
     return -1;
 }
 
-static uint32_t find_open_pattern(const char *winpat, int wide_out, uint32_t out_ptr) {
-    char path[1024];
-    resolve_game_path(winpat, path, sizeof(path));
-    char *slash = strrchr(path, '/');
-    char dirpath[1024], pattern[260];
-    if (slash) {
-        size_t dlen = (size_t)(slash - path);
-        if (dlen >= sizeof(dirpath)) dlen = sizeof(dirpath) - 1u;
-        memcpy(dirpath, path, dlen); dirpath[dlen] = 0;
-        snprintf(pattern, sizeof(pattern), "%s", slash + 1);
-        if (!dirpath[0]) strcpy(dirpath, ".");
-    } else {
-        snprintf(dirpath, sizeof(dirpath), "%s", path);
-        snprintf(pattern, sizeof(pattern), "*");
+static int fs_resolve_pattern(const char *winpat, char *host_dir, size_t host_dir_cap,
+                              char *rel_dir, size_t rel_dir_cap,
+                              char *pattern, size_t pat_cap) {
+    char raw[1024];
+    size_t rn = 0u;
+    if (winpat) {
+        for (size_t i = 0u; winpat[i] && rn + 1u < sizeof(raw); i++) {
+            raw[rn++] = fs_path_is_sep(winpat[i]) ? '/' : winpat[i];
+        }
     }
-    if (!pattern[0]) snprintf(pattern, sizeof(pattern), "*");
+    raw[rn] = '\0';
+    int trailing_sep = (rn > 0u && raw[rn - 1u] == '/');
+    char rel[768];
+    fs_normalize_winpath(winpat, rel, sizeof(rel));
+    char dirrel[768];
+    if (trailing_sep) {
+        snprintf(dirrel, sizeof(dirrel), "%s", rel);
+        snprintf(pattern, pat_cap, "%s", "*");
+    } else {
+        const char *slash = strrchr(rel, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - rel);
+            if (dlen >= sizeof(dirrel)) dlen = sizeof(dirrel) - 1u;
+            memcpy(dirrel, rel, dlen);
+            dirrel[dlen] = '\0';
+            snprintf(pattern, pat_cap, "%s", slash + 1);
+        } else {
+            dirrel[0] = '\0';
+            snprintf(pattern, pat_cap, "%s", rel[0] ? rel : "*");
+        }
+    }
+    if (!pattern[0]) snprintf(pattern, pat_cap, "%s", "*");
+    if (rel_dir && rel_dir_cap > 0u) snprintf(rel_dir, rel_dir_cap, "%s", dirrel);
+    return fs_resolve_host(dirrel, host_dir, host_dir_cap, NULL, 0u, 0);
+}
+
+static uint32_t find_open_pattern(const char *winpat, int wide_out, uint32_t out_ptr) {
+    char dirpath[1400], rel_dir[768], pattern[260];
+    if (!fs_resolve_pattern(winpat, dirpath, sizeof(dirpath), rel_dir, sizeof(rel_dir),
+                            pattern, sizeof(pattern))) {
+        g_last_error = 3u;
+        return 0xFFFFFFFFu;
+    }
+    (void)rel_dir;
+    if (!dirpath[0]) snprintf(dirpath, sizeof(dirpath), ".");
     int slot = -1;
     for (int i = 0; i < WIN32_MAX_FINDS; i++) if (!g_finds[i].used) { slot = i; break; }
     if (slot < 0) { g_last_error = 18u; return 0xFFFFFFFFu; }
@@ -1338,27 +1600,46 @@ static int win_find_close(CpuState *c) {
     return win_ret(c, 1u, 1u);
 }
 
-static int win_remove_directory_w(CpuState *c) {
-    char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
-    return win_ret(c, 1u, rmdir(path) == 0 ? 1u : 0u);
+static int win_remove_directory_common(CpuState *c, int wide) {
+    char name[512];
+    if (wide) guest_wstr(arg(c, 0), name, sizeof(name));
+    else guest_cstr(arg(c, 0), name, sizeof(name));
+    char path[1400], rel[768];
+    if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 0)) { g_last_error = 3u; return win_ret(c, 1u, 0u); }
+    struct stat st;
+    if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
+    if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    if (rmdir(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    return win_ret(c, 1u, 1u);
 }
-static int win_remove_directory_a(CpuState *c) {
-    char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
-    return win_ret(c, 1u, rmdir(path) == 0 ? 1u : 0u);
-}
+static int win_remove_directory_w(CpuState *c) { return win_remove_directory_common(c, 1); }
+static int win_remove_directory_a(CpuState *c) { return win_remove_directory_common(c, 0); }
 static int win_create_directory_a(CpuState *c) {
     char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
-    char path[1024]; resolve_game_path(name, path, sizeof(path));
-    mkdir(path, 0755);
-    return win_ret(c, 2u, 1u);
+    char path[1400], rel[768];
+    if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 1)) { g_last_error = 3u; return win_ret(c, 2u, 0u); }
+    struct stat st;
+    if (stat(path, &st) == 0) return win_ret(c, 2u, S_ISDIR(st.st_mode) ? 1u : 0u);
+    if (mkdir(path, 0755) == 0) return win_ret(c, 2u, 1u);
+    g_last_error = (errno == EEXIST) ? 183u : 5u;
+    return win_ret(c, 2u, 0u);
 }
 static int win_copy_file_w(CpuState *c) {
     char srcw[512], dstw[512]; guest_wstr(arg(c, 0), srcw, sizeof(srcw)); guest_wstr(arg(c, 1), dstw, sizeof(dstw));
-    char src[1024], dst[1024]; resolve_game_path(srcw, src, sizeof(src)); resolve_game_path(dstw, dst, sizeof(dst));
-    FILE *in = fopen(src, "rb"); if (!in) { g_last_error = 2u; return win_ret(c, 3u, 0u); }
-    if (arg(c, 2) && access(dst, F_OK) == 0) { fclose(in); g_last_error = 80u; return win_ret(c, 3u, 0u); }
+    char src[1400], dst[1400], srel[768], drel[768];
+    if (!fs_resolve_host(srcw, src, sizeof(src), srel, sizeof(srel), 0) ||
+        !fs_resolve_host(dstw, dst, sizeof(dst), drel, sizeof(drel), 1)) {
+        g_last_error = 3u; return win_ret(c, 3u, 0u);
+    }
+    (void)srel;
+    struct stat sst, dstst;
+    int sexists = (stat(src, &sst) == 0);
+    int dexists = (stat(dst, &dstst) == 0);
+    if (!sexists) { g_last_error = 2u; return win_ret(c, 3u, 0u); }
+    if (arg(c, 2) && dexists) { g_last_error = 80u; return win_ret(c, 3u, 0u); }
+    if (dexists && fs_path_readonly(drel, 1, S_ISDIR(dstst.st_mode))) { g_last_error = 5u; return win_ret(c, 3u, 0u); }
+    FILE *in = fopen(src, "rb");
+    if (!in) { g_last_error = 2u; return win_ret(c, 3u, 0u); }
     FILE *out = fopen(dst, "wb");
     if (!out) { fclose(in); g_last_error = 5u; return win_ret(c, 3u, 0u); }
     char buf[8192]; size_t n;
@@ -1366,21 +1647,30 @@ static int win_copy_file_w(CpuState *c) {
     fclose(in); fclose(out);
     return win_ret(c, 3u, 1u);
 }
-static int win_move_file_w(CpuState *c) {
+static int win_move_file_common(CpuState *c, int ex) {
     char srcw[512], dstw[512]; guest_wstr(arg(c, 0), srcw, sizeof(srcw)); guest_wstr(arg(c, 1), dstw, sizeof(dstw));
-    char src[1024], dst[1024]; resolve_game_path(srcw, src, sizeof(src)); resolve_game_path(dstw, dst, sizeof(dst));
+    char src[1400], dst[1400], srel[768], drel[768];
+    uint32_t nargs = ex ? 3u : 2u;
+    if (!fs_resolve_host(srcw, src, sizeof(src), srel, sizeof(srel), 0) ||
+        !fs_resolve_host(dstw, dst, sizeof(dst), drel, sizeof(drel), 1)) {
+        g_last_error = 3u; return win_ret(c, nargs, 0u);
+    }
+    struct stat sst, dstst;
+    if (stat(src, &sst) != 0) { g_last_error = 2u; return win_ret(c, nargs, 0u); }
+    if (fs_path_readonly(srel, 1, S_ISDIR(sst.st_mode))) { g_last_error = 5u; return win_ret(c, nargs, 0u); }
+    if (stat(dst, &dstst) == 0) {
+        if (ex && (arg(c, 2) & 1u) != 0u) {
+            if (fs_path_readonly(drel, 1, S_ISDIR(dstst.st_mode))) { g_last_error = 5u; return win_ret(c, nargs, 0u); }
+            remove(dst);
+        }
+        if (!ex) { g_last_error = 183u; return win_ret(c, nargs, 0u); }
+    }
     int ok = (rename(src, dst) == 0);
     if (!ok) g_last_error = 2u;
-    return win_ret(c, 2u, ok ? 1u : 0u);
+    return win_ret(c, nargs, ok ? 1u : 0u);
 }
-static int win_move_file_ex_w(CpuState *c) {
-    char srcw[512], dstw[512]; guest_wstr(arg(c, 0), srcw, sizeof(srcw)); guest_wstr(arg(c, 1), dstw, sizeof(dstw));
-    char src[1024], dst[1024]; resolve_game_path(srcw, src, sizeof(src)); resolve_game_path(dstw, dst, sizeof(dst));
-    if ((arg(c, 2) & 1u) != 0u) remove(dst);
-    int ok = (rename(src, dst) == 0);
-    if (!ok) g_last_error = 2u;
-    return win_ret(c, 3u, ok ? 1u : 0u);
-}
+static int win_move_file_w(CpuState *c) { return win_move_file_common(c, 0); }
+static int win_move_file_ex_w(CpuState *c) { return win_move_file_common(c, 1); }
 static int win_get_short_path_name_w(CpuState *c) {
     char src[1024]; guest_wstr(arg(c, 0), src, sizeof(src));
     guest_write_wstr(arg(c, 1), src, arg(c, 2));
@@ -1424,16 +1714,34 @@ static int win_get_temp_path_a(CpuState *c) {
 static int win_get_temp_file_name_w(CpuState *c) {
     char dir[512], pfx[16]; guest_wstr(arg(c, 0), dir, sizeof(dir)); guest_wstr(arg(c, 1), pfx, sizeof(pfx));
     uint32_t unique = arg(c, 2) & 0xFFFFu;
-    g_temp_seq = (g_temp_seq + 1u) & 0xFFFFu;
-    if (g_temp_seq == 0u) g_temp_seq = 1u;
-    uint32_t num = unique ? unique : g_temp_seq;
-    char path[1024];
-    snprintf(path, sizeof(path), "%s\\%s%04X.tmp", dir, pfx, num);
-    guest_write_wstr(arg(c, 3), path, 260u);
-    if (unique == 0u) {
-        char host[1024]; resolve_game_path(path, host, sizeof(host));
-        FILE *fp = fopen(host, "wb"); if (fp) fclose(fp);
+    size_t dl = strlen(dir);
+    while (dl > 0 && (dir[dl - 1u] == '\\' || dir[dl - 1u] == '/')) dir[--dl] = '\0';
+    if (!dir[0]) snprintf(dir, sizeof(dir), "%s", "C:\\Users\\Player\\AppData\\Local\\Temp");
+    if (!pfx[0]) snprintf(pfx, sizeof(pfx), "%s", "tmp");
+    uint32_t num = unique;
+    char path[1400], host[1400], rel[768];
+    int ok = 0;
+    for (int tries = 0; tries < 64; tries++) {
+        if (num == 0u) {
+            g_temp_seq = (g_temp_seq + 1u) & 0xFFFFu;
+            if (g_temp_seq == 0u) g_temp_seq = 1u;
+            num = g_temp_seq;
+        }
+        snprintf(path, sizeof(path), "%s\\%s%04X.tmp", dir, pfx, num);
+        if (!fs_resolve_host(path, host, sizeof(host), rel, sizeof(rel), 1)) break;
+        FILE *fp = fopen(host, "rb");
+        if (fp) {
+            fclose(fp);
+            if (unique != 0u) { g_last_error = 80u; return win_ret(c, 4u, 0u); }
+            num = 0u;
+            continue;
+        }
+        fp = fopen(host, "wb");
+        if (fp) { fclose(fp); ok = 1; break; }
+        num = 0u;
     }
+    if (!ok) { g_last_error = 5u; return win_ret(c, 4u, 0u); }
+    guest_write_wstr(arg(c, 3), path, 260u);
     return win_ret(c, 4u, num);
 }
 static int win_get_private_profile_string_a(CpuState *c) {
@@ -3163,7 +3471,7 @@ static const Win32Def g_defs[] = {
     K_SIMPLE("SetFileAttributesW", 2, 1u),
     K_FN("CreateDirectoryW", 2, win_create_directory_w),
     K_FN("DeleteFileW", 1, win_delete_file_w),
-    K_SIMPLE("DeleteFileA", 1, 1u),
+    K_FN("DeleteFileA", 1, win_delete_file_a),
     K_SIMPLE("FindClose", 1, 1u),
     K_SIMPLE("GetDriveTypeW", 1, 3u),
     A_SIMPLE("RegOpenKeyExA", 5, 2u),
@@ -3857,6 +4165,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_heap_next = WIN32_HEAP_START;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
+        g_file_readonly[i] = 0;
     }
     memset(g_modules, 0, sizeof(g_modules));
     snprintf(g_modules[0], sizeof(g_modules[0]), "kernel32.dll");
@@ -4362,6 +4671,213 @@ int tmnf_win32_loop_self_test(char *log, size_t log_cap) {
                  timer_id, kill_first, kill_again, peek_quit, get_quit);
     }
 
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    if (!game_root || !*game_root) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 fs self-test FAIL: no game root");
+        return 0;
+    }
+    char gd_dir[1200], skins_dir[1200], game_file[1400];
+    mkdir(game_root, 0755);
+    snprintf(gd_dir, sizeof(gd_dir), "%s/GameData", game_root);
+    snprintf(skins_dir, sizeof(skins_dir), "%s/GameData/Skins", game_root);
+    mkdir(gd_dir, 0755);
+    mkdir(skins_dir, 0755);
+    snprintf(game_file, sizeof(game_file), "%s/GameData/Skins/Demo Case File.gbx", game_root);
+    FILE *setup = fopen(game_file, "wb");
+    if (!setup) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 fs self-test FAIL: cannot create test game file");
+        return 0;
+    }
+    fwrite("UnpackedGameData", 1u, 16u, setup);
+    fclose(setup);
+
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 fs self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(game_root);
+
+    uint32_t th_cf_w = tmnf_win32_register_import("kernel32.dll", "CreateFileW");
+    uint32_t th_cf_a = tmnf_win32_register_import("kernel32.dll", "CreateFileA");
+    uint32_t th_read = tmnf_win32_register_import("kernel32.dll", "ReadFile");
+    uint32_t th_write = tmnf_win32_register_import("kernel32.dll", "WriteFile");
+    uint32_t th_size = tmnf_win32_register_import("kernel32.dll", "GetFileSize");
+    uint32_t th_seek = tmnf_win32_register_import("kernel32.dll", "SetFilePointer");
+    uint32_t th_attr_w = tmnf_win32_register_import("kernel32.dll", "GetFileAttributesW");
+    uint32_t th_close = tmnf_win32_register_import("kernel32.dll", "CloseHandle");
+    uint32_t th_mkdir_w = tmnf_win32_register_import("kernel32.dll", "CreateDirectoryW");
+    uint32_t th_find_w = tmnf_win32_register_import("kernel32.dll", "FindFirstFileW");
+    uint32_t th_find_close = tmnf_win32_register_import("kernel32.dll", "FindClose");
+    uint32_t th_temp_w = tmnf_win32_register_import("kernel32.dll", "GetTempFileNameW");
+    uint32_t th_curdir_w = tmnf_win32_register_import("kernel32.dll", "GetCurrentDirectoryW");
+    uint32_t th_modfile_w = tmnf_win32_register_import("kernel32.dll", "GetModuleFileNameW");
+
+    uint32_t p_gamedata = 0x00090000u;
+    uint32_t p_config_w = 0x00090200u;
+    uint32_t p_config_a = 0x00090400u;
+    uint32_t p_subdir = 0x00090600u;
+    uint32_t p_findpat = 0x00090800u;
+    uint32_t p_tempdir = 0x00090A00u;
+    uint32_t p_tempout = 0x00090C00u;
+    uint32_t p_curbuf = 0x00090E00u;
+    uint32_t p_modbuf = 0x00091000u;
+    uint32_t p_buf1 = 0x00092000u;
+    uint32_t p_buf2 = 0x00093000u;
+    uint32_t p_payload = 0x00094000u;
+    uint32_t p_read = 0x00094100u;
+    uint32_t p_wrote = 0x00094104u;
+    uint32_t p_prefix = 0x00094108u;
+    uint32_t p_findout = 0x00095000u;
+    const char *payload = "SavedConfigData-123";
+
+    guest_write_wstr(p_gamedata, "C:\\TrackMania\\GAMEDATA\\SKINS\\demo case file.gbx", 260u);
+    guest_write_wstr(p_config_w, "C:\\TrackMania\\Config\\Default.Input.Gbx", 260u);
+    guest_write_cstr(p_config_a, "c:\\trackmania\\config\\DEFAULT.INPUT.gbx", 260u);
+    guest_write_wstr(p_subdir, "C:\\TrackMania\\CONFIG\\SubFolder", 260u);
+    guest_write_wstr(p_findpat, "C:\\TrackMania\\CONFIG\\default.input.gbx", 260u);
+    guest_write_wstr(p_tempdir, "C:\\Users\\Player\\AppData\\Local\\Temp", 260u);
+    guest_write_wstr(p_prefix, "tmn", 16u);
+    guest_write_cstr(p_payload, payload, 32u);
+
+    CpuState c;
+    uint32_t args[8];
+    args[0] = p_gamedata; args[1] = 0x80000000u; args[2] = 1u; args[3] = 0u;
+    args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
+    uint32_t gh = win_self_call(&c, th_cf_w, args, 7);
+    int ci_open = (gh != 0xFFFFFFFFu && gh != 0u) ? 1 : 0;
+    uint32_t read_ret = 0u, read_bytes = 0u, size_val = 0u, seek_val = 0xFFFFFFFFu;
+    if (ci_open) {
+        args[0] = gh; args[1] = p_buf1; args[2] = 64u; args[3] = p_read; args[4] = 0u;
+        read_ret = win_self_call(&c, th_read, args, 5);
+        read_bytes = gr32(p_read);
+        args[0] = gh; args[1] = 0u;
+        size_val = win_self_call(&c, th_size, args, 2);
+        args[0] = gh; args[1] = 0u; args[2] = 0u; args[3] = 0u;
+        seek_val = win_self_call(&c, th_seek, args, 4);
+        args[0] = gh;
+        (void)win_self_call(&c, th_close, args, 1);
+    }
+    int data_match = (read_ret == 1u && read_bytes == 16u &&
+                      memcmp(temp + p_buf1, "UnpackedGameData", 16) == 0) ? 1 : 0;
+
+    args[0] = p_gamedata;
+    uint32_t gattr = win_self_call(&c, th_attr_w, args, 1);
+    int readonly_ok = ((gattr & 0x01u) != 0u && (gattr & 0x10u) == 0u) ? 1 : 0;
+
+    args[0] = p_gamedata; args[1] = 0xC0000000u; args[2] = 1u; args[3] = 0u;
+    args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
+    uint32_t ro_h = win_self_call(&c, th_cf_w, args, 7);
+    uint32_t ro_write = 1u;
+    uint32_t ro_wrote = 99u;
+    int ro_blocked = 0;
+    if (ro_h != 0xFFFFFFFFu && ro_h != 0u) {
+        args[0] = ro_h; args[1] = p_payload; args[2] = 5u; args[3] = p_wrote; args[4] = 0u;
+        ro_write = win_self_call(&c, th_write, args, 5);
+        ro_wrote = gr32(p_wrote);
+        args[0] = ro_h;
+        (void)win_self_call(&c, th_close, args, 1);
+        ro_blocked = (ro_write == 0u && ro_wrote == 0u) ? 1 : 0;
+    }
+
+    args[0] = p_config_w; args[1] = 0xC0000000u; args[2] = 1u; args[3] = 0u;
+    args[4] = 2u; args[5] = 0x80u; args[6] = 0u;
+    uint32_t ch = win_self_call(&c, th_cf_w, args, 7);
+    uint32_t write_ok = 0u, wrote = 0u;
+    if (ch != 0xFFFFFFFFu && ch != 0u) {
+        args[0] = ch; args[1] = p_payload; args[2] = 19u; args[3] = p_wrote; args[4] = 0u;
+        write_ok = win_self_call(&c, th_write, args, 5);
+        wrote = gr32(p_wrote);
+        args[0] = ch;
+        (void)win_self_call(&c, th_close, args, 1);
+    }
+
+    args[0] = p_config_a; args[1] = 0x80000000u; args[2] = 1u; args[3] = 0u;
+    args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
+    uint32_t ch2 = win_self_call(&c, th_cf_a, args, 7);
+    int case_open = (ch2 != 0xFFFFFFFFu && ch2 != 0u) ? 1 : 0;
+    uint32_t cfg_read = 0u, cfg_bytes = 0u, cfg_size = 0u, cfg_seek = 0xFFFFFFFFu;
+    if (case_open) {
+        args[0] = ch2; args[1] = p_buf2; args[2] = 64u; args[3] = p_read; args[4] = 0u;
+        cfg_read = win_self_call(&c, th_read, args, 5);
+        cfg_bytes = gr32(p_read);
+        args[0] = ch2; args[1] = 0u;
+        cfg_size = win_self_call(&c, th_size, args, 2);
+        args[0] = ch2; args[1] = 0u; args[2] = 0u; args[3] = 0u;
+        cfg_seek = win_self_call(&c, th_seek, args, 4);
+        args[0] = ch2;
+        (void)win_self_call(&c, th_close, args, 1);
+    }
+    int config_roundtrip = (ch != 0xFFFFFFFFu && ch != 0u && write_ok == 1u && wrote == 19u &&
+                            case_open && cfg_read == 1u && cfg_bytes == 19u &&
+                            cfg_size == 19u && cfg_seek == 0u &&
+                            memcmp(temp + p_buf2, payload, 19) == 0) ? 1 : 0;
+
+    args[0] = p_subdir; args[1] = 0u;
+    uint32_t mkdir_ok = win_self_call(&c, th_mkdir_w, args, 2);
+    args[0] = p_subdir;
+    uint32_t dattr = win_self_call(&c, th_attr_w, args, 1);
+    int dir_ok = (mkdir_ok == 1u && (dattr & 0x10u) != 0u) ? 1 : 0;
+
+    args[0] = p_findpat; args[1] = p_findout;
+    uint32_t fh = win_self_call(&c, th_find_w, args, 2);
+    char found[260];
+    found[0] = '\0';
+    int find_ok = 0;
+    if (fh != 0xFFFFFFFFu && fh != 0u) {
+        guest_wstr(p_findout + 44u, found, sizeof(found));
+        find_ok = (strcasecmp(found, "Default.Input.Gbx") == 0) ? 1 : 0;
+        args[0] = fh;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+
+    args[0] = p_tempdir; args[1] = p_prefix; args[2] = 0u; args[3] = p_tempout;
+    uint32_t temp_num = win_self_call(&c, th_temp_w, args, 4);
+    int temp_ok = 0;
+    if (temp_num != 0u) {
+        args[0] = p_tempout;
+        uint32_t tattr = win_self_call(&c, th_attr_w, args, 1);
+        temp_ok = (tattr != 0xFFFFFFFFu && (tattr & 0x10u) == 0u) ? 1 : 0;
+    }
+
+    args[0] = 260u; args[1] = p_curbuf;
+    uint32_t cur_ret = win_self_call(&c, th_curdir_w, args, 2);
+    char cur[260];
+    cur[0] = '\0';
+    if (cur_ret && cur_ret < 260u) guest_wstr(p_curbuf, cur, sizeof(cur));
+    int current_ok = (cur_ret > 0u && strstr(cur, "TrackMania") != NULL) ? 1 : 0;
+
+    args[0] = 0u; args[1] = p_modbuf; args[2] = 260u;
+    uint32_t mod_ret = win_self_call(&c, th_modfile_w, args, 3);
+    char mod[260];
+    mod[0] = '\0';
+    if (mod_ret && mod_ret < 260u) guest_wstr(p_modbuf, mod, sizeof(mod));
+    int module_ok = (mod_ret > 0u && find_case(mod, "TmForever.exe") != NULL) ? 1 : 0;
+
+    int pass = (ci_open && data_match && size_val == 16u && seek_val == 0u &&
+                readonly_ok && ro_blocked && config_roundtrip && case_open &&
+                dir_ok && find_ok && temp_ok && current_ok && module_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Win32 fs self-test %s: game_data_read=%d bytes=%u size=%u ci_open=%d "
+                 "readonly=0x%02X ro_write_blocked=%d case_open=%d config_roundtrip=%u "
+                 "dir=%d find=%d find_name=\"%s\" temp_file=%d current_ok=%d module_ok=%d",
+                 pass ? "PASS" : "FAIL", data_match, read_bytes, size_val, ci_open,
+                 gattr, ro_blocked, case_open, cfg_bytes, dir_ok, find_ok, found,
+                 temp_ok, current_ok, module_ok);
+    }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
     g_tmnf_guest_size = saved_size;
