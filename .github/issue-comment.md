@@ -1,12 +1,17 @@
-**Step B complete (0.8.1).** FLS fix and diagnostics are on `main` in commit `089f58f`. **Build unsigned IPA** passed (job 158327150819). Version is **0.8.1 (12)**.
+**Step C complete (0.9.0).** Commit `ac487d7` on `main` (implementation `2d47612`, plus `ac487d7` fixing a missing `gr8` helper found by the first build). **Build unsigned IPA** passed (job 158341160706). Version is **0.9.0 (13)**.
 
 What changed:
-- `FlsAlloc`/`FlsGetValue`/`FlsSetValue`/`FlsFree` have a separate 1024-slot index space from TLS; `FlsGetValue` returns the stored `FlsSetValue` value; `FlsFree` clears it.
-- `last 20 calls:` entries now include `ret=0x...` plus API name and arguments.
-- Loop guard counts repeats per caller EIP (same proc name from the same EIP).
-- `GetProcAddress` logs the looked-up name once for pointers `0x00B2C200`, `0x00B2C1F0`, and `0x00B2C210`.
-- Simulator FLS test calls `FlsGetValue` twice in a row and printed:
+- **OpenAL routing.** `OPENAL32.dll` imports now leave the Win32 call layer through `win_openal_dispatch` and call the `App/Audio/TMNFAudio.h` functions. `LoadLibraryA("OPENAL32.dll")` and `GetProcAddress` register working thunks for all 17 tested entry points. Guest pointers map into guest memory; 64-bit device/context pointers are exposed as guest handles; `alGetString`/`alcGetString` return strings copied to a fixed guest string area. A synthetic Win32-side call sequence opens a device/context, creates a MONO16 buffer with a 0.25 s tone, creates a source, sets buffer/gain, calls `alSourcePlay`, reads `AL_PLAYING` and checks `alGetError()==0`. The audio layer logged `[audio] source ... start`.
+- **DirectInput8 input state.** `TMNFDInput8.c` now owns plain C state for 256 DIK keys, 8 mouse buttons, pointer position and relative mouse deltas, with C setters exposed to Swift through the bridging header (`tmnf_dinput8_reset`, `tmnf_dinput8_set_key`, `tmnf_dinput8_set_mouse_button`, `tmnf_dinput8_set_pointer`, `tmnf_dinput8_move_mouse`, `tmnf_dinput8_release_all`). `GetDeviceState` fills the keyboard state byte per DIK (0x80 down) and the DIMOUSESTATE layout (lX/lY/lZ, then button bytes 0x80/0x00), resetting the relative axes after each read. The synthetic test creates keyboard and mouse devices, sets keys/buttons/deltas/pointer, verifies the first read, the second read (deltas consumed), and release-all.
+- **Message pump and timing.** `PeekMessageA/W` are non-blocking: with `PM_REMOVE` and no messages they return 0 instead of waiting; queued `WM_QUIT` and due `WM_TIMER` messages are delivered. `GetMessageA/W` never block: queued messages return 1 (or 0 for `WM_QUIT`), and an empty queue reports a harmless `WM_NULL` with return 1 so a frame loop keeps spinning. `DispatchMessageA/W` calls the window proc (or timer proc for `WM_TIMER`), `SendMessageA/W` is wired too, `SetTimer`/`KillTimer` track up to 16 timers and return ids/status, and `Sleep`, `SleepEx`, `WaitForSingleObject`, `WaitForSingleObjectEx` and `MsgWaitForMultipleObjects` return promptly. `GetTickCount`/`GetTickCount64` and `QueryPerformanceCounter` keep using the monotonic clock.
+- The first CI run failed to compile `TMNFDInput8.c` because the self-test used an undeclared `gr8` guest-read helper; `ac487d7` adds it. No other build failures.
+
+What the simulator tests printed (the three new tests and the existing tests are green):
 ```
-Fls self-test PASS: FlsAlloc=0 FlsSetValue=1 FlsGetValue=0x06003A40 FlsGetValue(again)=0x06003A40 FlsGetValue(after TlsSetValue)=0x06003A40 FlsFree=1 FlsGetValue(after free)=0x00000000
+OpenAL self-test PASS: ... GetProcAddress=17/17 device=0x7F00A001 context=0x7F00A002 ... state=0x1012 error=0 version="1.1" audio_log=PASS (audio PASS: source start logged)
+DInput8 self-test PASS: ... DIK_A=0x80 DIK_W=0x80 DIK_ESCAPE=0x80 DIK_NONE=0x00 mouse_buttons=0x80,0x00,0x80 lX=12 lY=-5 second_lX=0 second_lY=0 pointer=0.25,0.75 released_A=0x00 released_button0=0x00
+Win32 loop self-test PASS: iterations=1000 elapsed_ms=... tick=...->... qpc=...->... peek_remove=0 get_ret=1 get_kind=0x0000 kill=1 kill_again=0 quit_peek=1 quit_get=0
 ```
-- 0.8.1 still needs an iPhone startup log to confirm the game CRT retry loop is gone; the simulator test proves the handler semantics. Next: Step C (0.9.0: OpenAL/DirectInput8 routing and message loop).
+The loop test enforces `elapsed_ms < 500`, `tick_end > tick_start` and `qpc_end > qpc_start`. The OpenAL test enforces `state == AL_PLAYING`, `alGetError() == 0`, `version == "1.1"` and the audio log containing the source start line. The DInput8 test enforces the first/second `GetDeviceState` bytes and pointer values.
+
+What still needs the phone: the real game still needs an iPhone runtime log to confirm that OpenAL audio is audible, that DirectInput8 events arrive from the Swift input layer, and that the game's real frame loop runs without the old CRT retry loop. Next: Step D (0.10.0: file system over the unpacked game folder, case-insensitive lookups and the XCTest case round-trip).
