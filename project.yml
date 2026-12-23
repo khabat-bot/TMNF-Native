@@ -19,6 +19,8 @@ targets:
         excludes:
           - "Audio/README.md"
           - "Input/README.md"
+          - "Screen/README.md"
+          - "Steam/README.md"
     dependencies:
       - sdk: Metal.framework
       - sdk: QuartzCore.framework
