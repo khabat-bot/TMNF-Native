@@ -32,6 +32,15 @@ struct GameTopBar: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
+                    if model.isGameActive {
+                        pill("Stop", active: true) {
+                            model.commands.stop()
+                        }
+                    } else {
+                        pill("Start", active: false) {
+                            model.commands.start()
+                        }
+                    }
                     pill(inputModel.editing ? "Done" : "Edit", active: inputModel.editing) {
                         inputModel.setEditing(!inputModel.editing)
                     }
