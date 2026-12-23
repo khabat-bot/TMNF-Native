@@ -84,12 +84,14 @@ static int g_import_count = 0;
 static int g_implemented_imports = 0;
 static int g_call_count = 0;
 static int g_missing_calls = 0;
-static char g_last20[20][256];
+static char g_last20[20][384];
 static int g_last20_count = 0;
 static int g_last20_next = 0;
 static uint32_t g_last_error = 0;
 static uint8_t g_tls_used[64];
 static uint32_t g_tls[64];
+static uint8_t g_fls_used[1024];
+static uint32_t g_fls[1024];
 static uint32_t g_heap_next = WIN32_HEAP_START;
 static FILE *g_files[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
@@ -383,6 +385,40 @@ static int win_tls_set(CpuState *c) {
     uint32_t i = arg(c, 0), v = arg(c, 1);
     if (i < 64u) { g_tls[i] = v; gw32(TEB_DEFAULT_ADDR + 0xE10u + i * 4u, v); }
     return win_ret(c, 2u, 1u);
+}
+/* Fiber Local Storage uses a separate index space from TLS.  The guest runs on
+ * one host thread here, so the stored values are the current thread's values. */
+static int win_fls_alloc(CpuState *c) {
+    for (uint32_t i = 0u; i < 1024u; i++) {
+        if (!g_fls_used[i]) {
+            g_fls_used[i] = 1u;
+            g_fls[i] = 0u;
+            return win_ret(c, 1u, i);
+        }
+    }
+    return win_ret(c, 1u, 0xFFFFFFFFu);
+}
+static int win_fls_free(CpuState *c) {
+    uint32_t i = arg(c, 0);
+    if (i < 1024u) {
+        g_fls_used[i] = 0u;
+        g_fls[i] = 0u;
+        return win_ret(c, 1u, 1u);
+    }
+    return win_ret(c, 1u, 0u);
+}
+static int win_fls_get(CpuState *c) {
+    uint32_t i = arg(c, 0);
+    uint32_t v = (i < 1024u && g_fls_used[i]) ? g_fls[i] : 0u;
+    return win_ret(c, 1u, v);
+}
+static int win_fls_set(CpuState *c) {
+    uint32_t i = arg(c, 0), v = arg(c, 1);
+    if (i < 1024u && g_fls_used[i]) {
+        g_fls[i] = v;
+        return win_ret(c, 2u, 1u);
+    }
+    return win_ret(c, 2u, 0u);
 }
 static int win_interlocked_inc(CpuState *c) {
     uint32_t p = arg(c, 0); uint32_t v = gr32(p) + 1u; gw32(p, v); return win_ret(c, 1u, v);
@@ -2134,10 +2170,10 @@ static const Win32Def g_defs[] = {
     K_SIMPLE("InterlockedPopEntrySList", 1, 0u),
     K_SIMPLE("InterlockedFlushSList", 1, 0u),
     K_SIMPLE("QueryDepthSList", 1, 0u),
-    K_SIMPLE("FlsAlloc", 1, 0u),
-    K_SIMPLE("FlsGetValue", 1, 0u),
-    K_SIMPLE("FlsSetValue", 2, 1u),
-    K_SIMPLE("FlsFree", 1, 1u),
+    K_FN("FlsAlloc", 1, win_fls_alloc),
+    K_FN("FlsGetValue", 1, win_fls_get),
+    K_FN("FlsSetValue", 2, win_fls_set),
+    K_FN("FlsFree", 1, win_fls_free),
     K_SIMPLE("GetLogicalDrives", 0, 4u),
     K_SIMPLE("GetDriveTypeA", 1, 3u),
     K_SIMPLE("CreateToolhelp32Snapshot", 2, 0xFFFFFFFFu),
@@ -3297,6 +3333,8 @@ void tmnf_win32_reset(const char *game_root) {
     g_last_error = 0;
     memset(g_tls_used, 0, sizeof(g_tls_used));
     memset(g_tls, 0, sizeof(g_tls));
+    memset(g_fls_used, 0, sizeof(g_fls_used));
+    memset(g_fls, 0, sizeof(g_fls));
     g_heap_next = WIN32_HEAP_START;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
@@ -3439,7 +3477,6 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     log_args(c, imp->def ? imp->def->nargs : (stub ? nargs : 8u), argbuf, sizeof(argbuf));
     char line[320];
     snprintf(line, sizeof(line), "#%d %s!%s args=(%s)", g_call_count, imp->dll, imp->name, argbuf);
-    remember_call(line);
     int should_log = 0;
     if (!imp->logged) {
         imp->logged = 1u;
@@ -3464,8 +3501,74 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     } else {
         handled = win_ret(c, imp->def->nargs, imp->def->ret);
     }
+    uint32_t ret_val = c->gpr[REG_EAX];
+    char last_line[384];
+    snprintf(last_line, sizeof(last_line), "%s ret=0x%08X", line, ret_val);
+    remember_call(last_line);
     if (should_log) {
-        log_append("Win32 call %s ret=0x%08X (in_eax=0x%08X)\n", line, c->gpr[REG_EAX], in_eax);
+        log_append("Win32 call %s ret=0x%08X (in_eax=0x%08X)\n", line, ret_val, in_eax);
     }
     return handled;
+}
+
+
+
+static uint32_t win_self_call(CpuState *c, uint32_t thunk_addr, const uint32_t *args, int nargs) {
+    uint32_t thunk_id = (thunk_addr - THUNK_BASE_ADDR) / THUNK_STRIDE;
+    uint32_t esp = 0x00100000u;
+    gw32(esp, 0x00001000u);
+    for (int i = 0; i < nargs; i++) gw32(esp + 4u + (uint32_t)i * 4u, args ? args[i] : 0u);
+    memset(c, 0, sizeof(*c));
+    c->gpr[REG_ESP] = esp;
+    (void)tmnf_win32_thunk(NULL, c, thunk_id);
+    return c->gpr[REG_EAX];
+}
+
+int tmnf_win32_fls_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log) snprintf(log, log_cap, "Fls self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    uint32_t th_fls_alloc = tmnf_win32_register_import("KERNEL32.dll", "FlsAlloc");
+    uint32_t th_fls_set = tmnf_win32_register_import("KERNEL32.dll", "FlsSetValue");
+    uint32_t th_fls_get = tmnf_win32_register_import("KERNEL32.dll", "FlsGetValue");
+    uint32_t th_fls_free = tmnf_win32_register_import("KERNEL32.dll", "FlsFree");
+    uint32_t th_tls_alloc = tmnf_win32_register_import("KERNEL32.dll", "TlsAlloc");
+    uint32_t th_tls_set = tmnf_win32_register_import("KERNEL32.dll", "TlsSetValue");
+    CpuState c;
+    uint32_t args[4];
+    args[0] = 0u;
+    uint32_t idx = win_self_call(&c, th_fls_alloc, args, 1);
+    args[0] = idx; args[1] = 0x06003A40u;
+    uint32_t set_ok = win_self_call(&c, th_fls_set, args, 2);
+    args[0] = idx;
+    uint32_t got1 = win_self_call(&c, th_fls_get, args, 1);
+    uint32_t tls_idx = win_self_call(&c, th_tls_alloc, NULL, 0);
+    args[0] = tls_idx; args[1] = 0xDEADBEEFu;
+    uint32_t tls_ok = win_self_call(&c, th_tls_set, args, 2);
+    args[0] = idx;
+    uint32_t got2 = win_self_call(&c, th_fls_get, args, 1);
+    args[0] = idx;
+    uint32_t free_ok = win_self_call(&c, th_fls_free, args, 1);
+    args[0] = idx;
+    uint32_t got3 = win_self_call(&c, th_fls_get, args, 1);
+    int pass = (idx != 0xFFFFFFFFu && set_ok == 1u && got1 == 0x06003A40u &&
+                tls_ok == 1u && got2 == 0x06003A40u && free_ok == 1u && got3 == 0u);
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Fls self-test %s: FlsAlloc=%u FlsSetValue=%u FlsGetValue=0x%08X "
+                 "FlsGetValue(after TlsSetValue)=0x%08X FlsFree=%u FlsGetValue(after free)=0x%08X",
+                 pass ? "PASS" : "FAIL", idx, set_ok, got1, got2, free_ok, got3);
+    }
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
 }

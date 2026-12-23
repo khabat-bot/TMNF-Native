@@ -1,4 +1,5 @@
 #include "Core/TMNFCore.h"
 #include "Core/TMNFMetalRenderer.h"
+#include "Core/TMNFWin32.h"
 #include "Core/TMNFD3D9.h"
 #include "Core/TMNFInno.h"

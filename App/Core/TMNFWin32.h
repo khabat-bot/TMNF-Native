@@ -21,5 +21,6 @@ void tmnf_win32_log_line(const char *line);
 void tmnf_win32_log_summary(void);
 uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero);
 void tmnf_win32_heap_free(uint32_t ptr);
+int tmnf_win32_fls_self_test(char *log, size_t log_cap);
 
 #endif
