@@ -6,6 +6,8 @@ import SwiftUI
 struct GameTopBar: View {
     @ObservedObject var model: GameScreenModel
     @ObservedObject var inputModel: InputOverlayModel
+    @StateObject private var steamModel = SteamSignInModel()
+    @State private var showSteamSheet = false
 
     var body: some View {
         HStack(spacing: 5) {
@@ -48,6 +50,13 @@ struct GameTopBar: View {
             pill("Sound", active: false) {
                 model.runSoundTest()
             }
+            pill("Steam", active: steamModel.isActive) {
+                steamModel.refreshStatus()
+                showSteamSheet = true
+            }
+        }
+        .sheet(isPresented: $showSteamSheet) {
+            SteamSignInSheet(model: steamModel)
         }
     }
 
