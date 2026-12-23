@@ -100,7 +100,7 @@ final class SteamPresenceTests: XCTestCase {
         XCTAssertEqual(requests[0].url.host, "api.steampowered.com")
         XCTAssertTrue(requests[0].url.path.contains("GetPasswordRSAPublicKey"))
         XCTAssertEqual(requests[1].method, "POST")
-        XCTAssertTrue(requests[1].url.path.hasSuffix("/BeginAuthSessionViaCredentials/v1/"))
+        XCTAssertTrue(requests[1].url.path.hasSuffix("/BeginAuthSessionViaCredentials/v1"))
         XCTAssertTrue(requests[2].url.path.contains("PollAuthSessionStatus"))
 
         // The begin request carries the fixed account name and an encrypted
