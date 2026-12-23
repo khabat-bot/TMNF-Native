@@ -5227,3 +5227,75 @@ int tmnf_win32_thread_self_test(char *log, size_t log_cap) {
     free(mem);
     return pass;
 }
+
+typedef struct {
+    int exec_calls;
+    int clear_calls;
+    uint32_t last_eip;
+} JitHookProbe;
+
+static int jit_probe_exec(void *context, CpuState *c, uint64_t stop_insn,
+                          int depth, uint16_t threshold) {
+    (void)stop_insn;
+    (void)depth;
+    (void)threshold;
+    JitHookProbe *p = (JitHookProbe *)context;
+    if (!p) return 0;
+    p->exec_calls++;
+    if (c) p->last_eip = c->eip;
+    return 0; /* fall back to the interpreter */
+}
+static void jit_probe_clear(void *context) {
+    JitHookProbe *p = (JitHookProbe *)context;
+    if (p) p->clear_calls++;
+}
+
+int tmnf_jit_hook_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    const uint32_t mem_size = 8u * 1024u * 1024u;
+    uint8_t *mem = (uint8_t *)calloc(1u, mem_size);
+    if (!mem) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "JIT hook self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    if (!tmnf_core_init(mem, mem_size)) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "JIT hook self-test FAIL: core init failed");
+        free(mem);
+        return 0;
+    }
+    const uint32_t code = 0x00401000u;
+    uint32_t pc = code;
+    thread_emit8(mem, &pc, 0xB8); thread_emit32(mem, &pc, 0x5A5Au);
+    thread_emit8(mem, &pc, 0xF4);
+
+    CpuState *cpu = (CpuState *)(mem + CPU_STATE_ADDR);
+    cpu->eflags = 0x00000202u;
+    cpu->fs_base = TEB_DEFAULT_ADDR;
+    cpu->gpr[REG_ESP] = 0x003FF000u;
+    cpu->gpr[REG_EBP] = 0x003FF000u;
+    cpu->eip = code;
+
+    JitHookProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    x86_set_jit_hook(&probe, jit_probe_exec, jit_probe_clear);
+    uint32_t stop = x86_run(64u);
+    x86_jit_clear_hook();
+    x86_set_jit_hook(NULL, NULL, NULL);
+    uint32_t final_eax = cpu->gpr[REG_EAX];
+    int pass = (stop == STOP_HLT && final_eax == 0x5A5Au &&
+                probe.exec_calls >= 1 && probe.last_eip == code &&
+                probe.clear_calls == 1) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "JIT hook self-test %s: execute_calls=%d last_eip=0x%08X "
+                 "clear_calls=%d eax=0x%08X stop=%u",
+                 pass ? "PASS" : "FAIL", probe.exec_calls, probe.last_eip,
+                 probe.clear_calls, final_eax, stop);
+    }
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(mem);
+    return pass;
+}

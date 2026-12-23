@@ -6,6 +6,24 @@
 #include "x86_jit_rt.h"
 
 static int g_recomp_enabled = 1;
+static void *g_jit_hook_context = NULL;
+static TmnfJitExecuteFn g_jit_hook_execute = NULL;
+static TmnfJitClearFn g_jit_hook_clear = NULL;
+
+void x86_set_jit_hook(void *context, TmnfJitExecuteFn execute, TmnfJitClearFn clear) {
+    g_jit_hook_context = context;
+    g_jit_hook_execute = execute;
+    g_jit_hook_clear = clear;
+}
+
+int x86_jit_execute_hook(CpuState *c, uint64_t stop_insn, int depth, uint16_t threshold) {
+    if (!g_jit_hook_execute || !c) return 0;
+    return g_jit_hook_execute(g_jit_hook_context, c, stop_insn, depth, threshold);
+}
+
+void x86_jit_clear_hook(void) {
+    if (g_jit_hook_clear) g_jit_hook_clear(g_jit_hook_context);
+}
 
 void x86_set_recomp(int enabled) {
     g_recomp_enabled = enabled ? 1 : 0;
