@@ -13,6 +13,10 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("centre(32,32)=(0,255,0,255)"), log)
         XCTAssertTrue(log.contains("tri(6,32)=(255,0,0,255)"), log)
         XCTAssertTrue(log.contains("bg(56,56)=(0,0,255,255)"), log)
+        // 0.15.6: slot 49 (SetMaterial) and slot 50 (GetMaterial) are real
+        // calls now, not missing-slot defaults.
+        XCTAssertTrue(log.contains("vtable=ok"), log)
+        XCTAssertTrue(log.contains("material=ok"), log)
     }
 
     func testSyntheticDrawStillPassesAfterTheHeapWasSpent() {

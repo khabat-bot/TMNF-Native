@@ -1,5 +1,6 @@
 #include "TMNFWin32.h"
 #include "TMNFD3D9.h"
+#include "TMNFD3DX.h"
 #include "TMNFDInput8.h"
 #include "TMNFCore.h"
 #include "tmnf_guest.h"
@@ -1501,6 +1502,52 @@ static int win_d3dx_get_driver_level(CpuState *c) {
     log_append("d3dx9_30.dll!D3DXGetDriverLevel(device=0x%08X) -> %u (0x%X)\n",
                dev, level, level);
     return win_ret(c, 1u, level);
+}
+/* D3DXAssembleShader (0.15.6): 7 stdcall args (pSrcData, SrcDataLen,
+ * pDefines, pInclude, Flags, ppShader, ppErrorMsgs). The 0.15.5 log stopped
+ * here with 382 bytes of shader text; the bytecode goes into a D3DX buffer
+ * whose pointer is returned at *ppShader. */
+static int win_d3dx_assemble_shader(CpuState *c) {
+    uint32_t src_ptr = arg(c, 0), src_len = arg(c, 1);
+    uint32_t flags = arg(c, 4);
+    uint32_t pp_shader = arg(c, 5), pp_errors = arg(c, 6);
+    if (pp_shader) gw32(pp_shader, 0u);
+    if (pp_errors) gw32(pp_errors, 0u);
+    char src[8192];
+    uint32_t want = src_len;
+    if (want > (uint32_t)sizeof(src) - 1u) want = (uint32_t)sizeof(src) - 1u;
+    uint32_t n = 0u;
+    for (; n < want; n++) src[n] = (char)gr8(src_ptr + n);
+    src[n] = '\0';
+    log_append("d3dx9_30.dll!D3DXAssembleShader(src=0x%08X, len=%u, flags=0x%X, ppShader=0x%08X, ppErrorMsgs=0x%08X)\n",
+               src_ptr, src_len, flags, pp_shader, pp_errors);
+    if (n > 0u) log_append("d3dx9_30.dll shader source (%u bytes):\n%.*s\n", n, (int)n, src);
+    uint32_t tokens[2048];
+    uint32_t count = 0u;
+    char elog[512];
+    elog[0] = '\0';
+    int ok = tmnf_d3dx_assemble_shader(src, n, tokens, 2048u, &count, elog, sizeof(elog));
+    if (ok && count > 0u) {
+        uint32_t buf = tmnf_d3d9_d3dx_create_buffer(tokens, count * 4u);
+        if (buf) {
+            if (pp_shader) gw32(pp_shader, buf);
+            log_append("d3dx9_30.dll!D3DXAssembleShader -> S_OK, %u tokens, buffer 0x%08X, first=0x%08X\n",
+                       count, buf, tokens[0]);
+            return win_ret(c, 7u, 0u);
+        }
+        log_append("d3dx9_30.dll!D3DXAssembleShader -> E_OUTOFMEMORY (no D3DX buffer)\n");
+        return win_ret(c, 7u, 0x8007000Eu);
+    }
+    log_append("d3dx9_30.dll!D3DXAssembleShader -> D3DERR_INVALIDCALL: %s\n",
+               elog[0] ? elog : "assemble failed");
+    if (pp_errors) {
+        char ebuf[640];
+        int el = snprintf(ebuf, sizeof(ebuf), "%s\n", elog[0] ? elog : "shader assemble error");
+        if (el < 1) el = 1;
+        uint32_t err_obj = tmnf_d3d9_d3dx_create_buffer(ebuf, (uint32_t)el + 1u);
+        if (err_obj) gw32(pp_errors, err_obj);
+    }
+    return win_ret(c, 7u, 0x8876086Cu);
 }
 
 /* ---- WebAssembly-port compatibility layer --------------------------------- */
@@ -4510,6 +4557,7 @@ static const Win32Def g_defs[] = {
     DX_FN("D3DXGetVertexShaderProfile", 1, win_d3dx_vertex_shader_profile),
     DX_FN("D3DXGetPixelShaderProfile", 1, win_d3dx_pixel_shader_profile),
     DX_FN("D3DXGetDriverLevel", 1, win_d3dx_get_driver_level),
+    DX_FN("D3DXAssembleShader", 7, win_d3dx_assemble_shader),
     /* binkw32: Bink 1.x video (0.15.0). Arg counts match the @N suffix
      * exactly: @4 = 1 arg, @8 = 2, @12 = 3, @16 = 4, @20 = 5, @28 = 7, @44 = 11. */
     B_FN("BinkSetSoundSystem@8", 2, win_bink_set_sound_system),
@@ -5132,7 +5180,7 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXSaveVolumeToFileA", 5), DX9_STUB("D3DXSaveVolumeToFileW", 5),
     DX9_STUB("D3DXSaveVolumeToFileInMemory", 5),
     /* shaders */
-    DX9_STUB("D3DXAssembleShader", 7),
+    /* D3DXAssembleShader has a real handler in g_defs above (0.15.6). */
     DX9_STUB("D3DXAssembleShaderFromFileA", 6), DX9_STUB("D3DXAssembleShaderFromFileW", 6),
     DX9_STUB("D3DXAssembleShaderFromResourceA", 7), DX9_STUB("D3DXAssembleShaderFromResourceW", 7),
     DX9_STUB("D3DXCompileShader", 10),
@@ -6794,6 +6842,94 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
                  vs, vs_esp, ps, ps_esp, driver_level, driver_esp, m_esp, tex_esp,
                  filter_esp, surfmem_esp, vecproj_esp, assemble_esp, font_esp, u_esp,
                  stack_ok, arg_counts_ok);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+/* 0.15.6: D3DXAssembleShader assembles a small vs_2_0 shader, returns a D3DX
+ * buffer through ppShader (7 args popped) and the buffer exposes the vs_2_0
+ * bytecode (0xFFFE0200 first, 0x0000FFFF last) through GetBufferPointer /
+ * GetBufferSize. */
+int tmnf_win32_d3dx_assemble_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 128u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX assemble self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 128u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    static const char shader[] =
+        "vs_2_0\n"
+        "dcl_position v0\n"
+        "dcl_texcoord v1\n"
+        "def c0, 1.0, 2.0, 3.0, 4.0\n"
+        "mov oPos, v0\n"
+        "mov oT0, v1\n";
+    uint32_t src_ptr = 0x00320000u;
+    uint32_t pp_shader = 0x00321000u, pp_errors = 0x00321004u;
+    uint32_t out_ptr = 0x00321008u;
+    uint32_t len = (uint32_t)strlen(shader);
+    for (uint32_t i = 0u; i < len; i++) gw8(src_ptr + i, (uint8_t)shader[i]);
+    gw8(src_ptr + len, 0u);
+    gw32(pp_shader, 0xDEADBEEFu);
+    gw32(pp_errors, 0xDEADBEEFu);
+    gw32(out_ptr, 0u);
+    uint32_t th_asm = tmnf_win32_register_import("d3dx9_30.dll", "D3DXAssembleShader");
+    CpuState c;
+    uint32_t args[8];
+    memset(args, 0, sizeof(args));
+    args[0] = src_ptr; args[1] = len; args[5] = pp_shader; args[6] = pp_errors;
+    uint32_t hr = win_self_call(&c, th_asm, args, 7);
+    uint32_t esp = c.gpr[REG_ESP];
+    uint32_t buf_obj = gr32(pp_shader);
+    uint32_t err_obj = gr32(pp_errors);
+    uint32_t data_ptr = 0u, data_size = 0u, tok_count = 0u;
+    if (buf_obj) {
+        memset(&c, 0, sizeof(c));
+        uint32_t e2 = 0x00100000u;
+        gw32(e2, 0x00001000u);
+        gw32(e2 + 4u, buf_obj);
+        gw32(e2 + 8u, out_ptr);
+        c.gpr[REG_ESP] = e2;
+        (void)tmnf_d3d9_dispatch_hle(&c, (uint8_t)(0x80u + 3u));
+        data_ptr = gr32(out_ptr);
+        memset(&c, 0, sizeof(c));
+        e2 = 0x00100000u;
+        gw32(e2, 0x00001000u);
+        gw32(e2 + 4u, buf_obj);
+        c.gpr[REG_ESP] = e2;
+        (void)tmnf_d3d9_dispatch_hle(&c, (uint8_t)(0x80u + 4u));
+        data_size = c.gpr[REG_EAX];
+        if (data_ptr && data_size >= 4u) tok_count = data_size / 4u;
+    }
+    uint32_t t_ver = data_ptr ? gr32(data_ptr) : 0u;
+    uint32_t t_dcl = data_ptr ? gr32(data_ptr + 4u) : 0u;
+    uint32_t t_dcl2 = data_ptr ? gr32(data_ptr + 16u) : 0u;
+    uint32_t t_usage = data_ptr ? gr32(data_ptr + 20u) : 0u;
+    uint32_t t_def = data_ptr ? gr32(data_ptr + 28u) : 0u;
+    uint32_t t_mov = data_ptr ? gr32(data_ptr + 52u) : 0u;
+    uint32_t t_src = data_ptr ? gr32(data_ptr + 60u) : 0u;
+    uint32_t t_end = (data_ptr && tok_count > 0u) ? gr32(data_ptr + (tok_count - 1u) * 4u) : 0u;
+    int pass = (hr == 0u && esp == 0x00100000u + 8u * 4u && buf_obj != 0u && err_obj == 0u &&
+                data_size == 20u * 4u && tok_count == 20u &&
+                t_ver == 0xFFFE0200u && t_dcl == 0x0200001Fu &&
+                t_dcl2 == 0x0200001Fu && t_usage == 5u &&
+                t_def == 0x05000051u && t_mov == 0x02000001u &&
+                t_src == 0x10E40000u && t_end == 0x0000FFFFu) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX assemble self-test %s: hr=0x%08X esp=0x%X tokens=%u bytes=%u "
+                 "first=0x%08X dcl=0x%08X usage=%u def=0x%08X mov=0x%08X src=0x%08X end=0x%08X buffer=0x%08X",
+                 pass ? "PASS" : "FAIL", hr, esp, tok_count, data_size,
+                 t_ver, t_dcl, t_usage, t_def, t_mov, t_src, t_end, buf_obj);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
