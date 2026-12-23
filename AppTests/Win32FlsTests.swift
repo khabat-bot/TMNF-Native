@@ -11,6 +11,7 @@ final class Win32FlsTests: XCTestCase {
         XCTAssertEqual(ok, 1, log)
         XCTAssertTrue(log.contains("Fls self-test PASS"), log)
         XCTAssertTrue(log.contains("FlsGetValue=0x06003A40"), log)
+        XCTAssertTrue(log.contains("FlsGetValue(again)=0x06003A40"), log)
         XCTAssertTrue(log.contains("FlsGetValue(after TlsSetValue)=0x06003A40"), log)
         XCTAssertTrue(log.contains("FlsGetValue(after free)=0x00000000"), log)
     }

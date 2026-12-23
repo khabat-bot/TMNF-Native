@@ -119,8 +119,10 @@ static uint32_t g_pointer_cookie = 0u;
 #define WIN32_MAX_GPA 32
 static char g_gpa_names[WIN32_MAX_GPA][96];
 static uint32_t g_gpa_counts[WIN32_MAX_GPA];
+static uint32_t g_gpa_eips[WIN32_MAX_GPA];
 static int g_gpa_distinct = 0;
 static int g_startup_loop_detected = 0;
+static uint8_t g_name_addr_logged[3];
 
 static int gw_valid(uint32_t addr, uint32_t len) {
     return g_tmnf_guest_base && addr < g_tmnf_guest_size &&
@@ -620,6 +622,14 @@ static int win_get_proc_address(CpuState *c) {
     if (p < 0x10000u) snprintf(proc, sizeof(proc), "#%u", p);
     else guest_cstr(p, proc, sizeof(proc));
     const char *dll = module_name_for_handle(hmod);
+    uint32_t caller = gr32(c->gpr[REG_ESP]);
+    static const uint32_t kLookupNames[3] = { 0x00B2C1F0u, 0x00B2C200u, 0x00B2C210u };
+    for (int i = 0; i < 3; i++) {
+        if (p == kLookupNames[i] && !g_name_addr_logged[i]) {
+            g_name_addr_logged[i] = 1u;
+            log_append("GetProcAddress name at 0x%08X: \"%s\"\n", p, proc);
+        }
+    }
     uint32_t thunk = tmnf_win32_register_import(dll, proc);
     int id = (thunk >= THUNK_BASE_ADDR && thunk < THUNK_END_ADDR)
                  ? (int)((thunk - THUNK_BASE_ADDR) / THUNK_STRIDE) : -1;
@@ -630,12 +640,13 @@ static int win_get_proc_address(CpuState *c) {
     uint32_t count = 0u;
     int slot = -1;
     for (int i = 0; i < g_gpa_distinct; i++) {
-        if (strcasecmp(g_gpa_names[i], proc) == 0) { slot = i; break; }
+        if (strcasecmp(g_gpa_names[i], proc) == 0 && g_gpa_eips[i] == caller) { slot = i; break; }
     }
     if (slot < 0) {
         if (g_gpa_distinct < WIN32_MAX_GPA) {
             slot = g_gpa_distinct++;
             snprintf(g_gpa_names[slot], sizeof(g_gpa_names[slot]), "%s", proc);
+            g_gpa_eips[slot] = caller;
             g_gpa_counts[slot] = 0u;
         }
     }
@@ -644,7 +655,6 @@ static int win_get_proc_address(CpuState *c) {
     }
     if (slot >= 0 && count == 64u && !g_startup_loop_detected) {
         g_startup_loop_detected = 1;
-        uint32_t caller = gr32(c->gpr[REG_ESP]);
         log_append("Startup loop detected: GetProcAddress(%s) x%u at eip=0x%08X (thunk 0x%08X, hmod=0x%08X, proc=0x%08X)\n",
                    proc, count, caller, thunk, hmod, p);
         tmnf_win32_log_summary();
@@ -3367,6 +3377,8 @@ void tmnf_win32_reset(const char *game_root) {
     g_startup_loop_detected = 0;
     memset(g_gpa_names, 0, sizeof(g_gpa_names));
     memset(g_gpa_counts, 0, sizeof(g_gpa_counts));
+    memset(g_gpa_eips, 0, sizeof(g_gpa_eips));
+    memset(g_name_addr_logged, 0, sizeof(g_name_addr_logged));
     g_pointer_cookie = (uint32_t)(now_ms() * 1000.0) ^ 0x9E3779B9u;
     if (g_pointer_cookie == 0u) g_pointer_cookie = 0x6D2B79F5u;
     memset(g_missing_names, 0, sizeof(g_missing_names));
@@ -3550,6 +3562,8 @@ int tmnf_win32_fls_self_test(char *log, size_t log_cap) {
     uint32_t set_ok = win_self_call(&c, th_fls_set, args, 2);
     args[0] = idx;
     uint32_t got1 = win_self_call(&c, th_fls_get, args, 1);
+    args[0] = idx;
+    uint32_t got1b = win_self_call(&c, th_fls_get, args, 1);
     uint32_t tls_idx = win_self_call(&c, th_tls_alloc, NULL, 0);
     args[0] = tls_idx; args[1] = 0xDEADBEEFu;
     uint32_t tls_ok = win_self_call(&c, th_tls_set, args, 2);
@@ -3560,12 +3574,14 @@ int tmnf_win32_fls_self_test(char *log, size_t log_cap) {
     args[0] = idx;
     uint32_t got3 = win_self_call(&c, th_fls_get, args, 1);
     int pass = (idx != 0xFFFFFFFFu && set_ok == 1u && got1 == 0x06003A40u &&
-                tls_ok == 1u && got2 == 0x06003A40u && free_ok == 1u && got3 == 0u);
+                got1b == 0x06003A40u && tls_ok == 1u && got2 == 0x06003A40u &&
+                free_ok == 1u && got3 == 0u);
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Fls self-test %s: FlsAlloc=%u FlsSetValue=%u FlsGetValue=0x%08X "
-                 "FlsGetValue(after TlsSetValue)=0x%08X FlsFree=%u FlsGetValue(after free)=0x%08X",
-                 pass ? "PASS" : "FAIL", idx, set_ok, got1, got2, free_ok, got3);
+                 "FlsGetValue(again)=0x%08X FlsGetValue(after TlsSetValue)=0x%08X "
+                 "FlsFree=%u FlsGetValue(after free)=0x%08X",
+                 pass ? "PASS" : "FAIL", idx, set_ok, got1, got1b, got2, free_ok, got3);
     }
     g_tmnf_guest_base = saved_base;
     g_tmnf_guest_size = saved_size;
