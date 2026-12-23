@@ -320,7 +320,7 @@ typedef struct {
     float ps_const_f[224 * 4];
     int32_t vs_const_i[16 * 4];
     int32_t vs_const_b[16];
-static int32_t ps_const_i[16 * 4];
+    int32_t ps_const_i[16 * 4];
     int32_t ps_const_b[16];
     float material[17];
     int material_set;
