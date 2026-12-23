@@ -1,0 +1,246 @@
+import Foundation
+import MetalKit
+import SwiftUI
+
+/// Phases of the game worker. The game layer starts and stops it through
+/// `commands`; the heavy work runs on a background queue.
+enum GamePhase: Equatable {
+    case idle
+    case starting
+    case running
+    case stopping
+    case failed(String)
+}
+
+/// Handlers the game layer installs later. They are called on the game queue,
+/// not on the main thread.
+struct GameScreenHandlers {
+    var start: (() -> Void)?
+    var stop: (() -> Void)?
+}
+
+/// Commands for the Win32/CPU layer. Safe to call from the main thread at any
+/// time: the request hops to the main actor, the heavy work runs on a
+/// background queue, and the UI is updated back on the main thread.
+struct GameScreenCommands {
+    var start: () -> Void
+    var stop: () -> Void
+    var isRunning: () -> Bool
+}
+
+/// Small lock-protected flag so `commands.isRunning` can be read from any
+/// thread without touching the main-actor model.
+final class GameScreenStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+
+    func setRunning(_ value: Bool) {
+        lock.lock()
+        running = value
+        lock.unlock()
+    }
+
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+}
+
+/// Process-wide access point for the Win32/CPU layer and the game layer.
+///
+/// The active `GameScreenModel` publishes its `commands` here, and the model
+/// itself is reachable through `model` (main-actor isolated: set its
+/// `inputDelegate`, `rendererDelegate` and `handlers` from main-actor code).
+final class GameScreenBridge: @unchecked Sendable {
+    static let shared = GameScreenBridge()
+    private let lock = NSLock()
+    private var storedCommands: GameScreenCommands?
+    private weak var storedModel: GameScreenModel?
+
+    var commands: GameScreenCommands? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedCommands
+        }
+        set {
+            lock.lock()
+            storedCommands = newValue
+            lock.unlock()
+        }
+    }
+
+    /// The active screen model, or nil before the screen appears.
+    var model: GameScreenModel? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedModel
+        }
+        set {
+            lock.lock()
+            storedModel = newValue
+            lock.unlock()
+        }
+    }
+
+    /// True while the game worker is running.
+    var isRunning: Bool {
+        commands?.isRunning() ?? false
+    }
+}
+
+/// State and hooks of the game screen shell.
+///
+/// The shell owns the input router, the input overlay model, the Metal
+/// coordinator, the log lines and the status line. The game layer only needs
+/// the pointers and closures on this object:
+///
+/// * `inputDelegate` — the `GameInputDelegate` sink (goes to `router.delegate`),
+/// * `rendererDelegate` — the `MTKViewDelegate` passthrough for the real
+///   Metal renderer,
+/// * `handlers` — `start` / `stop` closures, called on the game queue,
+/// * `commands` — `start`, `stop`, `isRunning` for the Win32/CPU layer.
+@MainActor
+final class GameScreenModel: ObservableObject {
+    @Published private(set) var phase: GamePhase = .idle
+    @Published var logLines: [String] = []
+    @Published var showLog = false
+    @Published private(set) var startupLine: String?
+    let versionLine: String
+    let router: GameInputRouter
+    let inputModel: InputOverlayModel
+    let metal = GameMetalCoordinator()
+
+    /// Game layer hooks, called on the game queue (not the main thread).
+    var handlers = GameScreenHandlers()
+
+    /// Input sink: the game layer sets its `GameInputDelegate` here.
+    weak var inputDelegate: GameInputDelegate? {
+        get { router.delegate }
+        set { router.delegate = newValue }
+    }
+
+    /// Renderer passthrough: the game layer sets the real `MTKViewDelegate`.
+    weak var rendererDelegate: MTKViewDelegate? {
+        get { metal.renderer }
+        set { metal.renderer = newValue }
+    }
+
+    /// Commands for the Win32/CPU layer (`start`, `stop`, `isRunning`).
+    private(set) var commands: GameScreenCommands!
+
+    private let gameQueue = DispatchQueue(label: "com.khabat.tmnf.native.game", qos: .userInitiated)
+    private let stateBox: GameScreenStateBox
+    private var startupRequested = false
+
+    init() {
+        let box = GameScreenStateBox()
+        self.stateBox = box
+        self.router = GameInputRouter()
+        self.inputModel = InputOverlayModel()
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        self.versionLine = "\(short) (\(build))"
+        self.commands = GameScreenCommands(
+            start: { [weak self] in
+                Task { @MainActor in self?.requestStart() }
+            },
+            stop: { [weak self] in
+                Task { @MainActor in self?.requestStop() }
+            },
+            isRunning: { box.isRunning }
+        )
+        GameScreenBridge.shared.commands = commands
+        GameScreenBridge.shared.model = self
+        appendLog("[screen] game screen ready, version \(versionLine)")
+    }
+
+    // MARK: Status
+
+    var statusLine: String {
+        if let startupLine, !startupLine.isEmpty {
+            return "v\(versionLine) · \(startupLine)"
+        }
+        return "v\(versionLine) · startup: not run"
+    }
+
+    /// Runs the startup check on the game queue and shows its last summary
+    /// line. The version always comes from the app bundle.
+    func prepareStartupLineIfNeeded() {
+        guard !startupRequested else { return }
+        startupRequested = true
+        gameQueue.async { [weak self] in
+            let result = StartupRunner.runAtLaunch()
+            let line = result.summaryLine
+            Task { @MainActor [weak self] in
+                self?.startupLine = line
+            }
+        }
+    }
+
+    // MARK: Log and sound test
+
+    func appendLog(_ line: String) {
+        logLines.append(line)
+        if logLines.count > 400 {
+            logLines.removeFirst(logLines.count - 400)
+        }
+    }
+
+    func toggleLog() {
+        showLog.toggle()
+    }
+
+    /// Runs the 440 Hz self test from `App/Audio/` and prints its result line
+    /// and the audio log lines into the log panel.
+    func runSoundTest() {
+        let result = AudioSelfTestRunner.run()
+        appendLog(result.summary)
+        for line in result.logLines where line != result.summary {
+            appendLog(line)
+        }
+        showLog = true
+    }
+
+    // MARK: Game start / stop
+
+    private func requestStart() {
+        if phase == .starting || phase == .running { return }
+        guard let handler = handlers.start else {
+            appendLog("[game] start requested: no game start handler set yet")
+            return
+        }
+        phase = .starting
+        appendLog("[game] start requested")
+        gameQueue.async { [weak self] in
+            handler()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stateBox.setRunning(true)
+                self.phase = .running
+                self.appendLog("[game] game running")
+            }
+        }
+    }
+
+    private func requestStop() {
+        if phase == .idle || phase == .stopping { return }
+        guard let handler = handlers.stop else {
+            appendLog("[game] stop requested: no game stop handler set yet")
+            return
+        }
+        phase = .stopping
+        appendLog("[game] stop requested")
+        gameQueue.async { [weak self] in
+            handler()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stateBox.setRunning(false)
+                self.phase = .idle
+                self.appendLog("[game] game stopped")
+            }
+        }
+    }
+}
