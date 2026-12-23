@@ -1491,6 +1491,17 @@ static int win_d3dx_pixel_shader_profile(CpuState *c) {
     /* The device caps report PixelShaderVersion 0xFFFF0200 (ps_2_0). */
     return win_d3dx_shader_profile(c, "ps_2_0");
 }
+/* D3DXGetDriverLevel (0.15.5): 1 arg (device), returns the driver level.
+ * 900 (0x384) is the Direct3D 9 level; 1000 is the Direct3D 10 level. The
+ * game hit the guessed 4-arg stub (stop=4 eip=0x06DB0607) because this
+ * export has no @N suffix to carry its arg count. */
+static int win_d3dx_get_driver_level(CpuState *c) {
+    uint32_t dev = arg(c, 0);
+    uint32_t level = 900u;
+    log_append("d3dx9_30.dll!D3DXGetDriverLevel(device=0x%08X) -> %u (0x%X)\n",
+               dev, level, level);
+    return win_ret(c, 1u, level);
+}
 
 /* ---- WebAssembly-port compatibility layer --------------------------------- */
 
@@ -4491,12 +4502,14 @@ static const Win32Def g_defs[] = {
     R_FN("UuidEqual", 3, win_rpc_uuid_equal),
     R_FN("UuidIsNil", 2, win_rpc_uuid_is_nil),
     R_FN("UuidHash", 2, win_rpc_uuid_hash),
-    /* d3dx9_30.dll (0.15.4): real stdcall handlers for the two calls that
-     * stopped the game (D3DXCheckVersion, D3DXGetVertexShaderProfile) and the
-     * pixel shader profile. Other D3DX arg counts are in g_stub_defs below. */
+    /* d3dx9_30.dll (0.15.4): real stdcall handlers for the calls that
+     * stopped the game (D3DXCheckVersion, D3DXGetVertexShaderProfile,
+     * D3DXGetPixelShaderProfile) and, in 0.15.5, D3DXGetDriverLevel. Other
+     * D3DX arg counts are in g_stub_defs below. */
     DX_FN("D3DXCheckVersion", 2, win_d3dx_check_version),
     DX_FN("D3DXGetVertexShaderProfile", 1, win_d3dx_vertex_shader_profile),
     DX_FN("D3DXGetPixelShaderProfile", 1, win_d3dx_pixel_shader_profile),
+    DX_FN("D3DXGetDriverLevel", 1, win_d3dx_get_driver_level),
     /* binkw32: Bink 1.x video (0.15.0). Arg counts match the @N suffix
      * exactly: @4 = 1 arg, @8 = 2, @12 = 3, @16 = 4, @20 = 5, @28 = 7, @44 = 11. */
     B_FN("BinkSetSoundSystem@8", 2, win_bink_set_sound_system),
@@ -5054,16 +5067,25 @@ static const Win32StubDef g_stub_defs[] = {
     { "winmm.dll", "mmioDescend", 4 }, { "winmm.dll", "mmioAscend", 3 },
     { "winmm.dll", "mmioRead", 3 }, { "winmm.dll", "mmioSeek", 3 },
 
-    /* d3dx9_30.dll (0.15.4): exact stdcall arg counts for the D3DX exports
-     * the game can import. Undecorated names cannot carry @N, so these keep
-     * the stack balanced. D3DXCheckVersion, D3DXGetVertexShaderProfile and
-     * D3DXGetPixelShaderProfile have real handlers in g_defs above. */
+    /* d3dx9_30.dll (April 2006 SDK): exact stdcall arg counts for the D3DX
+     * exports the game can import. Undecorated names cannot carry @N, so
+     * these keep the stack balanced. D3DXCheckVersion,
+     * D3DXGetVertexShaderProfile, D3DXGetPixelShaderProfile and (0.15.5)
+     * D3DXGetDriverLevel have real handlers in g_defs above; every other
+     * d3dx9_30 export has its exact count here, so none hit the guessed 4
+     * (0.15.5: counts corrected from the DirectX 9 SDK headers, e.g.
+     * D3DXLoadSurfaceFromMemory is 10, D3DXAssembleShader is 7, and the
+     * missing D3DXFilterTexture, viewport, plane and vector array exports
+     * are now listed). */
     DX9_STUB("D3DXGetErrorStringA", 3), DX9_STUB("D3DXGetErrorStringW", 3),
-    DX9_STUB("D3DXCreateBuffer", 2),
+    DX9_STUB("D3DXCreateBuffer", 2), DX9_STUB("D3DXDebugMute", 1),
     DX9_STUB("D3DXGetImageInfoFromFileA", 2), DX9_STUB("D3DXGetImageInfoFromFileW", 2),
     DX9_STUB("D3DXGetImageInfoFromFileInMemory", 3),
     DX9_STUB("D3DXGetImageInfoFromResourceA", 3), DX9_STUB("D3DXGetImageInfoFromResourceW", 3),
-    /* textures, surfaces, volumes, cubes */
+    /* texture requirements and creation */
+    DX9_STUB("D3DXCheckTextureRequirements", 7),
+    DX9_STUB("D3DXCheckCubeTextureRequirements", 6),
+    DX9_STUB("D3DXCheckVolumeTextureRequirements", 8),
     DX9_STUB("D3DXCreateTexture", 8),
     DX9_STUB("D3DXCreateTextureFromFileA", 3), DX9_STUB("D3DXCreateTextureFromFileW", 3),
     DX9_STUB("D3DXCreateTextureFromFileExA", 14), DX9_STUB("D3DXCreateTextureFromFileExW", 14),
@@ -5085,24 +5107,39 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXCreateVolumeTextureFromFileInMemoryEx", 16),
     DX9_STUB("D3DXCreateVolumeTextureFromResourceA", 4), DX9_STUB("D3DXCreateVolumeTextureFromResourceW", 4),
     DX9_STUB("D3DXCreateVolumeTextureFromResourceExA", 16), DX9_STUB("D3DXCreateVolumeTextureFromResourceExW", 16),
+    DX9_STUB("D3DXCreateTextureShader", 2),
+    /* surfaces */
     DX9_STUB("D3DXLoadSurfaceFromFileA", 8), DX9_STUB("D3DXLoadSurfaceFromFileW", 8),
     DX9_STUB("D3DXLoadSurfaceFromFileInMemory", 9),
+    DX9_STUB("D3DXLoadSurfaceFromResourceA", 9), DX9_STUB("D3DXLoadSurfaceFromResourceW", 9),
     DX9_STUB("D3DXLoadSurfaceFromSurface", 8),
-    DX9_STUB("D3DXLoadSurfaceFromMemory", 9),
+    DX9_STUB("D3DXLoadSurfaceFromMemory", 10),
     DX9_STUB("D3DXSaveSurfaceToFileA", 5), DX9_STUB("D3DXSaveSurfaceToFileW", 5),
     DX9_STUB("D3DXSaveSurfaceToFileInMemory", 5),
     DX9_STUB("D3DXSaveTextureToFileA", 4), DX9_STUB("D3DXSaveTextureToFileW", 4),
     DX9_STUB("D3DXSaveTextureToFileInMemory", 4),
-    DX9_STUB("D3DXFillTexture", 3), DX9_STUB("D3DXFillCubeTexture", 3),
-    DX9_STUB("D3DXFillVolumeTexture", 3),
+    DX9_STUB("D3DXFillTexture", 3), DX9_STUB("D3DXFillTextureTX", 2),
+    DX9_STUB("D3DXFillCubeTexture", 3), DX9_STUB("D3DXFillCubeTextureTX", 2),
+    DX9_STUB("D3DXFillVolumeTexture", 3), DX9_STUB("D3DXFillVolumeTextureTX", 2),
+    DX9_STUB("D3DXFilterTexture", 4),
+    DX9_STUB("D3DXComputeNormalMap", 6),
+    /* volumes */
+    DX9_STUB("D3DXLoadVolumeFromFileA", 8), DX9_STUB("D3DXLoadVolumeFromFileW", 8),
+    DX9_STUB("D3DXLoadVolumeFromFileInMemory", 9),
+    DX9_STUB("D3DXLoadVolumeFromMemory", 11),
+    DX9_STUB("D3DXLoadVolumeFromResourceA", 9), DX9_STUB("D3DXLoadVolumeFromResourceW", 9),
+    DX9_STUB("D3DXLoadVolumeFromVolume", 8),
+    DX9_STUB("D3DXSaveVolumeToFileA", 5), DX9_STUB("D3DXSaveVolumeToFileW", 5),
+    DX9_STUB("D3DXSaveVolumeToFileInMemory", 5),
     /* shaders */
-    DX9_STUB("D3DXAssembleShader", 6),
-    DX9_STUB("D3DXAssembleShaderFromFileA", 5), DX9_STUB("D3DXAssembleShaderFromFileW", 5),
-    DX9_STUB("D3DXAssembleShaderFromResourceA", 6), DX9_STUB("D3DXAssembleShaderFromResourceW", 6),
+    DX9_STUB("D3DXAssembleShader", 7),
+    DX9_STUB("D3DXAssembleShaderFromFileA", 6), DX9_STUB("D3DXAssembleShaderFromFileW", 6),
+    DX9_STUB("D3DXAssembleShaderFromResourceA", 7), DX9_STUB("D3DXAssembleShaderFromResourceW", 7),
     DX9_STUB("D3DXCompileShader", 10),
     DX9_STUB("D3DXCompileShaderFromFileA", 9), DX9_STUB("D3DXCompileShaderFromFileW", 9),
     DX9_STUB("D3DXCompileShaderFromResourceA", 10), DX9_STUB("D3DXCompileShaderFromResourceW", 10),
     DX9_STUB("D3DXDisassembleShader", 4),
+    DX9_STUB("D3DXDisassembleEffect", 3),
     DX9_STUB("D3DXPreprocessShader", 6),
     DX9_STUB("D3DXPreprocessShaderFromFileA", 5), DX9_STUB("D3DXPreprocessShaderFromFileW", 5),
     DX9_STUB("D3DXPreprocessShaderFromResourceA", 6), DX9_STUB("D3DXPreprocessShaderFromResourceW", 6),
@@ -5122,12 +5159,18 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXCreateEffectCompiler", 7),
     DX9_STUB("D3DXCreateEffectCompilerFromFileA", 6), DX9_STUB("D3DXCreateEffectCompilerFromFileW", 6),
     DX9_STUB("D3DXCreateEffectCompilerFromResourceA", 7), DX9_STUB("D3DXCreateEffectCompilerFromResourceW", 7),
-    /* fonts, sprites, lines */
+    DX9_STUB("D3DXCreateEffectPool", 1),
+    /* fonts, sprites, lines, render targets, 3D text */
     DX9_STUB("D3DXCreateFontA", 12), DX9_STUB("D3DXCreateFontW", 12),
     DX9_STUB("D3DXCreateFontIndirectA", 3), DX9_STUB("D3DXCreateFontIndirectW", 3),
     DX9_STUB("D3DXCreateSprite", 2), DX9_STUB("D3DXCreateLine", 2),
+    DX9_STUB("D3DXCreateRenderToSurface", 7), DX9_STUB("D3DXCreateRenderToEnvMap", 7),
+    DX9_STUB("D3DXCreateTextA", 8), DX9_STUB("D3DXCreateTextW", 8),
     /* math */
     DX9_STUB("D3DXCreateMatrixStack", 2),
+    DX9_STUB("D3DXColorAdjustContrast", 3), DX9_STUB("D3DXColorAdjustSaturation", 3),
+    DX9_STUB("D3DXFresnelTerm", 2),
+    DX9_STUB("D3DXFloat32To16Array", 3), DX9_STUB("D3DXFloat16To32Array", 3),
     DX9_STUB("D3DXMatrixIdentity", 1), DX9_STUB("D3DXMatrixIsIdentity", 1),
     DX9_STUB("D3DXMatrixDeterminant", 1),
     DX9_STUB("D3DXMatrixTranspose", 2), DX9_STUB("D3DXMatrixMultiply", 3),
@@ -5150,43 +5193,95 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXVec2Length", 1), DX9_STUB("D3DXVec2Dot", 2), DX9_STUB("D3DXVec2Normalize", 2),
     DX9_STUB("D3DXVec2Add", 3), DX9_STUB("D3DXVec2Subtract", 3), DX9_STUB("D3DXVec2Scale", 3),
     DX9_STUB("D3DXVec2Lerp", 4), DX9_STUB("D3DXVec2Minimize", 3), DX9_STUB("D3DXVec2Maximize", 3),
+    DX9_STUB("D3DXVec2BaryCentric", 6), DX9_STUB("D3DXVec2CatmullRom", 6),
+    DX9_STUB("D3DXVec2Hermite", 6),
     DX9_STUB("D3DXVec2TransformCoord", 3), DX9_STUB("D3DXVec2TransformNormal", 3),
     DX9_STUB("D3DXVec2Transform", 3),
+    DX9_STUB("D3DXVec2TransformCoordArray", 6), DX9_STUB("D3DXVec2TransformNormalArray", 6),
+    DX9_STUB("D3DXVec2TransformArray", 6),
     DX9_STUB("D3DXVec3Length", 1), DX9_STUB("D3DXVec3Dot", 2), DX9_STUB("D3DXVec3Cross", 3),
     DX9_STUB("D3DXVec3Normalize", 2), DX9_STUB("D3DXVec3Add", 3), DX9_STUB("D3DXVec3Subtract", 3),
     DX9_STUB("D3DXVec3Scale", 3), DX9_STUB("D3DXVec3Lerp", 4), DX9_STUB("D3DXVec3Minimize", 3),
-    DX9_STUB("D3DXVec3Maximize", 3), DX9_STUB("D3DXVec3TransformCoord", 3),
+    DX9_STUB("D3DXVec3Maximize", 3),
+    DX9_STUB("D3DXVec3BaryCentric", 6), DX9_STUB("D3DXVec3CatmullRom", 6),
+    DX9_STUB("D3DXVec3Hermite", 6),
+    DX9_STUB("D3DXVec3TransformCoord", 3),
     DX9_STUB("D3DXVec3TransformNormal", 3), DX9_STUB("D3DXVec3Transform", 3),
-    DX9_STUB("D3DXVec3Unproject", 4), DX9_STUB("D3DXVec3Project", 4),
+    DX9_STUB("D3DXVec3TransformCoordArray", 6), DX9_STUB("D3DXVec3TransformNormalArray", 6),
+    DX9_STUB("D3DXVec3TransformArray", 6),
+    DX9_STUB("D3DXVec3Unproject", 6), DX9_STUB("D3DXVec3Project", 6),
+    DX9_STUB("D3DXVec3UnprojectArray", 9), DX9_STUB("D3DXVec3ProjectArray", 9),
     DX9_STUB("D3DXVec4Length", 1), DX9_STUB("D3DXVec4Dot", 2), DX9_STUB("D3DXVec4Normalize", 2),
     DX9_STUB("D3DXVec4Add", 3), DX9_STUB("D3DXVec4Subtract", 3), DX9_STUB("D3DXVec4Scale", 3),
     DX9_STUB("D3DXVec4Lerp", 4), DX9_STUB("D3DXVec4Minimize", 3), DX9_STUB("D3DXVec4Maximize", 3),
+    DX9_STUB("D3DXVec4BaryCentric", 6), DX9_STUB("D3DXVec4CatmullRom", 6),
     DX9_STUB("D3DXVec4Transform", 3), DX9_STUB("D3DXVec4Cross", 4),
+    DX9_STUB("D3DXVec4Hermite", 6), DX9_STUB("D3DXVec4TransformArray", 6),
     DX9_STUB("D3DXQuaternionLength", 1), DX9_STUB("D3DXQuaternionDot", 2),
     DX9_STUB("D3DXQuaternionNormalize", 2), DX9_STUB("D3DXQuaternionIdentity", 1),
     DX9_STUB("D3DXQuaternionRotationMatrix", 2), DX9_STUB("D3DXQuaternionRotationAxis", 3),
     DX9_STUB("D3DXQuaternionRotationYawPitchRoll", 4), DX9_STUB("D3DXQuaternionMultiply", 3),
-    DX9_STUB("D3DXQuaternionSlerp", 4), DX9_STUB("D3DXQuaternionSquad", 5),
-    DX9_STUB("D3DXQuaternionSquadSetup", 7), DX9_STUB("D3DXQuaternionBaryCentric", 5),
+    DX9_STUB("D3DXQuaternionSlerp", 4), DX9_STUB("D3DXQuaternionSquad", 6),
+    DX9_STUB("D3DXQuaternionSquadSetup", 7), DX9_STUB("D3DXQuaternionBaryCentric", 6),
     DX9_STUB("D3DXQuaternionToAxisAngle", 3), DX9_STUB("D3DXQuaternionInverse", 2),
     DX9_STUB("D3DXQuaternionConjugate", 2), DX9_STUB("D3DXQuaternionExp", 2),
     DX9_STUB("D3DXQuaternionLn", 2),
     DX9_STUB("D3DXPlaneNormalize", 2), DX9_STUB("D3DXPlaneDot", 2),
     DX9_STUB("D3DXPlaneDotCoord", 2), DX9_STUB("D3DXPlaneDotNormal", 2),
-    DX9_STUB("D3DXPlaneFromPointNormal", 3), DX9_STUB("D3DXPlaneFromPoints", 3),
-    DX9_STUB("D3DXPlaneTransform", 2),
+    DX9_STUB("D3DXPlaneFromPointNormal", 3), DX9_STUB("D3DXPlaneFromPoints", 4),
+    DX9_STUB("D3DXPlaneIntersectLine", 4),
+    DX9_STUB("D3DXPlaneTransform", 3), DX9_STUB("D3DXPlaneTransformArray", 6),
     /* meshes */
     DX9_STUB("D3DXCreateMesh", 6), DX9_STUB("D3DXCreateMeshFVF", 6),
     DX9_STUB("D3DXCreateBox", 6), DX9_STUB("D3DXCreateSphere", 6),
     DX9_STUB("D3DXCreateCylinder", 8), DX9_STUB("D3DXCreateTorus", 7),
     DX9_STUB("D3DXCreatePolygon", 5), DX9_STUB("D3DXCreateTeapot", 3),
+    DX9_STUB("D3DXCreateNPatchMesh", 2), DX9_STUB("D3DXCreatePatchMesh", 7),
+    DX9_STUB("D3DXCreatePMeshFromStream", 7), DX9_STUB("D3DXCreateSPMesh", 5),
+    DX9_STUB("D3DXCreateSkinInfo", 4), DX9_STUB("D3DXCreateSkinInfoFVF", 4),
+    DX9_STUB("D3DXCreateSkinInfoFromBlendedMesh", 4),
     DX9_STUB("D3DXComputeNormals", 2),
+    DX9_STUB("D3DXComputeTangent", 6), DX9_STUB("D3DXComputeTangentFrame", 2),
+    DX9_STUB("D3DXComputeTangentFrameEx", 16),
     DX9_STUB("D3DXComputeBoundingSphere", 5), DX9_STUB("D3DXComputeBoundingBox", 5),
+    DX9_STUB("D3DXCleanMesh", 6), DX9_STUB("D3DXConcatenateMeshes", 8),
+    DX9_STUB("D3DXConvertMeshSubsetToSingleStrip", 5), DX9_STUB("D3DXConvertMeshSubsetToStrips", 7),
+    DX9_STUB("D3DXGenerateOutputDecl", 2), DX9_STUB("D3DXGeneratePMesh", 7),
+    DX9_STUB("D3DXOptimizeFaces", 5), DX9_STUB("D3DXOptimizeVertices", 5),
+    DX9_STUB("D3DXSimplifyMesh", 7), DX9_STUB("D3DXSplitMesh", 9),
+    DX9_STUB("D3DXValidMesh", 3), DX9_STUB("D3DXValidPatchMesh", 4),
+    DX9_STUB("D3DXWeldVertices", 7),
+    DX9_STUB("D3DXSphereBoundProbe", 4), DX9_STUB("D3DXBoxBoundProbe", 4),
+    DX9_STUB("D3DXRectPatchSize", 3), DX9_STUB("D3DXTriPatchSize", 3),
+    DX9_STUB("D3DXTessellateNPatches", 6), DX9_STUB("D3DXTessellateRectPatch", 5),
+    DX9_STUB("D3DXTessellateTriPatch", 5),
     DX9_STUB("D3DXLoadMeshFromXA", 8), DX9_STUB("D3DXLoadMeshFromXW", 8),
-    DX9_STUB("D3DXLoadMeshFromXof", 8), DX9_STUB("D3DXLoadMeshFromXInMemory", 9),
+    DX9_STUB("D3DXLoadMeshFromXInMemory", 9),
+    DX9_STUB("D3DXLoadMeshFromXResource", 10),
+    DX9_STUB("D3DXLoadMeshFromXof", 8),
     DX9_STUB("D3DXSaveMeshToXA", 7), DX9_STUB("D3DXSaveMeshToXW", 7),
     DX9_STUB("D3DXIntersect", 10), DX9_STUB("D3DXIntersectSubset", 11),
     DX9_STUB("D3DXIntersectTri", 8),
+    DX9_STUB("D3DXLoadMeshHierarchyFromXA", 7), DX9_STUB("D3DXLoadMeshHierarchyFromXW", 7),
+    DX9_STUB("D3DXLoadMeshHierarchyFromXInMemory", 8),
+    DX9_STUB("D3DXSaveMeshHierarchyToFileA", 5), DX9_STUB("D3DXSaveMeshHierarchyToFileW", 5),
+    DX9_STUB("D3DXLoadSkinMeshFromXof", 9), DX9_STUB("D3DXLoadPatchMeshFromXof", 7),
+    DX9_STUB("D3DXFrameAppendChild", 2), DX9_STUB("D3DXFrameCalculateBoundingSphere", 3),
+    DX9_STUB("D3DXFrameDestroy", 2), DX9_STUB("D3DXFrameFind", 2),
+    DX9_STUB("D3DXFrameNumNamedMatrices", 1), DX9_STUB("D3DXFrameRegisterNamedMatrices", 2),
+    /* animation and fragment linkers */
+    DX9_STUB("D3DXCreateAnimationController", 5),
+    DX9_STUB("D3DXCreateCompressedAnimationSet", 7),
+    DX9_STUB("D3DXCreateKeyframedAnimationSet", 7),
+    DX9_STUB("D3DXCreateFragmentLinker", 3), DX9_STUB("D3DXCreateFragmentLinkerEx", 4),
+    /* spherical harmonics */
+    DX9_STUB("D3DXSHAdd", 4), DX9_STUB("D3DXSHDot", 3),
+    DX9_STUB("D3DXSHEvalConeLight", 9), DX9_STUB("D3DXSHEvalDirection", 3),
+    DX9_STUB("D3DXSHEvalDirectionalLight", 8), DX9_STUB("D3DXSHEvalHemisphereLight", 7),
+    DX9_STUB("D3DXSHEvalSphericalLight", 9),
+    DX9_STUB("D3DXSHMultiply2", 3), DX9_STUB("D3DXSHMultiply3", 3), DX9_STUB("D3DXSHMultiply4", 3),
+    DX9_STUB("D3DXSHProjectCubeMap", 5), DX9_STUB("D3DXSHRotate", 4),
+    DX9_STUB("D3DXSHRotateZ", 4), DX9_STUB("D3DXSHScale", 4),
 
     { NULL, NULL, 0 }
 };
@@ -6621,8 +6716,14 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     uint32_t th_check = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCheckVersion");
     uint32_t th_vs = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetVertexShaderProfile");
     uint32_t th_ps = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetPixelShaderProfile");
+    uint32_t th_driver = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetDriverLevel");
     uint32_t th_matrix = tmnf_win32_register_import("d3dx9_30.dll", "D3DXMatrixMultiply");
     uint32_t th_texex = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCreateTextureFromFileExA");
+    uint32_t th_filter = tmnf_win32_register_import("d3dx9_30.dll", "D3DXFilterTexture");
+    uint32_t th_surfmem = tmnf_win32_register_import("d3dx9_30.dll", "D3DXLoadSurfaceFromMemory");
+    uint32_t th_vecproj = tmnf_win32_register_import("d3dx9_30.dll", "D3DXVec3Project");
+    uint32_t th_assemble = tmnf_win32_register_import("d3dx9_30.dll", "D3DXAssembleShader");
+    uint32_t th_font = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCreateFontA");
     uint32_t th_unknown = tmnf_win32_register_import("d3dx9_30.dll", "D3DXNotInTable");
     CpuState c;
     uint32_t args[16];
@@ -6642,29 +6743,57 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     uint32_t ps_esp = c.gpr[REG_ESP];
     char ps[32] = "";
     if (ps_ptr) guest_cstr(ps_ptr, ps, sizeof(ps));
+    uint32_t driver_level = win_self_call(&c, th_driver, args, 1);
+    uint32_t driver_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_matrix, args, 3);
     uint32_t m_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_texex, args, 14);
     uint32_t tex_esp = c.gpr[REG_ESP];
+    (void)win_self_call(&c, th_filter, args, 4);
+    uint32_t filter_esp = c.gpr[REG_ESP];
+    (void)win_self_call(&c, th_surfmem, args, 10);
+    uint32_t surfmem_esp = c.gpr[REG_ESP];
+    (void)win_self_call(&c, th_vecproj, args, 6);
+    uint32_t vecproj_esp = c.gpr[REG_ESP];
+    (void)win_self_call(&c, th_assemble, args, 7);
+    uint32_t assemble_esp = c.gpr[REG_ESP];
+    (void)win_self_call(&c, th_font, args, 12);
+    uint32_t font_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_unknown, args, 4);
     uint32_t u_esp = c.gpr[REG_ESP];
+    int arg_counts_ok = (filter_esp == 0x00100000u + 5u * 4u &&
+                         surfmem_esp == 0x00100000u + 11u * 4u &&
+                         vecproj_esp == 0x00100000u + 7u * 4u &&
+                         assemble_esp == 0x00100000u + 8u * 4u &&
+                         font_esp == 0x00100000u + 13u * 4u) ? 1 : 0;
     int stack_ok = (check_ok_esp == 0x00100000u + 3u * 4u &&
                     check_bad_esp == 0x00100000u + 3u * 4u &&
                     vs_esp == 0x00100000u + 2u * 4u &&
                     ps_esp == 0x00100000u + 2u * 4u &&
+                    driver_esp == 0x00100000u + 2u * 4u &&
                     m_esp == 0x00100000u + 4u * 4u &&
                     tex_esp == 0x00100000u + 15u * 4u &&
+                    filter_esp == 0x00100000u + 5u * 4u &&
+                    surfmem_esp == 0x00100000u + 11u * 4u &&
+                    vecproj_esp == 0x00100000u + 7u * 4u &&
+                    assemble_esp == 0x00100000u + 8u * 4u &&
+                    font_esp == 0x00100000u + 13u * 4u &&
                     u_esp == 0x00100000u + 5u * 4u) ? 1 : 0;
     int pass = (check_ok == 0u && check_bad == 0x80004005u &&
                 vs_ptr != 0u && strcmp(vs, "vs_2_0") == 0 &&
                 ps_ptr != 0u && strcmp(ps, "ps_2_0") == 0 &&
-                stack_ok) ? 1 : 0;
+                driver_level == 900u &&
+                stack_ok && arg_counts_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3DX self-test %s: D3DXCheckVersion(32,30)=0x%08X esp=0x%X (32,29)=0x%08X esp=0x%X "
-                 "vs=\"%s\" esp=0x%X ps=\"%s\" esp=0x%X matrix_esp=0x%X tex_ex_esp=0x%X unknown_esp=0x%X stack_ok=%d",
+                 "vs=\"%s\" esp=0x%X ps=\"%s\" esp=0x%X driver=%u esp=0x%X matrix_esp=0x%X "
+                 "tex_ex_esp=0x%X filter_esp=0x%X surfmem_esp=0x%X vecproj_esp=0x%X "
+                 "assemble_esp=0x%X font_esp=0x%X unknown_esp=0x%X stack_ok=%d arg_counts=%d",
                  pass ? "PASS" : "FAIL", check_ok, check_ok_esp, check_bad, check_bad_esp,
-                 vs, vs_esp, ps, ps_esp, m_esp, tex_esp, u_esp, stack_ok);
+                 vs, vs_esp, ps, ps_esp, driver_level, driver_esp, m_esp, tex_esp,
+                 filter_esp, surfmem_esp, vecproj_esp, assemble_esp, font_esp, u_esp,
+                 stack_ok, arg_counts_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
