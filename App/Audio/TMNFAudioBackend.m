@@ -1,0 +1,291 @@
+#import "TMNFAudioBackendInternal.h"
+
+/* Engine, audio session and the C backend entry points. Every function is
+ * safe to call when the engine is not running: it returns 0 and the C
+ * front-end keeps its own silent-mode clock. */
+
+int tmnf_audio_backend_start(void) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    if (b.running) {
+        [b.lock unlock];
+        return 1;
+    }
+    @try {
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        NSError *error = nil;
+        /* .ambient + mixWithOthers: the game mixes with other audio and
+         * follows the ring switch, so it can be silent and still run. */
+        BOOL ok = [session setCategory:AVAudioSessionCategoryAmbient
+                           withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                                 error:&error];
+        if (!ok) {
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioSession setCategory failed: %@",
+                                    error.localizedDescription ?: @"error"]);
+        }
+        error = nil;
+        ok = [session setActive:YES error:&error];
+        if (!ok) {
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioSession setActive failed: %@",
+                                    error.localizedDescription ?: @"error"]);
+            [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+            [b.lock unlock];
+            return 0;
+        }
+        b.engine = [[AVAudioEngine alloc] init];
+        AVAudioFormat *outputFormat = [b.engine.outputNode outputFormatForBus:0];
+        double outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
+        unsigned outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
+        [b.engine prepare];
+        error = nil;
+        BOOL started = [b.engine startAndReturnError:&error];
+        if (!started || !b.engine.isRunning) {
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine start failed: %@",
+                                    error.localizedDescription ?: @"not running"]);
+            b.engine = nil;
+            [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+            [b.lock unlock];
+            return 0;
+        }
+        b.running = YES;
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine running: output_rate=%.0f channels=%u session=ambient",
+                                outputRate, outputChannels]);
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] audio start exception: %@", ex.reason ?: @"exception"]);
+        b.running = NO;
+        b.engine = nil;
+    }
+    int result = b.running ? 1 : 0;
+    [b.lock unlock];
+    return result;
+}
+
+int tmnf_audio_backend_is_running(void) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    return b.running ? 1 : 0;
+}
+
+void tmnf_audio_backend_shutdown(void) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    @try {
+        for (NSNumber *key in [b.sources allKeys]) {
+            TmnfBackendSource *src = b.sources[key];
+            @try {
+                [src.player stop];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+        [b.sources removeAllObjects];
+        if (b.engine) {
+            @try {
+                [b.engine stop];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+            b.engine = nil;
+        }
+        if (b.running) {
+            tmnf_audio_backend_log(@"[audio] engine stopped");
+            @try {
+                [[AVAudioSession sharedInstance] setActive:NO
+                                               withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                                     error:nil];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+        b.running = NO;
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] shutdown exception: %@", ex.reason ?: @"exception"]);
+        b.running = NO;
+    }
+    [b.lock unlock];
+}
+
+int tmnf_audio_backend_play_single(uint32_t source_id, const TmnfAudioClip *clip,
+                                   int looping, uint32_t generation) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    int ok = 0;
+    @try {
+        if (b.running && b.engine && clip) {
+            TmnfBackendSource *src = [b sourceForId:source_id create:YES];
+            AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
+            if (src && buffer && [b connectSource:src format:buffer.format]) {
+                src.generation = generation;
+                src.looping = looping != 0;
+                [src.roundBuffers removeAllObjects];
+                [src.player stop];
+                AVAudioPlayerNodeBufferOptions options = looping
+                    ? AVAudioPlayerNodeBufferLoops
+                    : (AVAudioPlayerNodeBufferOptions)0;
+                __weak TmnfAudioBackend *weakBackend = b;
+                [src.player scheduleBuffer:buffer atTime:nil options:options completionHandler:^{
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        TmnfAudioBackend *strongBackend = weakBackend;
+                        if (!strongBackend) return;
+                        BOOL done = NO;
+                        [strongBackend.lock lock];
+                        TmnfBackendSource *s2 = strongBackend.sources[@(source_id)];
+                        if (s2 && s2.generation == generation && !s2.looping) done = YES;
+                        [strongBackend.lock unlock];
+                        if (done) tmnf_audio_on_backend_finished(source_id, generation);
+                    });
+                }];
+                [src.player play];
+                ok = 1;
+            }
+        }
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] play failed: %@", ex.reason ?: @"exception"]);
+        ok = 0;
+    }
+    [b.lock unlock];
+    return ok;
+}
+
+int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips,
+                                  int count, int looping, uint32_t generation) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    int ok = 0;
+    @try {
+        if (b.running && b.engine && clips && count > 0) {
+            TmnfBackendSource *src = [b sourceForId:source_id create:YES];
+            NSMutableArray<AVAudioPCMBuffer *> *buffers = [NSMutableArray array];
+            AVAudioFormat *format = nil;
+            NSString *formatKey = nil;
+            for (int i = 0; src && i < count && i < 64; i++) {
+                AVAudioPCMBuffer *buffer = [b bufferForClip:&clips[i]];
+                if (!buffer) continue;
+                NSString *key = [b formatKeyFor:buffer.format];
+                if (!format) {
+                    format = buffer.format;
+                    formatKey = key;
+                }
+                if (![key isEqualToString:formatKey]) {
+                    tmnf_audio_backend_log(@"[audio] queue: mixed buffer formats skipped");
+                    continue;
+                }
+                [buffers addObject:buffer];
+            }
+            if (src && format && buffers.count > 0 && [b connectSource:src format:format]) {
+                src.generation = generation;
+                src.looping = looping != 0;
+                [src.player stop];
+                [src.roundBuffers setArray:buffers];
+                [b scheduleRoundForSource:src sourceId:source_id generation:generation];
+                [src.player play];
+                ok = 1;
+            }
+        }
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] queue play failed: %@", ex.reason ?: @"exception"]);
+        ok = 0;
+    }
+    [b.lock unlock];
+    return ok;
+}
+
+int tmnf_audio_backend_append_clip(uint32_t source_id, const TmnfAudioClip *clip,
+                                   int looping, uint32_t generation) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    int ok = 0;
+    @try {
+        if (b.running && b.engine && clip) {
+            TmnfBackendSource *src = b.sources[@(source_id)];
+            AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
+            if (src && buffer && src.connected &&
+                [src.formatKey isEqualToString:[b formatKeyFor:buffer.format]]) {
+                src.looping = looping != 0;
+                src.generation = generation;
+                [b scheduleAppendedBuffer:buffer sourceId:source_id generation:generation];
+                ok = 1;
+            }
+        }
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] append failed: %@", ex.reason ?: @"exception"]);
+        ok = 0;
+    }
+    [b.lock unlock];
+    return ok;
+}
+
+void tmnf_audio_backend_update_source(uint32_t source_id, float volume, float pitch, float pan) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    @try {
+        if (b.running) {
+            TmnfBackendSource *src = b.sources[@(source_id)];
+            if (src) {
+                src.player.volume = fmaxf(0.0f, fminf(1.0f, volume));
+                src.player.pan = fmaxf(-1.0f, fminf(1.0f, pan));
+                src.varispeed.rate = fmaxf(0.25f, fminf(4.0f, pitch));
+            }
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    [b.lock unlock];
+}
+
+void tmnf_audio_backend_pause(uint32_t source_id, int paused) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    @try {
+        if (b.running) {
+            TmnfBackendSource *src = b.sources[@(source_id)];
+            if (src) {
+                if (paused) [src.player pause];
+                else [src.player play];
+            }
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    [b.lock unlock];
+}
+
+void tmnf_audio_backend_stop(uint32_t source_id) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    @try {
+        TmnfBackendSource *src = b.sources[@(source_id)];
+        if (src) {
+            src.generation += 1u;
+            [src.player stop];
+            [src.roundBuffers removeAllObjects];
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    [b.lock unlock];
+}
+
+void tmnf_audio_backend_destroy_source(uint32_t source_id) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    [b.lock lock];
+    NSNumber *key = @(source_id);
+    TmnfBackendSource *src = b.sources[key];
+    if (src) {
+        @try {
+            [src.player stop];
+            [src.player reset];
+            if (src.everAttached && b.engine) {
+                if (src.connected) {
+                    [b.engine disconnectNodeOutput:src.player];
+                    [b.engine disconnectNodeOutput:src.varispeed];
+                }
+                [b.engine detachNode:src.player];
+                [b.engine detachNode:src.varispeed];
+            }
+        } @catch (NSException *ex) {
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] source free failed: %@", ex.reason ?: @"exception"]);
+        }
+        [b.sources removeObjectForKey:key];
+    }
+    [b.lock unlock];
+}

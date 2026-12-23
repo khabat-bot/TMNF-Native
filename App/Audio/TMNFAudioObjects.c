@@ -1,0 +1,497 @@
+#include "TMNFAudioInternal.h"
+
+/* MARK: Tables */
+
+TmnfAudioBuffer *tmnf_audio_find_buffer(ALuint id) {
+    if (id == 0u) return NULL;
+    for (int i = 0; i < TMNF_AUDIO_MAX_BUFFERS; i++) {
+        if (g_audio.buffers[i].inUse && g_audio.buffers[i].id == id) return &g_audio.buffers[i];
+    }
+    return NULL;
+}
+
+TmnfAudioSource *tmnf_audio_find_source(ALuint id) {
+    if (id == 0u) return NULL;
+    for (int i = 0; i < TMNF_AUDIO_MAX_SOURCES; i++) {
+        if (g_audio.sources[i].inUse && g_audio.sources[i].id == id) return &g_audio.sources[i];
+    }
+    return NULL;
+}
+
+TmnfAudioBuffer *tmnf_audio_alloc_buffer(ALuint *outId) {
+    for (int i = 0; i < TMNF_AUDIO_MAX_BUFFERS; i++) {
+        TmnfAudioBuffer *b = &g_audio.buffers[i];
+        if (b->inUse) continue;
+        memset(b, 0, sizeof(*b));
+        ALuint id = g_audio.nextBufferId++;
+        if (id == 0u) id = g_audio.nextBufferId++;
+        while (tmnf_audio_find_buffer(id) != NULL) id = ++g_audio.nextBufferId;
+        g_audio.nextBufferId = id + 1u;
+        b->inUse = 1;
+        b->id = id;
+        if (outId) *outId = id;
+        return b;
+    }
+    return NULL;
+}
+
+TmnfAudioSource *tmnf_audio_alloc_source(ALuint *outId) {
+    for (int i = 0; i < TMNF_AUDIO_MAX_SOURCES; i++) {
+        TmnfAudioSource *s = &g_audio.sources[i];
+        if (s->inUse) continue;
+        memset(s, 0, sizeof(*s));
+        ALuint id = g_audio.nextSourceId++;
+        if (id == 0u) id = g_audio.nextSourceId++;
+        while (tmnf_audio_find_source(id) != NULL) id = ++g_audio.nextSourceId;
+        g_audio.nextSourceId = id + 1u;
+        s->inUse = 1;
+        s->id = id;
+        s->state = AL_INITIAL;
+        s->gain = 1.0f;
+        s->pitch = 1.0f;
+        s->minGain = 0.0f;
+        s->maxGain = 1.0f;
+        s->refDist = 1.0f;
+        s->rolloff = 1.0f;
+        s->maxDist = 1.0e9f;
+        s->coneInner = 360.0f;
+        s->coneOuter = 360.0f;
+        s->coneOuterGain = 0.0f;
+        s->dir[2] = -1.0f;
+        if (outId) *outId = id;
+        return s;
+    }
+    return NULL;
+}
+
+/* MARK: Format helpers */
+
+size_t tmnf_audio_frame_bytes(ALenum format) {
+    switch (format) {
+        case AL_FORMAT_MONO8: return 1u;
+        case AL_FORMAT_MONO16: return 2u;
+        case AL_FORMAT_STEREO8: return 2u;
+        case AL_FORMAT_STEREO16: return 4u;
+        default: return 0u;
+    }
+}
+
+const char *tmnf_audio_format_name(ALenum format) {
+    switch (format) {
+        case AL_FORMAT_MONO8: return "MONO8";
+        case AL_FORMAT_MONO16: return "MONO16";
+        case AL_FORMAT_STEREO8: return "STEREO8";
+        case AL_FORMAT_STEREO16: return "STEREO16";
+        default: return "UNKNOWN";
+    }
+}
+
+double tmnf_audio_buffer_duration(const TmnfAudioBuffer *b) {
+    if (!b || !b->data || b->freq <= 0) return 0.0;
+    size_t frame = tmnf_audio_frame_bytes(b->format);
+    if (frame == 0u) return 0.0;
+    return (double)(b->size / frame) / (double)b->freq;
+}
+
+double tmnf_audio_source_duration(const TmnfAudioSource *s) {
+    if (!s) return 0.0;
+    if (s->queueCount > 0) {
+        double total = 0.0;
+        for (int i = 0; i < s->queueCount; i++) {
+            total += tmnf_audio_buffer_duration(tmnf_audio_find_buffer(s->queue[i]));
+        }
+        return total;
+    }
+    if (s->buffer != 0u) return tmnf_audio_buffer_duration(tmnf_audio_find_buffer(s->buffer));
+    return 0.0;
+}
+
+/* MARK: Buffers */
+
+void tmnf_audio_impl_delete_buffer(ALuint id) {
+    TmnfAudioBuffer *b = tmnf_audio_find_buffer(id);
+    if (!b) return;
+    if (b->attached > 0) {
+        b->deletePending = 1;
+        return;
+    }
+    free(b->data);
+    memset(b, 0, sizeof(*b));
+}
+
+int tmnf_audio_impl_set_buffer_data(TmnfAudioBuffer *b, ALenum format, const void *data,
+                                    ALsizei size, ALsizei freq) {
+    if (!b) return 0;
+    if (tmnf_audio_frame_bytes(format) == 0u) {
+        tmnf_audio_set_al_error(AL_INVALID_ENUM);
+        return 0;
+    }
+    if (!data || size <= 0 || freq < 4000 || freq > 192000) {
+        tmnf_audio_set_al_error(AL_INVALID_VALUE);
+        return 0;
+    }
+    if ((size_t)size > 64u * 1024u * 1024u) {
+        tmnf_audio_set_al_error(AL_INVALID_VALUE);
+        return 0;
+    }
+    uint8_t *copy = (uint8_t *)malloc((size_t)size);
+    if (!copy) {
+        tmnf_audio_set_al_error(AL_OUT_OF_MEMORY);
+        return 0;
+    }
+    memcpy(copy, data, (size_t)size);
+    free(b->data);
+    b->data = copy;
+    b->size = (size_t)size;
+    b->format = format;
+    b->freq = freq;
+    return 1;
+}
+
+static void buffer_release(ALuint id) {
+    TmnfAudioBuffer *b = tmnf_audio_find_buffer(id);
+    if (!b) return;
+    if (b->attached > 0) b->attached--;
+    if (b->attached == 0 && b->deletePending) {
+        free(b->data);
+        memset(b, 0, sizeof(*b));
+    }
+}
+
+void tmnf_audio_destroy_source(TmnfAudioSource *s) {
+    if (!s || !s->inUse) return;
+    s->generation++;
+    tmnf_audio_backend_stop(s->id);
+    tmnf_audio_backend_destroy_source(s->id);
+    if (s->buffer != 0u) {
+        ALuint previous = s->buffer;
+        s->buffer = 0u;
+        buffer_release(previous);
+    }
+    tmnf_audio_queue_clear(s);
+    memset(s, 0, sizeof(*s));
+}
+
+/* MARK: Attenuation and source parameters */
+
+static float clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+void tmnf_audio_push_source(const TmnfAudioSource *s) {
+    if (!s || !s->inUse) return;
+    float requested = s->gain * g_audio.listener.gain;
+    if (requested < s->minGain) requested = s->minGain;
+    if (requested > s->maxGain) requested = s->maxGain;
+    float attenuation = 1.0f;
+    float pan = 0.0f;
+    if (!s->sourceRelative) {
+        float dx = s->pos[0] - g_audio.listener.pos[0];
+        float dy = s->pos[1] - g_audio.listener.pos[1];
+        float dz = s->pos[2] - g_audio.listener.pos[2];
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        float ref = s->refDist > 0.001f ? s->refDist : 0.001f;
+        float roll = s->rolloff > 0.0f ? s->rolloff : 0.0f;
+        float maxd = s->maxDist > ref ? s->maxDist : ref * 1000.0f;
+        switch (g_audio.distanceModel) {
+            case AL_NONE:
+                attenuation = 1.0f;
+                break;
+            case AL_LINEAR_DISTANCE:
+            case AL_LINEAR_DISTANCE_CLAMPED: {
+                float d = clampf(dist, ref, maxd);
+                attenuation = 1.0f - roll * (d - ref) / (maxd - ref);
+                break;
+            }
+            case AL_EXPONENT_DISTANCE:
+            case AL_EXPONENT_DISTANCE_CLAMPED: {
+                float d = dist > ref ? dist : ref;
+                if (g_audio.distanceModel == AL_EXPONENT_DISTANCE_CLAMPED && d > maxd) d = maxd;
+                attenuation = dist <= ref ? 1.0f : powf(d / ref, -roll);
+                break;
+            }
+            default: {
+                float d = dist > ref ? dist : ref;
+                if (g_audio.distanceModel == AL_INVERSE_DISTANCE_CLAMPED && d > maxd) d = maxd;
+                attenuation = ref / (ref + roll * (d - ref));
+                break;
+            }
+        }
+        attenuation = clampf(attenuation, 0.0f, 1.0f);
+        pan = clampf((s->pos[0] - g_audio.listener.pos[0]) / (ref * 4.0f), -1.0f, 1.0f);
+    }
+    float volume = clampf(requested * attenuation, 0.0f, 1.0f);
+    float pitch = clampf(s->pitch, 0.25f, 4.0f);
+    tmnf_audio_backend_update_source(s->id, volume, pitch, pan);
+}
+
+void tmnf_audio_push_all_sources(void) {
+    for (int i = 0; i < TMNF_AUDIO_MAX_SOURCES; i++) {
+        if (g_audio.sources[i].inUse) tmnf_audio_push_source(&g_audio.sources[i]);
+    }
+}
+
+/* MARK: Source state helpers */
+
+void tmnf_audio_mark_stopped(TmnfAudioSource *s, const char *why) {
+    if (!s || s->state == AL_STOPPED) return;
+    s->state = AL_STOPPED;
+    s->generation++;
+    s->silentPlayed = 0.0;
+    s->silentStart = 0.0;
+    tmnf_audio_logf("[audio] source %u stop (%s)\n", s->id, why ? why : "done");
+    tmnf_audio_backend_stop(s->id);
+}
+
+void tmnf_audio_refresh_state(TmnfAudioSource *s) {
+    if (!s || s->state != AL_PLAYING) return;
+    if (g_audio.engineRunning) return;
+    if (s->looping) return;
+    double duration = tmnf_audio_source_duration(s);
+    if (duration <= 0.0) {
+        tmnf_audio_mark_stopped(s, "no buffer");
+        return;
+    }
+    double pitch = (double)clampf(s->pitch, 0.25f, 4.0f);
+    double elapsed = s->silentPlayed + (tmnf_audio_now() - s->silentStart);
+    if (elapsed >= duration / pitch) {
+        tmnf_audio_mark_stopped(s, "silent end");
+    }
+}
+
+static void start_silent(TmnfAudioSource *s) {
+    s->silentStart = tmnf_audio_now();
+    s->silentPlayed = 0.0;
+    s->processed = s->queueCount;
+}
+
+void tmnf_audio_impl_play(TmnfAudioSource *s) {
+    if (!s || !s->inUse) return;
+    if (s->state == AL_PAUSED) {
+        s->state = AL_PLAYING;
+        if (g_audio.engineRunning) tmnf_audio_backend_pause(s->id, 0);
+        else s->silentStart = tmnf_audio_now();
+        tmnf_audio_push_source(s);
+        tmnf_audio_logf("[audio] source %u resume\n", s->id);
+        return;
+    }
+    if (s->buffer == 0u && s->queueCount <= 0) {
+        tmnf_audio_mark_stopped(s, "no buffer");
+        return;
+    }
+    tmnf_audio_push_source(s);
+    s->generation++;
+    uint32_t gen = s->generation;
+    s->state = AL_PLAYING;
+
+    double duration = tmnf_audio_source_duration(s);
+    size_t samples = 0u;
+    ALenum format = 0u;
+    ALsizei rate = 0;
+    if (s->buffer != 0u) {
+        TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->buffer);
+        if (b && b->data) {
+            format = b->format;
+            rate = b->freq;
+            size_t fb = tmnf_audio_frame_bytes(b->format);
+            samples = fb ? b->size / fb : 0u;
+        }
+    } else if (s->queueCount > 0) {
+        TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->queue[0]);
+        if (b && b->data) {
+            format = b->format;
+            rate = b->freq;
+        }
+        for (int i = 0; i < s->queueCount; i++) {
+            TmnfAudioBuffer *qb = tmnf_audio_find_buffer(s->queue[i]);
+            size_t fb = qb ? tmnf_audio_frame_bytes(qb->format) : 0u;
+            if (qb && fb) samples += qb->size / fb;
+        }
+    }
+
+    if (!g_audio.engineRunning) {
+        start_silent(s);
+        tmnf_audio_logf("[audio] source %u start (silent): format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
+                        s->id, tmnf_audio_format_name(format), (int)rate, samples, duration,
+                        (double)s->gain, (double)s->pitch, s->looping);
+        return;
+    }
+
+    int ok = 0;
+    if (s->queueCount <= 0) {
+        TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->buffer);
+        if (b && b->data) {
+            TmnfAudioClip clip = { b->data, b->size, (int)b->format, (int)b->freq };
+            ok = tmnf_audio_backend_play_single(s->id, &clip, s->looping, gen);
+        }
+    } else {
+        TmnfAudioClip clips[64];
+        int n = 0;
+        for (int i = 0; i < s->queueCount && n < 64; i++) {
+            TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->queue[i]);
+            if (!b || !b->data) continue;
+            clips[n].pcm = b->data;
+            clips[n].bytes = b->size;
+            clips[n].format = (int)b->format;
+            clips[n].rate = (int)b->freq;
+            n++;
+        }
+        s->processed = 0;
+        if (n > 0) ok = tmnf_audio_backend_play_queue(s->id, clips, n, s->looping, gen);
+    }
+    if (!ok) {
+        /* The backend refused (for example the audio device is gone). Keep
+         * running in silent mode so the game does not stop. */
+        start_silent(s);
+        tmnf_audio_logf("[audio] source %u start (silent fallback): backend refused\n", s->id);
+        return;
+    }
+    tmnf_audio_logf("[audio] source %u start: buffer=%u format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
+                    s->id, s->buffer, tmnf_audio_format_name(format), (int)rate, samples, duration,
+                    (double)s->gain, (double)s->pitch, s->looping);
+}
+
+void tmnf_audio_impl_stop(TmnfAudioSource *s, int releaseBuffers) {
+    (void)releaseBuffers;
+    if (!s || !s->inUse) return;
+    int wasActive = s->state != AL_STOPPED;
+    s->generation++;
+    s->state = AL_STOPPED;
+    s->silentPlayed = 0.0;
+    s->silentStart = 0.0;
+    s->processed = s->queueCount;
+    tmnf_audio_backend_stop(s->id);
+    if (wasActive) {
+        tmnf_audio_logf("[audio] source %u stop (stopped)\n", s->id);
+    }
+}
+
+void tmnf_audio_impl_pause(TmnfAudioSource *s) {
+    if (!s || !s->inUse || s->state != AL_PLAYING) return;
+    if (g_audio.engineRunning) {
+        tmnf_audio_backend_pause(s->id, 1);
+    } else {
+        s->silentPlayed += tmnf_audio_now() - s->silentStart;
+    }
+    s->state = AL_PAUSED;
+    tmnf_audio_logf("[audio] source %u pause\n", s->id);
+}
+
+void tmnf_audio_impl_rewind(TmnfAudioSource *s) {
+    if (!s || !s->inUse) return;
+    s->generation++;
+    s->state = AL_INITIAL;
+    s->silentPlayed = 0.0;
+    s->silentStart = 0.0;
+    s->processed = 0;
+    tmnf_audio_backend_stop(s->id);
+}
+
+/* MARK: Buffers on sources */
+
+void tmnf_audio_queue_clear(TmnfAudioSource *s) {
+    if (!s) return;
+    for (int i = 0; i < s->queueCount; i++) {
+        buffer_release(s->queue[i]);
+    }
+    free(s->queue);
+    s->queue = NULL;
+    s->queueCount = 0;
+    s->queueCap = 0;
+    s->processed = 0;
+}
+
+static int queue_push(TmnfAudioSource *s, ALuint id) {
+    if (s->queueCount == s->queueCap) {
+        int cap = s->queueCap > 0 ? s->queueCap * 2 : 8;
+        ALuint *q = (ALuint *)realloc(s->queue, (size_t)cap * sizeof(ALuint));
+        if (!q) return 0;
+        s->queue = q;
+        s->queueCap = cap;
+    }
+    s->queue[s->queueCount++] = id;
+    return 1;
+}
+
+void tmnf_audio_set_source_buffer(TmnfAudioSource *s, ALuint bufferId) {
+    if (!s || !s->inUse) return;
+    if (s->state != AL_STOPPED && s->state != AL_INITIAL) {
+        tmnf_audio_impl_stop(s, 0);
+    }
+    ALuint previous = s->buffer;
+    s->buffer = 0u;
+    tmnf_audio_queue_clear(s);
+    if (bufferId != 0u) {
+        TmnfAudioBuffer *b = tmnf_audio_find_buffer(bufferId);
+        if (!b) {
+            tmnf_audio_set_al_error(AL_INVALID_NAME);
+        } else if (b->data) {
+            s->buffer = bufferId;
+            b->attached++;
+            s->state = AL_INITIAL;
+            s->processed = 0;
+            s->silentPlayed = 0.0;
+        }
+    }
+    if (previous != 0u) buffer_release(previous);
+}
+
+void tmnf_audio_impl_queue_buffers(TmnfAudioSource *s, ALsizei n, const ALuint *buffers) {
+    if (!s || !s->inUse || n <= 0 || !buffers) return;
+    if (s->buffer != 0u) {
+        ALuint previous = s->buffer;
+        s->buffer = 0u;
+        buffer_release(previous);
+    }
+    for (ALsizei i = 0; i < n; i++) {
+        TmnfAudioBuffer *b = tmnf_audio_find_buffer(buffers[i]);
+        if (!b || !b->data) {
+            tmnf_audio_set_al_error(AL_INVALID_NAME);
+            continue;
+        }
+        if (!queue_push(s, b->id)) {
+            tmnf_audio_set_al_error(AL_OUT_OF_MEMORY);
+            return;
+        }
+        b->attached++;
+        if ((s->state == AL_PLAYING || s->state == AL_PAUSED) && g_audio.engineRunning) {
+            TmnfAudioClip clip = { b->data, b->size, (int)b->format, (int)b->freq };
+            tmnf_audio_backend_append_clip(s->id, &clip, s->looping, s->generation);
+        }
+    }
+}
+
+ALuint tmnf_audio_impl_unqueue_buffer(TmnfAudioSource *s) {
+    if (!s || s->queueCount <= 0) return 0u;
+    ALuint id = s->queue[0];
+    for (int i = 1; i < s->queueCount; i++) s->queue[i - 1] = s->queue[i];
+    s->queueCount--;
+    if (s->processed > 0) s->processed--;
+    buffer_release(id);
+    return id;
+}
+
+/* MARK: Backend callbacks */
+
+void tmnf_audio_on_backend_finished(uint32_t source_id, uint32_t generation) {
+    tmnf_audio_lock();
+    TmnfAudioSource *s = tmnf_audio_find_source((ALuint)source_id);
+    if (s && s->inUse && s->generation == generation && s->state == AL_PLAYING) {
+        tmnf_audio_mark_stopped(s, "done");
+    }
+    tmnf_audio_unlock();
+}
+
+void tmnf_audio_on_backend_buffer_done(uint32_t source_id, uint32_t generation) {
+    tmnf_audio_lock();
+    TmnfAudioSource *s = tmnf_audio_find_source((ALuint)source_id);
+    if (s && s->inUse && s->generation == generation) {
+        s->processed++;
+        if (s->looping && s->queueCount > 0 && s->processed >= s->queueCount) {
+            s->processed = 0;
+        }
+    }
+    tmnf_audio_unlock();
+}
