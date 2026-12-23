@@ -15,7 +15,10 @@ targets:
     type: application
     platform: iOS
     sources:
-      - App
+      - path: App
+        excludes:
+          - "Audio/README.md"
+          - "Input/README.md"
     dependencies:
       - sdk: Metal.framework
       - sdk: QuartzCore.framework
