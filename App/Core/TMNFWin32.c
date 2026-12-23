@@ -5,6 +5,7 @@
 #include "tmnf_guest.h"
 #include "x86_core.h"
 #include "x86_mem.h"
+#include "../Audio/TMNFAudio.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -102,6 +103,30 @@ static int g_quit_posted = 0;
 static int g_quit_delivered = 0;
 static uint32_t g_main_wndproc = 0u;
 static char g_main_title[256];
+#define WIN32_MAX_TIMERS 16
+typedef struct {
+    uint32_t hwnd;
+    uint32_t id;
+    uint32_t elapse;
+    uint32_t proc;
+    double due_ms;
+    int used;
+} WinTimer;
+static WinTimer g_timers[WIN32_MAX_TIMERS];
+static uint32_t g_next_timer_id = 1u;
+
+/* OpenAL guest handles and returned-string slots.  Host pointers are 64-bit on
+ * arm64, so the guest sees small opaque handles and we keep the real device
+ * and context pointers here. */
+#define WIN32_OPENAL_DEVICE_HANDLE  0x7F00A001u
+#define WIN32_OPENAL_CONTEXT_HANDLE 0x7F00A002u
+#define WIN32_OPENAL_STR_BASE       0x000B0000u
+#define WIN32_OPENAL_STR_SLOT       128u
+#define WIN32_OPENAL_STR_MAX        16
+static ALCdevice *g_oa_device = NULL;
+static ALCcontext *g_oa_context = NULL;
+static char g_oa_str_text[WIN32_OPENAL_STR_MAX][WIN32_OPENAL_STR_SLOT];
+static int g_oa_str_count = 0;
 static int32_t g_cursor_x = 400;
 static int32_t g_cursor_y = 300;
 static int g_cursor_show = 0;
@@ -915,6 +940,7 @@ static int win_peek_message_w(CpuState *c) {
 }
 static int win_post_quit(CpuState *c) {
     g_quit_posted = 1;
+    g_quit_delivered = 0;
     return win_ret(c, 1u, 0u);
 }
 static int win_message_box_w(CpuState *c) {
@@ -1761,36 +1787,138 @@ static int win_window_text_ops(CpuState *c) {
     if (gw_valid(p, 16u)) { gw32(p, arg(c, 1)); gw32(p + 4u, arg(c, 2)); gw32(p + 8u, arg(c, 3)); gw32(p + 12u, arg(c, 4)); }
     return win_ret(c, 5u, 1u);
 }
-static int win_peak_message_w(CpuState *c) {
-    uint32_t msg = arg(c, 0);
-    if (g_quit_posted && !g_quit_delivered) {
-        if (gw_valid(msg, 28u)) {
-            memset(g_tmnf_guest_base + msg, 0, 28u);
-            gw32(msg + 0u, g_main_hwnd);
-            gw32(msg + 4u, 0x0012u); /* WM_QUIT */
-            gw32(msg + 8u, 0u);
-            gw32(msg + 12u, 0u);
-            gw32(msg + 16u, (uint32_t)now_ms());
-            gw32(msg + 20u, (uint32_t)g_cursor_x);
-            gw32(msg + 24u, (uint32_t)g_cursor_y);
-        }
-        if ((arg(c, 4) & 1u) != 0u) g_quit_delivered = 1;
-        return win_ret(c, 5u, 1u);
+#define WIN32_WM_NULL   0x0000u
+#define WIN32_WM_QUIT   0x0012u
+#define WIN32_WM_TIMER  0x0113u
+
+static uint32_t timer_id_in_use(uint32_t id) {
+    for (int i = 0; i < WIN32_MAX_TIMERS; i++) {
+        if (g_timers[i].used && g_timers[i].id == id) return 1u;
     }
-    return win_ret(c, 5u, 0u);
+    return 0u;
 }
-static int win_dispatch_message_w(CpuState *c) {
+
+static int win_set_timer(CpuState *c) {
+    uint32_t hwnd = arg(c, 0), id = arg(c, 1), elapse = arg(c, 2), proc = arg(c, 3);
+    int slot = -1;
+    if (id != 0u) {
+        for (int i = 0; i < WIN32_MAX_TIMERS; i++) {
+            if (g_timers[i].used && g_timers[i].id == id && g_timers[i].hwnd == hwnd) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < WIN32_MAX_TIMERS; i++) {
+            if (!g_timers[i].used) { slot = i; break; }
+        }
+        if (slot < 0) return win_ret(c, 4u, 0u);
+        if (id == 0u) {
+            for (int tries = 0; tries < 65536; tries++) {
+                uint32_t cand = g_next_timer_id++;
+                if (g_next_timer_id == 0u) g_next_timer_id = 1u;
+                if (cand != 0u && !timer_id_in_use(cand)) { id = cand; break; }
+            }
+            if (id == 0u) return win_ret(c, 4u, 0u);
+        }
+        g_timers[slot].used = 1;
+        g_timers[slot].hwnd = hwnd;
+        g_timers[slot].id = id;
+    }
+    g_timers[slot].elapse = elapse == 0u ? 1u : elapse;
+    g_timers[slot].proc = proc;
+    g_timers[slot].due_ms = now_ms() + (double)g_timers[slot].elapse;
+    return win_ret(c, 4u, id);
+}
+
+static int win_kill_timer(CpuState *c) {
+    uint32_t hwnd = arg(c, 0), id = arg(c, 1);
+    for (int i = 0; i < WIN32_MAX_TIMERS; i++) {
+        if (g_timers[i].used && g_timers[i].id == id && g_timers[i].hwnd == hwnd) {
+            g_timers[i].used = 0;
+            return win_ret(c, 2u, 1u);
+        }
+    }
+    return win_ret(c, 2u, 0u);
+}
+
+static int win_fill_message(uint32_t msg_ptr, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (!gw_valid(msg_ptr, 28u)) return 0;
+    memset(g_tmnf_guest_base + msg_ptr, 0, 28u);
+    gw32(msg_ptr + 0u, hwnd);
+    gw32(msg_ptr + 4u, msg);
+    gw32(msg_ptr + 8u, wp);
+    gw32(msg_ptr + 12u, lp);
+    gw32(msg_ptr + 16u, (uint32_t)now_ms());
+    gw32(msg_ptr + 20u, (uint32_t)g_cursor_x);
+    gw32(msg_ptr + 24u, (uint32_t)g_cursor_y);
+    return 1;
+}
+
+static int win_take_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32_t min_msg,
+                            uint32_t max_msg, int remove, uint32_t *out_kind) {
+    if (g_quit_posted && !g_quit_delivered) {
+        if (!win_fill_message(msg_ptr, g_main_hwnd, WIN32_WM_QUIT, 0u, 0u)) return 0;
+        if (remove) g_quit_delivered = 1;
+        if (out_kind) *out_kind = WIN32_WM_QUIT;
+        return 1;
+    }
+    double now = now_ms();
+    for (int i = 0; i < WIN32_MAX_TIMERS; i++) {
+        WinTimer *t = &g_timers[i];
+        if (!t->used || t->due_ms > now) continue;
+        if (hwnd_filter != 0u && t->hwnd != hwnd_filter) continue;
+        if (min_msg != 0u || max_msg != 0u) {
+            if (WIN32_WM_TIMER < min_msg) continue;
+            if (max_msg != 0u && WIN32_WM_TIMER > max_msg) continue;
+        }
+        if (!win_fill_message(msg_ptr, t->hwnd, WIN32_WM_TIMER, t->id, t->proc)) return 0;
+        if (remove) {
+            double next = now + (double)t->elapse;
+            t->due_ms = next > now ? next : now + 1.0;
+        }
+        if (out_kind) *out_kind = WIN32_WM_TIMER;
+        return 1;
+    }
+    return 0;
+}
+
+static int win_peak_message(CpuState *c) {
+    uint32_t msg = arg(c, 0), hwnd = arg(c, 1), min_msg = arg(c, 2), max_msg = arg(c, 3);
+    uint32_t remove = arg(c, 4);
+    int got = win_take_message(msg, hwnd, min_msg, max_msg, (remove & 1u) != 0u, NULL);
+    return win_ret(c, 5u, got ? 1u : 0u);
+}
+
+static int win_get_message(CpuState *c) {
+    uint32_t msg = arg(c, 0), hwnd = arg(c, 1), min_msg = arg(c, 2), max_msg = arg(c, 3);
+    uint32_t kind = 0u;
+    if (win_take_message(msg, hwnd, min_msg, max_msg, 1, &kind)) {
+        return win_ret(c, 4u, kind == WIN32_WM_QUIT ? 0u : 1u);
+    }
+    /* Blocking GetMessage would freeze the interpreter.  Report a harmless
+     * WM_NULL and return 1 so a message loop keeps spinning its frame. */
+    (void)win_fill_message(msg, 0u, WIN32_WM_NULL, 0u, 0u);
+    return win_ret(c, 4u, 1u);
+}
+
+static int win_dispatch_message(CpuState *c) {
     uint32_t p = arg(c, 0);
+    if (!gw_valid(p, 16u)) return win_ret(c, 1u, 0u);
     uint32_t hwnd = gr32(p), msg = gr32(p + 4u), wp = gr32(p + 8u), lp = gr32(p + 12u);
     uint32_t r = 0u;
-    if (g_main_wndproc) {
-        uint32_t args[4];
-        args[0] = hwnd; args[1] = msg; args[2] = wp; args[3] = lp;
+    uint32_t args[4];
+    args[0] = hwnd; args[1] = msg; args[2] = wp; args[3] = lp;
+    if (msg == WIN32_WM_TIMER && lp != 0u) {
+        r = tmnf_core_call_guest(lp, args, 4);
+    } else if (g_main_wndproc) {
         r = tmnf_core_call_guest(g_main_wndproc, args, 4);
     }
     return win_ret(c, 1u, r);
 }
-static int win_send_message_w(CpuState *c) {
+
+static int win_send_message(CpuState *c) {
     uint32_t hwnd = arg(c, 0), msg = arg(c, 1), wp = arg(c, 2), lp = arg(c, 3);
     uint32_t r = 0u;
     if (g_main_wndproc && hwnd == g_main_hwnd) {
@@ -1799,6 +1927,21 @@ static int win_send_message_w(CpuState *c) {
         r = tmnf_core_call_guest(g_main_wndproc, args, 4);
     }
     return win_ret(c, 4u, r);
+}
+
+static int win_sleep(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
+static int win_sleep_ex(CpuState *c) { (void)arg(c, 0); (void)arg(c, 1); return win_ret(c, 2u, 0u); }
+static int win_wait_for_single(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1);
+    return win_ret(c, 2u, 0u);
+}
+static int win_wait_for_single_ex(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2);
+    return win_ret(c, 3u, 0u);
+}
+static int win_msg_wait_multi(CpuState *c) {
+    for (int i = 0; i < 5; i++) (void)arg(c, i);
+    return win_ret(c, 5u, 0u);
 }
 static int win_char_upper_w(CpuState *c) {
     uint32_t p = arg(c, 0);
@@ -2052,6 +2195,367 @@ static int win_al_get_string(CpuState *c) {
 }
 static int win_al_source_play(CpuState *c) { (void)arg(c, 0); return win_ret_cdecl(c, 0u); }
 
+/* ---- OpenAL32 routing into App/Audio/TMNFAudio.h ------------------------- */
+
+static void *oa_ptr(uint32_t addr) {
+    if (addr == 0u || !g_tmnf_guest_base || addr >= g_tmnf_guest_size) return NULL;
+    return g_tmnf_guest_base + addr;
+}
+
+static const void *oa_bytes(uint32_t addr, uint32_t len) {
+    if (addr == 0u || !g_tmnf_guest_base || addr >= g_tmnf_guest_size) return NULL;
+    if (len > g_tmnf_guest_size - addr) return NULL;
+    return g_tmnf_guest_base + addr;
+}
+
+static const char *oa_cstr(uint32_t addr) {
+    return (const char *)oa_ptr(addr);
+}
+
+static float oa_f32(uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static ALCdevice *oa_device(uint32_t handle) {
+    return handle == WIN32_OPENAL_DEVICE_HANDLE ? g_oa_device : NULL;
+}
+
+static ALCcontext *oa_context(uint32_t handle) {
+    return handle == WIN32_OPENAL_CONTEXT_HANDLE ? g_oa_context : NULL;
+}
+
+static uint32_t oa_guest_string(const char *s) {
+    if (!s) return 0u;
+    size_t n = strlen(s);
+    if (n >= WIN32_OPENAL_STR_SLOT) n = WIN32_OPENAL_STR_SLOT - 1u;
+    for (int i = 0; i < g_oa_str_count; i++) {
+        if (strlen(g_oa_str_text[i]) == n && strncmp(g_oa_str_text[i], s, n) == 0) {
+            return WIN32_OPENAL_STR_BASE + (uint32_t)i * WIN32_OPENAL_STR_SLOT;
+        }
+    }
+    if (g_oa_str_count >= WIN32_OPENAL_STR_MAX) {
+        return WIN32_OPENAL_STR_BASE + (uint32_t)(WIN32_OPENAL_STR_MAX - 1) * WIN32_OPENAL_STR_SLOT;
+    }
+    int slot = g_oa_str_count++;
+    memcpy(g_oa_str_text[slot], s, n);
+    g_oa_str_text[slot][n] = '\0';
+    uint32_t addr = WIN32_OPENAL_STR_BASE + (uint32_t)slot * WIN32_OPENAL_STR_SLOT;
+    if (!gw_valid(addr, (uint32_t)n + 1u)) return 0u;
+    for (size_t i = 0u; i <= n; i++) gw8(addr + (uint32_t)i, (uint8_t)s[i]);
+    return addr;
+}
+
+static uint32_t win_openal_dispatch(CpuState *c, const char *name) {
+    if (!name) return 0u;
+    uint32_t a0 = arg(c, 0), a1 = arg(c, 1), a2 = arg(c, 2), a3 = arg(c, 3),
+             a4 = arg(c, 4), a5 = arg(c, 5);
+
+    /* ALC */
+    if (strcasecmp(name, "alcOpenDevice") == 0) {
+        ALCdevice *d = alcOpenDevice((const ALCchar *)oa_cstr(a0));
+        g_oa_device = d;
+        return win_ret_cdecl(c, d ? WIN32_OPENAL_DEVICE_HANDLE : 0u);
+    }
+    if (strcasecmp(name, "alcCloseDevice") == 0) {
+        ALCdevice *d = oa_device(a0);
+        ALCboolean r = alcCloseDevice(d);
+        if (r && d && d == g_oa_device) {
+            g_oa_device = NULL;
+            g_oa_context = NULL;
+        }
+        return win_ret_cdecl(c, (uint32_t)r);
+    }
+    if (strcasecmp(name, "alcCreateContext") == 0) {
+        ALCcontext *ctx = alcCreateContext(oa_device(a0), (const ALCint *)oa_ptr(a1));
+        g_oa_context = ctx;
+        return win_ret_cdecl(c, ctx ? WIN32_OPENAL_CONTEXT_HANDLE : 0u);
+    }
+    if (strcasecmp(name, "alcMakeContextCurrent") == 0) {
+        ALCcontext *ctx = a0 == 0u ? NULL : oa_context(a0);
+        return win_ret_cdecl(c, (uint32_t)alcMakeContextCurrent(ctx));
+    }
+    if (strcasecmp(name, "alcDestroyContext") == 0) {
+        ALCcontext *ctx = oa_context(a0);
+        alcDestroyContext(ctx);
+        if (ctx && ctx == g_oa_context) g_oa_context = NULL;
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alcProcessContext") == 0) {
+        alcProcessContext(oa_context(a0));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alcSuspendContext") == 0) {
+        alcSuspendContext(oa_context(a0));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alcGetError") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alcGetError(oa_device(a0)));
+    }
+    if (strcasecmp(name, "alcGetString") == 0) {
+        const ALCchar *s = alcGetString(oa_device(a0), (ALCenum)a1);
+        return win_ret_cdecl(c, oa_guest_string(s));
+    }
+    if (strcasecmp(name, "alcGetIntegerv") == 0) {
+        alcGetIntegerv(oa_device(a0), (ALCenum)a1, (ALCsizei)a2, (ALCint *)oa_ptr(a3));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alcIsExtensionPresent") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alcIsExtensionPresent(oa_device(a0), oa_cstr(a1)));
+    }
+    if (strcasecmp(name, "alcGetProcAddress") == 0) {
+        (void)alcGetProcAddress(oa_device(a0), oa_cstr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alcGetCurrentContext") == 0) {
+        ALCcontext *ctx = alcGetCurrentContext();
+        return win_ret_cdecl(c, (ctx && ctx == g_oa_context) ? WIN32_OPENAL_CONTEXT_HANDLE : 0u);
+    }
+    if (strcasecmp(name, "alcGetContextsDevice") == 0) {
+        ALCdevice *d = alcGetContextsDevice(oa_context(a0));
+        return win_ret_cdecl(c, (d && d == g_oa_device) ? WIN32_OPENAL_DEVICE_HANDLE : 0u);
+    }
+    if (strcasecmp(name, "alcCaptureOpenDevice") == 0) {
+        ALCdevice *d = alcCaptureOpenDevice(oa_cstr(a0), (ALCuint)a1, (ALCenum)a2, (ALCsizei)a3);
+        return win_ret_cdecl(c, (d && d == g_oa_device) ? WIN32_OPENAL_DEVICE_HANDLE : 0u);
+    }
+    if (strcasecmp(name, "alcCaptureCloseDevice") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alcCaptureCloseDevice(oa_device(a0)));
+    }
+    if (strcasecmp(name, "alcCaptureStart") == 0) {
+        alcCaptureStart(oa_device(a0));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alcCaptureStop") == 0) {
+        alcCaptureStop(oa_device(a0));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alcCaptureSamples") == 0) {
+        alcCaptureSamples(oa_device(a0), oa_ptr(a1), (ALCsizei)a2);
+        return win_ret_cdecl(c, 0u);
+    }
+
+    /* AL */
+    if (strcasecmp(name, "alGetError") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alGetError());
+    }
+    if (strcasecmp(name, "alGetString") == 0) {
+        return win_ret_cdecl(c, oa_guest_string(alGetString((ALenum)a0)));
+    }
+    if (strcasecmp(name, "alIsExtensionPresent") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alIsExtensionPresent(oa_cstr(a0)));
+    }
+    if (strcasecmp(name, "alGetProcAddress") == 0) {
+        (void)alGetProcAddress(oa_cstr(a0));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetEnumValue") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alGetEnumValue(oa_cstr(a0)));
+    }
+    if (strcasecmp(name, "alDistanceModel") == 0) {
+        alDistanceModel((ALenum)a0);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alDopplerFactor") == 0) {
+        alDopplerFactor(oa_f32(a0));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alDopplerVelocity") == 0) {
+        alDopplerVelocity(oa_f32(a0));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSpeedOfSound") == 0) {
+        alSpeedOfSound(oa_f32(a0));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alEnable") == 0) {
+        alEnable((ALenum)a0);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alDisable") == 0) {
+        alDisable((ALenum)a0);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alIsEnabled") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alIsEnabled((ALenum)a0));
+    }
+    if (strcasecmp(name, "alGetInteger") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alGetInteger((ALenum)a0));
+    }
+    if (strcasecmp(name, "alGenSources") == 0) {
+        alGenSources((ALsizei)a0, (ALuint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alDeleteSources") == 0) {
+        alDeleteSources((ALsizei)a0, (const ALuint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGenBuffers") == 0) {
+        alGenBuffers((ALsizei)a0, (ALuint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alDeleteBuffers") == 0) {
+        alDeleteBuffers((ALsizei)a0, (const ALuint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alBufferData") == 0) {
+        const void *data = oa_bytes(a2, a3);
+        alBufferData((ALuint)a0, (ALenum)a1, data,
+                     data ? (ALsizei)a3 : 0, (ALsizei)a4);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourcei") == 0) {
+        alSourcei((ALuint)a0, (ALenum)a1, (ALint)a2);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourcef") == 0) {
+        alSourcef((ALuint)a0, (ALenum)a1, oa_f32(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSource3f") == 0) {
+        alSource3f((ALuint)a0, (ALenum)a1, oa_f32(a2), oa_f32(a3), oa_f32(a4));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSource3i") == 0) {
+        alSource3i((ALuint)a0, (ALenum)a1, (ALint)a2, (ALint)a3, (ALint)a4);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourcefv") == 0) {
+        alSourcefv((ALuint)a0, (ALenum)a1, (const ALfloat *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourceiv") == 0) {
+        alSourceiv((ALuint)a0, (ALenum)a1, (const ALint *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourcePlay") == 0) {
+        alSourcePlay((ALuint)a0);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourceStop") == 0) {
+        alSourceStop((ALuint)a0);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourcePause") == 0) {
+        alSourcePause((ALuint)a0);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourceRewind") == 0) {
+        alSourceRewind((ALuint)a0);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourcePlayv") == 0) {
+        alSourcePlayv((ALsizei)a0, (const ALuint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourceStopv") == 0) {
+        alSourceStopv((ALsizei)a0, (const ALuint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourcePausev") == 0) {
+        alSourcePausev((ALsizei)a0, (const ALuint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourceRewindv") == 0) {
+        alSourceRewindv((ALsizei)a0, (const ALuint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourceQueueBuffers") == 0) {
+        alSourceQueueBuffers((ALuint)a0, (ALsizei)a1, (const ALuint *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alSourceUnqueueBuffers") == 0) {
+        alSourceUnqueueBuffers((ALuint)a0, (ALsizei)a1, (ALuint *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetSourcei") == 0) {
+        alGetSourcei((ALuint)a0, (ALenum)a1, (ALint *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetSourceiv") == 0) {
+        alGetSourceiv((ALuint)a0, (ALenum)a1, (ALint *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetSourcef") == 0) {
+        alGetSourcef((ALuint)a0, (ALenum)a1, (ALfloat *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetSourcefv") == 0) {
+        alGetSourcefv((ALuint)a0, (ALenum)a1, (ALfloat *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alIsSource") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alIsSource((ALuint)a0));
+    }
+    if (strcasecmp(name, "alIsBuffer") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alIsBuffer((ALuint)a0));
+    }
+    if (strcasecmp(name, "alGetBufferi") == 0) {
+        alGetBufferi((ALuint)a0, (ALenum)a1, (ALint *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetBufferiv") == 0) {
+        alGetBufferiv((ALuint)a0, (ALenum)a1, (ALint *)oa_ptr(a2));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alListenerf") == 0) {
+        alListenerf((ALenum)a0, oa_f32(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alListener3f") == 0) {
+        alListener3f((ALenum)a0, oa_f32(a1), oa_f32(a2), oa_f32(a3));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alListenerfv") == 0) {
+        alListenerfv((ALenum)a0, (const ALfloat *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alListeneri") == 0) {
+        alListeneri((ALenum)a0, (ALint)a1);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alListener3i") == 0) {
+        alListener3i((ALenum)a0, (ALint)a1, (ALint)a2, (ALint)a3);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alListeneriv") == 0) {
+        alListeneriv((ALenum)a0, (const ALint *)oa_ptr(a1));
+        return win_ret_cdecl(c, 0u);
+    }
+
+    /* Extra OpenAL entry points in the import table: safe zero defaults. */
+    if (strcasecmp(name, "alGetListenerf") == 0 ||
+        strcasecmp(name, "alGetListeneri") == 0 ||
+        strcasecmp(name, "alGetBufferf") == 0 ||
+        strcasecmp(name, "alGetBufferfv") == 0) {
+        if (a1) gw32(a1, 0u);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetListenerfv") == 0 || strcasecmp(name, "alGetListeneriv") == 0) {
+        if (a1) for (uint32_t i = 0u; i < 6u; i++) gw32(a1 + i * 4u, 0u);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetListener3f") == 0) {
+        if (a1) gw32(a1, 0u);
+        if (a2) gw32(a2, 0u);
+        if (a3) gw32(a3, 0u);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alGetSource3f") == 0) {
+        if (a2) gw32(a2, 0u);
+        if (a3) gw32(a3, 0u);
+        if (a4) gw32(a4, 0u);
+        return win_ret_cdecl(c, 0u);
+    }
+    if (strcasecmp(name, "alBufferf") == 0 || strcasecmp(name, "alBuffer3f") == 0 ||
+        strcasecmp(name, "alBufferi") == 0 || strcasecmp(name, "alBuffer3i") == 0) {
+        return win_ret_cdecl(c, 0u);
+    }
+    (void)a5;
+    return win_ret_cdecl(c, 0u);
+}
+
 /* winmm extras */
 static int win_time_get_dev_caps(CpuState *c) {
     uint32_t p = arg(c, 0);
@@ -2233,11 +2737,16 @@ static const Win32Def g_defs[] = {
     U_FN("GetWindowLongA", 2, win_get_window_long_w),
     U_FN("SetWindowLongW", 3, win_set_window_long_w),
     U_FN("SetWindowLongA", 3, win_set_window_long_w),
-    U_FN("PeekMessageW", 5, win_peak_message_w),
-    U_FN("DispatchMessageW", 1, win_dispatch_message_w),
-    U_FN("SendMessageW", 4, win_send_message_w),
-    U_SIMPLE("DispatchMessageA", 1, 0u),
-    U_SIMPLE("SendMessageA", 4, 0u),
+    U_FN("PeekMessageW", 5, win_peak_message),
+    U_FN("PeekMessageA", 5, win_peak_message),
+    U_FN("GetMessageW", 4, win_get_message),
+    U_FN("GetMessageA", 4, win_get_message),
+    U_FN("DispatchMessageW", 1, win_dispatch_message),
+    U_FN("DispatchMessageA", 1, win_dispatch_message),
+    U_FN("SendMessageW", 4, win_send_message),
+    U_FN("SendMessageA", 4, win_send_message),
+    U_FN("SetTimer", 4, win_set_timer),
+    U_FN("KillTimer", 2, win_kill_timer),
     U_SIMPLE("DefWindowProcA", 4, 0u),
     U_FN("CharUpperW", 1, win_char_upper_w),
     U_FN("CharUpperA", 1, win_char_upper_a),
@@ -2561,10 +3070,10 @@ static const Win32Def g_defs[] = {
     K_SIMPLE("ResetEvent", 1, 1u),
     K_SIMPLE("CreateMutexA", 3, 0x00020002u),
     K_SIMPLE("CreateMutexW", 3, 0x00020002u),
-    K_SIMPLE("WaitForSingleObject", 2, 0u),
-    K_SIMPLE("WaitForSingleObjectEx", 3, 0u),
-    K_SIMPLE("Sleep", 1, 0u),
-    K_SIMPLE("SleepEx", 2, 0u),
+    K_FN("WaitForSingleObject", 2, win_wait_for_single),
+    K_FN("WaitForSingleObjectEx", 3, win_wait_for_single_ex),
+    K_FN("Sleep", 1, win_sleep),
+    K_FN("SleepEx", 2, win_sleep_ex),
     K_FN("CreateThread", 6, win_create_thread),
     K_SIMPLE("ResumeThread", 1, 1u),
     K_SIMPLE("SuspendThread", 1, 0u),
@@ -2693,23 +3202,23 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("LoadImageW", 6, 0x00300003u),
     U_SIMPLE("LoadAcceleratorsW", 2, 0u),
     U_SIMPLE("GetIconInfo", 2, 0u),
-    U_SIMPLE("SetTimer", 4, 1u),
-    U_SIMPLE("KillTimer", 2, 1u),
+    U_FN("SetTimer", 4, win_set_timer),
+    U_FN("KillTimer", 2, win_kill_timer),
     U_SIMPLE("GetWindowLongW", 2, 0u),
     U_SIMPLE("SetWindowLongW", 3, 0u),
-    U_FN("PeekMessageW", 5, win_peek_message_w),
-    U_SIMPLE("PeekMessageA", 5, 0u),
-    U_SIMPLE("GetMessageA", 4, 0u),
-    U_SIMPLE("GetMessageW", 4, 0u),
+    U_FN("PeekMessageW", 5, win_peak_message),
+    U_FN("PeekMessageA", 5, win_peak_message),
+    U_FN("GetMessageA", 4, win_get_message),
+    U_FN("GetMessageW", 4, win_get_message),
     U_SIMPLE("TranslateMessage", 1, 0u),
     U_SIMPLE("TranslateAcceleratorW", 3, 0u),
-    U_SIMPLE("DispatchMessageW", 1, 0u),
-    U_SIMPLE("DispatchMessageA", 1, 0u),
-    U_SIMPLE("SendMessageW", 4, 0u),
+    U_FN("DispatchMessageW", 1, win_dispatch_message),
+    U_FN("DispatchMessageA", 1, win_dispatch_message),
+    U_FN("SendMessageW", 4, win_send_message),
     U_SIMPLE("DefWindowProcW", 4, 0u),
     U_FN("PostQuitMessage", 1, win_post_quit),
     U_SIMPLE("PostThreadMessageA", 4, 1u),
-    U_SIMPLE("MsgWaitForMultipleObjects", 5, 0u),
+    U_FN("MsgWaitForMultipleObjects", 5, win_msg_wait_multi),
     U_SIMPLE("GetAsyncKeyState", 1, 0u),
     U_SIMPLE("CharUpperW", 1, 0u),
     U_FN("MessageBoxW", 4, win_message_box_w),
@@ -3360,6 +3869,13 @@ void tmnf_win32_reset(const char *game_root) {
     g_main_hwnd = WIN32_MAIN_HWND;
     g_quit_posted = 0;
     g_quit_delivered = 0;
+    memset(g_timers, 0, sizeof(g_timers));
+    g_next_timer_id = 1u;
+    g_oa_device = NULL;
+    g_oa_context = NULL;
+    g_oa_str_count = 0;
+    memset(g_oa_str_text, 0, sizeof(g_oa_str_text));
+    tmnf_dinput8_reset();
     g_main_wndproc = 0u;
     g_main_title[0] = '\0';
     g_cursor_x = 400;
@@ -3497,7 +4013,9 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     uint32_t in_eax = c->gpr[REG_EAX];
     int handled = 1;
 
-    if (!imp->def) {
+    if (imp->def && strcasecmp(imp->dll, "OpenAL32.dll") == 0) {
+        handled = (int)win_openal_dispatch(c, imp->name);
+    } else if (!imp->def) {
         g_missing_calls++;
         g_missing_total++;
         record_missing(imp->dll, imp->name);
@@ -3583,6 +4101,268 @@ int tmnf_win32_fls_self_test(char *log, size_t log_cap) {
                  "FlsFree=%u FlsGetValue(after free)=0x%08X",
                  pass ? "PASS" : "FAIL", idx, set_ok, got1, got1b, got2, free_ok, got3);
     }
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+static uint32_t openal_self_proc(uint32_t th_gpa, uint32_t hmod, const char *name, uint32_t name_addr) {
+    guest_write_cstr(name_addr, name, 48u);
+    uint32_t args[2];
+    args[0] = hmod;
+    args[1] = name_addr;
+    CpuState c;
+    return win_self_call(&c, th_gpa, args, 2);
+}
+
+int tmnf_win32_openal_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "OpenAL self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    tmnf_audio_clear_log();
+
+    CpuState c;
+    uint32_t th_load = tmnf_win32_register_import("KERNEL32.dll", "LoadLibraryA");
+    uint32_t th_gpa = tmnf_win32_register_import("KERNEL32.dll", "GetProcAddress");
+    uint32_t name_addr = 0x00090000u;
+    uint32_t args[8];
+    guest_write_cstr(name_addr, "OPENAL32.dll", 64u);
+    args[0] = name_addr;
+    uint32_t hmod = win_self_call(&c, th_load, args, 1);
+
+    static const char *const proc_names[] = {
+        "alcOpenDevice", "alcCreateContext", "alcMakeContextCurrent",
+        "alcDestroyContext", "alcCloseDevice",
+        "alGetError", "alGetString",
+        "alGenBuffers", "alBufferData", "alDeleteBuffers",
+        "alGenSources", "alSourcei", "alSourcef", "alSourcePlay",
+        "alGetSourcei", "alSourceStop", "alDeleteSources"
+    };
+    enum { OPENAL_PROC_COUNT = 17 };
+    uint32_t th[OPENAL_PROC_COUNT];
+    int resolved = 0;
+    for (int i = 0; i < OPENAL_PROC_COUNT; i++) {
+        th[i] = openal_self_proc(th_gpa, hmod, proc_names[i],
+                                 0x00090200u + (uint32_t)i * 48u);
+        if (th[i]) resolved++;
+    }
+
+    uint32_t device = 0u, context = 0u, current = 0u, err0 = 1u;
+    char version[64];
+    version[0] = '\0';
+    if (hmod && resolved == OPENAL_PROC_COUNT) {
+        args[0] = 0u;
+        device = win_self_call(&c, th[0], args, 1);
+        args[0] = device; args[1] = 0u;
+        context = win_self_call(&c, th[1], args, 2);
+        args[0] = context;
+        current = win_self_call(&c, th[2], args, 1);
+        err0 = win_self_call(&c, th[5], NULL, 0);
+    }
+    if (err0 == 0u) {
+        args[0] = AL_VERSION;
+        uint32_t vp = win_self_call(&c, th[6], args, 1);
+        if (vp) guest_cstr(vp, version, sizeof(version));
+    }
+
+    uint32_t pbuf = 0x00091000u, psrc = 0x00091004u, pstate = 0x00091008u;
+    uint32_t pcm = 0x00092000u;
+    const uint32_t rate = 44100u, samples = 11025u;
+    uint32_t buf = 0u, src = 0u, state = 0u, err_buf = 1u, err_play = 1u;
+    if (err0 == 0u) {
+        args[0] = 1u; args[1] = pbuf;
+        (void)win_self_call(&c, th[7], args, 2);
+        buf = gr32(pbuf);
+        for (uint32_t i = 0u; i < samples; i++) {
+            int16_t s = ((i / 50u) & 1u) ? (int16_t)6000 : (int16_t)-6000;
+            gw16(pcm + i * 2u, (uint16_t)s);
+        }
+        args[0] = buf; args[1] = AL_FORMAT_MONO16; args[2] = pcm;
+        args[3] = samples * 2u; args[4] = rate;
+        (void)win_self_call(&c, th[8], args, 5);
+        err_buf = win_self_call(&c, th[5], NULL, 0);
+        args[0] = 1u; args[1] = psrc;
+        (void)win_self_call(&c, th[10], args, 2);
+        src = gr32(psrc);
+        args[0] = src; args[1] = AL_BUFFER; args[2] = buf;
+        (void)win_self_call(&c, th[11], args, 3);
+        float gain = 0.2f;
+        uint32_t gain_bits;
+        memcpy(&gain_bits, &gain, sizeof(gain_bits));
+        args[0] = src; args[1] = AL_GAIN; args[2] = gain_bits;
+        (void)win_self_call(&c, th[12], args, 3);
+        args[0] = src;
+        (void)win_self_call(&c, th[13], args, 1);
+        args[0] = src; args[1] = AL_SOURCE_STATE; args[2] = pstate;
+        (void)win_self_call(&c, th[14], args, 3);
+        state = gr32(pstate);
+        err_play = win_self_call(&c, th[5], NULL, 0);
+    }
+
+    const char *alog = tmnf_audio_last_log();
+    int alog_ok = (alog && strstr(alog, "[audio] source") && strstr(alog, "start")) ? 1 : 0;
+    int version_ok = (strcmp(version, "1.1") == 0) ? 1 : 0;
+    int pass = (hmod != 0u && resolved == OPENAL_PROC_COUNT &&
+                device != 0u && context != 0u && current == 1u &&
+                buf != 0u && src != 0u && state == (uint32_t)AL_PLAYING &&
+                err0 == 0u && err_buf == 0u && err_play == 0u &&
+                version_ok && alog_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "OpenAL self-test %s: LoadLibrary=0x%08X GetProcAddress=%d/%d "
+                 "device=0x%08X context=0x%08X current=%u buffer=%u source=%u "
+                 "state=0x%04X error=%u version=\"%s\" audio_log=%s (%s)\n",
+                 pass ? "PASS" : "FAIL", hmod, resolved, (int)OPENAL_PROC_COUNT,
+                 device, context, current, buf, src, state, err_play, version,
+                 alog_ok ? "PASS" : "FAIL",
+                 alog_ok ? "audio PASS: source start logged" : "audio log missing");
+    }
+
+    if (hmod && resolved == OPENAL_PROC_COUNT) {
+        args[0] = src; (void)win_self_call(&c, th[15], args, 1);
+        args[0] = 1u; args[1] = psrc; (void)win_self_call(&c, th[16], args, 2);
+        args[0] = 1u; args[1] = pbuf; (void)win_self_call(&c, th[9], args, 2);
+        args[0] = 0u; (void)win_self_call(&c, th[2], args, 1);
+        args[0] = context; (void)win_self_call(&c, th[3], args, 1);
+        args[0] = device; (void)win_self_call(&c, th[4], args, 1);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+int tmnf_win32_loop_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 loop self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+
+    uint32_t th_peek_w = tmnf_win32_register_import("user32.dll", "PeekMessageW");
+    uint32_t th_peek_a = tmnf_win32_register_import("user32.dll", "PeekMessageA");
+    uint32_t th_get_a = tmnf_win32_register_import("user32.dll", "GetMessageA");
+    uint32_t th_get_w = tmnf_win32_register_import("user32.dll", "GetMessageW");
+    uint32_t th_disp_w = tmnf_win32_register_import("user32.dll", "DispatchMessageW");
+    uint32_t th_disp_a = tmnf_win32_register_import("user32.dll", "DispatchMessageA");
+    uint32_t th_set_timer = tmnf_win32_register_import("user32.dll", "SetTimer");
+    uint32_t th_kill_timer = tmnf_win32_register_import("user32.dll", "KillTimer");
+    uint32_t th_post_quit = tmnf_win32_register_import("user32.dll", "PostQuitMessage");
+    uint32_t th_sleep = tmnf_win32_register_import("kernel32.dll", "Sleep");
+    uint32_t th_wait = tmnf_win32_register_import("kernel32.dll", "WaitForSingleObject");
+    uint32_t th_tick = tmnf_win32_register_import("kernel32.dll", "GetTickCount");
+    uint32_t th_qpc = tmnf_win32_register_import("kernel32.dll", "QueryPerformanceCounter");
+    (void)th_get_w;
+
+    CpuState c;
+    uint32_t msg = 0x00080000u;
+    uint32_t qpc_addr = 0x00080040u;
+    uint32_t args[8];
+    args[0] = msg; args[1] = 0u; args[2] = 0u; args[3] = 0u; args[4] = 1u;
+    uint32_t peek_w_empty = win_self_call(&c, th_peek_w, args, 5);
+    uint32_t peek_a_empty = win_self_call(&c, th_peek_a, args, 5);
+    args[0] = msg; args[1] = 0u; args[2] = 0u; args[3] = 0u;
+    uint32_t get_first = win_self_call(&c, th_get_a, args, 4);
+    uint32_t get_first_msg = gr32(msg + 4u);
+    args[0] = 0u; args[1] = 0u; args[2] = 50u; args[3] = 0u;
+    uint32_t timer_id = win_self_call(&c, th_set_timer, args, 4);
+    args[0] = 0u; args[1] = timer_id;
+    uint32_t kill_first = win_self_call(&c, th_kill_timer, args, 2);
+    uint32_t kill_again = win_self_call(&c, th_kill_timer, args, 2);
+
+    double start_ms = now_ms();
+    uint32_t tick_start = win_self_call(&c, th_tick, NULL, 0);
+    args[0] = qpc_addr;
+    (void)win_self_call(&c, th_qpc, args, 1);
+    uint64_t qpc_start = gr64(qpc_addr);
+
+    int iterations = 1000;
+    int peek_zero = 1, get_one = 1, timer_ok = 1, sleep_ok = 1, wait_ok = 1;
+    for (int i = 0; i < iterations; i++) {
+        args[0] = msg; args[1] = 0u; args[2] = 0u; args[3] = 0u; args[4] = 1u;
+        if (win_self_call(&c, th_peek_w, args, 5) != 0u) peek_zero = 0;
+        if ((i & 1) == 0) {
+            if (win_self_call(&c, th_peek_a, args, 5) != 0u) peek_zero = 0;
+        }
+        args[0] = msg; args[1] = 0u; args[2] = 0u; args[3] = 0u;
+        uint32_t gm = win_self_call(&c, th_get_a, args, 4);
+        if (gm != 1u || gr32(msg + 4u) != 0u) get_one = 0;
+        args[0] = msg;
+        (void)win_self_call(&c, (i & 1) ? th_disp_a : th_disp_w, args, 1);
+        args[0] = 0u; args[1] = 0u; args[2] = 50u; args[3] = 0u;
+        uint32_t id = win_self_call(&c, th_set_timer, args, 4);
+        args[0] = 0u; args[1] = id;
+        if (id == 0u || win_self_call(&c, th_kill_timer, args, 2) != 1u) timer_ok = 0;
+        args[0] = 1u;
+        if (win_self_call(&c, th_sleep, args, 1) != 0u) sleep_ok = 0;
+        args[0] = 0u; args[1] = 0u;
+        if (win_self_call(&c, th_wait, args, 2) != 0u) wait_ok = 0;
+        (void)win_self_call(&c, th_tick, NULL, 0);
+        args[0] = qpc_addr;
+        (void)win_self_call(&c, th_qpc, args, 1);
+    }
+    double elapsed_ms = now_ms() - start_ms;
+    uint32_t tick_end = win_self_call(&c, th_tick, NULL, 0);
+    args[0] = qpc_addr;
+    (void)win_self_call(&c, th_qpc, args, 1);
+    uint64_t qpc_end = gr64(qpc_addr);
+    if (tick_end <= tick_start) {
+        double until = now_ms() + 1.0;
+        while (now_ms() < until) { }
+        tick_end = win_self_call(&c, th_tick, NULL, 0);
+        elapsed_ms = now_ms() - start_ms;
+    }
+
+    args[0] = 0u;
+    (void)win_self_call(&c, th_post_quit, args, 1);
+    args[0] = msg; args[1] = 0u; args[2] = 0u; args[3] = 0u; args[4] = 1u;
+    uint32_t peek_quit = win_self_call(&c, th_peek_w, args, 5);
+    uint32_t peek_quit_msg = gr32(msg + 4u);
+    uint32_t peek_after_quit = win_self_call(&c, th_peek_w, args, 5);
+    args[0] = 0u;
+    (void)win_self_call(&c, th_post_quit, args, 1);
+    args[0] = msg; args[1] = 0u; args[2] = 0u; args[3] = 0u;
+    uint32_t get_quit = win_self_call(&c, th_get_a, args, 4);
+    uint32_t get_quit_msg = gr32(msg + 4u);
+    uint32_t get_quit_after = win_self_call(&c, th_get_a, args, 4);
+
+    int pass = (peek_w_empty == 0u && peek_a_empty == 0u &&
+                get_first == 1u && get_first_msg == 0u &&
+                timer_id != 0u && kill_first == 1u && kill_again == 0u &&
+                peek_zero && get_one && timer_ok && sleep_ok && wait_ok &&
+                elapsed_ms < 500.0 && tick_end > tick_start && qpc_end > qpc_start &&
+                peek_quit == 1u && peek_quit_msg == 0x0012u && peek_after_quit == 0u &&
+                get_quit == 0u && get_quit_msg == 0x0012u && get_quit_after == 1u) ? 1 : 0;
+
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Win32 loop self-test %s: iterations=%d elapsed_ms=%.2f "
+                 "tick=%u->%u qpc=%llu->%llu peek_remove=%u get_ret=%u get_kind=0x%04X "
+                 "timer_id=%u kill=%u kill_again=%u quit_peek=%u quit_get=%u",
+                 pass ? "PASS" : "FAIL", iterations, elapsed_ms,
+                 tick_start, tick_end,
+                 (unsigned long long)qpc_start, (unsigned long long)qpc_end,
+                 peek_w_empty, get_first, get_first_msg,
+                 timer_id, kill_first, kill_again, peek_quit, get_quit);
+    }
+
+    tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
     g_tmnf_guest_size = saved_size;
     free(temp);

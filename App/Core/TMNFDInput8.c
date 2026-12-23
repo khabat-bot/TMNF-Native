@@ -5,6 +5,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define DINPUT_MAGIC       0x44494E38u
@@ -19,6 +20,52 @@
 
 static int g_di_created = 0;
 static int g_di_devices = 0;
+static uint8_t g_di_keys[256];
+static uint8_t g_di_buttons[8];
+static int32_t g_di_dx = 0;
+static int32_t g_di_dy = 0;
+static float g_di_pointer_x = 0.5f;
+static float g_di_pointer_y = 0.5f;
+
+void tmnf_dinput8_reset(void) {
+    memset(g_di_keys, 0, sizeof(g_di_keys));
+    memset(g_di_buttons, 0, sizeof(g_di_buttons));
+    g_di_dx = 0;
+    g_di_dy = 0;
+    g_di_pointer_x = 0.5f;
+    g_di_pointer_y = 0.5f;
+    g_di_created = 0;
+    g_di_devices = 0;
+}
+
+void tmnf_dinput8_set_key(uint8_t dik, int down) {
+    g_di_keys[dik] = down ? 1u : 0u;
+}
+
+void tmnf_dinput8_release_all(void) {
+    memset(g_di_keys, 0, sizeof(g_di_keys));
+    memset(g_di_buttons, 0, sizeof(g_di_buttons));
+    g_di_dx = 0;
+    g_di_dy = 0;
+}
+
+void tmnf_dinput8_set_mouse_button(int button, int down) {
+    if (button >= 0 && button < 8) g_di_buttons[button] = down ? 1u : 0u;
+}
+
+void tmnf_dinput8_set_pointer(float nx, float ny) {
+    if (!(nx > 0.0f)) nx = 0.0f;
+    if (nx > 1.0f) nx = 1.0f;
+    if (!(ny > 0.0f)) ny = 0.0f;
+    if (ny > 1.0f) ny = 1.0f;
+    g_di_pointer_x = nx;
+    g_di_pointer_y = ny;
+}
+
+void tmnf_dinput8_move_mouse(int32_t dx, int32_t dy) {
+    g_di_dx += dx;
+    g_di_dy += dy;
+}
 
 static uint8_t *guest_base(void) { return g_tmnf_guest_base; }
 static int guest_ok(uint32_t addr, uint32_t len) {
@@ -163,7 +210,27 @@ static void dinput_dev_method(CpuState *c, uint32_t this_ptr, uint32_t slot) {
         case 8u: com_ret(c, 0u, 0u); return;
         case 9u: {
             uint32_t cb = com_arg(c, 0), ptr = com_arg(c, 1);
-            if (cb > 0u) gzero(ptr, cb > 256u ? 256u : cb);
+            if (ptr && cb > 0u) {
+                uint32_t n = cb > 256u ? 256u : cb;
+                gzero(ptr, n);
+                if (is_mouse) {
+                    if (cb >= 12u) {
+                        gw32(ptr + 0u, (uint32_t)g_di_dx);
+                        gw32(ptr + 4u, (uint32_t)g_di_dy);
+                        gw32(ptr + 8u, 0u);
+                    }
+                    uint32_t buttons = cb >= 20u ? 8u : (cb >= 16u ? 4u : 0u);
+                    for (uint32_t b = 0u; b < buttons; b++) {
+                        gw8(ptr + 12u + b, g_di_buttons[b] ? 0x80u : 0u);
+                    }
+                    g_di_dx = 0;
+                    g_di_dy = 0;
+                } else {
+                    for (uint32_t i = 0u; i < n; i++) {
+                        gw8(ptr + i, g_di_keys[i] ? 0x80u : 0u);
+                    }
+                }
+            }
             com_ret(c, 2u, 0u);
             return;
         }
@@ -262,4 +329,120 @@ void tmnf_dinput8_get_info(TmnfDInputInfo *out) {
     if (!out) return;
     out->created = g_di_created;
     out->devices = g_di_devices;
+}
+
+static uint32_t di_self_call(uint8_t id, uint32_t this_ptr, const uint32_t *args, int nargs) {
+    CpuState c;
+    memset(&c, 0, sizeof(c));
+    uint32_t esp = 0x00100000u;
+    gw32(esp, 0x00001000u);
+    gw32(esp + 4u, this_ptr);
+    for (int i = 0; i < nargs; i++) {
+        gw32(esp + 8u + (uint32_t)i * 4u, args ? args[i] : 0u);
+    }
+    c.gpr[REG_ESP] = esp;
+    (void)tmnf_dinput8_dispatch_hle(&c, id);
+    return c.gpr[REG_EAX];
+}
+
+int tmnf_dinput8_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "DInput8 self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_dinput8_reset();
+
+    uint32_t out_ptr = 0x00090000u;
+    (void)tmnf_dinput8_direct_input8_create(0u, 0x0800u, 0u, out_ptr, 0u);
+    uint32_t dinput = gr32(out_ptr);
+    uint32_t guid_addr = 0x00090100u;
+    uint32_t dev_out = 0x00090110u;
+    uint32_t args[3];
+
+    gw32(guid_addr, 0x6F1D2B61u); /* GUID_SysKeyboard */
+    args[0] = guid_addr; args[1] = dev_out; args[2] = 0u;
+    (void)di_self_call(0x80u + 3u, dinput, args, 3);
+    uint32_t kbd = gr32(dev_out);
+
+    gw32(guid_addr, 0x6F1D2B60u); /* GUID_SysMouse */
+    args[0] = guid_addr; args[1] = dev_out; args[2] = 0u;
+    (void)di_self_call(0x80u + 3u, dinput, args, 3);
+    uint32_t mouse = gr32(dev_out);
+
+    uint32_t kbuf = 0x00091000u;
+    tmnf_dinput8_set_key(0x1Eu, 1); /* DIK_A */
+    tmnf_dinput8_set_key(0x11u, 1); /* DIK_W */
+    tmnf_dinput8_set_key(0x01u, 1); /* DIK_ESCAPE */
+    uint32_t kargs[2];
+    kargs[0] = 256u; kargs[1] = kbuf;
+    (void)di_self_call(0x80u + 9u, kbd, kargs, 2);
+    uint8_t dik_a = gr8(kbuf + 0x1Eu);
+    uint8_t dik_w = gr8(kbuf + 0x11u);
+    uint8_t dik_esc = gr8(kbuf + 0x01u);
+    uint8_t dik_none = gr8(kbuf + 0x1Fu);
+
+    uint32_t mbuf = 0x00092000u;
+    tmnf_dinput8_set_mouse_button(0, 1);
+    tmnf_dinput8_set_mouse_button(2, 1);
+    tmnf_dinput8_move_mouse(12, -5);
+    tmnf_dinput8_set_pointer(0.25f, 0.75f);
+    uint32_t margs[2];
+    margs[0] = 20u; margs[1] = mbuf;
+    (void)di_self_call(0x80u + 9u, mouse, margs, 2);
+    int32_t lx1 = (int32_t)gr32(mbuf + 0u);
+    int32_t ly1 = (int32_t)gr32(mbuf + 4u);
+    int32_t lz1 = (int32_t)gr32(mbuf + 8u);
+    uint8_t mb0 = gr8(mbuf + 12u);
+    uint8_t mb1 = gr8(mbuf + 13u);
+    uint8_t mb2 = gr8(mbuf + 14u);
+    uint8_t mb3 = gr8(mbuf + 15u);
+    (void)di_self_call(0x80u + 9u, mouse, margs, 2);
+    int32_t lx2 = (int32_t)gr32(mbuf + 0u);
+    int32_t ly2 = (int32_t)gr32(mbuf + 4u);
+    uint8_t mb0b = gr8(mbuf + 12u);
+
+    tmnf_dinput8_release_all();
+    kargs[0] = 256u; kargs[1] = kbuf;
+    (void)di_self_call(0x80u + 9u, kbd, kargs, 2);
+    margs[0] = 20u; margs[1] = mbuf;
+    (void)di_self_call(0x80u + 9u, mouse, margs, 2);
+    uint8_t rel_a = gr8(kbuf + 0x1Eu);
+    uint8_t rel_btn = gr8(mbuf + 12u);
+    int32_t lx3 = (int32_t)gr32(mbuf + 0u);
+
+    int pass = (dinput != 0u && kbd != 0u && mouse != 0u &&
+                dik_a == 0x80u && dik_w == 0x80u && dik_esc == 0x80u && dik_none == 0x00u &&
+                mb0 == 0x80u && mb1 == 0x00u && mb2 == 0x80u && mb3 == 0x00u &&
+                lx1 == 12 && ly1 == -5 && lz1 == 0 &&
+                lx2 == 0 && ly2 == 0 && mb0b == 0x80u &&
+                g_di_pointer_x > 0.2499f && g_di_pointer_x < 0.2501f &&
+                g_di_pointer_y > 0.7499f && g_di_pointer_y < 0.7501f &&
+                rel_a == 0x00u && rel_btn == 0x00u && lx3 == 0) ? 1 : 0;
+
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "DInput8 self-test %s: keyboard=0x%08X mouse=0x%08X "
+                 "DIK_A=0x%02X DIK_W=0x%02X DIK_ESCAPE=0x%02X DIK_NONE=0x%02X "
+                 "mouse_buttons=0x%02X,0x%02X,0x%02X lX=%d lY=%d "
+                 "second_lX=%d second_lY=%d pointer=%.2f,%.2f "
+                 "released_A=0x%02X released_button0=0x%02X",
+                 pass ? "PASS" : "FAIL", kbd, mouse,
+                 (unsigned)dik_a, (unsigned)dik_w, (unsigned)dik_esc, (unsigned)dik_none,
+                 (unsigned)mb0, (unsigned)mb1, (unsigned)mb2,
+                 (int)lx1, (int)ly1, (int)lx2, (int)ly2,
+                 (double)g_di_pointer_x, (double)g_di_pointer_y,
+                 (unsigned)rel_a, (unsigned)rel_btn);
+    }
+
+    tmnf_dinput8_reset();
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
 }
