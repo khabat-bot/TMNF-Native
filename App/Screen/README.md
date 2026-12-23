@@ -64,10 +64,14 @@ disappears and when the app leaves the active state.
 - `rendererDelegate` — the `MTKViewDelegate` passthrough; sets
   `GameMetalCoordinator.renderer`. While it is `nil` the Metal view clears to
   a dark colour.
-- `handlers` — `start` and `stop` closures. They run on the game queue
+- `session` — `GameSession` (`App/Game/`). It owns the run state and runs
+  `StartupRunner.runAtLaunch()` on the game queue
   `com.khabat.tmnf.native.game` (qos userInitiated), never on the main thread.
-- `commands` — `GameScreenCommands { start(), stop(), isRunning }`.
-- `phase`, `logLines`, `showLog`, `startupLine`, `versionLine`, `statusLine`.
+- `handlers` — optional extra `start` / `stop` closures for the game layer.
+- `commands` — `GameScreenCommands { start(), stop(), isRunning }`; they drive
+  `session` and are safe from any thread.
+- `phase`, `gameState`, `logLines`, `showLog`, `startupLine`, `versionLine`,
+  `statusLine`, `isGameActive`.
 - `logText`, `copyLog()`, `exportLog()` — the whole log as text, clipboard
   copy and share sheet for `TMNF-Native-log.txt`.
 - UI updates after background work are posted back to the main actor.
@@ -97,10 +101,11 @@ if let model = GameScreenBridge.shared.model {
 
 ## What is not wired yet
 
-- **Game start command.** No `handlers.start` / `handlers.stop` is set. A
-  `start()` or `stop()` call only logs
-  `[game] start requested: no game start handler set yet` and the phase stays
-  `idle`. The game loop, the Win32 core and the game files are not started.
+- **Game loop.** The Start pill runs the real startup entry once through
+  `GameSession` (`StartupRunner.runAtLaunch()` on the game queue) and the
+  whole log goes to the Log panel; Stop ends the session state. The Win32
+  core has no long-running game loop yet, so the state stays `running` after
+  the startup entry returns.
 - **Real renderer delegate.** `rendererDelegate` is `nil`, so the screen shows
   a dark clear frame. `TMNFMetalRenderer` is not connected to the `MTKView`.
 - **Input sink.** `inputDelegate` is `nil`, so control events stay in the
