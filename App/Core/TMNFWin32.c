@@ -1375,7 +1375,10 @@ static int win_create_window(CpuState *c) {
     char clsname[128], t[256];
     if (cls > 0xFFFFu) guest_wstr(cls, clsname, sizeof(clsname)); else snprintf(clsname, sizeof(clsname), "#%u", cls);
     if (title) guest_wstr(title, t, sizeof(t)); else t[0] = '\0';
-    log_append("USER32 CreateWindowW(\"%s\", \"%s\")\n", clsname, t);
+    g_window_style = arg(c, 3);
+    if (!g_main_title[0]) snprintf(g_main_title, sizeof(g_main_title), "%s", t);
+    log_append("USER32 CreateWindowExW(\"%s\", \"%s\", style=0x%08X) -> hwnd=0x%08X\n",
+               clsname, t, g_window_style, g_main_hwnd);
     return win_ret(c, 12u, g_main_hwnd);
 }
 static int win_get_window_rect(CpuState *c) {
@@ -2262,8 +2265,14 @@ static int win_register_class_a(CpuState *c) {
 }
 static int win_register_class_ex_w(CpuState *c) {
     uint32_t p = arg(c, 0);
-    g_main_wndproc = gr32(p + 8u);
-    return win_register_class(c);
+    uint32_t wndproc = gr32(p + 8u);
+    uint32_t nameptr = gr32(p + 40u);
+    char name[128];
+    if (nameptr > 0xFFFFu) guest_wstr(nameptr, name, sizeof(name));
+    else snprintf(name, sizeof(name), "#%u", nameptr);
+    g_main_wndproc = wndproc;
+    log_append("USER32 RegisterClassExW(\"%s\", wndProc=0x%08X)\n", name, wndproc);
+    return win_ret(c, 1u, 0xC001u);
 }
 static int win_create_window_a(CpuState *c) {
     uint32_t cls = arg(c, 1), title = arg(c, 2);
@@ -2272,7 +2281,8 @@ static int win_create_window_a(CpuState *c) {
     if (title) guest_cstr(title, t, sizeof(t)); else t[0] = '\0';
     g_window_style = arg(c, 3);
     if (!g_main_title[0]) snprintf(g_main_title, sizeof(g_main_title), "%s", t);
-    log_append("USER32 CreateWindowExA(\"%s\", \"%s\")\n", clsname, t);
+    log_append("USER32 CreateWindowExA(\"%s\", \"%s\", style=0x%08X) -> hwnd=0x%08X\n",
+               clsname, t, g_window_style, g_main_hwnd);
     return win_ret(c, 12u, g_main_hwnd);
 }
 static int win_get_window_text_w(CpuState *c) {

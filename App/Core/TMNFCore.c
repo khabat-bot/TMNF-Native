@@ -508,6 +508,10 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     c->gpr[REG_EBP] = TMNF_SELF_TEST_STACK_TOP - 4u;
     mem_w32(c, TMNF_SELF_TEST_STACK_TOP - 4u, HOST_RETURN_ADDR);
     c->eip = info.entry_point;
+    if (!synthetic) {
+        startup_log_append("[game] start: entry=0x%08X image=0x%08X sections=%u imports=%d (running the exe entry)\n",
+                           info.entry_point, info.image_base, info.section_count, info.imports_resolved);
+    }
 
     tmnf_core_clear_frame_stop();
     uint64_t start_insn = c->insn_count;
@@ -550,6 +554,10 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         break;
     }
 
+    if (!synthetic) {
+        startup_log_append("[game] stop: stop=%u eip=0x%08X instructions=%llu\n",
+                           stop, c->eip, (unsigned long long)(c->insn_count - start_insn));
+    }
     tmnf_core_set_callbacks(NULL);
 
     TmnfWin32Stats stats;
