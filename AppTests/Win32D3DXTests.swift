@@ -78,9 +78,45 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(out.contains("D3DXFilterTexture(arg-count stub)"), out)
         XCTAssertTrue(out.contains("D3DXLoadSurfaceFromMemory(arg-count stub)"), out)
         XCTAssertTrue(out.contains("D3DXVec3Project(arg-count stub)"), out)
-        XCTAssertTrue(out.contains("D3DXAssembleShader(arg-count stub)"), out)
+        XCTAssertTrue(out.contains("D3DXAssembleShader(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXQuaternionSquad(arg-count stub)"), out)
         XCTAssertTrue(out.contains("D3DXPlaneFromPoints(arg-count stub)"), out)
         XCTAssertTrue(out.contains("D3DXPlaneTransform(arg-count stub)"), out)
+    }
+
+    func testD3DXAssembleShaderVs20() {
+        // 0.15.6: D3DXAssembleShader assembles a small vs_2_0 shader (7 args,
+        // D3DX buffer returned through ppShader) and its log line lists the
+        // shader source.
+        var logBuf = [CChar](repeating: 0, count: 16384)
+        var result = [CChar](repeating: 0, count: 1024)
+        let ok = logBuf.withUnsafeMutableBufferPointer { lp in
+            result.withUnsafeMutableBufferPointer { rp in
+                tmnf_win32_set_log(lp.baseAddress, lp.count)
+                let r = tmnf_win32_d3dx_assemble_self_test(rp.baseAddress, rp.count)
+                return r
+            }
+        }
+        tmnf_win32_set_log(nil, 0)
+        let log = String(cString: logBuf)
+        let res = String(cString: result)
+        XCTAssertEqual(ok, 1, res)
+        XCTAssertTrue(res.contains("D3DX assemble self-test PASS"), res)
+        XCTAssertTrue(res.contains("first=0xFFFE0200"), res)
+        XCTAssertTrue(res.contains("dcl=0x0200001F"), res)
+        XCTAssertTrue(res.contains("usage=5"), res)
+        XCTAssertTrue(res.contains("def=0x05000051"), res)
+        XCTAssertTrue(res.contains("mov=0x02000001"), res)
+        XCTAssertTrue(res.contains("src=0x10E40000"), res)
+        XCTAssertTrue(res.contains("end=0x0000FFFF"), res)
+        XCTAssertTrue(res.contains("tokens=20"), res)
+        XCTAssertTrue(res.contains("esp=0x100020"), res)
+        // The handler log line lists the shader source.
+        XCTAssertTrue(log.contains("d3dx9_30.dll!D3DXAssembleShader"), log)
+        XCTAssertTrue(log.contains("d3dx9_30.dll shader source"), log)
+        XCTAssertTrue(log.contains("vs_2_0"), log)
+        XCTAssertTrue(log.contains("dcl_position v0"), log)
+        XCTAssertTrue(log.contains("mov oPos, v0"), log)
+        XCTAssertTrue(log.contains("d3dx9_30.dll!D3DXAssembleShader -> S_OK"), log)
     }
 }

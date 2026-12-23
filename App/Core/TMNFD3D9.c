@@ -65,6 +65,10 @@ void tmnf_d3d9_set_fps_cap(uint32_t fps) {
 #define D3D9_STUB_BASE   0x000A0000u
 #define D3D9_DEV_STUB    0x000A0100u
 #define D3D9_STUB_STRIDE 8u
+/* ID3DXBuffer vtable + five stubs (QueryInterface, AddRef, Release,
+ * GetBufferPointer, GetBufferSize) used by D3DXAssembleShader (0.15.6). */
+#define D3DX9_BUFFER_VTABLE 0x000A0C00u
+#define D3DX9_BUFFER_STUB   0x000A0D00u
 
 static uint8_t *guest_base(void) { return g_tmnf_guest_base; }
 static int guest_ok(uint32_t addr, uint32_t len) {
@@ -127,6 +131,10 @@ static void d3d9_init_if_needed(void) {
     for (uint32_t slot = 0u; slot < 119u; slot++) {
         build_stub(D3D9_DEV_STUB + slot * D3D9_STUB_STRIDE, (uint8_t)(0x80u + slot));
         gw32(D3D9_DEV_VTABLE + slot * 4u, D3D9_DEV_STUB + slot * D3D9_STUB_STRIDE);
+    }
+    for (uint32_t slot = 0u; slot < 5u; slot++) {
+        build_stub(D3DX9_BUFFER_STUB + slot * D3D9_STUB_STRIDE, (uint8_t)(0x80u + slot));
+        gw32(D3DX9_BUFFER_VTABLE + slot * 4u, D3DX9_BUFFER_STUB + slot * D3D9_STUB_STRIDE);
     }
     gw32(D3D9_OBJ + 0u, D3D9_VTABLE);
     gw32(D3D9_OBJ + 4u, D3D9_MAGIC);
@@ -314,6 +322,8 @@ typedef struct {
     int32_t vs_const_b[16];
     int32_t ps_const_i[16 * 4];
     int32_t ps_const_b[16];
+    float material[17];
+    int material_set;
 } D3D9DeviceState;
 
 static D3D9Texture g_d3d9_tex[D3D9_MAX_TEX];
@@ -339,6 +349,7 @@ static int g_d3d9_capture_next = 0;
 static uint32_t g_d3d9_draw_calls_total = 0;
 static uint32_t g_d3d9_vertices_total = 0;
 static uint32_t g_d3d9_textures_created = 0;
+static int g_d3d9_material_logged = 0;
 
 static char g_d3d9_missing_names[D3D9_MAX_MISSING_NAMES][64];
 static uint32_t g_d3d9_missing_counts[D3D9_MAX_MISSING_NAMES];
@@ -506,6 +517,8 @@ static uint32_t d3d9_guest_alloc(uint32_t size) {
     return 0u;
 }
 
+static void d3d9_free_d3dx_buffers(void);
+
 static void d3d9_free_resources(void) {
     for (int i = 0; i < D3D9_MAX_TEX; i++) {
         if (g_d3d9_tex[i].rgba) { free(g_d3d9_tex[i].rgba); g_d3d9_tex[i].rgba = NULL; }
@@ -517,11 +530,13 @@ static void d3d9_free_resources(void) {
     memset(g_d3d9_vdecl, 0, sizeof(g_d3d9_vdecl));
     memset(g_d3d9_vs, 0, sizeof(g_d3d9_vs));
     memset(g_d3d9_ps, 0, sizeof(g_d3d9_ps));
+    d3d9_free_d3dx_buffers();
     g_d3d9_frame_vert_count = 0;
     g_d3d9_frame_draw_count = 0;
     g_d3d9_textures_created = 0;
     g_d3d9_draw_calls_total = 0;
     g_d3d9_vertices_total = 0;
+    g_d3d9_material_logged = 0;
 }
 
 static void d3d9_reset_state(void) {
@@ -1590,11 +1605,57 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
 #define D3D9_QUERY_BASE (D3D9_STATEMB_BASE + D3D9_MAX_STATEMB * D3D9_RES_STRIDE)
 #define D3D9_TYPE_STATEMB 9u
 #define D3D9_TYPE_QUERY 10u
+#define D3D9_TYPE_D3DXBUF 11u
 
 typedef struct { int used; int refs; uint32_t obj; } D3D9StateBlock;
 typedef struct { int used; int refs; uint32_t obj; uint32_t qtype; } D3D9Query;
 static D3D9StateBlock g_d3d9_sb[D3D9_MAX_STATEMB];
 static D3D9Query g_d3d9_query[D3D9_MAX_QUERY];
+
+/* D3DX buffer objects (ID3DXBuffer from D3DXCreateBuffer and
+ * D3DXAssembleShader, 0.15.6): vtable slots 0..4 are QueryInterface,
+ * AddRef, Release, GetBufferPointer and GetBufferSize. */
+#define D3D9_MAX_D3DXBUF 16
+#define D3D9_D3DXBUF_BASE (D3D9_QUERY_BASE + D3D9_MAX_QUERY * D3D9_RES_STRIDE)
+typedef struct {
+    int used;
+    int refs;
+    uint32_t obj;
+    uint32_t data_ptr;
+    uint32_t data_size;
+} D3D9D3dxBuffer;
+static D3D9D3dxBuffer g_d3d9_d3dxbuf[D3D9_MAX_D3DXBUF];
+
+static void d3d9_free_d3dx_buffers(void) {
+    memset(g_d3d9_d3dxbuf, 0, sizeof(g_d3d9_d3dxbuf));
+}
+
+uint32_t tmnf_d3d9_d3dx_create_buffer(const void *data, uint32_t size) {
+    if (!guest_base()) return 0u;
+    d3d9_init_if_needed();
+    int idx = -1;
+    for (int i = 0; i < D3D9_MAX_D3DXBUF; i++) {
+        if (!g_d3d9_d3dxbuf[i].used) { idx = i; break; }
+    }
+    if (idx < 0) return 0u;
+    if (size == 0u) size = 1u;
+    uint32_t ptr = d3d9_guest_alloc(size);
+    if (!ptr) return 0u;
+    if (data && guest_ok(ptr, size)) memcpy(guest_base() + ptr, data, size);
+    D3D9D3dxBuffer *b = &g_d3d9_d3dxbuf[idx];
+    memset(b, 0, sizeof(*b));
+    b->used = 1;
+    b->refs = 1;
+    b->data_ptr = ptr;
+    b->data_size = size;
+    b->obj = D3D9_D3DXBUF_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
+    gzero(b->obj, D3D9_RES_STRIDE);
+    gw32(b->obj + 0u, D3DX9_BUFFER_VTABLE);
+    gw32(b->obj + 4u, D3D9_MAGIC);
+    gw32(b->obj + 8u, D3D9_TYPE_D3DXBUF);
+    gw32(b->obj + 12u, (uint32_t)idx);
+    return b->obj;
+}
 
 static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot) {
     uint32_t type = gr32(this_ptr + 8u);
@@ -1636,6 +1697,22 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
             com_ret(c, 3u, 0u);
             return 1;
         }
+        com_ret(c, 0u, 0u);
+        return 1;
+    }
+    if (type == D3D9_TYPE_D3DXBUF) {
+        if (this_ptr < D3D9_D3DXBUF_BASE) return 0;
+        uint32_t off = this_ptr - D3D9_D3DXBUF_BASE;
+        if (off % D3D9_RES_STRIDE) return 0;
+        uint32_t idx = off / D3D9_RES_STRIDE;
+        if (idx >= D3D9_MAX_D3DXBUF) return 0;
+        D3D9D3dxBuffer *b = &g_d3d9_d3dxbuf[idx];
+        if (!b->used || b->obj != this_ptr) return 0;
+        if (slot == 0u) { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, this_ptr); com_ret(c, 2u, 0u); return 1; }
+        if (slot == 1u) { b->refs++; com_ret(c, 0u, (uint32_t)b->refs); return 1; }
+        if (slot == 2u) { if (b->refs > 0) b->refs--; com_ret(c, 0u, (uint32_t)b->refs); return 1; }
+        if (slot == 3u) { uint32_t out = com_arg(c, 0); if (out) gw32(out, b->data_ptr); com_ret(c, 1u, 0u); return 1; }
+        if (slot == 4u) { com_ret(c, 0u, b->data_size); return 1; }
         com_ret(c, 0u, 0u);
         return 1;
     }
@@ -1999,6 +2076,31 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 gw32(p + 12u, d->viewport[3]);
                 gwf32(p + 16u, d->viewport_minz);
                 gwf32(p + 20u, d->viewport_maxz);
+            }
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
+        /* 49 = SetMaterial, 50 = GetMaterial (0.15.6): the game passed a
+         * D3DMATERIAL9 pointer at slot 49 and the missing-call path returned a
+         * safe default. Keep the material and log it once. */
+        case 49u: {
+            uint32_t p = com_arg(c, 0);
+            if (p && guest_ok(p, 68u)) {
+                for (int i = 0; i < 17; i++) d->material[i] = grf32(p + (uint32_t)i * 4u);
+                d->material_set = 1;
+                if (!g_d3d9_material_logged) {
+                    g_d3d9_material_logged = 1;
+                    log_line("D3D9 SetMaterial(diffuse=%.3f,%.3f,%.3f,%.3f) -> ok\n",
+                             d->material[0], d->material[1], d->material[2], d->material[3]);
+                }
+            }
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
+        case 50u: {
+            uint32_t p = com_arg(c, 0);
+            if (p && guest_ok(p, 68u)) {
+                for (int i = 0; i < 17; i++) gwf32(p + (uint32_t)i * 4u, d->material[i]);
             }
             com_ret(c, 1u, 0u);
             return 1;
@@ -2500,6 +2602,7 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     uint8_t p_center[4] = {0,0,0,0}, p_tri[4] = {0,0,0,0}, p_bg[4] = {0,0,0,0};
     int have_capture = 0;
     uint32_t cap_w = 0u;
+    int material_ok = 0;
     const char *stage = "vtable";
 
     d3d9_init_if_needed();
@@ -2581,6 +2684,24 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
     a[0] = 0u;
     (void)d3d9_st_call(tex_obj, 20u, a, 1);
 
+    /* 0.15.6: slot 49 (SetMaterial) and slot 50 (GetMaterial) are real calls;
+     * earlier the game's SetMaterial hit the missing-call default. */
+    {
+        uint32_t matIn = 0x00310300u, matOut = 0x00310380u;
+        gzero(matIn, 68u);
+        gzero(matOut, 68u);
+        gwf32(matIn + 0u, 0.25f); gwf32(matIn + 4u, 0.5f);
+        gwf32(matIn + 8u, 0.75f); gwf32(matIn + 12u, 1.0f);
+        uint32_t miss_before = g_d3d9_missing_total;
+        a[0] = matIn;
+        (void)d3d9_st_call(dev, 49u, a, 1);
+        a[0] = matOut;
+        (void)d3d9_st_call(dev, 50u, a, 1);
+        material_ok = (g_d3d9_missing_total == miss_before &&
+                       grf32(matOut + 0u) == 0.25f && grf32(matOut + 4u) == 0.5f &&
+                       grf32(matOut + 8u) == 0.75f && grf32(matOut + 12u) == 1.0f) ? 1 : 0;
+    }
+
     a[0] = 0u; a[1] = vb_obj; a[2] = 0u; a[3] = 24u;
     (void)d3d9_st_call(dev, 100u, a, 4);
     a[0] = 0x142u;
@@ -2626,18 +2747,18 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
         for (uint32_t i = 0u; i < draws && i < g_d3d9_metal_draw_cap; i++) {
             tris += g_d3d9_metal_draws[i].vertex_count / 3u;
         }
-        pass = (draws >= 2u && tris >= 3u && ok_c && ok_t && ok_b && vtable_ok) ? 1 : 0;
+        pass = (draws >= 2u && tris >= 3u && ok_c && ok_t && ok_b && vtable_ok && material_ok) ? 1 : 0;
     }
 done:
     if (log && log_cap > 0u) {
         if (have_capture) {
             snprintf(log, log_cap,
-                     "D3D9 synthetic draw %s: centre(32,32)=(%u,%u,%u,%u) tri(6,32)=(%u,%u,%u,%u) bg(56,56)=(%u,%u,%u,%u) draws=%u triangles=%u vtable=%s",
+                     "D3D9 synthetic draw %s: centre(32,32)=(%u,%u,%u,%u) tri(6,32)=(%u,%u,%u,%u) bg(56,56)=(%u,%u,%u,%u) draws=%u triangles=%u vtable=%s material=%s",
                      pass ? "PASS" : "FAIL",
                      p_center[0], p_center[1], p_center[2], p_center[3],
                      p_tri[0], p_tri[1], p_tri[2], p_tri[3],
                      p_bg[0], p_bg[1], p_bg[2], p_bg[3], draws, tris,
-                     vtable_ok ? "ok" : "bad");
+                     vtable_ok ? "ok" : "bad", material_ok ? "ok" : "bad");
         } else {
             snprintf(log, log_cap,
                      "D3D9 synthetic draw FAIL at %s: no Metal readback (draws=%u, cap_w=%u, heap_before=0x%08X heap_now=0x%08X)",
