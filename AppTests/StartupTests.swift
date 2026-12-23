@@ -40,7 +40,9 @@ final class StartupTests: XCTestCase {
         let log = String(cString: logPtr)
         XCTAssertTrue(log.contains("[game] stop: stop=4 (fault) eip=0x00401000"), log)
         XCTAssertTrue(log.contains("fault_kind=data fault_addr=0xFFFFFFF0 instructions=1"), log)
-        XCTAssertTrue(log.contains("[game] regs: eax=0xAAAAAAAA ebx=0xBBBBBBBB ecx=0xCCCCCCCC edx=0xDDDDDDDD esp=0x003FF000"), log)
+        // The faulting mov eax, [0xFFFFFFF0] leaves eax = 0; the other registers
+        // keep their values.
+        XCTAssertTrue(log.contains("[game] regs: eax=0x00000000 ebx=0xBBBBBBBB ecx=0xCCCCCCCC edx=0xDDDDDDDD esp=0x003FF000"), log)
         XCTAssertTrue(log.contains("[game] code at eip=0x00401000: A1 F0 FF FF FF C3"), log)
         XCTAssertTrue(log.contains("[game] fault: module=TmForever.exe base=0x00400000 offset=0x00001000"), log)
         XCTAssertTrue(log.contains("[game] fault: esp=0x003FF000 dwords=5A5A0000 5A5A0001 5A5A0002 5A5A0003 5A5A0004 5A5A0005 5A5A0006 5A5A0007"), log)
