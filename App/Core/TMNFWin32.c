@@ -2713,11 +2713,208 @@ static int win_ole_cocreateinstance(CpuState *c) { return win_ret(c, 5u, 0x80040
 static int win_ole_coinitialize_ex(CpuState *c) { (void)arg(c, 0); (void)arg(c, 1); return win_ret(c, 2u, 0u); }
 static int win_ole_cocreate_guid(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (gw_valid(p, 16u)) for (uint32_t i = 0u; i < 16u; i++) gw8(p + i, (uint8_t)(random_u32() >> 16));
+    if (gw_valid(p, 16u)) {
+        for (uint32_t i = 0u; i < 16u; i++) gw8(p + i, (uint8_t)(random_u32() >> 16));
+        gw8(p + 7u, (uint8_t)((gr8(p + 7u) & 0x0Fu) | 0x40u));  /* version 4 */
+        gw8(p + 8u, (uint8_t)((gr8(p + 8u) & 0x3Fu) | 0x80u));  /* RFC 4122 variant */
+    }
+    log_append("OLE32 CoCreateGuid -> 0\n");
     return win_ret(c, 1u, 0u);
 }
 static int win_ole_task_alloc(CpuState *c) { return win_ret(c, 1u, heap_alloc_size(arg(c, 0), 0)); }
 static int win_ole_task_free(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
+
+/* ---- RPCRT4: GUID strings, RPC string free, UUID create (0.14.0) ----------
+ * UuidToStringA was the 0.13.0 stop: the game calls it with 2 args (REFGUID,
+ * unsigned char **) and needs a lowercase xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+ * string in a block that RpcStringFreeA clears. */
+#define RPC_S_OK            0u
+#define RPC_S_INVALID_UUID  1719u
+
+static void win_make_guid(uint8_t g[16]) {
+    uint32_t mix = (uint32_t)(now_ms() * 1000.0) ^ g_pointer_cookie ^ random_u32();
+    for (int i = 0; i < 16; i++) {
+        mix ^= mix << 13; mix ^= mix >> 17; mix ^= mix << 5;
+        mix += random_u32();
+        g[i] = (uint8_t)(mix >> 24);
+    }
+    g[7] = (uint8_t)((g[7] & 0x0Fu) | 0x40u);  /* version 4 */
+    g[8] = (uint8_t)((g[8] & 0x3Fu) | 0x80u);  /* RFC 4122 variant */
+}
+
+static void win_guid_to_string(const uint8_t g[16], char out[37]) {
+    static const char hex[] = "0123456789abcdef";
+    int o = 0;
+    for (int i = 0; i < 4; i++) { uint8_t b = g[3 - i]; out[o++] = hex[b >> 4]; out[o++] = hex[b & 15]; }
+    out[o++] = '-';
+    for (int i = 0; i < 2; i++) { uint8_t b = g[5 - i]; out[o++] = hex[b >> 4]; out[o++] = hex[b & 15]; }
+    out[o++] = '-';
+    for (int i = 0; i < 2; i++) { uint8_t b = g[7 - i]; out[o++] = hex[b >> 4]; out[o++] = hex[b & 15]; }
+    out[o++] = '-';
+    for (int i = 0; i < 2; i++) { uint8_t b = g[8 + i]; out[o++] = hex[b >> 4]; out[o++] = hex[b & 15]; }
+    out[o++] = '-';
+    for (int i = 0; i < 6; i++) { uint8_t b = g[10 + i]; out[o++] = hex[b >> 4]; out[o++] = hex[b & 15]; }
+    out[o] = '\0';
+}
+
+static int win_rpc_hex_digit(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+static int win_rpc_hex_byte(const char *s, uint8_t *out) {
+    int hi = win_rpc_hex_digit(s[0]), lo = win_rpc_hex_digit(s[1]);
+    if (hi < 0 || lo < 0) return 0;
+    *out = (uint8_t)((hi << 4) | lo);
+    return 1;
+}
+static int win_rpc_guid_from_string(const char *s, uint8_t g[16]) {
+    if (!s || strlen(s) < 36u) return 0;
+    if (s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return 0;
+    if (!win_rpc_hex_byte(s + 0, &g[3]) || !win_rpc_hex_byte(s + 2, &g[2]) ||
+        !win_rpc_hex_byte(s + 4, &g[1]) || !win_rpc_hex_byte(s + 6, &g[0])) return 0;
+    if (!win_rpc_hex_byte(s + 9, &g[5]) || !win_rpc_hex_byte(s + 11, &g[4])) return 0;
+    if (!win_rpc_hex_byte(s + 14, &g[7]) || !win_rpc_hex_byte(s + 16, &g[6])) return 0;
+    if (!win_rpc_hex_byte(s + 19, &g[8]) || !win_rpc_hex_byte(s + 21, &g[9])) return 0;
+    for (int i = 0; i < 6; i++) {
+        if (!win_rpc_hex_byte(s + 24 + i * 2, &g[10 + i])) return 0;
+    }
+    return 1;
+}
+
+static int win_rpc_uuid_to_string_a(CpuState *c) {
+    uint32_t uuid_ptr = arg(c, 0), out_ptr = arg(c, 1);
+    uint8_t g[16];
+    for (int i = 0; i < 16; i++) g[i] = gr8(uuid_ptr + (uint32_t)i);
+    char str[37];
+    win_guid_to_string(g, str);
+    uint32_t s = heap_alloc_size(37u, 1);
+    if (!s) {
+        if (out_ptr) gw32(out_ptr, 0u);
+        log_append("RPCRT4 UuidToStringA(%s) -> 0x%08X (out of memory)\n", str, 14u);
+        return win_ret(c, 2u, 14u);
+    }
+    guest_write_cstr(s, str, 37u);
+    if (out_ptr) gw32(out_ptr, s);
+    log_append("RPCRT4 UuidToStringA(%s) -> 0 (string 0x%08X)\n", str, s);
+    return win_ret(c, 2u, RPC_S_OK);
+}
+static int win_rpc_uuid_to_string_w(CpuState *c) {
+    uint32_t uuid_ptr = arg(c, 0), out_ptr = arg(c, 1);
+    uint8_t g[16];
+    for (int i = 0; i < 16; i++) g[i] = gr8(uuid_ptr + (uint32_t)i);
+    char str[37];
+    win_guid_to_string(g, str);
+    uint32_t s = heap_alloc_size(74u, 1);
+    if (!s) {
+        if (out_ptr) gw32(out_ptr, 0u);
+        log_append("RPCRT4 UuidToStringW(%s) -> 0x%08X (out of memory)\n", str, 14u);
+        return win_ret(c, 2u, 14u);
+    }
+    for (int i = 0; i < 37; i++) gw16(s + (uint32_t)i * 2u, (uint16_t)(uint8_t)str[i]);
+    if (out_ptr) gw32(out_ptr, s);
+    log_append("RPCRT4 UuidToStringW(%s) -> 0 (string 0x%08X)\n", str, s);
+    return win_ret(c, 2u, RPC_S_OK);
+}
+static int win_rpc_string_free_a(CpuState *c) {
+    uint32_t pp = arg(c, 0);
+    uint32_t s = 0u;
+    if (pp) { s = gr32(pp); gw32(pp, 0u); }
+    log_append("RPCRT4 RpcStringFreeA(0x%08X) -> 0\n", s);
+    return win_ret(c, 1u, RPC_S_OK);
+}
+static int win_rpc_string_free_w(CpuState *c) {
+    uint32_t pp = arg(c, 0);
+    uint32_t s = 0u;
+    if (pp) { s = gr32(pp); gw32(pp, 0u); }
+    log_append("RPCRT4 RpcStringFreeW(0x%08X) -> 0\n", s);
+    return win_ret(c, 1u, RPC_S_OK);
+}
+static int win_rpc_uuid_from_string_a(CpuState *c) {
+    char s[128]; guest_cstr(arg(c, 0), s, sizeof(s));
+    uint32_t uuid_ptr = arg(c, 1);
+    uint8_t g[16];
+    if (!win_rpc_guid_from_string(s, g)) {
+        log_append("RPCRT4 UuidFromStringA(\"%s\") -> 0x%08X (invalid)\n", s, RPC_S_INVALID_UUID);
+        return win_ret(c, 2u, RPC_S_INVALID_UUID);
+    }
+    if (uuid_ptr) for (int i = 0; i < 16; i++) gw8(uuid_ptr + (uint32_t)i, g[i]);
+    log_append("RPCRT4 UuidFromStringA(\"%s\") -> 0\n", s);
+    return win_ret(c, 2u, RPC_S_OK);
+}
+static int win_rpc_uuid_from_string_w(CpuState *c) {
+    char s[128]; guest_wstr(arg(c, 0), s, sizeof(s));
+    uint32_t uuid_ptr = arg(c, 1);
+    uint8_t g[16];
+    if (!win_rpc_guid_from_string(s, g)) {
+        log_append("RPCRT4 UuidFromStringW(\"%s\") -> 0x%08X (invalid)\n", s, RPC_S_INVALID_UUID);
+        return win_ret(c, 2u, RPC_S_INVALID_UUID);
+    }
+    if (uuid_ptr) for (int i = 0; i < 16; i++) gw8(uuid_ptr + (uint32_t)i, g[i]);
+    log_append("RPCRT4 UuidFromStringW(\"%s\") -> 0\n", s);
+    return win_ret(c, 2u, RPC_S_OK);
+}
+static int win_rpc_uuid_create(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    uint8_t g[16];
+    win_make_guid(g);
+    for (int i = 0; i < 16; i++) gw8(p + (uint32_t)i, g[i]);
+    char str[37];
+    win_guid_to_string(g, str);
+    log_append("RPCRT4 UuidCreate -> 0 (%s)\n", str);
+    return win_ret(c, 1u, RPC_S_OK);
+}
+static int win_rpc_uuid_create_nil(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p) gzero(p, 16u);
+    log_append("RPCRT4 UuidCreateNil -> 0 (00000000-0000-0000-0000-000000000000)\n");
+    return win_ret(c, 1u, RPC_S_OK);
+}
+static int win_rpc_uuid_compare(CpuState *c) {
+    uint32_t a = arg(c, 0), b = arg(c, 1), status = arg(c, 2);
+    static const int order[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    int r = 0;
+    for (int i = 0; i < 16 && r == 0; i++) {
+        int va = gr8(a + (uint32_t)order[i]), vb = gr8(b + (uint32_t)order[i]);
+        if (va < vb) r = -1;
+        else if (va > vb) r = 1;
+    }
+    if (status) gw32(status, RPC_S_OK);
+    log_append("RPCRT4 UuidCompare -> %d\n", r);
+    return win_ret(c, 3u, (uint32_t)(int32_t)r);
+}
+static int win_rpc_uuid_equal(CpuState *c) {
+    uint32_t a = arg(c, 0), b = arg(c, 1), status = arg(c, 2);
+    int same = 1;
+    for (int i = 0; i < 16; i++) {
+        if (gr8(a + (uint32_t)i) != gr8(b + (uint32_t)i)) { same = 0; break; }
+    }
+    if (status) gw32(status, RPC_S_OK);
+    log_append("RPCRT4 UuidEqual -> %d\n", same);
+    return win_ret(c, 3u, (uint32_t)same);
+}
+static int win_rpc_uuid_is_nil(CpuState *c) {
+    uint32_t p = arg(c, 0), status = arg(c, 1);
+    int nil = 1;
+    for (int i = 0; i < 16; i++) {
+        if (gr8(p + (uint32_t)i) != 0u) { nil = 0; break; }
+    }
+    if (status) gw32(status, RPC_S_OK);
+    log_append("RPCRT4 UuidIsNil -> %d\n", nil);
+    return win_ret(c, 2u, (uint32_t)nil);
+}
+static int win_rpc_uuid_hash(CpuState *c) {
+    uint32_t p = arg(c, 0), status = arg(c, 1);
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 16; i++) {
+        h ^= gr8(p + (uint32_t)i);
+        h *= 16777619u;
+    }
+    if (status) gw32(status, RPC_S_OK);
+    log_append("RPCRT4 UuidHash -> 0x%08X\n", h);
+    return win_ret(c, 2u, h);
+}
 
 /* OpenAL32 (cdecl) */
 static int win_al_gen_objects(CpuState *c) {
@@ -3333,6 +3530,7 @@ static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u,
 #define G_FN(name, nargs, fn) { "gdi32.dll", name, nargs, 0u, fn }
 #define O_SIMPLE(name, nargs, ret) { "OpenAL32.dll", name, nargs, ret, NULL }
 #define O_FN(name, nargs, fn) { "OpenAL32.dll", name, nargs, 0u, fn }
+#define R_FN(name, nargs, fn) { "rpcrt4.dll", name, nargs, 0u, fn }
 /* WS2_32 imports arrive by ordinal (e.g. #115 for WSAStartup) or by name. */
 #define WS_SIMPLE(ord, name, nargs, ret) \
     { "ws2_32.dll", "ord_" #ord, nargs, ret, NULL }, \
@@ -4061,6 +4259,20 @@ static const Win32Def g_defs[] = {
     WS_FN(113, "WSACancelBlockingCall", 0, win_wsa_cancel_blocking_call),
     WS_FN(114, "WSAIsBlocking", 0, win_wsa_is_blocking),
     WS_FN(151, "__WSAFDIsSet", 2, win_wsa_fd_is_set),
+    /* RPCRT4: GUID strings, RPC string free, UUID create (0.14.0). */
+    R_FN("UuidToStringA", 2, win_rpc_uuid_to_string_a),
+    R_FN("UuidToStringW", 2, win_rpc_uuid_to_string_w),
+    R_FN("RpcStringFreeA", 1, win_rpc_string_free_a),
+    R_FN("RpcStringFreeW", 1, win_rpc_string_free_w),
+    R_FN("UuidFromStringA", 2, win_rpc_uuid_from_string_a),
+    R_FN("UuidFromStringW", 2, win_rpc_uuid_from_string_w),
+    R_FN("UuidCreate", 1, win_rpc_uuid_create),
+    R_FN("UuidCreateSequential", 1, win_rpc_uuid_create),
+    R_FN("UuidCreateNil", 1, win_rpc_uuid_create_nil),
+    R_FN("UuidCompare", 3, win_rpc_uuid_compare),
+    R_FN("UuidEqual", 3, win_rpc_uuid_equal),
+    R_FN("UuidIsNil", 2, win_rpc_uuid_is_nil),
+    R_FN("UuidHash", 2, win_rpc_uuid_hash),
     { NULL, NULL, 0, 0, NULL }
 };
 
@@ -5808,6 +6020,75 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
                  pass ? "PASS" : "FAIL", startup_ret, wVersion, wHigh, desc, status,
                  maxSockets, maxUdp, vendor, cleared, cleanup_ret, cleanup_again,
                  esp_ok, sock, last_err, bind_ret, host_ret, htons_ret, htonl_ret);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+int tmnf_win32_rpc_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "RPCRT4 self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    uint32_t th_to_str = tmnf_win32_register_import("rpcrt4.dll", "UuidToStringA");
+    uint32_t th_free = tmnf_win32_register_import("rpcrt4.dll", "RpcStringFreeA");
+    uint32_t th_from_str = tmnf_win32_register_import("rpcrt4.dll", "UuidFromStringA");
+    uint32_t th_create = tmnf_win32_register_import("rpcrt4.dll", "UuidCreate");
+    CpuState c;
+    uint32_t args[4];
+    uint32_t guid = 0x00090000u, out_ptr = 0x00090040u, out_guid = 0x00090080u, made = 0x000900C0u;
+    static const uint8_t raw[16] = {
+        0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE,
+        0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0
+    };
+    for (int i = 0; i < 16; i++) gw8(guid + (uint32_t)i, raw[i]);
+    gw32(out_ptr, 0xDEADBEEFu);
+    args[0] = guid; args[1] = out_ptr;
+    uint32_t to_ret = win_self_call(&c, th_to_str, args, 2);
+    uint32_t to_esp = c.gpr[REG_ESP];
+    uint32_t str_ptr = gr32(out_ptr);
+    char got[64];
+    got[0] = '\0';
+    if (str_ptr) guest_cstr(str_ptr, got, sizeof(got));
+    const char *want = "12345678-9abc-def0-1234-56789abcdef0";
+    args[0] = out_ptr;
+    uint32_t free_ret = win_self_call(&c, th_free, args, 1);
+    uint32_t free_esp = c.gpr[REG_ESP];
+    uint32_t ptr_after_free = gr32(out_ptr);
+    gw32(out_guid, 0u);
+    args[0] = str_ptr; args[1] = out_guid;
+    uint32_t from_ret = win_self_call(&c, th_from_str, args, 2);
+    int from_ok = 1;
+    for (int i = 0; i < 16; i++) {
+        if (gr8(out_guid + (uint32_t)i) != raw[i]) { from_ok = 0; break; }
+    }
+    args[0] = made;
+    uint32_t create_ret = win_self_call(&c, th_create, args, 1);
+    uint32_t ver = gr8(made + 7u) & 0xF0u;
+    uint32_t variant = gr8(made + 8u) & 0xC0u;
+    int esp_ok = (to_esp == 0x00100000u + (2u + 1u) * 4u &&
+                  free_esp == 0x00100000u + (1u + 1u) * 4u) ? 1 : 0;
+    int pass = (to_ret == 0u && str_ptr != 0u && strcmp(got, want) == 0 &&
+                free_ret == 0u && ptr_after_free == 0u &&
+                from_ret == 0u && from_ok &&
+                create_ret == 0u && ver == 0x40u && variant == 0x80u &&
+                esp_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "RPCRT4 self-test %s: UuidToStringA=%u \"%s\" RpcStringFreeA=%u cleared=%d "
+                 "UuidFromStringA=%u bytes=%d UuidCreate=%u version=0x%02X variant=0x%02X esp_ok=%d",
+                 pass ? "PASS" : "FAIL", to_ret, got, free_ret, ptr_after_free == 0u ? 1 : 0,
+                 from_ret, from_ok, create_ret, ver, variant, esp_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;

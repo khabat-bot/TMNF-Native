@@ -29,5 +29,6 @@ int tmnf_win32_thread_self_test(char *log, size_t log_cap);
 int tmnf_jit_hook_self_test(char *log, size_t log_cap);
 int tmnf_win32_compat_self_test(char *log, size_t log_cap);
 int tmnf_win32_ws2_self_test(char *log, size_t log_cap);
+int tmnf_win32_rpc_self_test(char *log, size_t log_cap);
 
 #endif
