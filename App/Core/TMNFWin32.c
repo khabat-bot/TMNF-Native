@@ -6032,13 +6032,15 @@ int tmnf_win32_rpc_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
-    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    /* 128 MB: the guest heap starts at WIN32_HEAP_START (0x06000000), so the
+     * test memory must cover it for the UuidToStringA string block. */
+    uint8_t *temp = (uint8_t *)calloc(1u, 128u * 1024u * 1024u);
     if (!temp) {
         if (log && log_cap > 0u) snprintf(log, log_cap, "RPCRT4 self-test FAIL: no temp guest memory");
         return 0;
     }
     g_tmnf_guest_base = temp;
-    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    g_tmnf_guest_size = 128u * 1024u * 1024u;
     tmnf_win32_reset(NULL);
     uint32_t th_to_str = tmnf_win32_register_import("rpcrt4.dll", "UuidToStringA");
     uint32_t th_free = tmnf_win32_register_import("rpcrt4.dll", "RpcStringFreeA");
