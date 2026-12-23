@@ -588,6 +588,7 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     if (time_capped) {
         startup_log_append("Startup time cap reached (15s); stopping the frame runner for this import\n");
     }
+    tmnf_d3d9_log_missing_summary();
     tmnf_win32_log_summary();
 
     startup_log_append("Startup %s (%s): imports=%d implemented=%d calls=%d missing=%d stop=%u eip=0x%08X instructions=%llu\n",

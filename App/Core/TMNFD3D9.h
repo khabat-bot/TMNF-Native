@@ -2,8 +2,11 @@
 #define TMNFD3D9_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 uint32_t tmnf_d3d9_direct3d_create9(uint32_t sdk_ver);
 int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id);
+int tmnf_d3d9_self_test(char *log, size_t log_cap);
+void tmnf_d3d9_log_missing_summary(void);
 
 #endif

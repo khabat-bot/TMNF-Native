@@ -19,5 +19,7 @@ int tmnf_win32_thunk(void *context, void *cpu, uint32_t thunk_id);
 void tmnf_win32_get_stats(TmnfWin32Stats *out);
 void tmnf_win32_log_line(const char *line);
 void tmnf_win32_log_summary(void);
+uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero);
+void tmnf_win32_heap_free(uint32_t ptr);
 
 #endif

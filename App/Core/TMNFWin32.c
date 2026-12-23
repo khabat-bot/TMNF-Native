@@ -3398,6 +3398,14 @@ void tmnf_win32_log_line(const char *line) {
     if (line) log_append("%s", line);
 }
 
+uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero) {
+    return heap_alloc_size(size, zero);
+}
+
+void tmnf_win32_heap_free(uint32_t ptr) {
+    (void)ptr;
+}
+
 static void remember_call(const char *line) {
     snprintf(g_last20[g_last20_next], sizeof(g_last20[0]), "%s", line);
     g_last20_next = (g_last20_next + 1) % 20;

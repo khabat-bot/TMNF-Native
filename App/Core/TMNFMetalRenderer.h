@@ -2,6 +2,47 @@
 #define TMNFMETALRENDERER_H
 
 #include <stdint.h>
+#include <stddef.h>
+
+typedef struct TmnfMetalVertex {
+    float pos[4];
+    float uv[2];
+    float color[4];
+} TmnfMetalVertex;
+
+typedef struct TmnfMetalDrawCall {
+    const TmnfMetalVertex *vertices;
+    uint32_t vertex_count;
+    const uint8_t *texture_rgba;
+    uint32_t texture_width;
+    uint32_t texture_height;
+    uint32_t has_texture;
+    uint32_t sampler_state;
+    float texture_factor[4];
+    uint32_t blend_state;
+    float viewport[4];
+} TmnfMetalDrawCall;
+
+typedef struct TmnfMetalScene {
+    uint32_t width;
+    uint32_t height;
+    float clear_color[4];
+    uint32_t draw_count;
+    const TmnfMetalDrawCall *draws;
+} TmnfMetalScene;
+
+#define TMNF_BLEND_ENABLE        0x00000001u
+#define TMNF_BLEND_SRC_SHIFT     1
+#define TMNF_BLEND_DST_SHIFT     5
+#define TMNF_BLEND_SRCALPHA_SHIFT 9
+#define TMNF_BLEND_DSTALPHA_SHIFT 13
+
+#define TMNF_SAMPLER_ADDRU(s)    ((uint32_t)((s) & 0xFu))
+#define TMNF_SAMPLER_ADDRV(s)    ((uint32_t)(((s) >> 4) & 0xFu))
+#define TMNF_SAMPLER_MAG(s)      ((uint32_t)(((s) >> 8) & 0xFu))
+#define TMNF_SAMPLER_MIN(s)      ((uint32_t)(((s) >> 12) & 0xFu))
+#define TMNF_SAMPLER_PACK(u, v, mag, min) \
+    ((uint32_t)(((u) & 0xFu) | (((v) & 0xFu) << 4) | (((mag) & 0xFu) << 8) | (((min) & 0xFu) << 12)))
 
 typedef struct TmnfRenderTestResult {
     int passed;
@@ -24,5 +65,7 @@ const TmnfRenderTestResult *tmnf_metal_self_test_run(void);
 const char *tmnf_metal_last_log(void);
 int tmnf_metal_present_frame(void);
 const char *tmnf_metal_present_log(void);
+int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
+                            size_t readback_cap, char *log, size_t log_cap);
 
 #endif
