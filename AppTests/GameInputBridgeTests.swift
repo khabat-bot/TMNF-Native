@@ -98,7 +98,8 @@ final class GameInputBridgeTests: XCTestCase {
         XCTAssertEqual(sink.events.last, "key 0xCB up")
         XCTAssertTrue(sink.events.contains("pointer 0.55,0.60"))
         XCTAssertTrue(sink.events.contains("move 150,100"), "events: \(sink.events)")
-        XCTAssertEqual(CGPoint(x: 0.55, y: 0.60), sink.pointer)
+        XCTAssertEqual(Double(sink.pointer.x), 0.55, accuracy: 0.001)
+        XCTAssertEqual(Double(sink.pointer.y), 0.60, accuracy: 0.001)
         XCTAssertTrue(logs.lines.contains("[input] pointer 0.55,0.60 move 150,100"))
     }
 
@@ -113,7 +114,8 @@ final class GameInputBridgeTests: XCTestCase {
 
         XCTAssertTrue(sink.events.contains("mouse left down"))
         XCTAssertTrue(sink.events.contains("mouse left up"))
-        XCTAssertEqual(sink.pointer, CGPoint(x: 0.2, y: 0.8))
+        XCTAssertEqual(Double(sink.pointer.x), 0.2, accuracy: 0.001)
+        XCTAssertEqual(Double(sink.pointer.y), 0.8, accuracy: 0.001)
     }
 
     @MainActor
