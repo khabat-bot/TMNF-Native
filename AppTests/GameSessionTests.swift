@@ -132,6 +132,10 @@ final class GameSessionTests: XCTestCase {
         XCTAssertTrue(model.statusLine.contains("game: running"))
 
         model.commands.stop()
+        let stopDeadline = Date().addingTimeInterval(3)
+        while model.gameState != .stopped(reason: "user") && Date() < stopDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         XCTAssertEqual(model.gameState, .stopped(reason: "user"))
         XCTAssertEqual(model.phase, .idle)
         XCTAssertFalse(model.isGameActive)
