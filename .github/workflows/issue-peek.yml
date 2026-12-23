@@ -20,6 +20,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if git rev-parse HEAD^ >/dev/null 2>&1 && ! git diff --name-only HEAD^ HEAD -- .github/issue-comment.md | grep -q .; then
+            export COMMENT_CHANGED=0
+          else
+            export COMMENT_CHANGED=1
+          fi
           python3 - <<'PY'
           import json
           import os
@@ -33,27 +38,42 @@ jobs:
               "X-GitHub-Api-Version": "2022-11-28",
           }
           base = "https://api.github.com/repos/khabat-bot/TMNF-Native/issues/1/comments"
-          body = open(".github/issue-comment.md", encoding="utf-8").read()
-          req = urllib.request.Request(
-              base,
-              data=json.dumps({"body": body}).encode("utf-8"),
-              headers=headers,
-              method="POST",
-          )
-          with urllib.request.urlopen(req) as resp:
-              created = json.load(resp)
-          posted_id = created["id"]
-          print("POSTED_COMMENT_ID", posted_id)
-          print("POSTED_COMMENT_URL", created["html_url"])
-
           url = base + "?per_page=100"
-          after_id = posted_id
-          deadline = time.time() + 30 * 60
 
-          while time.time() < deadline:
+          def get_comments():
               req = urllib.request.Request(url, headers=headers)
               with urllib.request.urlopen(req) as resp:
-                  data = json.load(resp)
+                  return json.load(resp)
+
+          changed = os.environ.get("COMMENT_CHANGED", "1") == "1"
+          data = None
+          if changed:
+              body = open(".github/issue-comment.md", encoding="utf-8").read()
+              req = urllib.request.Request(
+                  base,
+                  data=json.dumps({"body": body}).encode("utf-8"),
+                  headers=headers,
+                  method="POST",
+              )
+              with urllib.request.urlopen(req) as resp:
+                  created = json.load(resp)
+              after_id = created["id"]
+              print("POSTED_COMMENT_ID", after_id)
+              print("POSTED_COMMENT_URL", created["html_url"])
+          else:
+              data = get_comments()
+              bot_ids = [
+                  c["id"] for c in data
+                  if c.get("user", {}).get("type") == "Bot"
+                  or c.get("user", {}).get("login", "").endswith("[bot]")
+              ]
+              after_id = max(bot_ids) if bot_ids else 0
+              print("POLL_ONLY_AFTER", after_id)
+
+          deadline = time.time() + 30 * 60
+          while True:
+              if data is None:
+                  data = get_comments()
               newer = [c for c in data if c["id"] > after_id]
               if newer:
                   c = newer[-1]
@@ -64,7 +84,9 @@ jobs:
                   print(c["body"])
                   print("BODY_END")
                   raise SystemExit(1)
+              if time.time() >= deadline:
+                  break
               time.sleep(20)
-
+              data = None
           print("NO_NEW_COMMENT_AFTER_30_MINUTES")
           PY
