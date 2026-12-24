@@ -11,6 +11,12 @@
 int tmnf_d3dx_assemble_shader(const char *src, uint32_t len,
                               uint32_t *tokens, uint32_t token_cap,
                               uint32_t *out_count, char *log, size_t log_cap);
+/* 0.16.7: compiles the supported HLSL subset (ps_2_0 / vs_2_0) to D3D9
+ * shader bytecode for the D3D9 shader-pipeline self-tests. */
+int tmnf_d3dx_compile_hlsl_to_tokens(const char *src, uint32_t len,
+                                     const char *fn_name, const char *profile,
+                                     uint32_t *tokens, uint32_t token_cap,
+                                     uint32_t *out_count, char *log, size_t log_cap);
 
 /* D3DXSEMANTIC, used by D3DXGetShaderInputSemantics / OutputSemantics. */
 typedef struct {

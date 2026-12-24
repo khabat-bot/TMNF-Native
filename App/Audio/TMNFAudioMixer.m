@@ -47,7 +47,7 @@ void tmnf_audio_backend_log(NSString *text) {
 - (TmnfBackendSource *)sourceForId:(uint32_t)sid create:(BOOL)create {
     NSNumber *key = @(sid);
     TmnfBackendSource *src = self.sources[key];
-    if (!src && create && self.running && self.engine) {
+    if (!src && create && self.engine) {
         src = [[TmnfBackendSource alloc] init];
         self.sources[key] = src;
     }

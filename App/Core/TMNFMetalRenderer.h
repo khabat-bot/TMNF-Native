@@ -11,6 +11,34 @@ typedef struct TmnfMetalVertex {
     float color[4];
 } TmnfMetalVertex;
 
+/* 0.16.7: a compiled D3D9 vertex/pixel shader draw. The vertex shader is
+ * translated from the game's SM2 bytecode to Metal Shader Language, and the
+ * vertex buffer holds the converted shader input registers (float4 each, in
+ * the order listed in input_regs). */
+typedef struct TmnfMetalShaderTexture {
+    const uint8_t *rgba;
+    uint32_t width;
+    uint32_t height;
+    uint32_t sampler_state;
+} TmnfMetalShaderTexture;
+
+typedef struct TmnfMetalShaderPipeline {
+    const char *vertex_msl;
+    const char *fragment_msl; /* NULL = fixed-function pixel stage */
+    uint32_t input_regs[16];
+    uint32_t input_count;
+    const float *vertices; /* input_count float4s per vertex */
+    uint32_t vertex_count;
+    const float *vs_constants;
+    uint32_t vs_constant_count;
+    const float *ps_constants;
+    uint32_t ps_constant_count;
+    uint32_t vertex_sampler_mask;
+    uint32_t fragment_sampler_mask;
+    TmnfMetalShaderTexture vertex_textures[4];
+    TmnfMetalShaderTexture fragment_textures[16];
+} TmnfMetalShaderPipeline;
+
 typedef struct TmnfMetalDrawCall {
     const TmnfMetalVertex *vertices;
     uint32_t vertex_count;
@@ -22,6 +50,9 @@ typedef struct TmnfMetalDrawCall {
     float texture_factor[4];
     uint32_t blend_state;
     float viewport[4];
+    /* Non-NULL when the draw uses a D3D9 shader pipeline instead of the
+     * fixed-function vertex path. */
+    const TmnfMetalShaderPipeline *shader;
 } TmnfMetalDrawCall;
 
 typedef struct TmnfMetalScene {

@@ -86,4 +86,67 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(captured.contains("D3D9 Present #1 -> Metal:"), captured)
         XCTAssertTrue(captured.contains("elapsed_ms="), captured)
     }
+
+    func testShaderDrawWithVs20UsesShaderPathNotFixedFunction() {
+        // 0.16.7: a draw with a vs_2_0 vertex shader runs through the Metal
+        // shader pipeline (not the fixed-function vertex transform) and no
+        // longer logs the ShaderPipeline::slot_0 placeholder.
+        var capBuf = [CChar](repeating: 0, count: 32768)
+        var ok: Int32 = 0
+        var runLog = ""
+        var captured = ""
+        capBuf.withUnsafeMutableBufferPointer { logPtr in
+            tmnf_win32_set_log(logPtr.baseAddress, logPtr.count)
+            var buf = [CChar](repeating: 0, count: 2048)
+            ok = buf.withUnsafeMutableBufferPointer { ptr in
+                tmnf_d3d9_shader_self_test(ptr.baseAddress, ptr.count)
+            }
+            runLog = String(cString: buf)
+            captured = String(cString: logPtr.baseAddress!)
+            tmnf_win32_set_log(nil, 0)
+        }
+        XCTAssertEqual(ok, 1, runLog)
+        XCTAssertTrue(runLog.contains("D3D9 vs_2_0 shader self-test PASS"), runLog)
+        XCTAssertTrue(runLog.contains("shader_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("draw_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("shader_path=1"), runLog)
+        XCTAssertTrue(runLog.contains("fixed_fallback=0"), runLog)
+        XCTAssertTrue(runLog.contains("pixel_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("center=(255,0,0,255)"), runLog)
+        XCTAssertTrue(captured.contains("D3D9 shader draw (vs=0x"), captured)
+        XCTAssertTrue(captured.contains("Metal vertex shader pipeline"), captured)
+        XCTAssertFalse(captured.contains("fixed-function vertex layout and texture path used"), captured)
+        XCTAssertFalse(captured.contains("ShaderPipeline::slot_0"), captured)
+    }
+
+    func testMenuVs20ShaderDrawsThroughMetal() {
+        // 0.16.7: the menu vs_2_0 HLSL shader (GbxSampler vertex texture
+        // lookup, Position -> oPos, TexCoord offset -> oT0) compiles, runs
+        // through the Metal shader pipeline and samples the stage-257
+        // vertex texture to produce the expected green center pixel.
+        var capBuf = [CChar](repeating: 0, count: 32768)
+        var ok: Int32 = 0
+        var runLog = ""
+        var captured = ""
+        capBuf.withUnsafeMutableBufferPointer { logPtr in
+            tmnf_win32_set_log(logPtr.baseAddress, logPtr.count)
+            var buf = [CChar](repeating: 0, count: 2048)
+            ok = buf.withUnsafeMutableBufferPointer { ptr in
+                tmnf_d3d9_menu_shader_self_test(ptr.baseAddress, ptr.count)
+            }
+            runLog = String(cString: buf)
+            captured = String(cString: logPtr.baseAddress!)
+            tmnf_win32_set_log(nil, 0)
+        }
+        XCTAssertEqual(ok, 1, runLog)
+        XCTAssertTrue(runLog.contains("D3D9 menu shader self-test PASS"), runLog)
+        XCTAssertTrue(runLog.contains("hlsl_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("shader_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("draw_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("pixel_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("center=(0,255,0,255)"), runLog)
+        XCTAssertTrue(captured.contains("D3D9 shader draw (vs=0x"), captured)
+        XCTAssertTrue(captured.contains("Metal vertex shader pipeline"), captured)
+        XCTAssertFalse(captured.contains("ShaderPipeline::slot_0"), captured)
+    }
 }

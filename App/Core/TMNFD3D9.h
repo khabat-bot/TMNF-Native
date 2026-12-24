@@ -9,6 +9,10 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id);
 int tmnf_d3d9_self_test(char *log, size_t log_cap);
 /* 0.15.9 (freemilk 10): CreateQuery and device slot arg pops / out pointers. */
 int tmnf_d3d9_device_dispatch_self_test(char *log, size_t log_cap);
+/* 0.16.7: vertex shader draws use the Metal shader pipeline and the menu
+ * vs_2_0 shader renders through Metal. */
+int tmnf_d3d9_shader_self_test(char *log, size_t log_cap);
+int tmnf_d3d9_menu_shader_self_test(char *log, size_t log_cap);
 void tmnf_d3d9_log_missing_summary(void);
 /* FPS cap for D3D9 Present pacing: 0 = uncapped. Set from tmnf.display.fpsCap. */
 void tmnf_d3d9_set_fps_cap(uint32_t fps);

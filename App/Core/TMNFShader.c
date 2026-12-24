@@ -41,6 +41,70 @@ static float bits_to_f32(uint32_t bits) {
     return f;
 }
 
+int tmnf_shader_analyze(const uint32_t *tokens, uint32_t count, int is_pixel,
+                        TmnfShaderInfo *info) {
+    if (!info) return 0;
+    memset(info, 0, sizeof(*info));
+    info->is_pixel = is_pixel ? 1 : 0;
+    if (!tokens || count < 2u) return 0;
+    uint32_t ver = tokens[0];
+    int ver_ps = ((ver >> 16) == 0xFFFFu);
+    int ver_vs = ((ver >> 16) == 0xFFFEu);
+    if ((is_pixel && !ver_ps) || (!is_pixel && !ver_vs)) return 0;
+    info->version_major = (int)((ver >> 8) & 0xFFu);
+    info->version_minor = (int)(ver & 0xFFu);
+    uint32_t idx = 1u;
+    while (idx < count) {
+        uint32_t inst = tokens[idx++];
+        if (inst == 0x0000FFFFu) break;
+        if ((inst & 0xFFFFu) == 0xFFFEu) {
+            uint32_t skip = (inst >> 16) & 0x7FFFu;
+            idx += skip;
+            continue;
+        }
+        int op = (int)(inst & 0xFFFFu);
+        int pc = (int)((inst >> 24) & 0xFu);
+        uint32_t next = idx + (uint32_t)pc;
+        if (next > count) break;
+        if (op == 31 && pc >= 2) {
+            uint32_t usage_tok = tokens[idx];
+            uint32_t dst = tokens[idx + 1u];
+            int rt = reg_type(dst);
+            int rn = reg_num(dst);
+            if (rt == 1 && rn >= 0 && rn < 16 && !is_pixel) {
+                info->used_input_mask |= 1u << rn;
+                info->dcl_usage[rn] = (uint8_t)(usage_tok & 0x1Fu);
+                info->dcl_usage_index[rn] = (uint8_t)((usage_tok >> 16) & 0xFu);
+                info->dcl_valid[rn] = 1;
+            }
+            if (rt == 10 && rn >= 0 && rn < 16) {
+                /* A declared sampler. It only needs binding when texld uses it;
+                 * mark it here as well so the renderer can bind a texture for
+                 * shaders whose texld appears before the declaration. */
+                info->used_sampler_mask |= 1u << rn;
+            }
+        } else if (op == 66 && pc >= 3) {
+            uint32_t s = tokens[idx + 2u];
+            int rn = reg_num(s);
+            if (reg_type(s) == 10 && rn >= 0 && rn < 16) {
+                info->used_sampler_mask |= 1u << rn;
+            }
+        }
+        if (!is_pixel) {
+            /* Any source operand of type v# is also an input, even without a
+             * DCL (vs_1_1 shaders assembled straight from asm). */
+            int start = (op == 31) ? (int)(idx + 2u) : (int)idx;
+            for (uint32_t t = (uint32_t)start; t < next; t++) {
+                int rt = reg_type(tokens[t]);
+                int rn = reg_num(tokens[t]);
+                if (rt == 1 && rn >= 0 && rn < 16) info->used_input_mask |= 1u << rn;
+            }
+        }
+        idx = next;
+    }
+    return 1;
+}
+
 static int source_expr(ShaderCtx *ctx, uint32_t tok, char *out, size_t cap) {
     int rt = reg_type(tok);
     int rn = reg_num(tok);
@@ -61,12 +125,13 @@ static int source_expr(ShaderCtx *ctx, uint32_t tok, char *out, size_t cap) {
         char name[64];
         if (rt == 0) snprintf(name, sizeof(name), "r%d", rn);
         else if (rt == 1) {
-            if (ctx->is_pixel) snprintf(name, sizeof(name), "in.uv");
+            if (ctx->is_pixel) snprintf(name, sizeof(name), "in.color");
             else snprintf(name, sizeof(name), "in.v%d", rn);
         } else if (rt == 2) {
             snprintf(name, sizeof(name), "%s[%d]", ctx->is_pixel ? "pc" : "vc", rn);
         } else if (rt == 3) {
-            snprintf(name, sizeof(name), "in.uv");
+            if (ctx->is_pixel && rn == 1) snprintf(name, sizeof(name), "in.uv1");
+            else snprintf(name, sizeof(name), "in.uv");
         } else if (rt == 10) {
             snprintf(name, sizeof(name), "u_samp%d", rn);
         } else {
@@ -170,26 +235,28 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
     if (!tokens || count < 2u || !out_msl || out_cap == 0u) return 0;
     if (log && log_cap) log[0] = '\0';
     out_msl[0] = '\0';
-
-    uint32_t ver = tokens[0];
-    int ver_ps = ((ver >> 16) == 0xFFFFu);
-    int ver_vs = ((ver >> 16) == 0xFFFEu);
-    if ((is_pixel && !ver_ps) || (!is_pixel && !ver_vs)) {
+    TmnfShaderInfo info;
+    if (!tmnf_shader_analyze(tokens, count, is_pixel, &info)) {
         log_append(log, log_cap, "shader: version token 0x%08X is not %s\n",
-                   ver, is_pixel ? "pixel shader" : "vertex shader");
+                   tokens[0], is_pixel ? "pixel shader" : "vertex shader");
         return 0;
     }
 
     ShaderCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.is_pixel = is_pixel;
-
     int used_input[32];
     memset(used_input, 0, sizeof(used_input));
+    for (int i = 0; i < 16; i++) {
+        if (info.used_input_mask & (1u << i)) used_input[i] = 1;
+    }
     int used_sampler[16];
     memset(used_sampler, 0, sizeof(used_sampler));
+    for (int i = 0; i < 16; i++) {
+        if (info.used_sampler_mask & (1u << i)) used_sampler[i] = 1;
+    }
 
-    /* First pass: collect DCL inputs/samplers and def constant values. */
+    /* Collect def constant values. */
     uint32_t idx = 1u;
     while (idx < count) {
         uint32_t inst = tokens[idx++];
@@ -203,14 +270,6 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
         int pc = (int)((inst >> 24) & 0xFu);
         uint32_t next = idx + (uint32_t)pc;
         if (next > count) break;
-        if (op == 31 && pc >= 2) {
-            uint32_t usage = tokens[idx];
-            uint32_t dst = tokens[idx + 1u];
-            int rt = reg_type(dst);
-            int rn = reg_num(dst);
-            if (!is_pixel && rt == 1 && rn >= 0 && rn < 32) used_input[rn] = 1;
-            if ((usage & 0x1F) == 5 && is_pixel && rt == 3) used_input[0] = 1;
-        }
         if (op == 81 && pc >= 5) {
             uint32_t dst = tokens[idx];
             int rn = reg_num(dst);
@@ -218,11 +277,6 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                 ctx.has_def[rn] = 1;
                 for (int k = 0; k < 4; k++) ctx.defv[rn][k] = bits_to_f32(tokens[idx + 1u + (uint32_t)k]);
             }
-        }
-        if (op == 66 && pc >= 3) {
-            uint32_t s = tokens[idx + 2u];
-            int rn = reg_num(s);
-            if (reg_type(s) == 10 && rn >= 0 && rn < 16) used_sampler[rn] = 1;
         }
         idx = next;
     }
@@ -232,7 +286,7 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
     if (!is_pixel) {
         append_text(out_msl, out_cap, &used, "struct VSIn {\n");
         int any = 0;
-        for (int i = 0; i < 32; i++) {
+        for (int i = 0; i < 16; i++) {
             if (used_input[i]) {
                 append_text(out_msl, out_cap, &used, "    float4 v%d [[attribute(%d)]];\n", i, i);
                 any = 1;
@@ -249,9 +303,15 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             }
         }
         append_text(out_msl, out_cap, &used, ", constant float4 *vc [[buffer(1)]]) {\n");
-        append_text(out_msl, out_cap, &used, "    (void)vc;\n    VSOut out;\n    out.position = float4(0.0);\n    out.uv = float4(0.0);\n    out.uv1 = float4(0.0);\n    out.color = float4(0.0);\n    out.fog = float4(0.0);\n    out.pts = float4(0.0);\n");
+        append_text(out_msl, out_cap, &used,
+                    "    (void)vc;\n    VSOut out;\n    out.position = float4(0.0, 0.0, 0.0, 1.0);\n"
+                    "    out.uv = float4(0.0);\n    out.uv1 = float4(0.0);\n"
+                    "    out.color = float4(1.0);\n    out.fog = float4(0.0, 0.0, 0.0, 1.0);\n"
+                    "    out.pts = float4(0.0, 0.0, 0.0, 1.0);\n");
     } else {
-        append_text(out_msl, out_cap, &used, "struct PSIn {\n    float4 position [[position]];\n    float4 uv;\n};\n");
+        append_text(out_msl, out_cap, &used,
+                    "struct PSIn {\n    float4 position [[position]];\n    float4 uv;\n"
+                    "    float4 uv1;\n    float4 color;\n    float4 fog;\n    float4 pts;\n};\n");
         append_text(out_msl, out_cap, &used, "fragment float4 tmnf_fragment(PSIn in [[stage_in]]");
         for (int i = 0; i < 16; i++) {
             if (used_sampler[i]) {
@@ -260,7 +320,7 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                             i, i, i, i);
             }
         }
-        append_text(out_msl, out_cap, &used, ") {\n    float4 outColor = float4(0.0);\n");
+        append_text(out_msl, out_cap, &used, ", constant float4 *pc [[buffer(2)]]) {\n    (void)pc;\n    float4 outColor = float4(0.0);\n");
         for (int i = 0; i < 16; i++) append_text(out_msl, out_cap, &used, "    float4 r%d = float4(0.0);\n", i);
     }
 
@@ -366,13 +426,19 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             } else { /* TEXLD / TEXLDP */
                 source_expr(&ctx, tokens[idx + 1u], s0, sizeof(s0));
                 int sn = reg_num(tokens[idx + 2u]);
+                if (sn < 0 || sn > 15) sn = 0;
                 int proj = (inst & 0x00010000u) != 0;
-                if (proj)
-                    snprintf(expr, sizeof(expr), "u_samp%d.sample(u_samp%d_sampler, ((%s).xy / (%s).w))",
-                             sn, sn, s0, s0);
-                else
-                    snprintf(expr, sizeof(expr), "u_samp%d.sample(u_samp%d_sampler, (%s).xy)",
-                             sn, sn, s0);
+                const char *coord = proj ? "((%s).xy / (%s).w)" : "(%s).xy";
+                char coordbuf[700];
+                if (proj) snprintf(coordbuf, sizeof(coordbuf), coord, s0, s0);
+                else snprintf(coordbuf, sizeof(coordbuf), coord, s0);
+                if (is_pixel) {
+                    snprintf(expr, sizeof(expr), "u_samp%d.sample(u_samp%d_sampler, %s)",
+                             sn, sn, coordbuf);
+                } else {
+                    snprintf(expr, sizeof(expr), "u_samp%d.sample(u_samp%d_sampler, %s, level(0.0))",
+                             sn, sn, coordbuf);
+                }
             }
             emit_assign(out_msl, out_cap, &used, dst, expr, is_pixel, log, log_cap, &ok);
             if (!ok) break;
@@ -389,7 +455,7 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
     if (!ok) return 0;
     if (log && log_cap && log[0] == '\0') {
         log_append(log, log_cap, "shader: translated %s SM%d bytecode\n",
-                   is_pixel ? "pixel" : "vertex", (int)((ver >> 8) & 0xFFu));
+                   is_pixel ? "pixel" : "vertex", info.version_major);
     }
     return 1;
 }

@@ -3788,6 +3788,14 @@ fail:
     return 0;
 }
 
+int tmnf_d3dx_compile_hlsl_to_tokens(const char *src, uint32_t len,
+                                     const char *fn_name, const char *profile,
+                                     uint32_t *tokens, uint32_t token_cap,
+                                     uint32_t *out_count, char *log, size_t log_cap) {
+    return hlsl_compile_to_tokens(src, len, fn_name, profile, tokens, token_cap,
+                                  out_count, log, log_cap);
+}
+
 /* ==========================================================================
  * 0.15.8 follow-up: real implementations for the rest of the d3dx9_30.dll
  * imports (shader introspection, matrix math, image info, texture/surface

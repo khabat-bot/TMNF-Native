@@ -323,6 +323,8 @@ static id<MTLFunction> g_scene_vs = nil;
 static id<MTLFunction> g_scene_ps = nil;
 static MTLVertexDescriptor *g_scene_vd = nil;
 static NSMutableDictionary *g_scene_pipelines = nil;
+static NSMutableDictionary *g_shader_pipelines = nil;
+static id<MTLFunction> g_shader_fixed_ps = nil;
 static id<MTLTexture> g_scene_white = nil;
 
 /* 0.16.5: latest rendered game scene, kept for the app's MTKView draw. */
@@ -365,7 +367,8 @@ static void scene_log(char *log, size_t cap, const char *fmt, ...) {
 }
 
 static int scene_init(char *log, size_t cap) {
-    if (g_scene_device && g_scene_queue && g_scene_vs && g_scene_ps && g_scene_vd && g_scene_white) return 1;
+    if (g_scene_device && g_scene_queue && g_scene_vs && g_scene_ps && g_scene_vd && g_scene_white &&
+        g_shader_fixed_ps && g_shader_pipelines) return 1;
     g_scene_device = MTLCreateSystemDefaultDevice();
     if (!g_scene_device) { scene_log(log, cap, "Metal scene FAIL: no device"); return 0; }
     g_scene_queue = [g_scene_device newCommandQueue];
@@ -412,8 +415,48 @@ static int scene_init(char *log, size_t cap) {
     if (!g_scene_white) { scene_log(log, cap, "Metal scene FAIL: white texture"); return 0; }
     uint8_t white[4] = { 255, 255, 255, 255 };
     [g_scene_white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:white bytesPerRow:4];
+    NSString *fixedFragSrc =
+        @"#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct TmnfShaderFragIn {\n"
+        "  float4 position [[position]]; float4 uv; float4 uv1; float4 color; float4 fog; float4 pts;\n"
+        "};\n"
+        "fragment float4 tmnf_shader_fragment(TmnfShaderFragIn in [[stage_in]],\n"
+        "  texture2d<float> tex [[texture(0)]], sampler samp [[sampler(0)]],\n"
+        "  constant float4 &factor [[buffer(0)]], constant uint &hasTex [[buffer(1)]]) {\n"
+        "  float4 c = in.color;\n"
+        "  if (hasTex != 0u) c *= tex.sample(samp, in.uv.xy);\n"
+        "  c *= factor;\n"
+        "  return c;\n"
+        "}\n";
+    error = nil;
+    id<MTLLibrary> fixedLib = [g_scene_device newLibraryWithSource:fixedFragSrc options:nil error:&error];
+    if (!fixedLib) {
+        scene_log(log, cap, "Metal scene FAIL: fixed shader compile: %s",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        return 0;
+    }
+    g_shader_fixed_ps = [fixedLib newFunctionWithName:@"tmnf_shader_fragment"];
+    if (!g_shader_fixed_ps) {
+        scene_log(log, cap, "Metal scene FAIL: fixed shader function missing");
+        return 0;
+    }
     g_scene_pipelines = [NSMutableDictionary dictionary];
+    g_shader_pipelines = [NSMutableDictionary dictionary];
     return 1;
+}
+
+static MTLBlendFactor scene_blend_factor(uint32_t f);
+static void scene_apply_blend(MTLRenderPipelineDescriptor *pd, uint32_t blend_state) {
+    if (!(blend_state & TMNF_BLEND_ENABLE)) return;
+    MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+    ca.blendingEnabled = YES;
+    ca.sourceRGBBlendFactor = scene_blend_factor((blend_state >> TMNF_BLEND_SRC_SHIFT) & 0xFu);
+    ca.destinationRGBBlendFactor = scene_blend_factor((blend_state >> TMNF_BLEND_DST_SHIFT) & 0xFu);
+    ca.sourceAlphaBlendFactor = scene_blend_factor((blend_state >> TMNF_BLEND_SRCALPHA_SHIFT) & 0xFu);
+    ca.destinationAlphaBlendFactor = scene_blend_factor((blend_state >> TMNF_BLEND_DSTALPHA_SHIFT) & 0xFu);
+    ca.rgbBlendOperation = MTLBlendOperationAdd;
+    ca.alphaBlendOperation = MTLBlendOperationAdd;
 }
 
 static MTLBlendFactor scene_blend_factor(uint32_t f) {
@@ -444,16 +487,7 @@ static id<MTLRenderPipelineState> scene_pipeline(uint32_t blend_state, char *log
     pd.fragmentFunction = g_scene_ps;
     pd.vertexDescriptor = g_scene_vd;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    if (blend_state & TMNF_BLEND_ENABLE) {
-        MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
-        ca.blendingEnabled = YES;
-        ca.sourceRGBBlendFactor = scene_blend_factor((blend_state >> TMNF_BLEND_SRC_SHIFT) & 0xFu);
-        ca.destinationRGBBlendFactor = scene_blend_factor((blend_state >> TMNF_BLEND_DST_SHIFT) & 0xFu);
-        ca.sourceAlphaBlendFactor = scene_blend_factor((blend_state >> TMNF_BLEND_SRCALPHA_SHIFT) & 0xFu);
-        ca.destinationAlphaBlendFactor = scene_blend_factor((blend_state >> TMNF_BLEND_DSTALPHA_SHIFT) & 0xFu);
-        ca.rgbBlendOperation = MTLBlendOperationAdd;
-        ca.alphaBlendOperation = MTLBlendOperationAdd;
-    }
+    scene_apply_blend(pd, blend_state);
     NSError *error = nil;
     pipe = [g_scene_device newRenderPipelineStateWithDescriptor:pd error:&error];
     if (!pipe) {
@@ -473,6 +507,190 @@ static MTLSamplerAddressMode scene_address_mode(uint32_t m) {
         case 5u: return MTLSamplerAddressModeMirrorClampToEdge;
         default: return MTLSamplerAddressModeRepeat;
     }
+}
+
+static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
+    if (!st || !st->rgba || st->width == 0u || st->height == 0u) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                   width:st->width
+                                                                                  height:st->height
+                                                                               mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> t = [g_scene_device newTextureWithDescriptor:td];
+    if (!t) return nil;
+    [t replaceRegion:MTLRegionMake2D(0, 0, st->width, st->height)
+         mipmapLevel:0
+           withBytes:st->rgba
+         bytesPerRow:st->width * 4u];
+    return t;
+}
+
+static id<MTLSamplerState> scene_shader_sampler(uint32_t packed) {
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.magFilter = TMNF_SAMPLER_MAG(packed) >= 2u ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    sd.minFilter = TMNF_SAMPLER_MIN(packed) >= 2u ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    sd.sAddressMode = scene_address_mode(TMNF_SAMPLER_ADDRU(packed));
+    sd.tAddressMode = scene_address_mode(TMNF_SAMPLER_ADDRV(packed));
+    return [g_scene_device newSamplerStateWithDescriptor:sd];
+}
+
+static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, uint32_t blend_state,
+                                 id<MTLRenderPipelineState> *out_pipe, int *out_fixed,
+                                 char *log, size_t cap) {
+    if (!sp || !sp->vertex_msl || sp->input_count == 0u || sp->input_count > 16u) return 0;
+    NSString *vsSrc = [NSString stringWithUTF8String:sp->vertex_msl];
+    NSString *fsSrc = (sp->fragment_msl && sp->fragment_msl[0])
+        ? [NSString stringWithUTF8String:sp->fragment_msl] : @"";
+    if (!vsSrc) return 0;
+    NSMutableString *layout = [NSMutableString string];
+    for (uint32_t i = 0u; i < sp->input_count; i++) {
+        [layout appendFormat:@"%u,", sp->input_regs[i]];
+    }
+    NSString *key = [NSString stringWithFormat:@"%lu|%lu|%u|%@|%lu",
+                     (unsigned long)vsSrc.hash, (unsigned long)fsSrc.hash,
+                     blend_state, layout, (unsigned long)fsSrc.length];
+    NSArray *cached = g_shader_pipelines[key];
+    if (cached && cached.count == 2) {
+        *out_pipe = cached[0];
+        *out_fixed = [cached[1] intValue];
+        return 1;
+    }
+    NSError *error = nil;
+    id<MTLLibrary> vlib = [g_scene_device newLibraryWithSource:vsSrc options:nil error:&error];
+    if (!vlib) {
+        scene_log(log, cap, "Metal shader FAIL (VS compile): %s",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        return 0;
+    }
+    id<MTLFunction> vfn = [vlib newFunctionWithName:@"tmnf_vertex"];
+    if (!vfn) {
+        scene_log(log, cap, "Metal shader FAIL: vertex function missing");
+        return 0;
+    }
+    int fixed_fragment = 1;
+    id<MTLFunction> ffn = g_shader_fixed_ps;
+    if (fsSrc.length > 0u) {
+        error = nil;
+        id<MTLLibrary> flib = [g_scene_device newLibraryWithSource:fsSrc options:nil error:&error];
+        if (flib) {
+            id<MTLFunction> ps = [flib newFunctionWithName:@"tmnf_fragment"];
+            if (ps) {
+                ffn = ps;
+                fixed_fragment = 0;
+            }
+        }
+        if (fixed_fragment) {
+            scene_log(log, cap, "Metal shader note: pixel shader compile failed (%s), using fixed pixel stage",
+                      error ? [[error localizedDescription] UTF8String] : "function missing");
+        }
+    }
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    for (uint32_t i = 0u; i < sp->input_count; i++) {
+        uint32_t reg = sp->input_regs[i];
+        if (reg >= 31u) continue;
+        vd.attributes[reg].format = MTLVertexFormatFloat4;
+        vd.attributes[reg].offset = (NSUInteger)i * 16u;
+        vd.attributes[reg].bufferIndex = 0;
+    }
+    vd.layouts[0].stride = (NSUInteger)sp->input_count * 16u;
+    vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vfn;
+    pd.fragmentFunction = ffn;
+    pd.vertexDescriptor = vd;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    scene_apply_blend(pd, blend_state);
+    error = nil;
+    id<MTLRenderPipelineState> pipe = [g_scene_device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (!pipe && fixed_fragment == 0) {
+        scene_log(log, cap, "Metal shader note: pixel shader pipeline failed (%s), using fixed pixel stage",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        pd.fragmentFunction = g_shader_fixed_ps;
+        error = nil;
+        pipe = [g_scene_device newRenderPipelineStateWithDescriptor:pd error:&error];
+        if (pipe) fixed_fragment = 1;
+    }
+    if (!pipe) {
+        scene_log(log, cap, "Metal shader FAIL: pipeline: %s",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        return 0;
+    }
+    g_shader_pipelines[key] = @[pipe, @(fixed_fragment)];
+    *out_pipe = pipe;
+    *out_fixed = fixed_fragment;
+    return 1;
+}
+
+static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfMetalDrawCall *dc,
+                                    uint32_t scene_w, uint32_t scene_h,
+                                    char *log, size_t cap) {
+    const TmnfMetalShaderPipeline *sp = dc->shader;
+    if (!sp || !sp->vertex_msl || !sp->vertices || sp->vertex_count < 3u) return 0;
+    id<MTLRenderPipelineState> pipe = nil;
+    int fixed_fragment = 1;
+    if (!scene_shader_pipeline(sp, dc->blend_state, &pipe, &fixed_fragment, log, cap)) return 0;
+    size_t vbytes = (size_t)sp->vertex_count * (size_t)sp->input_count * 16u;
+    if (vbytes == 0u) return 0;
+    id<MTLBuffer> vb = [g_scene_device newBufferWithBytes:sp->vertices
+                                                    length:vbytes
+                                                   options:MTLResourceStorageModeShared];
+    if (!vb) {
+        scene_log(log, cap, "Metal shader FAIL: vertex buffer");
+        return 0;
+    }
+    [enc setVertexBuffer:vb offset:0 atIndex:0];
+    static float zero_consts[256 * 4];
+    if (sp->vs_constants && sp->vs_constant_count > 0u) {
+        uint32_t cnt = sp->vs_constant_count > 256u ? 256u : sp->vs_constant_count;
+        [enc setVertexBytes:sp->vs_constants length:(NSUInteger)cnt * 16u atIndex:1];
+    } else {
+        [enc setVertexBytes:zero_consts length:sizeof(zero_consts) atIndex:1];
+    }
+    for (uint32_t i = 0u; i < 4u; i++) {
+        if (!(sp->vertex_sampler_mask & (1u << i))) continue;
+        id<MTLTexture> tex = scene_shader_texture(&sp->vertex_textures[i]);
+        if (!tex) tex = g_scene_white;
+        id<MTLSamplerState> samp = scene_shader_sampler(sp->vertex_textures[i].sampler_state);
+        if (samp) [enc setVertexSamplerState:samp atIndex:i];
+        [enc setVertexTexture:tex atIndex:i];
+    }
+    [enc setRenderPipelineState:pipe];
+    float vx = dc->viewport[0], vy = dc->viewport[1], vw = dc->viewport[2], vh = dc->viewport[3];
+    if (vw <= 0.0f) vw = (float)scene_w;
+    if (vh <= 0.0f) vh = (float)scene_h;
+    MTLViewport vp = { vx, vy, vw, vh, 0.0, 1.0 };
+    [enc setViewport:vp];
+    if (fixed_fragment) {
+        id<MTLTexture> tex = scene_shader_texture(&sp->fragment_textures[0]);
+        uint32_t has_tex = tex ? 1u : 0u;
+        if (!tex) tex = g_scene_white;
+        [enc setFragmentTexture:tex atIndex:0];
+        id<MTLSamplerState> samp = scene_shader_sampler(sp->fragment_textures[0].sampler_state);
+        if (samp) [enc setFragmentSamplerState:samp atIndex:0];
+        float tf[4] = { dc->texture_factor[0], dc->texture_factor[1],
+                        dc->texture_factor[2], dc->texture_factor[3] };
+        [enc setFragmentBytes:tf length:sizeof(tf) atIndex:0];
+        [enc setFragmentBytes:&has_tex length:sizeof(has_tex) atIndex:1];
+    } else {
+        for (uint32_t i = 0u; i < 16u; i++) {
+            if (!(sp->fragment_sampler_mask & (1u << i))) continue;
+            id<MTLTexture> tex = scene_shader_texture(&sp->fragment_textures[i]);
+            if (!tex) tex = g_scene_white;
+            [enc setFragmentTexture:tex atIndex:i];
+            id<MTLSamplerState> samp = scene_shader_sampler(sp->fragment_textures[i].sampler_state);
+            if (samp) [enc setFragmentSamplerState:samp atIndex:i];
+        }
+        if (sp->ps_constants && sp->ps_constant_count > 0u) {
+            uint32_t cnt = sp->ps_constant_count > 224u ? 224u : sp->ps_constant_count;
+            [enc setFragmentBytes:sp->ps_constants length:(NSUInteger)cnt * 16u atIndex:2];
+        } else {
+            [enc setFragmentBytes:zero_consts length:224u * 16u atIndex:2];
+        }
+    }
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:sp->vertex_count];
+    return 1;
 }
 
 int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
@@ -503,6 +721,12 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
     uint32_t triangles = 0u;
     for (uint32_t i = 0u; i < scene->draw_count; i++) {
         const TmnfMetalDrawCall *dc = &scene->draws[i];
+        if (dc->shader) {
+            if (dc->shader->vertex_count < 3u) continue;
+            if (!scene_render_shader_draw(enc, dc, scene->width, scene->height, log, log_cap)) return 0;
+            triangles += dc->shader->vertex_count / 3u;
+            continue;
+        }
         if (!dc->vertices || dc->vertex_count < 3u) continue;
         id<MTLBuffer> vb = [g_scene_device newBufferWithBytes:dc->vertices
                                                        length:(NSUInteger)dc->vertex_count * sizeof(TmnfMetalVertex)
