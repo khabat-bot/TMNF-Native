@@ -112,6 +112,8 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     private(set) var perfMeter = PerfMeter()
     /// Last drawable size in pixels (the Metal view reports it).
     private(set) var drawablePixelSize = CGSize.zero
+    /// Game frames presented from the latest D3D9/Metal scene (0.16.5).
+    private(set) var presentedGameFrames = 0
 
     init(store: FpsCapStore = FpsCapStore(), displayMaxFramesPerSecond: Int? = nil) {
         self.fpsStore = store
@@ -218,6 +220,14 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         if let renderer {
             renderer.draw(in: view)
+            return
+        }
+        // 0.16.5: show the latest game scene once the frame loop has
+        // presented it; before that (or with no game) clear the dark frame.
+        if tmnf_metal_present_latest_to_view(
+            Unmanaged.passUnretained(view).toOpaque(), nil, 0
+        ) == 1 {
+            presentedGameFrames += 1
             return
         }
         drawPlaceholder(in: view)

@@ -12,6 +12,14 @@ int tmnf_d3d9_device_dispatch_self_test(char *log, size_t log_cap);
 void tmnf_d3d9_log_missing_summary(void);
 /* FPS cap for D3D9 Present pacing: 0 = uncapped. Set from tmnf.display.fpsCap. */
 void tmnf_d3d9_set_fps_cap(uint32_t fps);
+/* 0.16.5: Present/frame counters for the frame-loop log and status. */
+typedef struct TmnfD3D9FrameStats {
+    uint32_t present_count;
+    uint32_t frame_draws;
+    uint32_t frame_triangles;
+    int last_present_ok;
+} TmnfD3D9FrameStats;
+void tmnf_d3d9_get_frame_stats(TmnfD3D9FrameStats *out);
 /* Creates an ID3DXBuffer object holding a copy of data (for D3DXAssembleShader
  * and the D3DX buffer APIs). Returns the guest object address, or 0. */
 uint32_t tmnf_d3d9_d3dx_create_buffer(const void *data, uint32_t size);

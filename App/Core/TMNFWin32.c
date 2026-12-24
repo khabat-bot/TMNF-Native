@@ -2757,6 +2757,31 @@ static int win_dispatch_message(CpuState *c) {
     return win_ret(c, 1u, r);
 }
 
+/* 0.16.5: between game frames, fire one due timer (or report WM_QUIT) so
+ * timers keep running even when the guest is paused at a Present boundary. */
+int tmnf_win32_pump_messages(void) {
+    if (g_quit_posted && !g_quit_delivered) return 1;
+    double now = now_ms();
+    for (int i = 0; i < WIN32_MAX_TIMERS; i++) {
+        WinTimer *t = &g_timers[i];
+        if (!t->used || t->due_ms > now) continue;
+        double next = now + (double)t->elapse;
+        t->due_ms = next > now ? next : now + 1.0;
+        uint32_t args[4];
+        args[0] = t->hwnd;
+        args[1] = WIN32_WM_TIMER;
+        args[2] = t->id;
+        args[3] = t->proc;
+        if (t->proc) {
+            (void)tmnf_core_call_guest(t->proc, args, 4);
+        } else if (g_main_wndproc) {
+            (void)tmnf_core_call_guest(g_main_wndproc, args, 4);
+        }
+        break;
+    }
+    return (g_quit_posted && !g_quit_delivered) ? 1 : 0;
+}
+
 static int win_send_message(CpuState *c) {
     uint32_t hwnd = arg(c, 0), msg = arg(c, 1), wp = arg(c, 2), lp = arg(c, 3);
     uint32_t r = 0u;

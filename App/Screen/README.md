@@ -102,13 +102,16 @@ if let model = GameScreenBridge.shared.model {
 
 ## What is not wired yet
 
-- **Game loop.** The Start pill runs the real startup entry once through
-  `GameSession` (`StartupRunner.runAtLaunch()` on the game queue) and the
-  whole log goes to the Log panel; Stop ends the session state. The Win32
-  core has no long-running game loop yet, so the state stays `running` after
-  the startup entry returns.
-- **Real renderer delegate.** `rendererDelegate` is `nil`, so the screen shows
-  a dark clear frame. `TMNFMetalRenderer` is not connected to the `MTKView`.
+- **Game loop.** Wired (0.16.5): the Start pill runs the real startup entry
+  once through `GameSession` (`StartupRunner.runAtLaunch()` on the game queue),
+  then the C frame runner keeps the imported game running after its first
+  Present until Stop, a fault, or the game exiting. The log panel receives the
+  frame-loop start/stop lines, the Present lines and a frame line every 60
+  frames (draws, triangles).
+- **Metal present.** Wired (0.16.5): `GameMetalCoordinator` presents the latest
+  scene rendered by D3D9 Present into its `MTKView` on every display-link tick
+  (aspect fit); before a game frame exists it clears to the dark placeholder.
+  `rendererDelegate` remains the optional hook for a custom `MTKViewDelegate`.
 - **Input sink.** Wired: `GameInputBridge` (`App/Game/`) feeds key scan
   codes, typed text, normalized pointer positions and mouse buttons to
   `tmnf_dinput8_*` while the session runs, and releases everything on Stop.

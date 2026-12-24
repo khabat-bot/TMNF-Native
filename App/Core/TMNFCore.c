@@ -2,6 +2,7 @@
 #include "TMNFD3D9.h"
 #include "TMNFD3DX.h"
 #include "TMNFDInput8.h"
+#include "TMNFMetalRenderer.h"
 #include "TMNFWin32.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
@@ -34,6 +35,25 @@ static TmnfPeSelfTestResult g_pe_result;
 static char g_startup_log[1048576];
 static TmnfStartupResult g_startup_result;
 static int g_frame_stop_requested = 0;
+
+/* 0.16.5: frame runner state. The CPU state stays in guest memory at
+ * CPU_STATE_ADDR; the runner resumes it at the frame boundary until the next
+ * Present, the per-frame budget, Stop, or a fault. */
+static int g_frame_ready = 0;
+static int g_frame_running = 0;
+static int g_frame_faulted = 0;
+static volatile int g_frame_abort = 0;
+static uint32_t g_frame_image_base = 0u;
+static uint32_t g_frame_image_size = 0u;
+static uint64_t g_frame_frames = 0u;
+static uint64_t g_frame_start_insn = 0u;
+static uint32_t g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
+static uint32_t g_frame_last_stop = 0u;
+static uint32_t g_frame_last_eip = 0u;
+static int (*g_frame_thunk_fn)(void *, void *, uint32_t) = NULL;
+
+static void frame_runner_reset_state(void);
+static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c);
 
 void tmnf_core_request_frame_stop(void) { g_frame_stop_requested = 1; }
 void tmnf_core_clear_frame_stop(void) { g_frame_stop_requested = 0; }
@@ -547,6 +567,8 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
                                                   int synthetic) {
     memset(&g_startup_result, 0, sizeof(g_startup_result));
     g_startup_log[0] = '\0';
+    frame_runner_reset_state();
+    tmnf_metal_clear_latest();
     g_startup_result.used_synthetic = synthetic ? 1 : 0;
     g_startup_result.pe_bytes = size;
 
@@ -697,6 +719,7 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     }
 
     if (!synthetic && stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
+        frame_runner_mark_ready(info.image_base, info.image_size, c);
         startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
     }
     if (time_capped) {
@@ -769,6 +792,345 @@ const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char 
     const TmnfStartupResult *r = startup_run_bytes(bytes, size, 0u, game_root, 0);
     free(bytes);
     return r;
+}
+
+/* ------------------------------------------------------------------------
+ * 0.16.5: frame runner. Startup leaves the imported game at its first D3D9
+ * Present (STOP_YIELD); the app drives these calls on the game queue.
+ * ------------------------------------------------------------------------ */
+
+static void frame_runner_reset_state(void) {
+    g_frame_ready = 0;
+    g_frame_running = 0;
+    g_frame_faulted = 0;
+    g_frame_abort = 0;
+    g_frame_image_base = 0u;
+    g_frame_image_size = 0u;
+    g_frame_frames = 0u;
+    g_frame_start_insn = 0u;
+    g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
+    g_frame_last_stop = 0u;
+    g_frame_last_eip = 0u;
+}
+
+static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c) {
+    g_frame_ready = 1;
+    g_frame_running = 0;
+    g_frame_faulted = 0;
+    g_frame_abort = 0;
+    g_frame_image_base = image_base;
+    g_frame_image_size = image_size;
+    g_frame_frames = 0u;
+    g_frame_start_insn = c ? c->insn_count : 0u;
+    g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
+    g_frame_last_stop = 0u;
+    g_frame_last_eip = c ? c->eip : 0u;
+}
+
+int tmnf_game_frame_ready(void) { return g_frame_ready; }
+
+static void frame_runner_callbacks(void) {
+    TmnfCoreCallbacks callbacks;
+    memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.thunk = g_frame_thunk_fn ? g_frame_thunk_fn : tmnf_win32_thunk;
+    tmnf_core_set_callbacks(&callbacks);
+}
+
+static void frame_runner_log_stop(const char *reason, uint32_t stop, const CpuState *c) {
+    TmnfD3D9FrameStats fs;
+    memset(&fs, 0, sizeof(fs));
+    tmnf_d3d9_get_frame_stats(&fs);
+    uint64_t insns = 0u;
+    if (c && c->insn_count >= g_frame_start_insn) insns = c->insn_count - g_frame_start_insn;
+    startup_log_append("[game] frame loop stop: reason=%s frames=%llu presents=%u stop=%u eip=0x%08X instructions=%llu\n",
+                       reason, (unsigned long long)g_frame_frames, fs.present_count,
+                       stop, c ? c->eip : g_frame_last_eip, (unsigned long long)insns);
+}
+
+int tmnf_game_frame_start(void) {
+    if (!g_frame_ready || g_frame_running || !g_tmnf_guest_base) return 0;
+    CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
+    frame_runner_callbacks();
+    g_frame_abort = 0;
+    g_frame_faulted = 0;
+    g_frame_running = 1;
+    g_frame_frames = 0u;
+    g_frame_start_insn = c->insn_count;
+    g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
+    g_frame_last_stop = 0u;
+    g_frame_last_eip = c->eip;
+    tmnf_core_clear_frame_stop();
+    TmnfD3D9FrameStats fs;
+    memset(&fs, 0, sizeof(fs));
+    tmnf_d3d9_get_frame_stats(&fs);
+    startup_log_append("[game] frame loop start: eip=0x%08X presents=%u draws=%u triangles=%u\n",
+                       c->eip, fs.present_count, fs.frame_draws, fs.frame_triangles);
+    return 1;
+}
+
+void tmnf_game_frame_request_stop(void) { g_frame_abort = 1; }
+
+int tmnf_game_frame_step(uint32_t max_instructions) {
+    if (!g_frame_ready || !g_frame_running || !g_tmnf_guest_base) return TMNF_FRAME_RESULT_STOPPED;
+    CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
+    if (max_instructions == 0u) max_instructions = TMNF_FRAME_DEFAULT_BUDGET;
+    frame_runner_callbacks();
+    if (g_frame_abort) {
+        frame_runner_log_stop("user", 0u, c);
+        g_frame_running = 0;
+        g_frame_ready = 0;
+        g_frame_abort = 0;
+        g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
+        return TMNF_FRAME_RESULT_STOPPED;
+    }
+    if (tmnf_win32_pump_messages()) {
+        frame_runner_log_stop("quit", 0u, c);
+        g_frame_running = 0;
+        g_frame_ready = 0;
+        g_frame_abort = 0;
+        g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
+        return TMNF_FRAME_RESULT_STOPPED;
+    }
+    tmnf_core_clear_frame_stop();
+    uint64_t start_insn = c->insn_count;
+    uint32_t stop = STOP_LIMIT;
+    int result = TMNF_FRAME_RESULT_BUDGET;
+    while (c->insn_count - start_insn < (uint64_t)max_instructions) {
+        if (g_frame_abort) { result = TMNF_FRAME_RESULT_STOPPED; stop = c->stop_reason; break; }
+        uint64_t done = c->insn_count - start_insn;
+        uint64_t remain = (uint64_t)max_instructions - done;
+        uint32_t batch = remain > 100000ULL ? 100000u : (uint32_t)remain;
+        if (batch == 0u) break;
+        stop = x86_run(batch);
+        if (stop == STOP_YIELD) {
+            if (c->eip == HOST_RETURN_ADDR) { result = TMNF_FRAME_RESULT_STOPPED; break; }
+            if (tmnf_core_frame_stop_requested()) { result = TMNF_FRAME_RESULT_PRESENT; break; }
+            if (g_frame_abort) { result = TMNF_FRAME_RESULT_STOPPED; break; }
+            c->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        if (stop == STOP_LIMIT) {
+            if (g_frame_abort) { result = TMNF_FRAME_RESULT_STOPPED; break; }
+            if (tmnf_core_frame_stop_requested()) { result = TMNF_FRAME_RESULT_PRESENT; break; }
+            c->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        if (stop == STOP_THUNK) {
+            (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+            if (c->stop_reason == STOP_UNIMPL) { result = TMNF_FRAME_RESULT_STOPPED; break; }
+            c->stop_reason = STOP_LIMIT;
+            continue;
+        }
+        if (stop == STOP_FAULT) { result = TMNF_FRAME_RESULT_FAULT; break; }
+        result = TMNF_FRAME_RESULT_STOPPED;
+        break;
+    }
+    g_frame_last_stop = stop;
+    g_frame_last_eip = c->eip;
+    g_frame_last_result = (uint32_t)result;
+    if (result == TMNF_FRAME_RESULT_PRESENT) {
+        g_frame_frames++;
+        tmnf_core_clear_frame_stop();
+        TmnfD3D9FrameStats fs;
+        memset(&fs, 0, sizeof(fs));
+        tmnf_d3d9_get_frame_stats(&fs);
+        if ((g_frame_frames % 60u) == 0u) {
+            startup_log_append("[game] frame %llu: draws=%u triangles=%u\n",
+                               (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles);
+        }
+        return TMNF_FRAME_RESULT_PRESENT;
+    }
+    if (result == TMNF_FRAME_RESULT_FAULT) {
+        startup_log_stop(c, g_frame_start_insn, stop, g_frame_image_base, g_frame_image_size);
+        frame_runner_log_stop("fault", stop, c);
+        g_frame_faulted = 1;
+        g_frame_running = 0;
+        g_frame_ready = 0;
+        g_frame_abort = 0;
+        return TMNF_FRAME_RESULT_FAULT;
+    }
+    if (result == TMNF_FRAME_RESULT_STOPPED) {
+        if (g_frame_abort) {
+            frame_runner_log_stop("user", stop, c);
+        } else if (stop == STOP_LIMIT) {
+            frame_runner_log_stop("quit", stop, c);
+        } else {
+            startup_log_stop(c, g_frame_start_insn, stop, g_frame_image_base, g_frame_image_size);
+            frame_runner_log_stop("exit", stop, c);
+        }
+        g_frame_running = 0;
+        g_frame_ready = 0;
+        g_frame_abort = 0;
+        return TMNF_FRAME_RESULT_STOPPED;
+    }
+    return TMNF_FRAME_RESULT_BUDGET;
+}
+
+void tmnf_game_frame_get_info(TmnfFrameInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->ready = g_frame_ready;
+    out->running = g_frame_running;
+    out->faulted = g_frame_faulted;
+    out->last_result = g_frame_last_result;
+    out->stop_reason = g_frame_last_stop;
+    out->stop_eip = g_frame_last_eip;
+    out->frames = g_frame_frames;
+    if (g_tmnf_guest_base) {
+        CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
+        out->instructions = c->insn_count;
+    }
+    TmnfD3D9FrameStats fs;
+    memset(&fs, 0, sizeof(fs));
+    tmnf_d3d9_get_frame_stats(&fs);
+    out->present_count = fs.present_count;
+    out->draws = fs.frame_draws;
+    out->triangles = fs.frame_triangles;
+}
+
+size_t tmnf_game_log_length(void) {
+    return strlen(g_startup_log);
+}
+
+int tmnf_game_log_next_line(size_t offset, char *out, size_t cap, size_t *next_offset) {
+    if (next_offset) *next_offset = offset;
+    size_t len = strlen(g_startup_log);
+    if (offset >= len) return 0;
+    const char *start = g_startup_log + offset;
+    const char *nl = strchr(start, '\n');
+    if (!nl) return 0;
+    size_t n = (size_t)(nl - start);
+    if (out && cap > 0u) {
+        size_t copy = n < cap - 1u ? n : cap - 1u;
+        memcpy(out, start, copy);
+        out[copy] = '\0';
+    }
+    if (next_offset) *next_offset = offset + n + 1u;
+    return 1;
+}
+
+static int g_frame_test_present_every = 0;
+static int g_frame_test_countdown = 0;
+
+static int frame_test_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
+    (void)context;
+    (void)thunk_id;
+    CpuState *c = (CpuState *)cpu_ptr;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret = 0u;
+    if (startup_guest_read32(esp, &ret)) c->eip = ret;
+    c->gpr[REG_ESP] = esp + 4u;
+    if (g_frame_test_present_every > 0) {
+        if (--g_frame_test_countdown <= 0) {
+            g_frame_test_countdown = g_frame_test_present_every;
+            tmnf_core_request_frame_stop();
+        }
+    }
+    return 1;
+}
+
+static int frame_test_setup(uint8_t *memory, uint32_t mem_size,
+                            const uint8_t *code, uint32_t code_len,
+                            uint32_t image_base, uint32_t image_size) {
+    if (!tmnf_core_init(memory, mem_size)) return 0;
+    tmnf_win32_reset(NULL);
+    tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
+    if (code_len > mem_size - TMNF_SELF_TEST_CODE_ADDR) return 0;
+    memcpy(memory + TMNF_SELF_TEST_CODE_ADDR, code, code_len);
+    CpuState *c = (CpuState *)(memory + CPU_STATE_ADDR);
+    c->gpr[REG_ESP] = TMNF_SELF_TEST_STACK_TOP - 0x10u;
+    c->gpr[REG_EBP] = TMNF_SELF_TEST_STACK_TOP - 0x10u;
+    c->eip = TMNF_SELF_TEST_CODE_ADDR;
+    c->eflags = 0x00000202u;
+    frame_runner_reset_state();
+    g_frame_ready = 1;
+    g_frame_image_base = image_base;
+    g_frame_image_size = image_size;
+    g_frame_last_eip = c->eip;
+    g_frame_thunk_fn = frame_test_thunk;
+    return 1;
+}
+
+const TmnfFrameSelfTestResult *tmnf_frame_runner_self_test(void) {
+    static TmnfFrameSelfTestResult r;
+    memset(&r, 0, sizeof(r));
+    g_startup_log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    const uint32_t mem_size = 8u * 1024u * 1024u;
+    uint8_t *memory = (uint8_t *)calloc(1u, mem_size);
+    if (!memory) {
+        startup_log_append("Frame runner self-test FAIL: no guest memory\n");
+        return &r;
+    }
+    g_tmnf_guest_base = memory;
+    g_tmnf_guest_size = mem_size;
+    static const uint8_t loop_code[] = {
+        0xE8, 0xFB, 0xEF, 0x3F, 0x01, /* call 0x01800000 (THUNK_BASE_ADDR) */
+        0xEB, 0xF9                    /* jmp 0x00401000 */
+    };
+    static const uint8_t fault_code[] = {
+        0xA1, 0xF0, 0xFF, 0xFF, 0xFF, /* mov eax, [0xFFFFFFF0] */
+        0xC3                          /* ret */
+    };
+    g_frame_test_present_every = 1;
+    g_frame_test_countdown = 1;
+    if (frame_test_setup(memory, mem_size, loop_code, (uint32_t)sizeof(loop_code),
+                         0x00400000u, 0x00020000u) &&
+        tmnf_game_frame_start()) {
+        int first = tmnf_game_frame_step(TMNF_FRAME_DEFAULT_BUDGET);
+        TmnfFrameInfo info;
+        memset(&info, 0, sizeof(info));
+        tmnf_game_frame_get_info(&info);
+        r.resume_reached_present = (first == TMNF_FRAME_RESULT_PRESENT && info.frames == 1u) ? 1 : 0;
+        int all_present = 1;
+        for (int i = 1; i < 60; i++) {
+            int step = tmnf_game_frame_step(TMNF_FRAME_DEFAULT_BUDGET);
+            if (step != TMNF_FRAME_RESULT_PRESENT) { all_present = 0; break; }
+        }
+        tmnf_game_frame_get_info(&info);
+        r.frames = info.frames;
+        r.frames_increased = (all_present && info.frames == 60u) ? 1 : 0;
+        r.periodic_logged = strstr(g_startup_log, "[game] frame 60:") != NULL ? 1 : 0;
+        r.log_has_start = strstr(g_startup_log, "[game] frame loop start:") != NULL ? 1 : 0;
+        tmnf_game_frame_request_stop();
+        int stopped = tmnf_game_frame_step(TMNF_FRAME_DEFAULT_BUDGET);
+        tmnf_game_frame_get_info(&info);
+        r.stop_ended_loop = (stopped == TMNF_FRAME_RESULT_STOPPED && info.running == 0) ? 1 : 0;
+        r.log_has_stop = strstr(g_startup_log, "[game] frame loop stop: reason=user") != NULL ? 1 : 0;
+    }
+    g_frame_test_present_every = 0;
+    g_frame_test_countdown = 0;
+    if (frame_test_setup(memory, mem_size, fault_code, (uint32_t)sizeof(fault_code),
+                         0x00400000u, 0x00020000u) &&
+        tmnf_game_frame_start()) {
+        int fstep = tmnf_game_frame_step(TMNF_FRAME_DEFAULT_BUDGET);
+        TmnfFrameInfo info;
+        memset(&info, 0, sizeof(info));
+        tmnf_game_frame_get_info(&info);
+        r.fault_stop_reason = info.stop_reason;
+        r.fault_stopped = (fstep == TMNF_FRAME_RESULT_FAULT && info.faulted != 0 &&
+                           info.running == 0) ? 1 : 0;
+        r.fault_reported = (strstr(g_startup_log, "[game] stop: stop=4 (fault) eip=0x00401000") != NULL &&
+                            strstr(g_startup_log, "[game] regs:") != NULL &&
+                            strstr(g_startup_log, "[game] code at eip=0x00401000: A1 F0 FF FF FF") != NULL &&
+                            strstr(g_startup_log, "[game] frame loop stop: reason=fault") != NULL) ? 1 : 0;
+    }
+    r.passed = (r.resume_reached_present && r.frames_increased && r.periodic_logged &&
+                r.stop_ended_loop && r.fault_stopped && r.fault_reported &&
+                r.log_has_start && r.log_has_stop && r.frames >= 60u) ? 1 : 0;
+    startup_log_append("Frame runner self-test %s: resume=%d frames=%llu periodic=%d stop=%d fault=%d fault_report=%d start_log=%d stop_log=%d\n",
+                       r.passed ? "PASS" : "FAIL", r.resume_reached_present,
+                       (unsigned long long)r.frames, r.periodic_logged, r.stop_ended_loop,
+                       r.fault_stopped, r.fault_reported, r.log_has_start, r.log_has_stop);
+    tmnf_core_set_callbacks(NULL);
+    tmnf_win32_reset(NULL);
+    g_frame_thunk_fn = NULL;
+    frame_runner_reset_state();
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(memory);
+    return &r;
 }
 
 /* 0.15.8: run a tiny guest snippet that reads outside guest memory

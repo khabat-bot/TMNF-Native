@@ -12,6 +12,9 @@
 #include <time.h>
 
 static int g_d3d9_present_count = 0;
+static uint32_t g_d3d9_last_draws = 0u;
+static uint32_t g_d3d9_last_triangles = 0u;
+static int g_d3d9_last_present_ok = 0;
 /* Present pacing: the saved FPS cap (0 = uncapped). The Swift side sets it
  * from tmnf.display.fpsCap at launch and when the user changes the setting. */
 static uint32_t g_d3d9_fps_cap = 0u;
@@ -55,6 +58,14 @@ void tmnf_d3d9_set_fps_cap(uint32_t fps) {
     g_d3d9_present_next_us = 0u;
     if (fps) log_line("D3D9 Present pacing: FPS cap=%u\n", fps);
     else log_line("D3D9 Present pacing: FPS cap=0 (uncapped)\n");
+}
+
+void tmnf_d3d9_get_frame_stats(TmnfD3D9FrameStats *out) {
+    if (!out) return;
+    out->present_count = g_d3d9_present_count > 0 ? (uint32_t)g_d3d9_present_count : 0u;
+    out->frame_draws = g_d3d9_last_draws;
+    out->frame_triangles = g_d3d9_last_triangles;
+    out->last_present_ok = g_d3d9_last_present_ok;
 }
 
 #define D3D9_MAGIC       0x44334439u
@@ -543,6 +554,10 @@ static void d3d9_free_resources(void) {
 
 static void d3d9_reset_state(void) {
     d3d9_free_resources();
+    g_d3d9_present_count = 0;
+    g_d3d9_last_draws = 0u;
+    g_d3d9_last_triangles = 0u;
+    g_d3d9_last_present_ok = 0;
     memset(&g_d3d9_dev, 0, sizeof(g_d3d9_dev));
     g_d3d9_dev.width = 800;
     g_d3d9_dev.height = 600;
@@ -1830,6 +1845,9 @@ static int d3d9_present_device(void) {
         log_line("D3D9 Present #%d -> Metal: %s (game draws=%u triangles=%u)\n",
                  g_d3d9_present_count, metal_log, dc, triangles);
     }
+    g_d3d9_last_draws = dc;
+    g_d3d9_last_triangles = triangles;
+    g_d3d9_last_present_ok = ok;
     d3d9_clear_frame();
     return ok;
 }
@@ -1928,8 +1946,13 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
         case 17u: {
             g_d3d9_present_count++;
             int ok = d3d9_present_device();
-            if (ok) tmnf_core_request_frame_stop();
             com_ret(c, 4u, 0u);
+            if (ok) {
+                tmnf_core_request_frame_stop();
+                /* 0.16.5: yield right at the Present return so the frame runner
+                 * can present the scene and resume the game at this frame. */
+                c->stop_reason = STOP_YIELD;
+            }
             return 1;
         }
         case 18u: {

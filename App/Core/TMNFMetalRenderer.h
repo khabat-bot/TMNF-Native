@@ -68,5 +68,11 @@ int tmnf_metal_present_frame(void);
 const char *tmnf_metal_present_log(void);
 int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                             size_t readback_cap, char *log, size_t log_cap);
+/* 0.16.5: presents the latest scene rendered by D3D9 Present into an MTKView
+ * drawable (aspect fit). Returns 1 when a frame was presented, 0 when no
+ * frame is ready or there is no drawable, -1 on error. */
+int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap);
+int tmnf_metal_has_latest(void);
+void tmnf_metal_clear_latest(void);
 
 #endif
