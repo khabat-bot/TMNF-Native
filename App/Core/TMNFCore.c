@@ -30,7 +30,7 @@ static uint8_t *g_test_memory = NULL;
 static uint32_t g_test_memory_size = 0u;
 static char g_pe_log[2048];
 static TmnfPeSelfTestResult g_pe_result;
-static char g_startup_log[262144];
+static char g_startup_log[1048576];
 static TmnfStartupResult g_startup_result;
 static int g_frame_stop_requested = 0;
 
@@ -452,21 +452,6 @@ static void startup_log_append(const char *fmt, ...) {
     tmnf_win32_log_resync(g_startup_log, sizeof(g_startup_log));
 }
 
-static void startup_log_make_room(size_t reserve) {
-    size_t len = strlen(g_startup_log);
-    if (reserve + 1u >= sizeof(g_startup_log)) return;
-    if (len + reserve + 64u < sizeof(g_startup_log)) return;
-    size_t cut = sizeof(g_startup_log) - reserve - 1u;
-    if (cut > len) cut = len;
-    while (cut > 0u && g_startup_log[cut] != '\n') cut--;
-    if (cut == 0u) cut = sizeof(g_startup_log) - reserve - 1u;
-    if (cut < len) {
-        g_startup_log[cut] = '\0';
-        startup_log_append("[log] earlier startup lines truncated to keep the summary\n");
-        tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
-    }
-}
-
 static void startup_log_append_code(uint32_t eip) {
     if (!g_tmnf_guest_base || eip < 0x1000u || eip >= g_tmnf_guest_size) return;
     uint32_t avail = g_tmnf_guest_size - eip;
@@ -673,10 +658,8 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         break;
     }
 
-    /* 0.15.8: make room BEFORE the stop report and summaries, so the fault
-     * lines always fit after truncation (fault report plus the biggest
-     * summaries stay under 64 KB). */
-    startup_log_make_room(65536u);
+    /* 0.16.1: the full startup log is kept (no early-line truncation); the
+     * buffer is large enough for the fault report and D3D9/Win32 summaries. */
     if (!synthetic) {
         startup_log_stop(c, start_insn, stop, info.image_base, info.image_size);
     }
@@ -925,4 +908,28 @@ const TmnfStartupResult *tmnf_startup_copy_fault_self_test(void) {
 
 const char *tmnf_startup_last_log(void) {
     return g_startup_log;
+}
+
+/* 0.16.1: verify that a long startup log keeps its earliest lines and never
+ * inserts the old "earlier startup lines truncated" line. */
+const TmnfStartupResult *tmnf_startup_log_full_self_test(void) {
+    memset(&g_startup_result, 0, sizeof(g_startup_result));
+    g_startup_log[0] = '\0';
+    startup_log_append("[logtest] first early line\n");
+    char filler[1024];
+    memset(filler, 'x', sizeof(filler) - 2u);
+    filler[sizeof(filler) - 2u] = '\n';
+    filler[sizeof(filler) - 1u] = '\0';
+    for (int i = 0; i < 400; i++) {
+        startup_log_append("[logtest] line %05d %s", i, filler);
+    }
+    startup_log_append("[logtest] last line after filler\n");
+    size_t len = strlen(g_startup_log);
+    int ok = (len > 262144u &&
+              strstr(g_startup_log, "[logtest] first early line") != NULL &&
+              strstr(g_startup_log, "[logtest] last line after filler") != NULL &&
+              strstr(g_startup_log, "earlier startup lines truncated") == NULL) ? 1 : 0;
+    g_startup_result.passed = ok;
+    startup_log_append("Log full self-test %s: bytes=%u\n", ok ? "PASS" : "FAIL", (unsigned)len);
+    return &g_startup_result;
 }

@@ -1557,6 +1557,28 @@ static int win_d3dx_assemble_shader(CpuState *c) {
     return win_ret(c, 7u, 0x8876086Cu);
 }
 
+static int win_d3dx_generic(CpuState *c, const char *name, uint32_t nargs);
+
+/* 0.16.1: D3DXCompileShader prints the full shader source (the game passes
+ * HLSL and ps_1_1 assembly here) before the result line from the dispatcher,
+ * so the exported startup log shows what was compiled and why it failed. */
+static int win_d3dx_compile_shader(CpuState *c) {
+    uint32_t src_ptr = arg(c, 0), src_len = arg(c, 1);
+    uint32_t cap = src_len;
+    if (cap > 65535u) cap = 65535u;
+    char *src = (char *)malloc((size_t)cap + 1u);
+    if (src) {
+        uint32_t n = 0u;
+        for (; n < cap; n++) src[n] = (char)gr8(src_ptr + n);
+        src[n] = '\0';
+        log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes):\n%s\n", src_len, src);
+        free(src);
+    } else {
+        log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes): (out of memory)\n", src_len);
+    }
+    return win_d3dx_generic(c, "D3DXCompileShader", 10u);
+}
+
 /* 0.15.8 follow-up: real D3DX handlers. Argument marshalling stays here; the
  * work is in TMNFD3DX.c (shader introspection, matrix math, image load/save,
  * texture and surface helpers). Every call logs the call and its result. */
@@ -1570,7 +1592,7 @@ static int win_d3dx_generic(CpuState *c, const char *name, uint32_t nargs) {
     uint32_t args[16];
     memset(args, 0, sizeof(args));
     for (uint32_t i = 0u; i < nargs && i < 16u; i++) args[i] = arg(c, (int)i);
-    char logbuf[512];
+    char logbuf[1024];
     logbuf[0] = '\0';
     uint32_t r = tmnf_d3dx_guest_dispatch(name, args, (int)nargs, c->gpr[REG_ESP],
                                           logbuf, sizeof(logbuf));
@@ -1589,7 +1611,6 @@ DX_IMPL_FN(D3DXGetShaderOutputSemantics, 3)
 DX_IMPL_FN(D3DXGetShaderSamplers, 3)
 DX_IMPL_FN(D3DXGetShaderConstantTable, 2)
 DX_IMPL_FN(D3DXGetShaderConstantTableEx, 3)
-DX_IMPL_FN(D3DXCompileShader, 10)
 DX_IMPL_FN(D3DXGetShaderSize, 1)
 DX_IMPL_FN(D3DXGetShaderVersion, 1)
 DX_IMPL_FN(D3DXFindShaderComment, 4)
@@ -4750,7 +4771,7 @@ static const Win32Def g_defs[] = {
     DX_FN("D3DXFilterTexture", 4, win_d3dx_real_D3DXFilterTexture),
     /* 0.16.0: real D3DXCompileShader, shader helpers, declarators, math,
      * buffer/texture/mesh/effect-pool creation (see TMNFD3DX.c). */
-    DX_FN("D3DXCompileShader", 10, win_d3dx_real_D3DXCompileShader),
+    DX_FN("D3DXCompileShader", 10, win_d3dx_compile_shader),
     DX_FN("D3DXGetShaderSize", 1, win_d3dx_real_D3DXGetShaderSize),
     DX_FN("D3DXGetShaderVersion", 1, win_d3dx_real_D3DXGetShaderVersion),
     DX_FN("D3DXFindShaderComment", 4, win_d3dx_real_D3DXFindShaderComment),
@@ -5760,10 +5781,10 @@ void tmnf_win32_set_log(char *buf, size_t cap) {
     }
 }
 
-/* 0.15.8: TMNFCore's startup_log_append writes straight into g_startup_log
- * (and truncates it in startup_log_make_room), which left g_log_len behind.
- * The next log_append then wrote at the stale offset and overwrote the
- * [game] fault lines. Recompute the length from the buffer. */
+/* 0.15.8: TMNFCore's startup_log_append writes straight into g_startup_log,
+ * which left g_log_len behind. The next log_append then wrote at the stale
+ * offset and overwrote the [game] fault lines. Recompute the length from
+ * the buffer. */
 void tmnf_win32_log_resync(char *buf, size_t cap) {
     if (!buf) return;
     g_log = buf;
@@ -8112,6 +8133,217 @@ int tmnf_win32_d3dx_resource_self_test(char *log, size_t log_cap) {
                  pass ? "PASS" : "FAIL", tex_ok, cube_ok, vol_ok, pool_ok, mesh_ok, mesh_decl_ok, esp_ok);
     }
     (void)tmnf_d3d9_direct3d_create9(0x20u);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+
+int tmnf_win32_d3dx_ps11_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX ps11 self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
+    uint32_t th_asm = tmnf_win32_register_import("d3dx9_30.dll", "D3DXAssembleShader");
+    static const char shader1[] =
+        "ps.1.1\n"
+        "// v0.rgb\t= L.N\n"
+        "// v0.a\t\t= 1\n"
+        "// Decl(t0,\tDepth)\n"
+        "// Decl(t1,\tShadowSmooth)\n"
+        "// def\tc0,\t1-Li,1-Li,1-Li, -0.10f\n"
+        "tex t0\n"
+        "tex t1\n"
+        "add_x4_sat\tr0,\tv0,\tc0.a\t\t\n"
+        "add\t\tr0,\tt0,\t1-r0\t\t\n"
+        "add\t\tr0,\tr0,\tt1\t\t\t\n"
+        "add\t\tr0.rgb,\tr0,\t\tc0\t\n"
+        "+mov\t\tr0.a,\tt1\t\t\t\n";
+    static const char shader2[] =
+        "ps.1.1\n"
+        "// v0.rgb\t= L.N\n"
+        "// v0.a\t\t= 1\n"
+        "// Decl(t0,\tDepth1)\n"
+        "// Decl(t1,\tShadowSmooth)\n"
+        "// Decl(t2,\tDepth2)\n"
+        "// Decl(t3,\tDepth3)\n"
+        "// def\tc0,\t1-Li,1-Li,1-Li,\t-0.10f\n"
+        "// def c1, 0.5,0.5,0.5,\t0.3333f\n"
+        "// def c2, 0,0,0,\t\t\t0.3333f\n"
+        "// def c3, 0,0,0,\t\t\t0.3333f\n"
+        "tex t0\n"
+        "tex t1\n"
+        "tex t2\n"
+        "tex t3\n"
+        "mul\t\t\tr1, t0_bx2, c1.a\t\t\n"
+        "mad\t\t\tr1, t2_bx2,\tc2.a,\tr1\t\n"
+        "mad_d2\t\t\tr1, t3_bx2,\tc3.a,\tr1\t\n"
+        "add_sat\t\tr1,\tr1,\t\tc1\t\t\t\n"
+        "add_x4_sat\tr0,\tv0,\t\tc0.a\t\t\n"
+        "add\t\t\tr0,\tr1,\t\t1-r0\t\t\n"
+        "add\t\t\tr0,\tr0,\t\tt1\t\t\t\n"
+        "add\t\t\tr0.rgb,\tr0,\t\tc0\t\t\t\n"
+        "+mov\t\tr0.a,\tt1\t\t\t\t\t\n";
+    uint32_t src1 = 0x00360000u, src2 = 0x00361000u, prof = 0x00362000u;
+    uint32_t pp_sh = 0x00363000u, pp_err = 0x00363004u;
+    t_d3dx_puts(src1, shader1);
+    t_d3dx_puts(src2, shader2);
+    t_d3dx_puts(prof, "ps_1_1");
+    CpuState c;
+    uint32_t a[16];
+    int esp_ok = 1;
+    int one_ok = 0, two_ok = 0, asm_ok = 0;
+    uint32_t first_tok = 0u, data_size = 0u;
+
+    for (int which = 0; which < 2; which++) {
+        memset(a, 0, sizeof(a));
+        gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+        a[0] = which == 0 ? src1 : src2;
+        a[1] = (uint32_t)strlen(which == 0 ? shader1 : shader2);
+        a[5] = prof;
+        a[7] = pp_sh; a[8] = pp_err;
+        uint32_t hr = win_self_call(&c, th_compile, a, 10);
+        if (!t_d3dx_esp(&c, 10u)) esp_ok = 0;
+        uint32_t obj = gr32(pp_sh), err = gr32(pp_err);
+        uint32_t data_ptr = 0u;
+        if (hr == 0u && obj != 0u && err == 0u &&
+            t_d3dx_buffer_abi(obj, &data_ptr, &data_size) && data_ptr != 0u) {
+            first_tok = gr32(data_ptr);
+            uint32_t last = gr32(data_ptr + data_size - 4u);
+            int tex_ops = 0;
+            uint32_t ntok = data_size / 4u;
+            for (uint32_t i = 1u; i + 1u < ntok; i++) {
+                if ((gr32(data_ptr + i * 4u) & 0xFFFFu) == 66u) tex_ops++;
+            }
+            int good = (first_tok == 0xFFFF0101u && last == 0x0000FFFFu &&
+                        (which == 0 ? tex_ops >= 2 : tex_ops >= 4)) ? 1 : 0;
+            if (which == 0) one_ok = good; else two_ok = good;
+        }
+    }
+    /* D3DXAssembleShader shares the assembler: also accept shader 1 there. */
+    memset(a, 0, sizeof(a));
+    gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+    a[0] = src1; a[1] = (uint32_t)strlen(shader1); a[5] = pp_sh; a[6] = pp_err;
+    uint32_t hr = win_self_call(&c, th_asm, a, 7);
+    if (!t_d3dx_esp(&c, 7u)) esp_ok = 0;
+    uint32_t obj = gr32(pp_sh), err = gr32(pp_err);
+    uint32_t data_ptr = 0u, sz = 0u;
+    if (hr == 0u && obj != 0u && err == 0u && t_d3dx_buffer_abi(obj, &data_ptr, &sz) &&
+        gr32(data_ptr) == 0xFFFF0101u) asm_ok = 1;
+    int pass = (one_ok && two_ok && asm_ok && esp_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX ps11 self-test %s: one_ok=%d two_ok=%d asm_ok=%d esp_ok=%d version=0x%08X bytes=%u",
+                 pass ? "PASS" : "FAIL", one_ok, two_ok, asm_ok, esp_ok, first_tok, data_size);
+    }
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+int tmnf_win32_d3dx_hlsl_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX hlsl self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    static char wlog[32768];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+    uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
+    static const char hlsl_ok_src[] =
+        "#define BRIGHT 0.5\n"
+        "struct PS_INPUT {\n"
+        "    float2 uv : TEXCOORD0;\n"
+        "    float4 color : COLOR0;\n"
+        "};\n"
+        "sampler2D Texture0 : register(s0);\n"
+        "float4 main(PS_INPUT In) : COLOR0\n"
+        "{\n"
+        "    float4 t = tex2D(Texture0, In.uv);\n"
+        "    float3 n = normalize(float3(1.0, 2.0, 2.0));\n"
+        "    float d = dot(n, n);\n"
+        "    return saturate(t * In.color * BRIGHT) + d * 0.0;\n"
+        "}\n";
+    static const char hlsl_bad_src[] =
+        "float4 main(float2 uv : TEXCOORD0) : COLOR0\n"
+        "{\n"
+        "    return tex2D(NoSuchSampler, uv);\n"
+        "}\n";
+    uint32_t src_ok = 0x00370000u, src_bad = 0x00371000u;
+    uint32_t fn_main = 0x00372000u, prof = 0x00372020u;
+    uint32_t pp_sh = 0x00373000u, pp_err = 0x00373004u;
+    t_d3dx_puts(src_ok, hlsl_ok_src);
+    t_d3dx_puts(src_bad, hlsl_bad_src);
+    t_d3dx_puts(fn_main, "main");
+    t_d3dx_puts(prof, "ps_2_0");
+    CpuState c;
+    uint32_t a[16];
+    int esp_ok = 1, hlsl_ok = 0, err_ok = 0, log_ok = 0;
+    uint32_t bad_hr = 0u, bad_null = 0u, first_tok = 0u, data_size = 0u;
+
+    memset(a, 0, sizeof(a));
+    gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+    a[0] = src_ok; a[1] = (uint32_t)strlen(hlsl_ok_src); a[4] = fn_main; a[5] = prof;
+    a[7] = pp_sh; a[8] = pp_err;
+    uint32_t hr = win_self_call(&c, th_compile, a, 10);
+    if (!t_d3dx_esp(&c, 10u)) esp_ok = 0;
+    uint32_t sh_obj = gr32(pp_sh), err_obj = gr32(pp_err);
+    uint32_t data_ptr = 0u;
+    if (hr == 0u && sh_obj != 0u && err_obj == 0u &&
+        t_d3dx_buffer_abi(sh_obj, &data_ptr, &data_size) && data_ptr != 0u) {
+        first_tok = gr32(data_ptr);
+        uint32_t last = gr32(data_ptr + data_size - 4u);
+        uint32_t ntok = data_size / 4u;
+        int seen_tex = 0, seen_dp3 = 0, seen_mul = 0, seen_dcl2d = 0, seen_def = 0;
+        for (uint32_t i = 1u; i + 1u < ntok; i++) {
+            uint32_t tok = gr32(data_ptr + i * 4u);
+            uint32_t op = tok & 0xFFFFu;
+            if (op == 66u) seen_tex = 1;
+            if (op == 8u) seen_dp3 = 1;
+            if (op == 5u) seen_mul = 1;
+            if (op == 81u) seen_def = 1;
+            if (op == 31u && i + 1u < ntok) {
+                uint32_t decl = gr32(data_ptr + (i + 1u) * 4u);
+                if (((decl >> 27) & 0x1Fu) == 2u) seen_dcl2d = 1;
+            }
+        }
+        hlsl_ok = (first_tok == 0xFFFF0200u && last == 0x0000FFFFu && data_size > 0u &&
+                   seen_tex && seen_dp3 && seen_mul && seen_dcl2d && seen_def) ? 1 : 0;
+    }
+    memset(a, 0, sizeof(a));
+    gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+    a[0] = src_bad; a[1] = (uint32_t)strlen(hlsl_bad_src); a[4] = fn_main; a[5] = prof;
+    a[7] = pp_sh; a[8] = pp_err;
+    bad_hr = win_self_call(&c, th_compile, a, 10);
+    if (!t_d3dx_esp(&c, 10u)) esp_ok = 0;
+    bad_null = (gr32(pp_sh) == 0u) ? 1u : 0u;
+    {
+        uint32_t ep = 0u, es = 0u;
+        int eabi = gr32(pp_err) ? t_d3dx_buffer_abi(gr32(pp_err), &ep, &es) : 0;
+        err_ok = (bad_hr == 0x8876086Cu && bad_null && gr32(pp_err) != 0u && eabi) ? 1 : 0;
+    }
+    log_ok = (strstr(wlog, "D3DXCompileShader source") != NULL &&
+              strstr(wlog, "tex2D") != NULL &&
+              strstr(wlog, "-> S_OK bytes=") != NULL &&
+              strstr(wlog, "version=0xFFFF0200") != NULL) ? 1 : 0;
+    int pass = (esp_ok && hlsl_ok && err_ok && log_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX hlsl self-test %s: hlsl_ok=%d err_ok=%d esp_ok=%d log_ok=%d "
+                 "bad_hr=0x%08X bad_null=%u bytes=%u version=0x%08X",
+                 pass ? "PASS" : "FAIL", hlsl_ok, err_ok, esp_ok, log_ok,
+                 bad_hr, bad_null, data_size, first_tok);
+    }
+    tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);
     return pass;
 }

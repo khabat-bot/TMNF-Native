@@ -197,7 +197,9 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             idx = next;
             continue;
         }
-        if (op == 1 || op == 2 || op == 4 || op == 5 || op == 9 || op == 20 || op == 66) {
+        if (op == 1 || op == 2 || op == 3 || op == 4 || op == 5 || op == 6 || op == 7 ||
+            op == 8 || op == 9 || op == 10 || op == 11 || op == 14 || op == 15 ||
+            op == 19 || op == 20 || op == 35 || op == 66) {
             uint32_t dst = tokens[idx];
             char dstn[64], s0[96], s1[96], s2[96];
             if (!dest_name(dst, is_pixel, dstn, sizeof(dstn))) {
@@ -209,17 +211,35 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                 if (pc < 2) { ok = 0; break; }
                 source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));
                 APPEND("    %s = %s;\n", dstn, s0);
-            } else if (op == 2 || op == 5) {
+            } else if (op == 2 || op == 3 || op == 5 || op == 10 || op == 11) {
                 if (pc < 3) { ok = 0; break; }
                 source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));
                 source_expr(tokens[idx + 2u], is_pixel, s1, sizeof(s1));
-                APPEND("    %s = (%s) %s (%s);\n", dstn, s0, op == 2 ? "+" : "*", s1);
+                if (op == 2) APPEND("    %s = (%s) + (%s);\n", dstn, s0, s1);
+                else if (op == 3) APPEND("    %s = (%s) - (%s);\n", dstn, s0, s1);
+                else if (op == 5) APPEND("    %s = (%s) * (%s);\n", dstn, s0, s1);
+                else if (op == 10) APPEND("    %s = min(%s, %s);\n", dstn, s0, s1);
+                else APPEND("    %s = max(%s, %s);\n", dstn, s0, s1);
             } else if (op == 4) {
                 if (pc < 4) { ok = 0; break; }
                 source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));
                 source_expr(tokens[idx + 2u], is_pixel, s1, sizeof(s1));
                 source_expr(tokens[idx + 3u], is_pixel, s2, sizeof(s2));
                 APPEND("    %s = (%s) * (%s) + (%s);\n", dstn, s0, s1, s2);
+            } else if (op == 6 || op == 7 || op == 14 || op == 15 || op == 19 || op == 35) {
+                if (pc < 2) { ok = 0; break; }
+                source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));
+                if (op == 6) APPEND("    %s = float4(1.0 / (%s).x);\n", dstn, s0);
+                else if (op == 7) APPEND("    %s = float4(rsqrt((%s).x));\n", dstn, s0);
+                else if (op == 14) APPEND("    %s = float4(exp((%s).x));\n", dstn, s0);
+                else if (op == 15) APPEND("    %s = float4(log(max((%s).x, 1e-8)));\n", dstn, s0);
+                else if (op == 19) APPEND("    %s = fract(%s);\n", dstn, s0);
+                else APPEND("    %s = abs(%s);\n", dstn, s0);
+            } else if (op == 8) {
+                if (pc < 3) { ok = 0; break; }
+                source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));
+                source_expr(tokens[idx + 2u], is_pixel, s1, sizeof(s1));
+                APPEND("    %s = float4(dot((%s).xyz, (%s).xyz));\n", dstn, s0, s1);
             } else if (op == 9) {
                 if (pc < 3) { ok = 0; break; }
                 source_expr(tokens[idx + 1u], is_pixel, s0, sizeof(s0));

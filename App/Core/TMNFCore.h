@@ -123,6 +123,8 @@ const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char 
 const TmnfStartupResult *tmnf_startup_fault_self_test(void);
 /* 0.15.9: runs the game's copy-loop read ([esi+3]) from a bad pointer. */
 const TmnfStartupResult *tmnf_startup_copy_fault_self_test(void);
+/* 0.16.1: keeps early lines of a long exported startup log (no truncation line). */
+const TmnfStartupResult *tmnf_startup_log_full_self_test(void);
 const char *tmnf_startup_last_log(void);
 
 #ifdef __cplusplus

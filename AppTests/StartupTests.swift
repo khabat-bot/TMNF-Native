@@ -102,4 +102,24 @@ final class StartupTests: XCTestCase {
         XCTAssertTrue(log.contains("[game] code at eip=0x00401000: 8A 46 03 88 47 03 83 EE 01 C3"), log)
         XCTAssertTrue(log.contains("Copy fault self-test PASS"), log)
     }
+
+    func testExportedLogKeepsEarlyLinesWithoutTruncation() {
+        // 0.16.1: the exported startup log no longer cuts early lines with
+        // "earlier startup lines truncated to keep the summary".
+        guard let raw = tmnf_startup_log_full_self_test() else {
+            XCTFail("no log full self-test result")
+            return
+        }
+        XCTAssertEqual(raw.pointee.passed, 1)
+        guard let logPtr = tmnf_startup_last_log() else {
+            XCTFail("no startup log")
+            return
+        }
+        let log = String(cString: logPtr)
+        XCTAssertTrue(log.contains("[logtest] first early line"), log)
+        XCTAssertTrue(log.contains("[logtest] last line after filler"), log)
+        XCTAssertFalse(log.contains("earlier startup lines truncated"), log)
+        XCTAssertTrue(log.contains("Log full self-test PASS"), log)
+        XCTAssertGreaterThan(log.utf8.count, 262144)
+    }
 }
