@@ -4,6 +4,7 @@
 #include "x86_sse.h"
 #include "x86_hle.h"
 #include "x86_jit_rt.h"
+#include "x86_jit_arm64.h"
 
 static int g_recomp_enabled = 1;
 static void *g_jit_hook_context = NULL;
@@ -23,6 +24,12 @@ int x86_jit_execute_hook(CpuState *c, uint64_t stop_insn, int depth, uint16_t th
 
 void x86_jit_clear_hook(void) {
     if (g_jit_hook_clear) g_jit_hook_clear(g_jit_hook_context);
+}
+
+void x86_get_jit_hook(void **context, TmnfJitExecuteFn *execute, TmnfJitClearFn *clear) {
+    if (context) *context = g_jit_hook_context;
+    if (execute) *execute = g_jit_hook_execute;
+    if (clear) *clear = g_jit_hook_clear;
 }
 
 void x86_set_recomp(int enabled) {
@@ -359,6 +366,7 @@ void x86_init(uint32_t mem_limit) {
     c->mem_limit = mem_limit;
     hle_slab_reset();
     x86_jit_clear();
+    x86_jit_arm64_install_default();
     (void)g_jit_anchor;
 }
 
