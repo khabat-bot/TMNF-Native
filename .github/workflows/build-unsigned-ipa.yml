@@ -13,11 +13,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-${{ runner.os }}-xcodegen-v1
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate
+
+      - name: Cache simulator build
+        uses: actions/cache@v4
+        with:
+          path: build-sim
+          key: sim-${{ runner.os }}-${{ hashFiles('project.yml', 'App/**', 'AppTests/**', 'Package.resolved') }}
+          restore-keys: |
+            sim-${{ runner.os }}-
 
       - name: Run arm64 simulator self-test
         run: |
@@ -32,6 +46,14 @@ jobs:
             -destination "platform=iOS Simulator,id=$UDID" \
             -derivedDataPath build-sim \
             test
+
+      - name: Cache device build
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: device-${{ runner.os }}-${{ hashFiles('project.yml', 'App/**', 'Package.resolved') }}
+          restore-keys: |
+            device-${{ runner.os }}-
 
       - name: Build (no code signing)
         run: |
