@@ -61,8 +61,9 @@ Every sign-in step writes one short line to the game screen Log panel
   `UpdateAuthSessionWithSteamGuardCode: HTTP 200 x-eresult=1`
 - `poll 1: no tokens yet`, `poll 2: tokens received account=...`
 - `CM: connecting host:port`, `CM: socket open ...`, `CM: frame EMsg=...`,
-  `CM: frame EMsg=1 -> inner 751 (...)`, `CM: logged on as ...`,
-  `CM: logging off`
+  `CM: frame EMsg=1 -> inner 751 (...)`, `CM: multi unpacked N inner message(s) ...`,
+  `CM: dropped a multi frame that did not unpack: <reason>; body ... starts ...`,
+  `CM: logged on as ...`, `CM: logging off`
 - `CM: server N of M failed (reason)` for each server that does not answer,
   then `CM: connected on server N of M` when one does
 - `failed: ...` with Steam's error, for example "Steam did not accept the
@@ -96,7 +97,9 @@ and Steam Guard codes are never logged.
   with `steamdataport`, ClientHello, ClientLogon with the refresh token,
   heartbeat, `CMsgClientGamesPlayed` (EMsg 742), ClientLogOff. TLS carries
   the encryption; a wss CM needs no channel handshake. Logon answers and
-  other pushes arrive in `CMsgMulti` (EMsg 1) batches, which are unpacked.
+  other pushes arrive in `CMsgMulti` (EMsg 1) batches, which are unpacked;
+  a batch with `size_unzipped` set is gzip (zlib is accepted too). A failed
+  unpack logs the reason, the body bytes and the inner size fields.
 - `SteamPresenceSupport.swift`: status box, Keychain password store,
   reconnect loop and the Objective-C facade.
 - `SteamPresenceRuntime.swift`: credentials, start/stop, guard hook,
