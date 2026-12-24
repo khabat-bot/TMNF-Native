@@ -6995,8 +6995,9 @@ typedef struct {
     uint32_t last_eip;
 } JitHookProbe;
 
-static int jit_probe_exec(void *context, CpuState *c, uint64_t stop_insn,
-                          int depth, uint16_t threshold) {
+static int jit_probe_exec(void *context, CpuState *c, uint32_t stop_eip,
+                          uint64_t stop_insn, int depth, uint16_t threshold) {
+    (void)stop_eip;
     (void)stop_insn;
     (void)depth;
     (void)threshold;
