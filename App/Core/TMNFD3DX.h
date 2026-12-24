@@ -12,4 +12,66 @@ int tmnf_d3dx_assemble_shader(const char *src, uint32_t len,
                               uint32_t *tokens, uint32_t token_cap,
                               uint32_t *out_count, char *log, size_t log_cap);
 
+/* D3DXSEMANTIC, used by D3DXGetShaderInputSemantics / OutputSemantics. */
+typedef struct {
+    uint32_t usage;
+    uint32_t usage_index;
+} TmnfD3dxSemantic;
+
+/* D3DXIMAGE_INFO subset filled by the D3DX image helpers. */
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t mip_levels;
+    uint32_t format;
+    uint32_t resource_type;
+    uint32_t file_format;
+} TmnfD3dxImageInfo;
+
+/* Shader token decoding (real D3DXAssembleShader output or any D3D9 shader
+ * token stream). Return 1 on success, 0 on bad input. */
+int tmnf_d3dx_shader_input_semantics(const uint32_t *tokens, uint32_t token_count,
+                                     TmnfD3dxSemantic *out, uint32_t *out_count);
+int tmnf_d3dx_shader_output_semantics(const uint32_t *tokens, uint32_t token_count,
+                                      TmnfD3dxSemantic *out, uint32_t *out_count);
+int tmnf_d3dx_shader_samplers(const uint32_t *tokens, uint32_t token_count,
+                              int *out_regs, uint32_t *out_count);
+int tmnf_d3dx_shader_constant_count(const uint32_t *tokens, uint32_t token_count);
+
+/* Matrix and plane math (row-major 4x4 matrices, D3DX conventions). */
+void tmnf_d3dx_matrix_transpose(const float in[16], float out[16]);
+int tmnf_d3dx_matrix_inverse(const float in[16], float out[16], float *determinant);
+void tmnf_d3dx_matrix_translation(float x, float y, float z, float out[16]);
+void tmnf_d3dx_plane_transform(const float plane[4], const float matrix[16], float out[4]);
+
+/* Image header parsing and decoding. Supported files: BMP (8/24/32-bit),
+ * PNG (8-bit color types 0/2/3/4/6), baseline JPEG, DDS (DXT1/3/5 and
+ * uncompressed). Decode writes tightly packed RGBA8 pixels. Returns 1 on
+ * success. The caller frees *rgba. */
+int tmnf_d3dx_get_image_info(const void *data, uint32_t size, TmnfD3dxImageInfo *info);
+int tmnf_d3dx_decode_image(const void *data, uint32_t size, uint8_t **rgba,
+                           uint32_t *width, uint32_t *height);
+
+/* Image encoding for save calls. file_format: 0 = BMP, 2 = PNG, 3 = DDS.
+ * Input is tightly packed RGBA8. Returns 1 on success; caller frees *out. */
+int tmnf_d3dx_encode_image(const uint8_t *rgba, uint32_t width, uint32_t height,
+                           uint32_t file_format, uint8_t **out, uint32_t *out_size);
+
+/* Guest-level dispatcher used by the d3dx9_30.dll thunk handlers. Returns the
+ * guest EAX value (HRESULT or pointer) and writes a log message without the
+ * "d3dx9_30.dll!" prefix. guest_esp is the handler's guest stack pointer; a
+ * small region below it is used for re-entrant D3D9 calls. */
+uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int nargs,
+                                  uint32_t guest_esp, char *log, size_t log_cap);
+
+/* File helpers implemented in TMNFWin32.c (resolve through the Game folder). */
+int tmnf_d3dx_read_file_path(const char *winpath, uint8_t **data, uint32_t *size);
+int tmnf_d3dx_write_file_path(const char *winpath, const uint8_t *data, uint32_t size);
+
+/* Self-tests for the guest-facing texture, surface and shader paths. */
+int tmnf_d3dx_self_test_guest(char *log, size_t log_cap);
+int tmnf_d3dx_self_test_texture(char *log, size_t log_cap);
+int tmnf_d3dx_self_test_surface(char *log, size_t log_cap);
+
 #endif

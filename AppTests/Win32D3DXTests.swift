@@ -41,7 +41,7 @@ final class Win32D3DXTests: XCTestCase {
         }
         tmnf_win32_set_log(nil, 0)
         XCTAssertTrue(
-            out.contains("d3dx9_30.dll imports (6): D3DXCheckVersion(implemented) D3DXGetVertexShaderProfile(implemented) D3DXGetDriverLevel(implemented) D3DXFilterTexture(arg-count stub) D3DXCreateTextureFromFileExA(arg-count stub) D3DXNotInTable(unknown)"),
+            out.contains("d3dx9_30.dll imports (6): D3DXCheckVersion(implemented) D3DXGetVertexShaderProfile(implemented) D3DXGetDriverLevel(implemented) D3DXFilterTexture(implemented) D3DXCreateTextureFromFileExA(implemented) D3DXNotInTable(unknown)"),
             out
         )
     }
@@ -75,13 +75,16 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(out.contains("d3dx9_30.dll imports (\(names.count)):"), out)
         XCTAssertFalse(out.contains("(unknown)"), out)
         XCTAssertTrue(out.contains("D3DXGetDriverLevel(implemented)"), out)
-        XCTAssertTrue(out.contains("D3DXFilterTexture(arg-count stub)"), out)
-        XCTAssertTrue(out.contains("D3DXLoadSurfaceFromMemory(arg-count stub)"), out)
+        XCTAssertTrue(out.contains("D3DXFilterTexture(implemented)"), out)
+        XCTAssertTrue(out.contains("D3DXLoadSurfaceFromMemory(implemented)"), out)
+        XCTAssertTrue(out.contains("D3DXLoadSurfaceFromSurface(implemented)"), out)
+        XCTAssertTrue(out.contains("D3DXCreateTextureFromFileInMemoryEx(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXVec3Project(arg-count stub)"), out)
+        XCTAssertTrue(out.contains("D3DXCompileShader(arg-count stub)"), out)
         XCTAssertTrue(out.contains("D3DXAssembleShader(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXQuaternionSquad(arg-count stub)"), out)
         XCTAssertTrue(out.contains("D3DXPlaneFromPoints(arg-count stub)"), out)
-        XCTAssertTrue(out.contains("D3DXPlaneTransform(arg-count stub)"), out)
+        XCTAssertTrue(out.contains("D3DXPlaneTransform(implemented)"), out)
     }
 
     func testD3DXAssembleShaderVs20() {
