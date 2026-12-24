@@ -1557,6 +1557,87 @@ static int win_d3dx_assemble_shader(CpuState *c) {
     return win_ret(c, 7u, 0x8876086Cu);
 }
 
+/* 0.15.8 follow-up: real D3DX handlers. Argument marshalling stays here; the
+ * work is in TMNFD3DX.c (shader introspection, matrix math, image load/save,
+ * texture and surface helpers). Every call logs the call and its result. */
+static int win_d3dx_generic(CpuState *c, const char *name, uint32_t nargs) {
+    uint32_t args[16];
+    memset(args, 0, sizeof(args));
+    for (uint32_t i = 0u; i < nargs && i < 16u; i++) args[i] = arg(c, (int)i);
+    char logbuf[512];
+    logbuf[0] = '\0';
+    uint32_t r = tmnf_d3dx_guest_dispatch(name, args, (int)nargs, c->gpr[REG_ESP],
+                                          logbuf, sizeof(logbuf));
+    if (logbuf[0]) log_append("d3dx9_30.dll!%s\n", logbuf);
+    return win_ret(c, nargs, r);
+}
+#define DX_IMPL_FN(name, nargs) \
+    static int win_d3dx_real_##name(CpuState *c) { return win_d3dx_generic(c, #name, nargs); }
+DX_IMPL_FN(D3DXGetShaderInputSemantics, 3)
+DX_IMPL_FN(D3DXGetShaderOutputSemantics, 3)
+DX_IMPL_FN(D3DXGetShaderSamplers, 3)
+DX_IMPL_FN(D3DXGetShaderConstantTable, 2)
+DX_IMPL_FN(D3DXGetShaderConstantTableEx, 3)
+DX_IMPL_FN(D3DXOptimizeFaces, 5)
+DX_IMPL_FN(D3DXOptimizeVertices, 5)
+DX_IMPL_FN(D3DXMatrixTranspose, 2)
+DX_IMPL_FN(D3DXMatrixInverse, 3)
+DX_IMPL_FN(D3DXMatrixTranslation, 4)
+DX_IMPL_FN(D3DXPlaneTransform, 3)
+DX_IMPL_FN(D3DXGetImageInfoFromFileInMemory, 3)
+DX_IMPL_FN(D3DXGetImageInfoFromFileA, 2)
+DX_IMPL_FN(D3DXGetImageInfoFromFileW, 2)
+DX_IMPL_FN(D3DXCreateTextureFromFileInMemory, 4)
+DX_IMPL_FN(D3DXCreateTextureFromFileInMemoryEx, 15)
+DX_IMPL_FN(D3DXCreateTextureFromFileA, 3)
+DX_IMPL_FN(D3DXCreateTextureFromFileW, 3)
+DX_IMPL_FN(D3DXCreateTextureFromFileExA, 14)
+DX_IMPL_FN(D3DXCreateTextureFromFileExW, 14)
+DX_IMPL_FN(D3DXLoadSurfaceFromMemory, 10)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileInMemory, 8)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileA, 7)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileW, 7)
+DX_IMPL_FN(D3DXLoadSurfaceFromSurface, 8)
+DX_IMPL_FN(D3DXSaveSurfaceToFileInMemory, 5)
+DX_IMPL_FN(D3DXSaveSurfaceToFileA, 5)
+DX_IMPL_FN(D3DXSaveSurfaceToFileW, 5)
+DX_IMPL_FN(D3DXSaveTextureToFileInMemory, 4)
+DX_IMPL_FN(D3DXSaveTextureToFileA, 4)
+DX_IMPL_FN(D3DXSaveTextureToFileW, 4)
+DX_IMPL_FN(D3DXFilterTexture, 4)
+
+int tmnf_d3dx_read_file_path(const char *winpath, uint8_t **data, uint32_t *size) {
+    if (!winpath || !data || !size) return 0;
+    char host[1400];
+    resolve_game_path(winpath, host, sizeof(host));
+    if (!host[0]) return 0;
+    FILE *fp = fopen(host, "rb");
+    if (!fp) return 0;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+    long len = ftell(fp);
+    if (len < 0 || len > 64L * 1024L * 1024L) { fclose(fp); return 0; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return 0; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)len + 1u);
+    if (!buf) { fclose(fp); return 0; }
+    size_t got = fread(buf, 1u, (size_t)len, fp);
+    fclose(fp);
+    *data = buf;
+    *size = (uint32_t)got;
+    return 1;
+}
+
+int tmnf_d3dx_write_file_path(const char *winpath, const uint8_t *data, uint32_t size) {
+    if (!winpath || !data) return 0;
+    char host[1400];
+    resolve_game_path(winpath, host, sizeof(host));
+    if (!host[0]) return 0;
+    FILE *fp = fopen(host, "wb");
+    if (!fp) return 0;
+    size_t wrote = fwrite(data, 1u, size, fp);
+    fclose(fp);
+    return wrote == size ? 1 : 0;
+}
+
 /* ---- WebAssembly-port compatibility layer --------------------------------- */
 
 static int is_cdecl_dll(const char *dll) {
@@ -4565,6 +4646,39 @@ static const Win32Def g_defs[] = {
     DX_FN("D3DXGetPixelShaderProfile", 1, win_d3dx_pixel_shader_profile),
     DX_FN("D3DXGetDriverLevel", 1, win_d3dx_get_driver_level),
     DX_FN("D3DXAssembleShader", 7, win_d3dx_assemble_shader),
+    /* 0.15.8 follow-up: real D3DX handlers (see win_d3dx_generic). */
+    DX_FN("D3DXGetShaderInputSemantics", 3, win_d3dx_real_D3DXGetShaderInputSemantics),
+    DX_FN("D3DXGetShaderOutputSemantics", 3, win_d3dx_real_D3DXGetShaderOutputSemantics),
+    DX_FN("D3DXGetShaderSamplers", 3, win_d3dx_real_D3DXGetShaderSamplers),
+    DX_FN("D3DXGetShaderConstantTable", 2, win_d3dx_real_D3DXGetShaderConstantTable),
+    DX_FN("D3DXGetShaderConstantTableEx", 3, win_d3dx_real_D3DXGetShaderConstantTableEx),
+    DX_FN("D3DXOptimizeFaces", 5, win_d3dx_real_D3DXOptimizeFaces),
+    DX_FN("D3DXOptimizeVertices", 5, win_d3dx_real_D3DXOptimizeVertices),
+    DX_FN("D3DXMatrixTranspose", 2, win_d3dx_real_D3DXMatrixTranspose),
+    DX_FN("D3DXMatrixInverse", 3, win_d3dx_real_D3DXMatrixInverse),
+    DX_FN("D3DXMatrixTranslation", 4, win_d3dx_real_D3DXMatrixTranslation),
+    DX_FN("D3DXPlaneTransform", 3, win_d3dx_real_D3DXPlaneTransform),
+    DX_FN("D3DXGetImageInfoFromFileInMemory", 3, win_d3dx_real_D3DXGetImageInfoFromFileInMemory),
+    DX_FN("D3DXGetImageInfoFromFileA", 2, win_d3dx_real_D3DXGetImageInfoFromFileA),
+    DX_FN("D3DXGetImageInfoFromFileW", 2, win_d3dx_real_D3DXGetImageInfoFromFileW),
+    DX_FN("D3DXCreateTextureFromFileInMemory", 4, win_d3dx_real_D3DXCreateTextureFromFileInMemory),
+    DX_FN("D3DXCreateTextureFromFileInMemoryEx", 15, win_d3dx_real_D3DXCreateTextureFromFileInMemoryEx),
+    DX_FN("D3DXCreateTextureFromFileA", 3, win_d3dx_real_D3DXCreateTextureFromFileA),
+    DX_FN("D3DXCreateTextureFromFileW", 3, win_d3dx_real_D3DXCreateTextureFromFileW),
+    DX_FN("D3DXCreateTextureFromFileExA", 14, win_d3dx_real_D3DXCreateTextureFromFileExA),
+    DX_FN("D3DXCreateTextureFromFileExW", 14, win_d3dx_real_D3DXCreateTextureFromFileExW),
+    DX_FN("D3DXLoadSurfaceFromMemory", 10, win_d3dx_real_D3DXLoadSurfaceFromMemory),
+    DX_FN("D3DXLoadSurfaceFromFileInMemory", 8, win_d3dx_real_D3DXLoadSurfaceFromFileInMemory),
+    DX_FN("D3DXLoadSurfaceFromFileA", 7, win_d3dx_real_D3DXLoadSurfaceFromFileA),
+    DX_FN("D3DXLoadSurfaceFromFileW", 7, win_d3dx_real_D3DXLoadSurfaceFromFileW),
+    DX_FN("D3DXLoadSurfaceFromSurface", 8, win_d3dx_real_D3DXLoadSurfaceFromSurface),
+    DX_FN("D3DXSaveSurfaceToFileInMemory", 5, win_d3dx_real_D3DXSaveSurfaceToFileInMemory),
+    DX_FN("D3DXSaveSurfaceToFileA", 5, win_d3dx_real_D3DXSaveSurfaceToFileA),
+    DX_FN("D3DXSaveSurfaceToFileW", 5, win_d3dx_real_D3DXSaveSurfaceToFileW),
+    DX_FN("D3DXSaveTextureToFileInMemory", 4, win_d3dx_real_D3DXSaveTextureToFileInMemory),
+    DX_FN("D3DXSaveTextureToFileA", 4, win_d3dx_real_D3DXSaveTextureToFileA),
+    DX_FN("D3DXSaveTextureToFileW", 4, win_d3dx_real_D3DXSaveTextureToFileW),
+    DX_FN("D3DXFilterTexture", 4, win_d3dx_real_D3DXFilterTexture),
     /* binkw32: Bink 1.x video (0.15.0). Arg counts match the @N suffix
      * exactly: @4 = 1 arg, @8 = 2, @12 = 3, @16 = 4, @20 = 5, @28 = 7, @44 = 11. */
     B_FN("BinkSetSoundSystem@8", 2, win_bink_set_sound_system),
@@ -5134,18 +5248,13 @@ static const Win32StubDef g_stub_defs[] = {
      * are now listed). */
     DX9_STUB("D3DXGetErrorStringA", 3), DX9_STUB("D3DXGetErrorStringW", 3),
     DX9_STUB("D3DXCreateBuffer", 2), DX9_STUB("D3DXDebugMute", 1),
-    DX9_STUB("D3DXGetImageInfoFromFileA", 2), DX9_STUB("D3DXGetImageInfoFromFileW", 2),
-    DX9_STUB("D3DXGetImageInfoFromFileInMemory", 3),
+    /* image info and texture/surface loaders are real handlers in g_defs above. */
     DX9_STUB("D3DXGetImageInfoFromResourceA", 3), DX9_STUB("D3DXGetImageInfoFromResourceW", 3),
     /* texture requirements and creation */
     DX9_STUB("D3DXCheckTextureRequirements", 7),
     DX9_STUB("D3DXCheckCubeTextureRequirements", 6),
     DX9_STUB("D3DXCheckVolumeTextureRequirements", 8),
     DX9_STUB("D3DXCreateTexture", 8),
-    DX9_STUB("D3DXCreateTextureFromFileA", 3), DX9_STUB("D3DXCreateTextureFromFileW", 3),
-    DX9_STUB("D3DXCreateTextureFromFileExA", 14), DX9_STUB("D3DXCreateTextureFromFileExW", 14),
-    DX9_STUB("D3DXCreateTextureFromFileInMemory", 4),
-    DX9_STUB("D3DXCreateTextureFromFileInMemoryEx", 15),
     DX9_STUB("D3DXCreateTextureFromResourceA", 4), DX9_STUB("D3DXCreateTextureFromResourceW", 4),
     DX9_STUB("D3DXCreateTextureFromResourceExA", 15), DX9_STUB("D3DXCreateTextureFromResourceExW", 15),
     DX9_STUB("D3DXCreateCubeTexture", 7),
@@ -5163,20 +5272,11 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXCreateVolumeTextureFromResourceA", 4), DX9_STUB("D3DXCreateVolumeTextureFromResourceW", 4),
     DX9_STUB("D3DXCreateVolumeTextureFromResourceExA", 16), DX9_STUB("D3DXCreateVolumeTextureFromResourceExW", 16),
     DX9_STUB("D3DXCreateTextureShader", 2),
-    /* surfaces */
-    DX9_STUB("D3DXLoadSurfaceFromFileA", 8), DX9_STUB("D3DXLoadSurfaceFromFileW", 8),
-    DX9_STUB("D3DXLoadSurfaceFromFileInMemory", 9),
+    /* surfaces (load/save are real handlers in g_defs above) */
     DX9_STUB("D3DXLoadSurfaceFromResourceA", 9), DX9_STUB("D3DXLoadSurfaceFromResourceW", 9),
-    DX9_STUB("D3DXLoadSurfaceFromSurface", 8),
-    DX9_STUB("D3DXLoadSurfaceFromMemory", 10),
-    DX9_STUB("D3DXSaveSurfaceToFileA", 5), DX9_STUB("D3DXSaveSurfaceToFileW", 5),
-    DX9_STUB("D3DXSaveSurfaceToFileInMemory", 5),
-    DX9_STUB("D3DXSaveTextureToFileA", 4), DX9_STUB("D3DXSaveTextureToFileW", 4),
-    DX9_STUB("D3DXSaveTextureToFileInMemory", 4),
     DX9_STUB("D3DXFillTexture", 3), DX9_STUB("D3DXFillTextureTX", 2),
     DX9_STUB("D3DXFillCubeTexture", 3), DX9_STUB("D3DXFillCubeTextureTX", 2),
     DX9_STUB("D3DXFillVolumeTexture", 3), DX9_STUB("D3DXFillVolumeTextureTX", 2),
-    DX9_STUB("D3DXFilterTexture", 4),
     DX9_STUB("D3DXComputeNormalMap", 6),
     /* volumes */
     DX9_STUB("D3DXLoadVolumeFromFileA", 8), DX9_STUB("D3DXLoadVolumeFromFileW", 8),
@@ -5190,6 +5290,7 @@ static const Win32StubDef g_stub_defs[] = {
     /* D3DXAssembleShader has a real handler in g_defs above (0.15.6). */
     DX9_STUB("D3DXAssembleShaderFromFileA", 6), DX9_STUB("D3DXAssembleShaderFromFileW", 6),
     DX9_STUB("D3DXAssembleShaderFromResourceA", 7), DX9_STUB("D3DXAssembleShaderFromResourceW", 7),
+    /* D3DXCompileShader (HLSL) stays an arg-count stub; introspection is real. */
     DX9_STUB("D3DXCompileShader", 10),
     DX9_STUB("D3DXCompileShaderFromFileA", 9), DX9_STUB("D3DXCompileShaderFromFileW", 9),
     DX9_STUB("D3DXCompileShaderFromResourceA", 10), DX9_STUB("D3DXCompileShaderFromResourceW", 10),
@@ -5198,10 +5299,8 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXPreprocessShader", 6),
     DX9_STUB("D3DXPreprocessShaderFromFileA", 5), DX9_STUB("D3DXPreprocessShaderFromFileW", 5),
     DX9_STUB("D3DXPreprocessShaderFromResourceA", 6), DX9_STUB("D3DXPreprocessShaderFromResourceW", 6),
-    DX9_STUB("D3DXGetShaderConstantTable", 2), DX9_STUB("D3DXGetShaderConstantTableEx", 3),
     DX9_STUB("D3DXGetShaderSize", 1), DX9_STUB("D3DXGetShaderVersion", 1),
-    DX9_STUB("D3DXGetShaderInputSemantics", 3), DX9_STUB("D3DXGetShaderOutputSemantics", 3),
-    DX9_STUB("D3DXGetShaderSamplers", 3), DX9_STUB("D3DXFindShaderComment", 4),
+    DX9_STUB("D3DXFindShaderComment", 4),
     DX9_STUB("D3DXGetDeclLength", 1), DX9_STUB("D3DXGetDeclVertexSize", 2),
     DX9_STUB("D3DXGetFVFVertexSize", 1),
     DX9_STUB("D3DXDeclaratorFromFVF", 2), DX9_STUB("D3DXFVFFromDeclarator", 2),
@@ -5228,10 +5327,10 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXFloat32To16Array", 3), DX9_STUB("D3DXFloat16To32Array", 3),
     DX9_STUB("D3DXMatrixIdentity", 1), DX9_STUB("D3DXMatrixIsIdentity", 1),
     DX9_STUB("D3DXMatrixDeterminant", 1),
-    DX9_STUB("D3DXMatrixTranspose", 2), DX9_STUB("D3DXMatrixMultiply", 3),
+    DX9_STUB("D3DXMatrixMultiply", 3),
     DX9_STUB("D3DXMatrixMultiplyTranspose", 3),
-    DX9_STUB("D3DXMatrixInverse", 3), DX9_STUB("D3DXMatrixDecompose", 4),
-    DX9_STUB("D3DXMatrixScaling", 4), DX9_STUB("D3DXMatrixTranslation", 4),
+    DX9_STUB("D3DXMatrixDecompose", 4),
+    DX9_STUB("D3DXMatrixScaling", 4),
     DX9_STUB("D3DXMatrixRotationX", 2), DX9_STUB("D3DXMatrixRotationY", 2),
     DX9_STUB("D3DXMatrixRotationZ", 2), DX9_STUB("D3DXMatrixRotationAxis", 3),
     DX9_STUB("D3DXMatrixRotationQuaternion", 2),
@@ -5285,7 +5384,7 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXPlaneDotCoord", 2), DX9_STUB("D3DXPlaneDotNormal", 2),
     DX9_STUB("D3DXPlaneFromPointNormal", 3), DX9_STUB("D3DXPlaneFromPoints", 4),
     DX9_STUB("D3DXPlaneIntersectLine", 4),
-    DX9_STUB("D3DXPlaneTransform", 3), DX9_STUB("D3DXPlaneTransformArray", 6),
+    DX9_STUB("D3DXPlaneTransformArray", 6),
     /* meshes */
     DX9_STUB("D3DXCreateMesh", 6), DX9_STUB("D3DXCreateMeshFVF", 6),
     DX9_STUB("D3DXCreateBox", 6), DX9_STUB("D3DXCreateSphere", 6),
@@ -5302,7 +5401,6 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXCleanMesh", 6), DX9_STUB("D3DXConcatenateMeshes", 8),
     DX9_STUB("D3DXConvertMeshSubsetToSingleStrip", 5), DX9_STUB("D3DXConvertMeshSubsetToStrips", 7),
     DX9_STUB("D3DXGenerateOutputDecl", 2), DX9_STUB("D3DXGeneratePMesh", 7),
-    DX9_STUB("D3DXOptimizeFaces", 5), DX9_STUB("D3DXOptimizeVertices", 5),
     DX9_STUB("D3DXSimplifyMesh", 7), DX9_STUB("D3DXSplitMesh", 9),
     DX9_STUB("D3DXValidMesh", 3), DX9_STUB("D3DXValidPatchMesh", 4),
     DX9_STUB("D3DXWeldVertices", 7),
