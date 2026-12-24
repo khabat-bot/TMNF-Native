@@ -355,12 +355,15 @@ final class SteamCMClient {
             log("CM: frame EMsg=\(message.rawEMsg) (\(data.count) bytes)")
         }
         if message.rawEMsg == SteamMessageCodec.multiEMsg {
-            if let parts = try? SteamMessageCodec.unpackMulti(message.body), !parts.isEmpty {
+            do {
+                let parts = try SteamMessageCodec.unpackMulti(message.body)
+                log("CM: multi \(parts.count) message(s) (\(data.count) bytes)")
                 for part in parts {
                     handleMessageData(part, innerOfMulti: true)
                 }
-            } else {
-                log("CM: dropped a multi frame that did not unpack")
+            } catch {
+                let reason = (error as? SteamPresenceError)?.message ?? "\(error)"
+                log("CM: dropped a multi frame that did not unpack: \(reason); body starts \(SteamMessageCodec.hexPreview(message.body, max: 24))")
             }
             return
         }

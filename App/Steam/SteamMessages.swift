@@ -70,7 +70,8 @@ enum SteamMessageCodec {
 
     /// Unpacks a CMsgMulti body into the raw inner messages. The body holds
     /// size_unzipped (1) and message_body (2); when size_unzipped is set the
-    /// body is zlib-compressed. Each inner entry is u32 length + message.
+    /// body is gzip-compressed (Steam's CMsgMulti uses GZipStream; a zlib
+    /// stream is accepted too). Each inner entry is u32 length + message.
     static func unpackMulti(_ body: Data) throws -> [Data] {
         var reader = SteamProtoReader(body)
         var sizeUnzipped: UInt32 = 0
@@ -93,31 +94,69 @@ enum SteamMessageCodec {
             }
             let length = Int(UInt32(littleEndian: raw))
             offset += 4
-            guard length >= 0, offset + length <= payload.count else { break }
+            guard length > 0, offset + length <= payload.count else {
+                throw SteamPresenceError.protobuf(
+                    "multi inner length \(length) at \(offset - 4) does not fit \(payload.count) bytes"
+                )
+            }
             messages.append(payload.subdata(in: offset..<(offset + length)))
             offset += length
         }
         return messages
     }
 
+    /// First bytes of a body as hex, for unpack failure logs.
+    static func hexPreview(_ data: Data, max: Int = 24) -> String {
+        data.prefix(max).map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
+
+    /// Inflates a CMsgMulti body: gzip first (what Steam sends), then zlib.
     private static func inflate(_ data: Data, expected: Int) throws -> Data {
-        var output = Data(count: max(expected, 64))
-        var outputLength = uLongf(output.count)
-        let status = output.withUnsafeMutableBytes { outBuf in
-            data.withUnsafeBytes { inBuf in
-                uncompress(
-                    outBuf.baseAddress?.assumingMemoryBound(to: Bytef.self),
-                    &outputLength,
-                    inBuf.baseAddress?.assumingMemoryBound(to: Bytef.self),
-                    uLong(data.count)
-                )
-            }
+        if let output = inflateStream(data, windowBits: 15 + 16), !output.isEmpty {
+            return output
         }
-        guard status == Z_OK else {
-            throw SteamPresenceError.protobuf("multi inflate failed")
+        if let output = inflateStream(data, windowBits: 15), !output.isEmpty {
+            return output
         }
-        output.removeSubrange(Int(outputLength)..<output.count)
-        return output
+        throw SteamPresenceError.protobuf(
+            "multi inflate failed (size_unzipped=\(expected), started \(hexPreview(data, max: 10)))"
+        )
+    }
+
+    /// One streaming inflate (windowBits 15+16 = gzip, 15 = zlib).
+    private static func inflateStream(_ data: Data, windowBits: Int32) -> Data? {
+        guard !data.isEmpty else { return nil }
+        var stream = z_stream()
+        let initStatus = inflateInit2_(
+            &stream,
+            windowBits,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        guard initStatus == Z_OK else { return nil }
+        defer { inflateEnd(&stream) }
+        var output = Data()
+        var chunk = [UInt8](repeating: 0, count: 16 * 1024)
+        var status: Int32 = Z_OK
+        data.withUnsafeBytes { inBuf in
+            stream.next_in = UnsafeMutablePointer(mutating: inBuf.baseAddress!.assumingMemoryBound(to: Bytef.self))
+            stream.avail_in = uInt(data.count)
+            repeat {
+                let produced = chunk.withUnsafeMutableBufferPointer { outBuf -> Int in
+                    stream.next_out = outBuf.baseAddress
+                    stream.avail_out = uInt(outBuf.count)
+                    status = inflate(&stream, Z_NO_FLUSH)
+                    return outBuf.count - Int(stream.avail_out)
+                }
+                if produced > 0 {
+                    output.append(contentsOf: chunk[0..<produced])
+                }
+                if status == Z_STREAM_END { break }
+                if status != Z_OK && status != Z_BUF_ERROR { break }
+                if stream.avail_in == 0 && produced == 0 { break }
+            } while true
+        }
+        return status == Z_STREAM_END ? output : nil
     }
 
     /// SteamID for pre-logon messages: universe Public, type Individual,

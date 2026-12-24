@@ -1078,7 +1078,118 @@ final class SteamPresenceTests: XCTestCase {
         XCTAssertEqual(parts, [inner])
     }
 
+    // MARK: - Big gzip Multi frames
+
+    private func gzipData(_ input: Data) -> Data {
+        var stream = z_stream()
+        let initStatus = deflateInit2_(
+            &stream,
+            Z_DEFAULT_COMPRESSION,
+            Z_DEFLATED,
+            15 + 16,
+            8,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        guard initStatus == Z_OK else { return Data() }
+        defer { deflateEnd(&stream) }
+        var output = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        input.withUnsafeBytes { inBuf in
+            stream.next_in = UnsafeMutablePointer(mutating: inBuf.baseAddress!.assumingMemoryBound(to: Bytef.self))
+            stream.avail_in = uInt(input.count)
+            var status: Int32 = Z_OK
+            repeat {
+                let produced = chunk.withUnsafeMutableBufferPointer { outBuf -> Int in
+                    stream.next_out = outBuf.baseAddress
+                    stream.avail_out = uInt(outBuf.count)
+                    status = deflate(&stream, Z_FINISH)
+                    return outBuf.count - Int(stream.avail_out)
+                }
+                if produced > 0 { output.append(contentsOf: chunk[0..<produced]) }
+            } while status == Z_OK
+        }
+        return output
+    }
+
+    private func legacyFrame(emsg: UInt32, bodySize: Int) -> Data {
+        var frame = Data()
+        var value = emsg.littleEndian
+        withUnsafeBytes(of: &value) { frame.append(contentsOf: $0) }
+        frame.append(contentsOf: Array(repeating: 0xFF, count: 16))
+        frame.append(contentsOf: Array(repeating: 0xAB, count: bodySize))
+        return frame
+    }
+
+    private func gzipMultiFrame(inner: [Data]) -> Data {
+        var payload = Data()
+        for message in inner {
+            var length = UInt32(message.count).littleEndian
+            withUnsafeBytes(of: &length) { payload.append(contentsOf: $0) }
+            payload.append(message)
+        }
+        let compressed = gzipData(payload)
+        var body = Data()
+        body.append(contentsOf: [0x08]) // field 1 varint
+        var size = UInt32(payload.count)
+        var varint: [UInt8] = []
+        repeat {
+            var byte = UInt8(size & 0x7F)
+            size >>= 7
+            if size != 0 { byte |= 0x80 }
+            varint.append(byte)
+        } while size != 0
+        body.append(contentsOf: varint)
+        body.append(contentsOf: [0x12]) // field 2 bytes
+        var compressedSize = UInt32(compressed.count)
+        var cvarint: [UInt8] = []
+        repeat {
+            var byte = UInt8(compressedSize & 0x7F)
+            compressedSize >>= 7
+            if compressedSize != 0 { byte |= 0x80 }
+            cvarint.append(byte)
+        } while compressedSize != 0
+        body.append(contentsOf: cvarint)
+        body.append(compressed)
+
+        var frame = Data()
+        frame.append(contentsOf: [0x01, 0x00, 0x00, 0x80]) // EMsg 1
+        frame.append(contentsOf: [36, 0, 0, 0])
+        frame.append(contentsOf: Array(repeating: 0, count: 36))
+        frame.append(body)
+        return frame
+    }
+
+    func testBigGzipMultiWithSeveralMessagesUnpacks() throws {
+        let inner = [
+            legacyLogonResponseFrame(eresult: 1),
+            legacyFrame(emsg: 5501, bodySize: 86),
+            legacyFrame(emsg: 146, bodySize: 60),
+            legacyFrame(emsg: 5553, bodySize: 18),
+            legacyFrame(emsg: 5430, bodySize: 20)
+        ]
+        let frame = gzipMultiFrame(inner: inner)
+        let message = try SteamMessageCodec.decode(frame)
+        XCTAssertEqual(message.rawEMsg, 1)
+        let parts = try SteamMessageCodec.unpackMulti(message.body)
+        XCTAssertEqual(parts, inner)
+        XCTAssertGreaterThan(parts.count, 3)
+    }
+
+    func testCorruptMultiReportsWhyItFailed() throws {
+        var body = Data([0x08, 0xE8, 0x03]) // size_unzipped = 488
+        body.append(contentsOf: [0x12, 0x10])
+        body.append(contentsOf: Array(repeating: 0x55, count: 16))
+        XCTAssertThrowsError(try SteamMessageCodec.unpackMulti(body)) { error in
+            let message = (error as? SteamPresenceError)?.message ?? "\(error)"
+            XCTAssertTrue(message.contains("multi inflate failed"), message)
+            XCTAssertTrue(message.contains("size_unzipped=488"), message)
+        }
+    }
+
     // MARK: - CM connect fallback
+
     // MARK: - CM connect fallback
 
     @MainActor
