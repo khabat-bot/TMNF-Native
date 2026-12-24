@@ -40,4 +40,28 @@ final class D3D9DrawTests: XCTestCase {
         // The self-test must not move the app's guest heap cursor.
         XCTAssertEqual(tmnf_win32_heap_mark(), spent)
     }
+
+    func testDeviceDispatchPopsArgsAndCreateQuerySetsOutPointer() {
+        // 0.15.9 (freemilk 10): CreateQuery (slot 118) takes two arguments,
+        // sets *ppQuery and keeps the stack balanced; the query pool does
+        // not run dry after 16 queries and Release frees slots. Other
+        // device slots fixed in the same step pop exact args and write
+        // their out pointers.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_device_dispatch_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 device dispatch self-test PASS"), log)
+        XCTAssertTrue(log.contains("query_ok=1"), log)
+        XCTAssertTrue(log.contains("pool_ok=1"), log)
+        XCTAssertTrue(log.contains("fail_hr=0x8007000E"), log)
+        XCTAssertTrue(log.contains("fail_null=1"), log)
+        XCTAssertTrue(log.contains("release_ok=1"), log)
+        XCTAssertTrue(log.contains("reuse_ok=1"), log)
+        XCTAssertTrue(log.contains("simple_ok=1"), log)
+        XCTAssertTrue(log.contains("outs_ok=1"), log)
+        XCTAssertTrue(log.contains("creates_ok=1"), log)
+    }
 }
