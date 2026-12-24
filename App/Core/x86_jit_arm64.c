@@ -2651,6 +2651,24 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     if (p1 < p0) p1 = p0;
     for (uint32_t p = p0; p <= p1 && p < JIT_MAX_GUEST_PAGES; p++) g_jit_page_bitmap[p] = 1;
 
+    {
+        uint32_t g0 = 0, g1 = 0;
+        if (eip + 8u <= c->mem_limit) {
+            g0 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip);
+            g1 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip + 4u);
+        } else if (eip + 4u <= c->mem_limit) {
+            g0 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip);
+        }
+        jit_trace("guest bytes", g0, g1);
+        uint32_t c0 = 0, c1 = 0;
+        if (len >= 8u) {
+            c0 = *(const uint32_t *)(const void *)dst;
+            c1 = *(const uint32_t *)(const void *)(dst + 4u);
+        } else if (len >= 4u) {
+            c0 = *(const uint32_t *)(const void *)dst;
+        }
+        jit_trace("code head", c0, c1);
+    }
     jit_trace("compile done", eip, x.insn_index);
     JitBlock *b = &g_jit_blocks[J.nblocks++];
     b->guest_eip = eip;
@@ -2730,6 +2748,9 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         }
         if (c->insn_count + (uint64_t)b->insn_count > stop_insn) break;
         uint64_t before = c->insn_count;
+        if (g_jit_blocks_total < 16u || (g_jit_blocks_total % 512u) == 0u) {
+            jit_trace("block call", eip, (uint32_t)b->insn_count);
+        }
         J.stats.blocks_executed++;
         blocks++;
         uint32_t r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
