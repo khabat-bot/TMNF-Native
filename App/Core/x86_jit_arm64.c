@@ -159,9 +159,10 @@ static void jit_os_write_end(void) {}
 #elif defined(__APPLE__)
 #include <TargetConditionals.h>
 #include <sys/mman.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
-#include <mach/mach.h>
 /* pthread_jit_write_protect_np is macOS only (not available on iOS or the
  * simulator). On iOS the JIT pages are mapped read-write and switched with
  * mprotect, which succeeds when StikDebug has enabled JIT for the app. */
@@ -172,26 +173,32 @@ static void jit_os_write_end(void) {}
 #endif
 static int g_os_mapjit = 0;
 
-/* Does the region that contains `p` really have VM_PROT_EXECUTE? On iOS a
- * plain mprotect(PROT_READ|PROT_EXEC) can return 0 while the kernel keeps
- * the page r-- (no JIT permission); executing it then kills the app. The
- * kernel region query is the real answer. */
-static int x86_jit_os_region_is_exec(void *p) {
-    vm_address_t addr = (vm_address_t)(uintptr_t)p;
-    vm_size_t size = 0;
-    mach_port_t object = MACH_PORT_NULL;
-    vm_region_basic_info_data_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT;
-    kern_return_t kr = vm_region(mach_task_self(), &addr, &size,
-                                 VM_REGION_BASIC_INFO,
-                                 (vm_region_info_t)&info, &count, &object);
-    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-    if (kr != KERN_SUCCESS) return 0;
-    return (info.protection & VM_PROT_EXECUTE) != 0;
+#if !TARGET_OS_OSX
+/* On iOS a plain mprotect(PROT_READ|PROT_EXEC) can return 0 while the kernel
+ * keeps the page r-- (no JIT permission); executing it then kills the app.
+ * iOS only allows executable mappings while a debugger is attached (the
+ * StikDebug JIT flow): check CS_DEBUGGED in the code signing status. Without
+ * it the JIT stays off and the interpreter runs. */
+#include <sys/codesign.h>
+#ifndef CS_OPS_STATUS
+#define CS_OPS_STATUS 0
+#endif
+#ifndef CS_DEBUGGED
+#define CS_DEBUGGED 0x10000000u
+#endif
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+static int x86_jit_os_allows_exec(void) {
+    uint32_t flags = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags)) != 0) return 0;
+    return (flags & (uint32_t)CS_DEBUGGED) != 0;
 }
+#else
+static int x86_jit_os_allows_exec(void) { return 1; }
+#endif
 
 static void *x86_jit_os_alloc(size_t len) {
     g_os_mapjit = 0;
+    if (!x86_jit_os_allows_exec()) return NULL;
 #if X86_JIT_APPLE_WRITE_PROTECT && defined(__arm64__) && defined(MAP_JIT)
     if (pthread_jit_write_protect_supported_np()) {
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
@@ -212,9 +219,8 @@ static int x86_jit_os_rx(void *p, size_t len) {
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(1); return 0; }
 #endif
     if (mprotect(p, len, PROT_READ | PROT_EXEC) != 0) return -1;
-    /* The kernel must really allow executes there; otherwise the JIT stays
-     * off and the interpreter runs (no SIGKILL on the first compiled block). */
-    return x86_jit_os_region_is_exec(p) ? 0 : -1;
+    if (!x86_jit_os_allows_exec()) return -1;
+    return 0;
 }
 static int x86_jit_os_rw(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
