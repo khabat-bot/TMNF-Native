@@ -80,7 +80,7 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(out.contains("D3DXLoadSurfaceFromSurface(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXCreateTextureFromFileInMemoryEx(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXVec3Project(arg-count stub)"), out)
-        XCTAssertTrue(out.contains("D3DXCompileShader(arg-count stub)"), out)
+        XCTAssertTrue(out.contains("D3DXCompileShader(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXAssembleShader(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXQuaternionSquad(arg-count stub)"), out)
         XCTAssertTrue(out.contains("D3DXPlaneFromPoints(arg-count stub)"), out)
@@ -167,5 +167,87 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("m4x4 oPos, v0, c0"), log)
         XCTAssertTrue(log.contains("dp4 oT0.zw, v0, c6"), log)
         XCTAssertTrue(log.contains("d3dx9_30.dll!D3DXAssembleShader -> S_OK"), log)
+    }
+
+    func testD3DXCompileShaderRealSuccessAndSyntaxError() {
+        // 0.16.0: D3DXCompileShader assembles the game's vs_1_1 / ps_1_1
+        // source with all 10 args popped, sets ppShader and the constant
+        // table, fills the error buffer and returns a failure with a null
+        // shader on a syntax error, and logs bytes + shader version.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_compile_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX compile self-test PASS"), log)
+        XCTAssertTrue(log.contains("vs_ok=1"), log)
+        XCTAssertTrue(log.contains("ps_ok=1"), log)
+        XCTAssertTrue(log.contains("err_ok=1"), log)
+        XCTAssertTrue(log.contains("prof_ok=1"), log)
+        XCTAssertTrue(log.contains("size_ok=1"), log)
+        XCTAssertTrue(log.contains("ver_ok=1"), log)
+        XCTAssertTrue(log.contains("comment_ok=1"), log)
+        XCTAssertTrue(log.contains("table_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+        XCTAssertTrue(log.contains("log_ok=1"), log)
+        XCTAssertTrue(log.contains("bad_hr=0x8876086C"), log)
+        XCTAssertTrue(log.contains("bad_null=1"), log)
+    }
+
+    func testD3DXMathDispatchPopsArgsAndReturnsFloats() {
+        // 0.16.0: identity/multiply/transpose/perspective/ortho matrices and
+        // Vec2/Vec3/Vec4 normalize/add/subtract/scale/lerp/transform calls
+        // pop their exact args; Length/Dot/Determinant return in ST(0).
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_math_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX math self-test PASS"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+        XCTAssertTrue(log.contains("mat_ok=1"), log)
+        XCTAssertTrue(log.contains("vec_ok=1"), log)
+        XCTAssertTrue(log.contains("fpu_ok=1"), log)
+    }
+
+    func testD3DXDeclaratorAndBufferCalls() {
+        // 0.16.0: FVF <-> declarator conversion, declaration length and
+        // vertex size, FVF vertex size, and D3DXCreateBuffer.
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_decl_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX decl self-test PASS"), log)
+        XCTAssertTrue(log.contains("decl_ok=1"), log)
+        XCTAssertTrue(log.contains("len_ok=1"), log)
+        XCTAssertTrue(log.contains("vsize_ok=1"), log)
+        XCTAssertTrue(log.contains("fvf_ok=1"), log)
+        XCTAssertTrue(log.contains("xyzB1=1"), log)
+        XCTAssertTrue(log.contains("buf_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+    }
+
+    func testD3DXTextureMeshAndPoolCalls() {
+        // 0.16.0: D3DXCreateTexture is real, cube/volume forward to the
+        // device (E_NOTIMPL, null out), the mesh objects answer the
+        // ID3DXMesh getters/locks, and D3DXCreateEffectPool returns an object.
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_resource_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX resource self-test PASS"), log)
+        XCTAssertTrue(log.contains("tex_ok=1"), log)
+        XCTAssertTrue(log.contains("cube_ok=1"), log)
+        XCTAssertTrue(log.contains("vol_ok=1"), log)
+        XCTAssertTrue(log.contains("pool_ok=1"), log)
+        XCTAssertTrue(log.contains("mesh_ok=1"), log)
+        XCTAssertTrue(log.contains("mesh_decl_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
     }
 }
