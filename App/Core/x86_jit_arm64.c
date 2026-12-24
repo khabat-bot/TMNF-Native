@@ -179,7 +179,6 @@ static int g_os_mapjit = 0;
  * iOS only allows executable mappings while a debugger is attached (the
  * StikDebug JIT flow): check CS_DEBUGGED in the code signing status. Without
  * it the JIT stays off and the interpreter runs. */
-#include <sys/codesign.h>
 #ifndef CS_OPS_STATUS
 #define CS_OPS_STATUS 0
 #endif
