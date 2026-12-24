@@ -2047,6 +2047,7 @@ static int h_apply_swz(HlslCtx *h, HVal *v, const char *word) {
     return 1;
 }
 static int h_parse_expr(HlslCtx *h, HVal *out);
+static int h_vs_output_reg(const char *sem, char *name, size_t cap);
 static int h_make_ctor(HlslCtx *h, int target, HVal *args, int nargs, HVal *out) {
     int dst = h_alloc_temp(h, 0);
     if (dst < 0) return 0;
