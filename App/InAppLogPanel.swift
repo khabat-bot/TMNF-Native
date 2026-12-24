@@ -1,16 +1,26 @@
 import SwiftUI
 
+/// Scrollable monospaced log card used by the start screen and game screen.
 struct InAppLogPanel: View {
     let lines: [String]
     var onCopy: (() -> Void)? = nil
     var onExport: (() -> Void)? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(TMNFTheme.textSecondary)
                 Text("Log")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(TMNFTheme.textPrimary)
+
+                if !lines.isEmpty {
+                    Text("\(lines.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(TMNFTheme.textTertiary)
+                }
 
                 Spacer(minLength: 4)
 
@@ -22,41 +32,52 @@ struct InAppLogPanel: View {
                 }
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.white.opacity(0.85))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            if lines.isEmpty {
+                Text("No log lines yet.")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(TMNFTheme.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(TMNFTheme.textSecondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
+                    .padding(.vertical, 2)
                 }
             }
         }
         .padding(12)
-        .background(Color.black.opacity(0.35))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
+                .fill(TMNFTheme.surface)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
+                .stroke(TMNFTheme.stroke, lineWidth: 1)
         )
     }
 
     private func actionButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
-                .font(.caption2.bold())
-                .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(TMNFTheme.textPrimary)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 34)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.black.opacity(0.6))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(TMNFTheme.surfaceStrong)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(Color.white.opacity(0.3), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(TMNFTheme.stroke, lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
