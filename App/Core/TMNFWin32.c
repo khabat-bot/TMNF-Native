@@ -156,6 +156,13 @@ static uint32_t g_temp_seq = 0u;
 static int g_wsa_started = 0;
 static uint32_t g_wsa_last_error = 0u;
 static uint32_t g_wsa_ntoa_ptr = 0u;
+static int gw_valid(uint32_t addr, uint32_t len);
+static uint8_t gr8(uint32_t a);
+static void gw8(uint32_t a, uint8_t v);
+static void gw16(uint32_t a, uint16_t v);
+static void gw32(uint32_t a, uint32_t v);
+static void gzero(uint32_t a, uint32_t n);
+static uint32_t heap_alloc_size(uint32_t size, int zero);
 /* 0.16.7: a small real Winsock state table. The game creates an AF_INET
  * socket during startup; returning INVALID_SOCKET/WSAEOPNOTSUPP made its
  * network init take an error path. We hand out real-looking socket handles
