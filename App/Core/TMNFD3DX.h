@@ -64,6 +64,8 @@ int tmnf_d3dx_encode_image(const uint8_t *rgba, uint32_t width, uint32_t height,
  * small region below it is used for re-entrant D3D9 calls. */
 uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int nargs,
                                   uint32_t guest_esp, char *log, size_t log_cap);
+/* 0.16.0: nonzero when the named D3DX call returns a float in ST(0). */
+int tmnf_d3dx_guest_returns_float(const char *name);
 
 /* File helpers implemented in TMNFWin32.c (resolve through the Game folder). */
 int tmnf_d3dx_read_file_path(const char *winpath, uint8_t **data, uint32_t *size);
