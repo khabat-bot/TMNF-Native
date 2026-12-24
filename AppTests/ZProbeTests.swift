@@ -5,7 +5,7 @@ final class ZProbeTests: XCTestCase {
     func testProbe() {
         let audio = AudioSelfTestRunner.run()
         print("PROBE_AUDIO passed=\(audio.passed) engine=\(audio.engineRunning) summary=\(audio.summary)")
-        for line in audio.logLines { print("PROBE_AUDIO_LOG \(line)") }
+        for line in audio.logLines.suffix(20) { print("PROBE_AUDIO_LOG \(line)") }
 
         var buf1 = [CChar](repeating: 0, count: 2048)
         var cap1 = [CChar](repeating: 0, count: 32768)
@@ -22,7 +22,7 @@ final class ZProbeTests: XCTestCase {
             tmnf_win32_set_log(nil, 0)
         }
         print("PROBE_SIMPLE ok=\(ok1) res=\(res1)")
-        print("PROBE_SIMPLE_LOG_BEGIN\n\(log1)\nPROBE_SIMPLE_LOG_END")
+        print("PROBE_SIMPLE_LOG \(log1)")
 
         var buf2 = [CChar](repeating: 0, count: 2048)
         var cap2 = [CChar](repeating: 0, count: 32768)
@@ -39,6 +39,9 @@ final class ZProbeTests: XCTestCase {
             tmnf_win32_set_log(nil, 0)
         }
         print("PROBE_MENU ok=\(ok2) res=\(res2)")
-        print("PROBE_MENU_LOG_BEGIN\n\(log2)\nPROBE_MENU_LOG_END")
+        print("PROBE_MENU_LOG \(log2)")
+        print("PROBE_END simple_ok=\(ok1) simple_res=\(res1)")
+        print("PROBE_END menu_ok=\(ok2) menu_res=\(res2)")
+        print("PROBE_DONE")
     }
 }

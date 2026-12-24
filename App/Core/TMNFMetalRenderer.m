@@ -723,7 +723,10 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         const TmnfMetalDrawCall *dc = &scene->draws[i];
         if (dc->shader) {
             if (dc->shader->vertex_count < 3u) continue;
-            if (!scene_render_shader_draw(enc, dc, scene->width, scene->height, log, log_cap)) return 0;
+            if (!scene_render_shader_draw(enc, dc, scene->width, scene->height, log, log_cap)) {
+                [enc endEncoding];
+                return 0;
+            }
             triangles += dc->shader->vertex_count / 3u;
             continue;
         }
@@ -731,7 +734,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         id<MTLBuffer> vb = [g_scene_device newBufferWithBytes:dc->vertices
                                                        length:(NSUInteger)dc->vertex_count * sizeof(TmnfMetalVertex)
                                                       options:MTLResourceStorageModeShared];
-        if (!vb) { scene_log(log, log_cap, "Metal scene FAIL: vertex buffer"); return 0; }
+        if (!vb) { scene_log(log, log_cap, "Metal scene FAIL: vertex buffer"); [enc endEncoding]; return 0; }
         [enc setVertexBuffer:vb offset:0 atIndex:0];
         id<MTLTexture> tex = g_scene_white;
         uint32_t has_tex = 0u;
@@ -762,7 +765,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         id<MTLSamplerState> samp = [g_scene_device newSamplerStateWithDescriptor:sd];
         if (samp) [enc setFragmentSamplerState:samp atIndex:0];
         id<MTLRenderPipelineState> pipe = scene_pipeline(dc->blend_state, log, log_cap);
-        if (!pipe) return 0;
+        if (!pipe) { [enc endEncoding]; return 0; }
         [enc setRenderPipelineState:pipe];
         float vx = dc->viewport[0], vy = dc->viewport[1], vw = dc->viewport[2], vh = dc->viewport[3];
         if (vw <= 0.0f) vw = (float)scene->width;
