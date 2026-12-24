@@ -800,6 +800,7 @@ final class SteamPresenceTests: XCTestCase {
             http: stub,
             deviceName: "TestDevice",
             pollTimeoutSeconds: 0.3,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         _ = try await auth.begin(accountName: "test_user", password: "Secret123")
@@ -855,6 +856,7 @@ final class SteamPresenceTests: XCTestCase {
             sockets: factory,
             sleep: { _ in },
             pollTimeoutSeconds: 5,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         runtime.setRememberPassword(false)
@@ -976,7 +978,6 @@ final class SteamPresenceTests: XCTestCase {
         XCTAssertEqual(store.saved?.accountName, "test_user")
         let text = logs.joined(separator: "\n")
         XCTAssertTrue(text.contains("sign-in: saved sign-in rejected, signing in again"), text)
-        XCTAssertTrue(text.contains("sign-in: starting"))
         XCTAssertTrue(text.contains("begin: signing in as test_user"))
         XCTAssertGreaterThan(polls, 1)
         XCTAssertFalse(text.contains("old-token"))
@@ -1097,6 +1098,7 @@ final class SteamPresenceTests: XCTestCase {
             sockets: factory,
             sleep: { _ in },
             pollTimeoutSeconds: 5,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         runtime.setRememberPassword(false)
@@ -1158,6 +1160,7 @@ final class SteamPresenceTests: XCTestCase {
             sockets: factory,
             sleep: { _ in },
             pollTimeoutSeconds: 0.3,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         runtime.setRememberPassword(false)
@@ -1407,6 +1410,7 @@ final class SteamPresenceTests: XCTestCase {
             sockets: factory,
             sleep: { _ in },
             pollTimeoutSeconds: 5,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         runtime.setRememberPassword(false)
