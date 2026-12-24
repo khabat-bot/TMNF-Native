@@ -10,12 +10,15 @@ private enum SteamClientCall: Equatable {
     case start
     case stop
     case submitGuardCode(String)
+    case forgetSavedSignIn
 }
 
 private final class FakeSteamPresenceClient: SteamPresenceClient {
     var calls: [SteamClientCall] = []
     var state: SteamPresenceState = .idle
     var statusText = "Steam presence: idle"
+    var savedSignInAvailable = false
+    var savedAccount = ""
 
     var onStart: (() -> Void)?
     var onStop: (() -> Void)?
@@ -44,6 +47,18 @@ private final class FakeSteamPresenceClient: SteamPresenceClient {
         onSubmitGuardCode?(code)
     }
 
+    func forgetSavedSignIn() {
+        calls.append(.forgetSavedSignIn)
+    }
+
+    func hasSavedSignIn() -> Bool {
+        savedSignInAvailable
+    }
+
+    func savedAccountName() -> String {
+        savedAccount
+    }
+
     func getState() -> SteamPresenceState {
         state
     }
@@ -54,6 +69,36 @@ private final class FakeSteamPresenceClient: SteamPresenceClient {
 }
 
 final class SteamSignInTests: XCTestCase {
+
+    @MainActor
+    func testResumeSavedSignInStartsWithoutAPassword() {
+        let fake = FakeSteamPresenceClient()
+        fake.savedSignInAvailable = true
+        fake.savedAccount = "kawarshrek"
+        let model = SteamSignInModel(client: fake, pollIntervalNanoseconds: 1_000_000_000)
+
+        model.resumeSavedSignInIfAvailable()
+
+        XCTAssertEqual(model.accountName, "kawarshrek")
+        XCTAssertEqual(fake.calls.first, .setCredentials(account: "kawarshrek", password: ""))
+        XCTAssertTrue(fake.calls.contains(.start))
+    }
+
+    @MainActor
+    func testForgetSavedSignInCallsTheClientAndClearsTheGuardCode() {
+        let fake = FakeSteamPresenceClient()
+        fake.state = .online
+        fake.statusText = "Steam presence: online as kawarshrek"
+        let model = SteamSignInModel(client: fake, pollIntervalNanoseconds: 1_000_000_000)
+        model.guardCode = "ABCD"
+        model.refreshStatus()
+
+        model.forgetSavedSignIn()
+
+        XCTAssertEqual(fake.calls, [.forgetSavedSignIn])
+        XCTAssertEqual(model.guardCode, "")
+        XCTAssertEqual(model.state, .online)
+    }
 
     @MainActor
     func testDefaultsHaveRememberPasswordOff() {

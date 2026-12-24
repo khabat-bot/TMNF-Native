@@ -53,8 +53,11 @@ final class SteamSignInModel: ObservableObject {
     }
 
     var canConnect: Bool {
-        !fieldsDisabled && !trimmedAccount.isEmpty && !password.isEmpty
+        !fieldsDisabled && !trimmedAccount.isEmpty && (!password.isEmpty || hasSavedSignIn)
     }
+
+    /// True when a saved refresh token can sign in without a code.
+    private(set) var hasSavedSignIn = false
 
     var canDisconnect: Bool {
         state != .idle && state != .failed
@@ -77,7 +80,7 @@ final class SteamSignInModel: ObservableObject {
     func connect() {
         guard !fieldsDisabled else { return }
         let account = trimmedAccount
-        guard !account.isEmpty, !password.isEmpty else {
+        guard !account.isEmpty, !password.isEmpty || hasSavedSignIn else {
             statusText = "Enter account name and password."
             return
         }
@@ -113,9 +116,31 @@ final class SteamSignInModel: ObservableObject {
         refreshStatus()
     }
 
+    /// Delete the saved refresh token (the account name stays for prefill).
+    /// The next launch asks for a Steam Guard code again.
+    func forgetSavedSignIn() {
+        client.forgetSavedSignIn()
+        guardCode = ""
+        refreshStatus()
+    }
+
     func refreshStatus() {
         state = client.getState()
         statusText = sanitizeStatus(client.status(), secret: password)
+        hasSavedSignIn = client.hasSavedSignIn()
+    }
+
+    /// At launch, when a saved refresh token is on this device, sign in to
+    /// the Steam CM without asking for a Steam Guard code.
+    func resumeSavedSignInIfAvailable() {
+        guard client.hasSavedSignIn(), !fieldsDisabled else { return }
+        if trimmedAccount.isEmpty {
+            let saved = client.savedAccountName()
+            if !saved.isEmpty { accountName = saved }
+        }
+        client.setCredentials(account: trimmedAccount, password: password)
+        client.start()
+        refreshStatus()
     }
 
     // MARK: Polling

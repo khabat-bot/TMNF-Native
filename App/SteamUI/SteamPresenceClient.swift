@@ -8,6 +8,9 @@ protocol SteamPresenceClient {
     func start()
     func stop()
     func submitGuardCode(_ code: String)
+    func forgetSavedSignIn()
+    func hasSavedSignIn() -> Bool
+    func savedAccountName() -> String
     func getState() -> SteamPresenceState
     func status() -> String
 }
@@ -38,6 +41,19 @@ struct LiveSteamPresenceClient: SteamPresenceClient {
         code.withCString { codePtr in
             steam_presence_submit_guard_code(codePtr)
         }
+    }
+
+    func forgetSavedSignIn() {
+        steam_presence_forget_saved_sign_in()
+    }
+
+    func hasSavedSignIn() -> Bool {
+        steam_presence_has_saved_sign_in() != 0
+    }
+
+    func savedAccountName() -> String {
+        guard let ptr = steam_presence_saved_account_name() else { return "" }
+        return String(cString: ptr)
     }
 
     func getState() -> SteamPresenceState {

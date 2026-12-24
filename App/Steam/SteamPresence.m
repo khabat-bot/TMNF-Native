@@ -41,6 +41,28 @@ void steam_presence_submit_guard_code(const char *code) {
     [SteamPresenceFacade submitGuardCode:tmnf_steam_string(code)];
 }
 
+void steam_presence_forget_saved_sign_in(void) {
+    [SteamPresenceFacade forgetSavedSignIn];
+}
+
+int steam_presence_has_saved_sign_in(void) {
+    return [SteamPresenceFacade hasSavedSignIn] ? 1 : 0;
+}
+
+const char *steam_presence_saved_account_name(void) {
+    static char *nameBuffer = NULL;
+    static pthread_mutex_t nameLock = PTHREAD_MUTEX_INITIALIZER;
+    NSString *name = [SteamPresenceFacade savedAccountName] ?: @"";
+    const char *utf8 = name.UTF8String ?: "";
+
+    pthread_mutex_lock(&nameLock);
+    free(nameBuffer);
+    nameBuffer = strdup(utf8);
+    char *result = nameBuffer;
+    pthread_mutex_unlock(&nameLock);
+    return result ? result : "";
+}
+
 int steam_presence_get_state(void) {
     return (int)[SteamPresenceFacade getState];
 }

@@ -51,6 +51,16 @@ code type `begin` offered, while the poll keeps running. When Steam asks for
 approval in the Steam mobile app instead, the state stays `SIGNING_IN` and
 the status line shows "Waiting for approval in the Steam mobile app".
 
+## Saved sign-in
+
+After a successful sign-in the refresh token and account name are stored in
+the iOS Keychain (this device only, available when unlocked). On the next
+launch the Steam sheet signs in to the CN without a Steam Guard code; when
+Steam rejects the token it is deleted and the normal guard-code sign-in runs.
+The Sign Out and Forget Saved Sign-In button deletes the token (the account
+name stays for prefill). The token is never logged, never written to
+UserDefaults or a plain file.
+
 ## Log lines
 
 Every sign-in step writes one short line to the game screen Log panel

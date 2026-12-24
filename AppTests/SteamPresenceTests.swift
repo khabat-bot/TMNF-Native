@@ -175,6 +175,19 @@ private final class FakeSteamSocket: SteamSocket, @unchecked Sendable {
     }
 }
 
+private final class MemorySavedSignInStore: SteamSavedSignInStore {
+    var saved: SteamSavedSignIn?
+    private(set) var clearTokenCalls = 0
+
+    func load() -> SteamSavedSignIn? { saved }
+    func save(_ signIn: SteamSavedSignIn) { saved = signIn }
+    func clearToken() {
+        clearTokenCalls += 1
+        saved?.refreshToken = ""
+    }
+    func clearAll() { saved = nil }
+}
+
 private final class FakeSocketFactory: SteamSocketFactory {
     let socket = FakeSteamSocket()
     func open() -> SteamSocket { socket }
@@ -842,6 +855,7 @@ final class SteamPresenceTests: XCTestCase {
             sockets: factory,
             sleep: { _ in },
             pollTimeoutSeconds: 5,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         runtime.setRememberPassword(false)
@@ -877,6 +891,185 @@ final class SteamPresenceTests: XCTestCase {
     }
 
     @MainActor
+    func testRuntimeUsesSavedSignInWithoutGuardCode() async throws {
+        let stub = StubHTTPTransport()
+        let factory = FakeSocketFactory()
+        var logs: [String] = []
+        stub.handler = { request in
+            if request.url.path.contains("GetCMListForConnect") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+            }
+            throw SteamPresenceError.authenticationFailed("unexpected request \(request.url.path)")
+        }
+        let store = MemorySavedSignInStore()
+        store.saved = SteamSavedSignIn(accountName: "test_user", refreshToken: "refresh-token-test")
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: factory,
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            savedSignIn: store,
+            log: { line in logs.append(line) }
+        )
+        runtime.setCredentials(account: "test_user", password: "")
+        defer { runtime.stop() }
+        runtime.start()
+
+        let online = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.online.rawValue
+        }
+        XCTAssertTrue(online, "final line was \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertEqual(store.saved?.refreshToken, "refresh-token-test")
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("sign-in: using saved sign-in"))
+        XCTAssertFalse(text.contains("sign-in: starting"))
+        XCTAssertFalse(text.contains("guard: code required"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+    }
+
+    @MainActor
+    func testRuntimeRejectedSavedTokenFallsBackAndClearsIt() async throws {
+        let stub = StubHTTPTransport()
+        var logs: [String] = []
+        var polls = 0
+        stub.handler = { request in
+            let path = request.url.path
+            if path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: beginResponseData(confirmations: [(4, "")]))
+            }
+            if path.contains("PollAuthSessionStatus") {
+                polls += 1
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: ["x-eresult": "1"],
+                    body: polls == 1 ? Data() : pollResponseData(remoteInteraction: true)
+                )
+            }
+            if path.contains("GetCMListForConnect") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+            }
+            throw SteamPresenceError.authenticationFailed("unexpected request \(path)")
+        }
+        let denied = FakeSteamSocket(response: { multiFrame(inner: legacyLogonResponseFrame(eresult: 5)) })
+        let store = MemorySavedSignInStore()
+        store.saved = SteamSavedSignIn(accountName: "test_user", refreshToken: "old-token")
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: SequenceSocketFactory { _ in denied },
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            savedSignIn: store,
+            log: { line in logs.append(line) }
+        )
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        defer { runtime.stop() }
+        runtime.start()
+
+        let failed = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.failed.rawValue
+        }
+        XCTAssertTrue(failed, "final line was \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertEqual(store.clearTokenCalls, 1)
+        XCTAssertEqual(store.saved?.refreshToken, "")
+        XCTAssertEqual(store.saved?.accountName, "test_user")
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("sign-in: saved sign-in rejected, signing in again"), text)
+        XCTAssertTrue(text.contains("begin: signing in as test_user"))
+        XCTAssertGreaterThan(polls, 1)
+        XCTAssertFalse(text.contains("old-token"))
+        XCTAssertFalse(text.contains("Secret123"))
+    }
+
+    @MainActor
+    func testRuntimeWithoutSavedSignInUsesNormalFlowAndSavesToken() async throws {
+        let stub = StubHTTPTransport()
+        var logs: [String] = []
+        var polls = 0
+        stub.handler = { request in
+            let path = request.url.path
+            if path.contains("GetPasswordRSAPublicKey") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: rsaResponseData())
+            }
+            if path.contains("BeginAuthSessionViaCredentials") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: beginResponseData(confirmations: [(4, "")]))
+            }
+            if path.contains("PollAuthSessionStatus") {
+                polls += 1
+                return SteamHTTPResponse(
+                    statusCode: 200,
+                    headers: ["x-eresult": "1"],
+                    body: polls == 1 ? Data() : pollResponseData(remoteInteraction: true)
+                )
+            }
+            if path.contains("GetCMListForConnect") {
+                return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+            }
+            throw SteamPresenceError.authenticationFailed("unexpected request \(path)")
+        }
+        let store = MemorySavedSignInStore()
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: FakeSocketFactory(),
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            savedSignIn: store,
+            log: { line in logs.append(line) }
+        )
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        defer { runtime.stop() }
+        runtime.start()
+
+        let online = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.online.rawValue
+        }
+        XCTAssertTrue(online, "final line was \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertEqual(store.saved?.accountName, "test_user")
+        XCTAssertEqual(store.saved?.refreshToken, "refresh-token-test")
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("sign-in: starting"))
+        XCTAssertTrue(text.contains("sign-in: saved sign-in stored"))
+        XCTAssertFalse(text.contains("refresh-token-test"))
+    }
+
+    @MainActor
+    func testForgetSavedSignInDeletesTheTokenButKeepsTheAccountName() {
+        let store = MemorySavedSignInStore()
+        store.saved = SteamSavedSignIn(accountName: "kawarshrek", refreshToken: "secret-token")
+        var logs: [String] = []
+        let runtime = SteamPresenceRuntime(
+            http: StubHTTPTransport(),
+            sockets: FakeSocketFactory(),
+            sleep: { _ in },
+            pollTimeoutSeconds: 1,
+            savedSignIn: store,
+            log: { line in logs.append(line) }
+        )
+
+        runtime.forgetSavedSignIn()
+
+        XCTAssertEqual(store.saved?.refreshToken, "")
+        XCTAssertEqual(store.saved?.accountName, "kawarshrek")
+        let text = logs.joined(separator: "\n")
+        XCTAssertTrue(text.contains("sign-in: saved sign-in deleted"))
+        XCTAssertFalse(text.contains("secret-token"))
+    }
+
+    func testSavedSignInStoreSaveLoadAndClear() {
+        let store = MemorySavedSignInStore()
+        XCTAssertNil(store.load())
+        store.save(SteamSavedSignIn(accountName: "kawarshrek", refreshToken: "token-1"))
+        XCTAssertEqual(store.load()?.refreshToken, "token-1")
+        store.clearToken()
+        XCTAssertEqual(store.load()?.refreshToken, "")
+        XCTAssertEqual(store.load()?.accountName, "kawarshrek")
+        store.clearAll()
+        XCTAssertNil(store.load())
+    }
+
+    @MainActor
     func testRuntimeWrongGuardCodeFailsFast() async throws {
         let stub = StubHTTPTransport()
         let factory = FakeSocketFactory()
@@ -904,6 +1097,7 @@ final class SteamPresenceTests: XCTestCase {
             sockets: factory,
             sleep: { _ in },
             pollTimeoutSeconds: 5,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         runtime.setRememberPassword(false)
@@ -965,6 +1159,7 @@ final class SteamPresenceTests: XCTestCase {
             sockets: factory,
             sleep: { _ in },
             pollTimeoutSeconds: 0.3,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         runtime.setRememberPassword(false)
@@ -1214,6 +1409,7 @@ final class SteamPresenceTests: XCTestCase {
             sockets: factory,
             sleep: { _ in },
             pollTimeoutSeconds: 5,
+            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         runtime.setRememberPassword(false)

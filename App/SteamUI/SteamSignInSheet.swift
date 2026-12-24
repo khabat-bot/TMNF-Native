@@ -89,6 +89,13 @@ struct SteamSignInSheet: View {
                         .disabled(!model.canDisconnect)
                         .accessibilityIdentifier("steam.disconnectButton")
                     }
+
+                    Button("Sign Out and Forget Saved Sign-In", role: .destructive) {
+                        model.forgetSavedSignIn()
+                    }
+                    .accessibilityIdentifier("steam.forgetButton")
+                } footer: {
+                    Text("Forgets the saved Steam sign-in in this device's Keychain. The next launch asks for a Steam Guard code again.")
                 }
 
                 Section("Status") {
@@ -116,6 +123,7 @@ struct SteamSignInSheet: View {
         }
         .onAppear {
             model.startPolling()
+            model.resumeSavedSignInIfAvailable()
         }
         .onDisappear {
             model.stopPolling()
