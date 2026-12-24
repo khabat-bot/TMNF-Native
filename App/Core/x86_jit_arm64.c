@@ -301,6 +301,39 @@ static struct {
     TmnfJitArm64Stats stats;
 } J;
 
+/* Optional trace hook (set from the app) so a frozen run's saved log shows
+ * the last JIT step reached. Capped so it never floods the log. */
+static TmnfJitLogFn g_jit_trace_fn = NULL;
+static int g_jit_trace_count = 0;
+
+void x86_jit_arm64_set_log(TmnfJitLogFn fn) {
+    g_jit_trace_fn = fn;
+    g_jit_trace_count = 0;
+}
+
+static void jit_trace(const char *what, uint32_t a, uint32_t b) {
+    if (!g_jit_trace_fn || g_jit_trace_count >= 120) return;
+    g_jit_trace_count++;
+    static const char hx[] = "0123456789ABCDEF";
+    char buf[96];
+    int pos = 0;
+    while (*what && pos < 60) buf[pos++] = *what++;
+    buf[pos++] = ' ';
+    buf[pos++] = 'a'; buf[pos++] = '=';
+    if (pos + 10 < 96) {
+        buf[pos++] = '0'; buf[pos++] = 'x';
+        for (int i = 0; i < 8; i++) buf[pos++] = hx[(a >> (28 - 4 * i)) & 15u];
+    }
+    buf[pos++] = ' ';
+    buf[pos++] = 'b'; buf[pos++] = '=';
+    if (pos + 10 < 96) {
+        buf[pos++] = '0'; buf[pos++] = 'x';
+        for (int i = 0; i < 8; i++) buf[pos++] = hx[(b >> (28 - 4 * i)) & 15u];
+    }
+    buf[pos] = '\0';
+    g_jit_trace_fn(buf);
+}
+
 static void jit_flush_internal(void) {
     for (uint32_t i = 0; i < JIT_TABLE_SIZE; i++) J.table[i] = NULL;
     for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; }
@@ -373,7 +406,8 @@ static int jit_chunk_seal(void) {
 static int jit_init(void) {
     if (J.inited) return J.available;
     J.inited = 1;
-    if (J.force_unavailable) { J.available = 0; return 0; }
+    jit_trace("init start", 0, 0);
+    if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
     J.enabled = 1;
@@ -384,19 +418,23 @@ static int jit_init(void) {
         J.chunks[i] = p;
         J.nchunks = i + 1;
     }
-    if (J.nchunks == 0) { J.available = 0; return 0; }
+    jit_trace("init chunks", (uint32_t)J.nchunks, (uint32_t)JIT_CHUNK_SIZE);
+    if (J.nchunks == 0) { J.available = 0; jit_trace("init no chunks", 0, 0); return 0; }
     if (x86_jit_os_rx(J.chunks[0], JIT_CHUNK_SIZE) != 0) {
         J.available = 0;
+        jit_trace("init rx failed", 0, 0);
         return 0;
     }
     if (x86_jit_os_rw(J.chunks[0], JIT_CHUNK_SIZE) != 0) {
         J.available = 0;
+        jit_trace("init rw failed", 0, 0);
         return 0;
     }
     J.cur_chunk = 0;
     J.chunk_used = 0;
     J.chunk_rx = 0;
     J.available = 1;
+    jit_trace("init available", 1, 0);
     return 1;
 }
 
@@ -2473,6 +2511,7 @@ static void em_stub_exit(Ctx *x, uint32_t eip_const, uint32_t count, uint32_t co
 }
 
 static JitBlock *compile_block(CpuState *c, uint32_t eip) {
+    jit_trace("compile start", eip, 0);
     if (!J.available || J.cur_chunk < 0) return NULL;
     if (J.nblocks >= JIT_BLOCK_SLOTS) return NULL;
     if (!g_tmnf_guest_base) return NULL;
@@ -2556,6 +2595,9 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
         last_terminal = x.terminal;
         if (x.terminal) break;
         if (x.insn_index >= JIT_BLOCK_MAX_INSNS) break;
+        /* No progress means the translator did not consume an instruction;
+         * stop the block here so compiling can never spin forever. */
+        if (after == insn_start) break;
     }
     (void)failed;
     uint32_t n = x.insn_index;
@@ -2605,6 +2647,7 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     if (p1 < p0) p1 = p0;
     for (uint32_t p = p0; p <= p1 && p < JIT_MAX_GUEST_PAGES; p++) g_jit_page_bitmap[p] = 1;
 
+    jit_trace("compile done", eip, x.insn_index);
     JitBlock *b = &g_jit_blocks[J.nblocks++];
     b->guest_eip = eip;
     b->next_eip = next_eip;
@@ -2647,8 +2690,9 @@ static int jit_hot_hit(uint32_t eip, uint16_t threshold) {
 static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
                             uint64_t stop_insn, int depth, uint16_t threshold) {
     (void)context;
-    (void)depth;
+    jit_trace("hook enter", c ? c->eip : 0, (uint32_t)stop_insn);
     if (!J.available || !J.enabled || !c) return 0;
+    if (depth > 256) return 0; /* nested guest calls fall back to the interpreter */
     if (!g_tmnf_guest_base) return 0;
     if (c->mem_limit > (uint32_t)JIT_MAX_GUEST_PAGES * 4096u) return 0;
     if (g_jit_test_threshold) threshold = (uint16_t)g_jit_test_threshold;
@@ -2683,6 +2727,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         blocks++;
         uint32_t r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
         J.stats.guest_instructions += c->insn_count - before;
+        jit_trace("hook run", eip, r);
         ran = 1;
         if (r == JEXIT_FAULT) {
             c->stop_reason = STOP_FAULT;
@@ -2720,13 +2765,40 @@ static void jit_hook_clear(void *context) {
 }
 
 void x86_jit_arm64_install_default(void) {
-    if (!jit_init()) return;
-    if (!x86_jit_arm64_available()) return;
-    if (x86_jit_arm64_enabled()) x86_set_jit_hook(NULL, jit_hook_execute, jit_hook_clear);
+    if (!jit_init()) { jit_trace("install skipped", 0, 0); return; }
+    if (!x86_jit_arm64_available()) { jit_trace("install unavailable", 0, 0); return; }
+    if (x86_jit_arm64_enabled()) {
+        x86_set_jit_hook(NULL, jit_hook_execute, jit_hook_clear);
+        jit_trace("install hook", 1, 0);
+    } else {
+        jit_trace("install hook skipped", 0, 0);
+    }
 }
 
 
 /* ---- test helpers ---- */
+
+static char g_test_trace_last[128];
+static void test_trace_cb(const char *line) {
+    int i = 0;
+    if (line) { while (line[i] && i < 127) { g_test_trace_last[i] = line[i]; i++; } }
+    g_test_trace_last[i] = '\0';
+}
+
+void x86_jit_arm64_test_trace_start(void) {
+    g_test_trace_last[0] = '\0';
+    x86_jit_arm64_set_log(test_trace_cb);
+}
+
+int x86_jit_arm64_test_trace_contains(const char *needle) {
+    if (!needle || !needle[0]) return 0;
+    for (int i = 0; g_test_trace_last[i]; i++) {
+        int j = 0;
+        while (needle[j] && g_test_trace_last[i + j] == needle[j]) j++;
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
 
 /* Simulate "no usable executable memory" (used by the unit tests). When set,
  * the JIT reports unavailable and its hook is never installed. */

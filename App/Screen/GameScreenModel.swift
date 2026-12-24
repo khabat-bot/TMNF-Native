@@ -150,6 +150,10 @@ final class GameScreenModel: ObservableObject {
 
     init(session: GameSession? = nil, inputSink: GameInputSink? = nil) {
         PersistentLogFile.reset()
+        x86_jit_arm64_set_log { message in
+            guard let message else { return }
+            PersistentLogFile.append("[jit] \(String(cString: message))")
+        }
         let box = GameScreenStateBox()
         self.stateBox = box
         self.router = GameInputRouter()

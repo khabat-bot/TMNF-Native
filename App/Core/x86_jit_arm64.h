@@ -57,8 +57,15 @@ int x86_jit_arm64_enabled(void);
 void x86_jit_arm64_flush(void);
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out);
 
+/* Optional trace logger: called for the first JIT steps (init, hook, first
+ * compile/run). The app points it at the persistent log file. */
+typedef void (*TmnfJitLogFn)(const char *line);
+void x86_jit_arm64_set_log(TmnfJitLogFn fn);
+
 /* Test helpers (unit tests only). */
 void x86_jit_arm64_test_force_unavailable(int on);
 int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_insns);
+void x86_jit_arm64_test_trace_start(void);
+int x86_jit_arm64_test_trace_contains(const char *needle);
 
 #endif

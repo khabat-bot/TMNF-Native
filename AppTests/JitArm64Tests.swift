@@ -66,4 +66,15 @@ final class JitArm64Tests: XCTestCase {
         x86_get_jit_hook(&context, &execute, &clear)
         XCTAssertNil(execute, "the JIT hook must not be installed when memory is not executable")
     }
+
+    func testJitTraceReportsHookSteps() {
+        guard x86_jit_arm64_available() != 0 else { return }
+        defer { x86_jit_arm64_set_log(nil) }
+        x86_jit_arm64_test_trace_start()
+
+        var insns: UInt64 = 0
+        XCTAssertEqual(x86_jit_arm64_test_hook_limits(0, 50, &insns), 1)
+        XCTAssertEqual(x86_jit_arm64_test_trace_contains("hook"), 1,
+                       "the trace must name the last hook step")
+    }
 }
