@@ -57,7 +57,7 @@ struct GameOverlayView: View {
                     OnScreenKeyboardPanel(
                         text: $inputModel.keyboardText,
                         router: model.router,
-                        onDismiss: { inputModel.keyboardOpen = false }
+                        onDismiss: { inputModel.closeKeyboard() }
                     )
                     .frame(maxWidth: 720)
                 }
@@ -67,7 +67,7 @@ struct GameOverlayView: View {
                         if inputModel.keyboardOpen {
                             Color.black.opacity(0.001)
                                 .contentShape(Rectangle())
-                                .onTapGesture { inputModel.keyboardOpen = false }
+                                .onTapGesture { inputModel.closeKeyboard() }
                         }
                         if inputModel.cursorMode && !inputModel.editing && !inputModel.keyboardOpen {
                             CursorTouchRepresentable(router: model.router)

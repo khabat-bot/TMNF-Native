@@ -23,65 +23,72 @@ struct OnScreenKeyboardPanel: View {
     @State private var sentText = ""
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "keyboard")
-                .font(.callout)
-                .foregroundStyle(.white.opacity(0.9))
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "keyboard")
+                    .font(.callout)
+                    .foregroundStyle(TMNFTheme.textSecondary)
 
-            TextField("Type here…", text: $text)
-                .textFieldStyle(.plain)
-                .font(.callout.monospaced())
-                .foregroundStyle(.white)
-                .tint(Color(red: 0.48, green: 0.93, blue: 0.18))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled(true)
-                .keyboardType(.asciiCapable)
-                .submitLabel(.done)
-                .focused($fieldFocused)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 7)
-                .background(Color.white.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.white.opacity(0.24), lineWidth: 1)
-                )
-                .onSubmit { sendEnter() }
-
-            keyButton("Paste") { paste() }
-            keyButton("Tab") { router.tap(TmnfKeyCatalog.tab) }
-            keyButton("Enter") { sendEnter() }
-            keyButton("⌫") { backspace() }
-            keyButton("Done", emphasized: true) { close() }
-
-            Button {
-                close()
-            } label: {
-                Label("Close", systemImage: "xmark.circle.fill")
-                    .font(.footnote.bold())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                TextField("Type here…", text: $text)
+                    .textFieldStyle(.plain)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(TMNFTheme.textPrimary)
+                    .tint(TMNFTheme.accent)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .keyboardType(.asciiCapable)
+                    .submitLabel(.done)
+                    .focused($fieldFocused)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: TMNFTheme.minTap - 8)
                     .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color.red.opacity(0.78))
+                        RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                            .fill(TMNFTheme.surface)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(Color.white.opacity(0.45), lineWidth: 1.5)
+                        RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                            .stroke(TMNFTheme.stroke, lineWidth: 1)
                     )
+                    .onSubmit {
+                        sendEnter()
+                        close()
+                    }
+
+                Button {
+                    close()
+                } label: {
+                    Label("Close", systemImage: "xmark.circle.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: TMNFTheme.minTap)
+                        .background(
+                            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                                .fill(TMNFTheme.danger.opacity(0.85))
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close keyboard")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close keyboard")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    keyButton("Paste") { paste() }
+                    keyButton("Tab") { router.tap(TmnfKeyCatalog.tab) }
+                    keyButton("Enter") { sendEnter() }
+                    keyButton("⌫") { backspace() }
+                    keyButton("Done", emphasized: true) { close() }
+                }
+            }
         }
-        .padding(8)
+        .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.black.opacity(0.82))
+            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
+                .fill(TMNFTheme.surfaceStrong)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.white.opacity(0.25), lineWidth: 1)
+            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
+                .stroke(TMNFTheme.stroke, lineWidth: 1)
         )
         .onAppear {
             sentText = ""
@@ -100,17 +107,17 @@ struct OnScreenKeyboardPanel: View {
     private func keyButton(_ title: String, emphasized: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.footnote.bold())
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .frame(minHeight: TMNFTheme.minTap - 8)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(emphasized ? Color.green.opacity(0.65) : Color.white.opacity(0.14))
+                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                        .fill(emphasized ? TMNFTheme.success.opacity(0.75) : TMNFTheme.surface)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.white.opacity(0.3), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                        .stroke(emphasized ? TMNFTheme.success.opacity(0.6) : TMNFTheme.stroke, lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)

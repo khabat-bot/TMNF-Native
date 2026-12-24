@@ -1,0 +1,56 @@
+# UI design rules (TMNF-Native)
+
+Short rules used for the 0.16.1 UI redesign. Written from Apple's Human
+Interface Guidelines (layout, typography, color, touch targets, feedback) and
+common mobile game-shell practice.
+
+## Touch first
+
+- Every tap target is at least 44 x 44 pt. Space buttons at least 8 pt apart.
+- One clear primary action per screen (filled button). Secondary actions are
+  outlined; destructive actions are red and never the primary style.
+- Keep controls near the bottom of the screen where the thumb can reach.
+- The game view stays visible: overlays use compact bars, not full screens.
+
+## Hierarchy and layout
+
+- One screen = one title, one short subtitle, then cards in a single column.
+  No side-by-side columns on a phone.
+- Use an 8 pt spacing grid (4, 8, 12, 16, 24). Page padding 16 pt.
+- Group related items in rounded cards with a 16 pt corner. Avoid more than
+  two levels of nesting.
+- Long content scrolls; headers and toolbars stay fixed.
+- Do not clip text: allow two lines for status/error text and use Dynamic
+  Type-friendly fonts (`.subheadline`, `.caption`).
+
+## Look and color
+
+- Dark game look: deep blue-black background gradient, light text,
+  translucent white surfaces (7%) with a 14% white stroke.
+- One accent color (blue) for active/selected, green for success, orange for
+  warnings, red for errors. Never rely on color alone: add an icon or label.
+- Monospaced font only for logs, sizes and status numbers.
+- Keep contrast high: primary text white, secondary at 72% white, tertiary at
+  50% white (never below 50% for readable text).
+
+## Labels and feedback
+
+- Every icon button has a visible label and an accessibility label.
+- Load in progress = progress view + text; success/failure = icon + text.
+- Errors are short and say what to do next ("Enter account name and
+  password", "Check your network and try again").
+- Status chips (caps, connection) show current state at a glance.
+
+## Sheets
+
+- Standard `NavigationStack` with an inline title and a "Done" button.
+- A sheet starts with its main action/status card; the close button is always
+  in the same place (top right).
+- Keep form rows 44 pt tall; use checkmarks for selection.
+
+## Consistency
+
+- All screens use `TMNFTheme` (`App/UI/TMNFTheme.swift`) for colors, spacing,
+  card style and button styles. Do not hard-code new colors in views.
+- Same terminology everywhere: Start/Stop for the game, Connect/Disconnect
+  for Steam, Import for game files.

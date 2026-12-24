@@ -38,6 +38,12 @@ final class InputOverlayModel: ObservableObject {
         }
     }
 
+    /// Closes the on-screen keyboard (Close button, Done, Return or a tap
+    /// outside the text bar).
+    func closeKeyboard() {
+        keyboardOpen = false
+    }
+
     func selectedSizePoints(height: CGFloat) -> Double {
         guard let index = selectedSpecIndex(), height > 0 else {
             return Double(TouchControlLimits.minSide)
@@ -301,7 +307,7 @@ struct InputOverlayView: View {
     }
 
     private func closeKeyboard() {
-        model.keyboardOpen = false
+        model.closeKeyboard()
     }
 }
 

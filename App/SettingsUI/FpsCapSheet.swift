@@ -1,81 +1,86 @@
 import SwiftUI
 
-/// Sheet allowing the user to pick the display frame rate cap and view the
-/// current app version.
+/// Sheet for the frame rate cap, the performance overlay switch and the app
+/// version. Uses the shared card layout from `TMNFTheme`.
 struct FpsCapSheet: View {
     @ObservedObject var model: FpsCapSettingsModel
     @StateObject private var perfModel = PerfOverlaySettingsModel()
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
+        TMNFSheetScaffold(title: "Frame rate") {
+            VStack(alignment: .leading, spacing: 10) {
+                TMNFSectionHeader(title: "Frame rate cap")
+
+                VStack(spacing: 0) {
                     ForEach(FpsCap.allCases) { option in
                         Button {
                             model.select(option)
                         } label: {
-                            HStack {
+                            HStack(spacing: 10) {
                                 Text(option.label)
-                                    .foregroundStyle(.primary)
+                                    .font(.subheadline)
+                                    .foregroundStyle(TMNFTheme.textPrimary)
                                 Spacer()
                                 if model.selected == option {
-                                    Image(systemName: "checkmark")
-                                        .font(.body.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(TMNFTheme.accent)
                                 }
                             }
+                            .frame(minHeight: TMNFTheme.minTap)
                             .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .accessibilityIdentifier("fps.option.\(option.rawValue)")
+
+                        if option != FpsCap.allCases.last {
+                            Divider().overlay(TMNFTheme.stroke)
+                        }
                     }
-                } header: {
-                    Text("Frame rate cap")
-                } footer: {
-                    Text("Saved in app-private settings for the game layer. Default is 60 FPS.")
                 }
+                .tmnfCard(padding: 12)
 
-                Section {
-                    LabeledContent("Active cap", value: model.activeCapText)
-                        .accessibilityIdentifier("fps.activeCap")
-                    LabeledContent("Display max", value: "\(model.displayMaxFramesPerSecond) Hz")
-                        .accessibilityIdentifier("fps.displayMax")
-                } header: {
-                    Text("Active")
-                } footer: {
-                    Text("Low Power Mode caps the display at 60 Hz.")
-                        .accessibilityIdentifier("fps.activeNote")
-                }
+                Text("Default is 60 FPS. Saved in app-private settings for the game layer.")
+                    .font(.footnote)
+                    .foregroundStyle(TMNFTheme.textTertiary)
+            }
 
-                Section {
-                    Toggle(
-                        "Show performance overlay",
-                        isOn: Binding(
-                            get: { perfModel.isEnabled },
-                            set: { perfModel.setEnabled($0) }
-                        )
+            VStack(alignment: .leading, spacing: 8) {
+                TMNFSectionHeader(title: "Active")
+                TMNFInfoRow(title: "Active cap", value: model.activeCapText)
+                    .accessibilityIdentifier("fps.activeCap")
+                TMNFInfoRow(title: "Display max", value: "\(model.displayMaxFramesPerSecond) Hz")
+                    .accessibilityIdentifier("fps.displayMax")
+                Text("Low Power Mode caps the display at 60 Hz.")
+                    .font(.footnote)
+                    .foregroundStyle(TMNFTheme.textTertiary)
+                    .accessibilityIdentifier("fps.activeNote")
+            }
+            .tmnfCard()
+
+            VStack(alignment: .leading, spacing: 8) {
+                TMNFSectionHeader(title: "Overlay")
+                Toggle(
+                    "Show performance overlay",
+                    isOn: Binding(
+                        get: { perfModel.isEnabled },
+                        set: { perfModel.setEnabled($0) }
                     )
-                    .accessibilityIdentifier("perf.overlay.toggle")
-                } header: {
-                    Text("Overlay")
-                } footer: {
-                    Text("Shows FPS, the active cap, late frames and the drawable size at the top left of the game screen.")
-                }
+                )
+                .tint(TMNFTheme.accent)
+                .frame(minHeight: TMNFTheme.minTap)
+                .accessibilityIdentifier("perf.overlay.toggle")
+                Text("Shows FPS, the active cap, late frames and the drawable size at the top left of the game screen.")
+                    .font(.footnote)
+                    .foregroundStyle(TMNFTheme.textTertiary)
+            }
+            .tmnfCard()
 
-                Section("App") {
-                    LabeledContent("Version", value: model.versionLine)
-                        .accessibilityIdentifier("fps.version")
-                }
+            VStack(alignment: .leading, spacing: 8) {
+                TMNFSectionHeader(title: "App")
+                TMNFInfoRow(title: "Version", value: model.versionLine)
+                    .accessibilityIdentifier("fps.version")
             }
-            .navigationTitle("FPS cap")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                }
-            }
+            .tmnfCard()
         }
         .onAppear {
             model.reload()

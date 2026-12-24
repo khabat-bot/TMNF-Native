@@ -22,124 +22,25 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [.black, Color(red: 0.08, green: 0.08, blue: 0.12)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
+            TMNFBackdrop()
 
-            HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("TMNF-Native")
-                        .font(.title.bold())
-                        .foregroundStyle(.white)
-
-                    Text("A native iOS port of TrackMania Nations Forever")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.75))
-
-                    Text(version)
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.9))
-
-                    Text("Step 5: D3D9 to Metal")
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.65))
-
-                    Spacer(minLength: 6)
-
-                    Button {
-                        showImportChoice = true
-                    } label: {
-                        Label("Import game files", systemImage: "folder.badge.plus")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(unpacking)
-
-                    HStack(spacing: 8) {
-                        Button {
-                            exportLog()
-                        } label: {
-                            Label("Export log", systemImage: "square.and.arrow.up")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            copyLog()
-                        } label: {
-                            Label("Copy log", systemImage: "doc.on.doc")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Text("Emulator core by rstreefland (tmnf-wasm)")
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.55))
-
-                    Text("App-private storage. No Files-app folder exposure.")
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.55))
+            ScrollView {
+                VStack(alignment: .leading, spacing: TMNFTheme.spacing) {
+                    hero
+                    statusCard
+                    actionsCard
+                    logCard
+                    footer
                 }
-                .frame(width: 290, alignment: .leading)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(startup.passed ? Color.green : Color.red)
-                            .frame(width: 10, height: 10)
-
-                        Text(startup.passed ? "Startup PASS" : "Startup FAIL")
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                    }
-
-                    Text(startup.summaryLine)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.white.opacity(0.9))
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text(startup.detailLine)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.white.opacity(0.7))
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(renderTest.passed ? Color.green : Color.red)
-                            .frame(width: 7, height: 7)
-                        Text("Metal triangle \(renderTest.passed ? "PASS" : "FAIL")")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-
-                    InAppLogPanel(lines: logLines)
-                        .frame(maxHeight: .infinity, alignment: .top)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(TMNFTheme.pagePadding)
+                .padding(.bottom, 24)
             }
-            .padding(20)
 
             if unpacking {
-                VStack(spacing: 6) {
-                    ProgressView(value: unpackProgress)
-                        .tint(.white)
-                    Text(unpackText)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                }
-                .padding(12)
-                .frame(width: 380)
-                .background(Color.black.opacity(0.88))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                .padding(.bottom, 12)
+                unpackBanner
             }
         }
+        .preferredColorScheme(.dark)
         .task {
             runStartupIfNeeded()
         }
@@ -177,6 +78,152 @@ struct ContentView: View {
             }
         }
     }
+
+    // MARK: - Redesigned sections
+
+    private var hero: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "flag.checkered")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(TMNFTheme.accent)
+                    .frame(width: 48, height: 48)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(TMNFTheme.surface)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("TMNF-Native")
+                        .font(.largeTitle.bold())
+                        .foregroundStyle(TMNFTheme.textPrimary)
+                    Text("TrackMania Nations Forever on iPhone")
+                        .font(.subheadline)
+                        .foregroundStyle(TMNFTheme.textSecondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TMNFStatusChip(version, systemImage: "info.circle")
+                TMNFStatusChip("D3D9 to Metal", systemImage: "square.stack.3d.up")
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TMNFSectionHeader(title: "Diagnostics")
+
+            HStack(spacing: 8) {
+                Image(systemName: startup.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .foregroundStyle(startup.passed ? TMNFTheme.success : TMNFTheme.danger)
+                Text(startup.passed ? "Startup passed" : "Startup failed")
+                    .font(.headline)
+                    .foregroundStyle(TMNFTheme.textPrimary)
+                Spacer(minLength: 8)
+                Image(systemName: renderTest.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .foregroundStyle(renderTest.passed ? TMNFTheme.success : TMNFTheme.danger)
+                Text("Metal")
+                    .font(.subheadline)
+                    .foregroundStyle(TMNFTheme.textSecondary)
+            }
+
+            Text(startup.summaryLine)
+                .font(.caption.monospaced())
+                .foregroundStyle(TMNFTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(startup.detailLine)
+                .font(.caption2.monospaced())
+                .foregroundStyle(TMNFTheme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .tmnfCard()
+    }
+
+    private var actionsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TMNFSectionHeader(title: "Get started")
+
+            Button {
+                showImportChoice = true
+            } label: {
+                Label("Import game files", systemImage: "folder.badge.plus")
+                    .font(.headline)
+            }
+            .buttonStyle(.tmnfPrimaryFull)
+            .disabled(unpacking)
+
+            HStack(spacing: 8) {
+                Button {
+                    exportLog()
+                } label: {
+                    Label("Export log", systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.tmnfSecondary)
+
+                Button {
+                    copyLog()
+                } label: {
+                    Label("Copy log", systemImage: "doc.on.doc")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.tmnfSecondary)
+            }
+
+            Text("Pick \"tmnationsforever_setup.exe\" or a game folder. Files stay in app-private storage.")
+                .font(.footnote)
+                .foregroundStyle(TMNFTheme.textTertiary)
+        }
+        .tmnfCard()
+    }
+
+    private var logCard: some View {
+        InAppLogPanel(
+            lines: logLines,
+            onCopy: { copyLog() },
+            onExport: { exportLog() }
+        )
+        .frame(height: 280)
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Emulator core by rstreefland (tmnf-wasm)")
+            Text("App-private storage. No Files-app folder exposure.")
+        }
+        .font(.footnote)
+        .foregroundStyle(TMNFTheme.textTertiary)
+        .padding(.top, 4)
+    }
+
+    private var unpackBanner: some View {
+        VStack(spacing: 8) {
+            ProgressView(value: unpackProgress)
+                .tint(TMNFTheme.accent)
+            Text(unpackText)
+                .font(.caption.monospaced())
+                .foregroundStyle(TMNFTheme.textPrimary)
+                .lineLimit(2)
+        }
+        .padding(14)
+        .frame(maxWidth: 420)
+        .background(
+            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                .fill(TMNFTheme.surfaceStrong)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                .stroke(TMNFTheme.stroke, lineWidth: 1)
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .padding(.bottom, 16)
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: - Actions
 
     private func runStartupIfNeeded() {
         guard !didRun else { return }

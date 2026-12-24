@@ -56,12 +56,12 @@ struct GameEditBar: View {
             .padding(.vertical, 4)
         }
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.black.opacity(0.82))
+            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                .fill(TMNFTheme.surfaceStrong)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.25), lineWidth: 1)
+            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                .stroke(TMNFTheme.stroke, lineWidth: 1)
         )
         .sheet(isPresented: $showKeyPicker) {
             KeyPickerView { key in
@@ -73,17 +73,17 @@ struct GameEditBar: View {
     private func barButton(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.caption2.bold())
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 10)
+                .frame(minHeight: TMNFTheme.minTap)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(tint.opacity(0.55))
+                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                        .fill(tint.opacity(0.5))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(Color.white.opacity(0.3), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                        .stroke(tint.opacity(0.7), lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
