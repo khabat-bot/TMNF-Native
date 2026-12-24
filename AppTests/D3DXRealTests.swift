@@ -80,12 +80,12 @@ final class D3DXRealTests: XCTestCase {
         XCTAssertEqual(t[13], 3.5)
         XCTAssertEqual(t[14], -1.0)
         var tr = [Float](repeating: 0, count: 16)
-        tmnf_d3dx_matrix_transpose(t, &tr)
+        t.withUnsafeBufferPointer { tp in tmnf_d3dx_matrix_transpose(tp.baseAddress, &tr) }
         XCTAssertEqual(tr[3], 2.0)
         XCTAssertEqual(tr[0], 1.0)
         var inv = [Float](repeating: 0, count: 16)
         var det: Float = 0
-        let ok = tmnf_d3dx_matrix_inverse(t, &inv, &det)
+        let ok = t.withUnsafeBufferPointer { tp in tmnf_d3dx_matrix_inverse(tp.baseAddress, &inv, &det) }
         XCTAssertEqual(ok, 1)
         XCTAssertEqual(det, 1.0, accuracy: 1e-6)
         XCTAssertEqual(inv[12], -2.0, accuracy: 1e-6)
@@ -94,12 +94,19 @@ final class D3DXRealTests: XCTestCase {
         let singular = [Float](repeating: 0, count: 16)
         var singularOut = [Float](repeating: 0, count: 16)
         var sdet: Float = 1
-        XCTAssertEqual(tmnf_d3dx_matrix_inverse(singular, &singularOut, &sdet), 0)
+        let sok = singular.withUnsafeBufferPointer { sp in
+            tmnf_d3dx_matrix_inverse(sp.baseAddress, &singularOut, &sdet)
+        }
+        XCTAssertEqual(sok, 0)
         XCTAssertEqual(sdet, 0.0)
 
         let plane: [Float] = [1, 0, 0, 0]
         var out = [Float](repeating: 0, count: 4)
-        tmnf_d3dx_plane_transform(plane, t, &out)
+        plane.withUnsafeBufferPointer { pp in
+            t.withUnsafeBufferPointer { mp in
+                tmnf_d3dx_plane_transform(pp.baseAddress, mp.baseAddress, &out)
+            }
+        }
         XCTAssertEqual(out[0], 1.0)
         XCTAssertEqual(out[1], 0.0)
         XCTAssertEqual(out[2], 0.0)
