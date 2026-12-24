@@ -1,12 +1,13 @@
 import SwiftUI
 
-/// Compact play-mode bar for the game screen.
+/// Play-mode chrome for the game screen.
 ///
-/// When the top bar switch is on it shows the status chip and the single
-/// primary Start/Stop action. Everything else (edit controls, FPS, game
-/// files, Steam, log, diagnostics, sound, top bar toggle) lives behind the
-/// Menu button. With the top bar switched off only the Menu button stays,
-/// so the play area is clear unless the user asks for something.
+/// Two separate, movable items are drawn over the play area:
+/// * the top bar (status chip + Start/Stop) when the top bar switch is on,
+/// * the Menu button with every secondary action.
+/// Both use normalized centers from `GameChromeModel`, so their positions are
+/// saved and the editor can drag them like the on-screen keys. Nothing here
+/// covers the play area except the items themselves.
 struct GameTopBar: View {
     @ObservedObject var model: GameScreenModel
     @ObservedObject var inputModel: InputOverlayModel
@@ -20,30 +21,23 @@ struct GameTopBar: View {
     @State private var showDiagnostics = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            if chrome.topBarVisible {
-                Text(model.statusLine)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(TMNFTheme.textSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(TMNFTheme.surfaceStrong))
-                    .overlay(Capsule().stroke(TMNFTheme.stroke, lineWidth: 1))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel("Status")
+        GeometryReader { geo in
+            ZStack {
+                if chrome.topBarVisible {
+                    statusBar(width: min(geo.size.width * 0.66, 320))
+                        .position(
+                            x: chrome.topBarLayout.center.x * geo.size.width,
+                            y: chrome.topBarLayout.center.y * geo.size.height
+                        )
+                }
 
-                startStopButton
-            } else {
-                Spacer(minLength: 0)
+                menuButton(side: menuSide(for: geo.size))
+                    .position(
+                        x: chrome.menuLayout.center.x * geo.size.width,
+                        y: chrome.menuLayout.center.y * geo.size.height
+                    )
             }
-
-            menuButton
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
         .sheet(isPresented: $showSteamSheet) {
             SteamSignInSheet(model: steamModel)
         }
@@ -62,35 +56,59 @@ struct GameTopBar: View {
                 set: { presented in
                     if !presented && inputModel.editing {
                         inputModel.cancelEditing()
+                        chrome.cancelEditing()
                     }
                 }
             )
         ) {
-            ControlLayoutEditorView(inputModel: inputModel, router: model.router)
+            ControlLayoutEditorView(inputModel: inputModel, chrome: chrome, router: model.router)
                 .interactiveDismissDisabled()
         }
     }
 
-    // MARK: Pieces
+    // MARK: Top bar (status + Start/Stop)
 
-    private var startStopButton: some View {
-        Button {
-            if model.isGameActive {
-                model.commands.stop()
-            } else {
-                model.commands.start()
+    private func statusBar(width: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            Text(model.statusLine)
+                .font(.caption.monospaced())
+                .foregroundStyle(TMNFTheme.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .truncationMode(.tail)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Capsule().fill(TMNFTheme.surfaceStrong))
+                .overlay(Capsule().stroke(TMNFTheme.stroke, lineWidth: 1))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel("Status")
+
+            Button {
+                if model.isGameActive {
+                    model.commands.stop()
+                } else {
+                    model.commands.start()
+                }
+            } label: {
+                Label(model.isGameActive ? "Stop" : "Start",
+                      systemImage: model.isGameActive ? "stop.fill" : "play.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
             }
-        } label: {
-            Label(model.isGameActive ? "Stop" : "Start",
-                  systemImage: model.isGameActive ? "stop.fill" : "play.fill")
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 12)
+            .buttonStyle(PlayPrimaryButtonStyle(isActive: model.isGameActive))
+            .accessibilityLabel(model.isGameActive ? "Stop" : "Start")
         }
-        .buttonStyle(PlayPrimaryButtonStyle(isActive: model.isGameActive))
-        .accessibilityLabel(model.isGameActive ? "Stop" : "Start")
+        .frame(width: width)
+        .frame(minHeight: TMNFTheme.minTap)
     }
 
-    private var menuButton: some View {
+    // MARK: Menu button
+
+    private func menuSide(for size: CGSize) -> CGFloat {
+        max(44, min(size.width, size.height) * chrome.menuLayout.size)
+    }
+
+    private func menuButton(side: CGFloat) -> some View {
         Menu {
             Button {
                 inputModel.setEditing(true)
@@ -138,25 +156,31 @@ struct GameTopBar: View {
                       systemImage: chrome.topBarVisible ? "chevron.up.square" : "chevron.down.square")
             }
         } label: {
-            Label("Menu", systemImage: "ellipsis.circle.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .frame(minHeight: TMNFTheme.minTap)
-                .background(
-                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                        .fill(TMNFTheme.surfaceStrong)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                        .stroke(TMNFTheme.strokeStrong, lineWidth: 1)
-                )
+            VStack(spacing: 2) {
+                Image(systemName: "ellipsis.circle.fill")
+                    .font(.system(size: min(22, side * 0.36), weight: .semibold))
+                Text("Menu")
+                    .font(.system(size: max(9, min(12, side * 0.22)), weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
+            .foregroundStyle(.white)
+            .frame(width: side, height: side)
+            .background(
+                RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                    .fill(TMNFTheme.surfaceStrong)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                    .stroke(TMNFTheme.strokeStrong, lineWidth: 1)
+            )
         }
+        .opacity(chrome.menuLayout.opacity)
         .accessibilityLabel("Menu")
     }
 }
 
-/// Primary Start/Stop button for the game screen: blue to start, red to stop.
+/// Primary Start/Stop button: blue to start, red to stop.
 private struct PlayPrimaryButtonStyle: ButtonStyle {
     let isActive: Bool
 

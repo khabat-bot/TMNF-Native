@@ -69,3 +69,10 @@ common mobile game-shell practice.
   layout. Open menus never shift the controls.
 - Panels scroll only when their content does not fit; use
   `TMNFAdaptiveScroll`/`TMNFScrollPolicy`.
+- The Menu button and the top bar are movable: their normalized positions,
+  menu size and opacity are saved with the chrome layout and edited by
+  dragging them on the control editor page. Moving them never moves the
+  control keys.
+- Editor chrome (header, hints, edit bar) is an overlay that never takes
+  touches over a control; it can be collapsed so a control underneath can
+  always be picked and dragged.
