@@ -90,7 +90,7 @@ int tmnf_shader_analyze(const uint32_t *tokens, uint32_t count, int is_pixel,
                 info->used_sampler_mask |= 1u << rn;
             }
         }
-        if (!is_pixel) {
+        if (!is_pixel && op != 81 && op != 48 && op != 47) {
             /* Any source operand of type v# is also an input, even without a
              * DCL (vs_1_1 shaders assembled straight from asm). */
             int start = (op == 31) ? (int)(idx + 2u) : (int)idx;
