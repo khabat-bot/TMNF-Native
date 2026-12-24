@@ -187,7 +187,7 @@ private func cmGzipMultiFrame(inner: [Data]) -> Data {
 private func cmBigMultiInnerMessages() -> [Data] {
     [
         cmProtobufInnerFrame(emsg: 5501, body: cmPseudoRandomBytes(437, seed: 0x12345678)),
-        cmLegacyLogonResponseFrame(eresult: 1),
+        cmLogonResponseFrame(),
         cmProtobufInnerFrame(emsg: 146, body: cmPseudoRandomBytes(60, seed: 99)),
         cmProtobufInnerFrame(emsg: 5553, body: cmPseudoRandomBytes(20, seed: 77)),
         cmProtobufInnerFrame(emsg: 5430, body: cmPseudoRandomBytes(20, seed: 55))
@@ -273,7 +273,7 @@ final class SteamCMMultiTests: XCTestCase {
         XCTAssertTrue(logs.contains("CM: logged on as kawarshrek"), "logs: \(logs)")
         XCTAssertTrue(logs.contains { $0.contains("multi unpacked 5 inner message(s)") }, "logs: \(logs)")
         XCTAssertTrue(logs.contains { $0.hasPrefix("CM: frame EMsg=1 -> inner 5501 (\(inner[0].count) bytes)") }, "logs: \(logs)")
-        XCTAssertTrue(logs.contains { $0.hasPrefix("CM: frame EMsg=1 -> inner 751 (\(inner[1].count) bytes)") }, "logs: \(logs)")
+        XCTAssertTrue(logs.contains { $0.hasPrefix("CM: frame EMsg=1 -> inner 5515 (\(inner[1].count) bytes)") }, "logs: \(logs)")
         XCTAssertTrue(logs.contains { $0.hasPrefix("CM: frame EMsg=1 -> inner 5430 (\(inner[4].count) bytes)") }, "logs: \(logs)")
         XCTAssertFalse(logs.joined(separator: "\n").contains("refresh-token-test"))
     }
