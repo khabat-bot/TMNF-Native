@@ -175,6 +175,7 @@ static void jit_os_write_end(void) {}
 #define X86_JIT_APPLE_WRITE_PROTECT 0
 #endif
 static int g_os_mapjit = 0;
+static int g_os_rwx = 0;
 
 #if !TARGET_OS_OSX
 /* On iOS a plain mprotect(PROT_READ|PROT_EXEC) can return 0 while the kernel
@@ -200,7 +201,23 @@ static int x86_jit_os_allows_exec(void) { return 1; }
 
 static void *x86_jit_os_alloc(size_t len) {
     g_os_mapjit = 0;
+    g_os_rwx = 0;
     if (!x86_jit_os_allows_exec()) return NULL;
+#if !TARGET_OS_OSX
+    /* iOS: a RWX mapping only succeeds when the debugger/JIT permission is
+     * really granted. mprotect(RX) on a plain page reports success but the
+     * kernel keeps it r--, which froze the app when that page was executed. */
+    {
+        int flags = MAP_PRIVATE | MAP_ANON;
+#if defined(MAP_JIT)
+        flags |= MAP_JIT;
+#endif
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
+        if (p == MAP_FAILED) return NULL;
+        g_os_rwx = 1;
+        return p;
+    }
+#endif
 #if X86_JIT_APPLE_WRITE_PROTECT && defined(__arm64__) && defined(MAP_JIT)
     if (pthread_jit_write_protect_supported_np()) {
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
@@ -220,6 +237,7 @@ static int x86_jit_os_rx(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(1); return 0; }
 #endif
+    if (g_os_rwx) { (void)p; (void)len; return 0; }
     if (mprotect(p, len, PROT_READ | PROT_EXEC) != 0) return -1;
     if (!x86_jit_os_allows_exec()) return -1;
     return 0;
@@ -228,6 +246,7 @@ static int x86_jit_os_rw(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(0); return 0; }
 #endif
+    if (g_os_rwx) { (void)p; (void)len; return 0; }
     return mprotect(p, len, PROT_READ | PROT_WRITE) == 0 ? 0 : -1;
 }
 static void x86_jit_os_flush(void *p, size_t len) { sys_icache_invalidate(p, len); }
@@ -417,7 +436,7 @@ static int jit_init(void) {
     if (J.inited) return J.available;
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 3, 0); /* 3 = no x18 in emitted code */
+    jit_trace("init build", 4, 0); /* 4 = x18-free + RWX iOS JIT */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
