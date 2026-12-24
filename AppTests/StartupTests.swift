@@ -80,4 +80,26 @@ final class StartupTests: XCTestCase {
         XCTAssertTrue(text.contains("  Win32 #4 KERNEL32.dll!HeapAlloc ret=0x00401404\n"), text)
         XCTAssertTrue(text.contains("  D3D9 IDirect3DDevice9 slot=5 ret=0x00401505\n"), text)
     }
+
+    func testCopyLoopFaultFromBadPointerIsReported() {
+        // 0.15.9: the game's copy loop (8A 46 03 = mov al, [esi+3]) read
+        // from the bad pointer 0x9F47C4CC after ID3DXBuffer returned a wrong
+        // pointer. Run the same snippet through the fault report.
+        guard let raw = tmnf_startup_copy_fault_self_test() else {
+            XCTFail("no copy fault self-test result")
+            return
+        }
+        XCTAssertEqual(raw.pointee.passed, 1)
+        XCTAssertEqual(raw.pointee.stop_reason, 4)
+        guard let logPtr = tmnf_startup_last_log() else {
+            XCTFail("no startup log")
+            return
+        }
+        let log = String(cString: logPtr)
+        XCTAssertTrue(log.contains("[game] stop: stop=4 (fault) eip=0x00401000"), log)
+        XCTAssertTrue(log.contains("fault_kind=data fault_addr=0x9F47C4CC instructions=1"), log)
+        XCTAssertTrue(log.contains("[game] regs: eax=0x00000000 ebx=0x06DB0600 ecx=0x9F47C4CC edx=0x00000003 esp=0x003FE85C ebp=0x003FE864 esi=0x9F47C4C9 edi=0xA682C829 eflags=0x00200286"), log)
+        XCTAssertTrue(log.contains("[game] code at eip=0x00401000: 8A 46 03 88 47 03 83 EE 01 C3"), log)
+        XCTAssertTrue(log.contains("Copy fault self-test PASS"), log)
+    }
 }

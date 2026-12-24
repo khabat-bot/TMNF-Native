@@ -6953,22 +6953,33 @@ int tmnf_win32_d3dx_assemble_self_test(char *log, size_t log_cap) {
     uint32_t buf_obj = gr32(pp_shader);
     uint32_t err_obj = gr32(pp_errors);
     uint32_t data_ptr = 0u, data_size = 0u, tok_count = 0u;
+    uint32_t ptr_esp = 0u, size_esp = 0u;
+    int buf_abi_ok = 0;
     if (buf_obj) {
         memset(&c, 0, sizeof(c));
         uint32_t e2 = 0x00100000u;
         gw32(e2, 0x00001000u);
         gw32(e2 + 4u, buf_obj);
-        gw32(e2 + 8u, out_ptr);
+        /* ID3DXBuffer::GetBufferPointer takes no args and returns the
+         * pointer in eax: the canary at [esp+8] must stay untouched. */
+        gw32(e2 + 8u, 0xDEADBEEFu);
         c.gpr[REG_ESP] = e2;
         (void)tmnf_d3d9_dispatch_hle(&c, (uint8_t)(0x80u + 3u));
-        data_ptr = gr32(out_ptr);
+        data_ptr = c.gpr[REG_EAX];
+        ptr_esp = c.gpr[REG_ESP];
+        uint32_t canary = gr32(e2 + 8u);
         memset(&c, 0, sizeof(c));
         e2 = 0x00100000u;
         gw32(e2, 0x00001000u);
         gw32(e2 + 4u, buf_obj);
+        gw32(e2 + 8u, 0xDEADBEEFu);
         c.gpr[REG_ESP] = e2;
         (void)tmnf_d3d9_dispatch_hle(&c, (uint8_t)(0x80u + 4u));
         data_size = c.gpr[REG_EAX];
+        size_esp = c.gpr[REG_ESP];
+        buf_abi_ok = (ptr_esp == e2 + 8u && size_esp == e2 + 8u &&
+                      canary == 0xDEADBEEFu && gr32(e2 + 8u) == 0xDEADBEEFu &&
+                      data_ptr >= 0x1000u && data_ptr < g_tmnf_guest_size) ? 1 : 0;
         if (data_ptr && data_size >= 4u) tok_count = data_size / 4u;
     }
     uint32_t t_ver = data_ptr ? gr32(data_ptr) : 0u;
@@ -6980,7 +6991,7 @@ int tmnf_win32_d3dx_assemble_self_test(char *log, size_t log_cap) {
     uint32_t t_src = data_ptr ? gr32(data_ptr + 60u) : 0u;
     uint32_t t_end = (data_ptr && tok_count > 0u) ? gr32(data_ptr + (tok_count - 1u) * 4u) : 0u;
     int pass = (hr == 0u && esp == 0x00100000u + 8u * 4u && buf_obj != 0u && err_obj == 0u &&
-                data_size == 20u * 4u && tok_count == 20u &&
+                buf_abi_ok && data_size == 20u * 4u && tok_count == 20u &&
                 t_ver == 0xFFFE0200u && t_dcl == 0x0200001Fu &&
                 t_dcl2 == 0x0200001Fu && t_usage == 5u &&
                 t_def == 0x05000051u && t_mov == 0x02000001u &&
@@ -6988,9 +6999,11 @@ int tmnf_win32_d3dx_assemble_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3DX assemble self-test %s: hr=0x%08X esp=0x%X tokens=%u bytes=%u "
-                 "first=0x%08X dcl=0x%08X usage=%u def=0x%08X mov=0x%08X src=0x%08X end=0x%08X buffer=0x%08X",
+                 "first=0x%08X dcl=0x%08X usage=%u def=0x%08X mov=0x%08X src=0x%08X end=0x%08X buffer=0x%08X "
+                 "buf_abi=%d ptr_esp=0x%X size_esp=0x%X",
                  pass ? "PASS" : "FAIL", hr, esp, tok_count, data_size,
-                 t_ver, t_dcl, t_usage, t_def, t_mov, t_src, t_end, buf_obj);
+                 t_ver, t_dcl, t_usage, t_def, t_mov, t_src, t_end, buf_obj,
+                 buf_abi_ok, ptr_esp, size_esp);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -7051,22 +7064,33 @@ int tmnf_win32_d3dx_dot_self_test(char *log, size_t log_cap) {
     uint32_t buf_obj = gr32(pp_shader);
     uint32_t err_obj = gr32(pp_errors);
     uint32_t data_ptr = 0u, data_size = 0u, tok_count = 0u;
+    uint32_t ptr_esp = 0u, size_esp = 0u;
+    int buf_abi_ok = 0;
     if (buf_obj) {
         memset(&c, 0, sizeof(c));
         uint32_t e2 = 0x00100000u;
         gw32(e2, 0x00001000u);
         gw32(e2 + 4u, buf_obj);
-        gw32(e2 + 8u, out_ptr);
+        /* ID3DXBuffer::GetBufferPointer takes no args and returns the
+         * pointer in eax: the canary at [esp+8] must stay untouched. */
+        gw32(e2 + 8u, 0xDEADBEEFu);
         c.gpr[REG_ESP] = e2;
         (void)tmnf_d3d9_dispatch_hle(&c, (uint8_t)(0x80u + 3u));
-        data_ptr = gr32(out_ptr);
+        data_ptr = c.gpr[REG_EAX];
+        ptr_esp = c.gpr[REG_ESP];
+        uint32_t canary = gr32(e2 + 8u);
         memset(&c, 0, sizeof(c));
         e2 = 0x00100000u;
         gw32(e2, 0x00001000u);
         gw32(e2 + 4u, buf_obj);
+        gw32(e2 + 8u, 0xDEADBEEFu);
         c.gpr[REG_ESP] = e2;
         (void)tmnf_d3d9_dispatch_hle(&c, (uint8_t)(0x80u + 4u));
         data_size = c.gpr[REG_EAX];
+        size_esp = c.gpr[REG_ESP];
+        buf_abi_ok = (ptr_esp == e2 + 8u && size_esp == e2 + 8u &&
+                      canary == 0xDEADBEEFu && gr32(e2 + 8u) == 0xDEADBEEFu &&
+                      data_ptr >= 0x1000u && data_ptr < g_tmnf_guest_size) ? 1 : 0;
         if (data_ptr && data_size >= 4u) {
             tok_count = data_size / 4u;
             if (tok_count > 2048u) tok_count = 2048u;
@@ -7104,6 +7128,7 @@ int tmnf_win32_d3dx_dot_self_test(char *log, size_t log_cap) {
     int msl_ok = (translated && strstr(msl, "dot(in.v0, vc[0])") != NULL &&
                   strstr(msl, "out.position") != NULL && strstr(msl, "out.uv") != NULL) ? 1 : 0;
     int pass = (hr == 0u && esp == 0x00100000u + 8u * 4u && buf_obj != 0u && err_obj == 0u &&
+                buf_abi_ok &&
                 t_first == 0xFFFE0101u && t_end == 0x0000FFFFu &&
                 dcl_count == 2 && dcl_v0 && dcl_v1 &&
                 m4x4_count == 1 && dp4_count == 3 && mov_count == 1 &&
@@ -7111,9 +7136,11 @@ int tmnf_win32_d3dx_dot_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3DX assemble dot self-test %s: hr=0x%08X esp=0x%X tokens=%u bytes=%u first=0x%08X end=0x%08X "
-                 "dcl=%d(v0=%d,v1=%d) m4x4=%d dp4=%d mov=%d translated=%d msl=%d",
+                 "dcl=%d(v0=%d,v1=%d) m4x4=%d dp4=%d mov=%d translated=%d msl=%d "
+                 "buf_abi=%d ptr_esp=0x%X size_esp=0x%X",
                  pass ? "PASS" : "FAIL", hr, esp, n, data_size, t_first, t_end,
-                 dcl_count, dcl_v0, dcl_v1, m4x4_count, dp4_count, mov_count, translated, msl_ok);
+                 dcl_count, dcl_v0, dcl_v1, m4x4_count, dp4_count, mov_count, translated, msl_ok,
+                 buf_abi_ok, ptr_esp, size_esp);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;

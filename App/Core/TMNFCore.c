@@ -856,6 +856,73 @@ const TmnfStartupResult *tmnf_startup_fault_self_test(void) {
     return &g_startup_result;
 }
 
+/* 0.15.9: the game's copy loop at TmForever.exe offset 0xC954 reads
+ * [esi+3] from a bad pointer (8A 46 03 = mov al, [esi+3]). Run that
+ * snippet with a bad esi through the fault report so a test can check the
+ * exported log shows the faulting instruction, the address and the regs. */
+const TmnfStartupResult *tmnf_startup_copy_fault_self_test(void) {
+    memset(&g_startup_result, 0, sizeof(g_startup_result));
+    g_startup_log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    const uint32_t mem_size = 8u * 1024u * 1024u;
+    uint8_t *memory = (uint8_t *)calloc(1u, mem_size);
+    if (!memory) {
+        startup_log_append("Copy fault self-test FAIL: no guest memory\n");
+        return &g_startup_result;
+    }
+    if (!tmnf_core_init(memory, mem_size)) {
+        startup_log_append("Copy fault self-test FAIL: core init failed\n");
+        free(memory);
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        return &g_startup_result;
+    }
+    tmnf_win32_reset(NULL);
+    tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
+
+    static const uint8_t code[] = {
+        0x8A, 0x46, 0x03,  /* mov al, [esi+3] */
+        0x88, 0x47, 0x03,  /* mov [edi+3], al */
+        0x83, 0xEE, 0x01,  /* sub esi, 1 */
+        0xC3               /* ret (not reached) */
+    };
+    memcpy(memory + TMNF_SELF_TEST_CODE_ADDR, code, sizeof(code));
+    CpuState *c = (CpuState *)(memory + CPU_STATE_ADDR);
+    c->gpr[REG_EAX] = 0x00000000u;
+    c->gpr[REG_EBX] = 0x06DB0600u;
+    c->gpr[REG_ECX] = 0x9F47C4CCu;
+    c->gpr[REG_EDX] = 0x00000003u;
+    c->gpr[REG_ESI] = 0x9F47C4C9u;
+    c->gpr[REG_EDI] = 0xA682C829u;
+    c->gpr[REG_EBP] = 0x003FE864u;
+    c->gpr[REG_ESP] = 0x003FE85Cu;
+    c->eflags = 0x00200286u;
+    c->eip = TMNF_SELF_TEST_CODE_ADDR;
+
+    uint64_t start_insn = c->insn_count;
+    uint32_t stop = x86_run(16u);
+    startup_log_stop(c, start_insn, stop, 0x00400000u, 0x00A00000u);
+    tmnf_d3d9_log_missing_summary();
+    tmnf_win32_log_summary();
+    g_startup_result.stop_reason = stop;
+    g_startup_result.stop_eip = c->eip;
+    g_startup_result.instructions = c->insn_count;
+    g_startup_result.passed = (stop == STOP_FAULT && c->fault_kind == FAULT_DATA &&
+                               c->fault_addr == 0x9F47C4CCu) ? 1 : 0;
+    startup_log_append("Copy fault self-test %s: stop=%u eip=0x%08X fault_kind=%s fault_addr=0x%08X instructions=%llu\n",
+                       g_startup_result.passed ? "PASS" : "FAIL", stop, c->eip,
+                       fault_kind_name(c->fault_kind), c->fault_addr,
+                       (unsigned long long)(c->insn_count - start_insn));
+
+    tmnf_core_set_callbacks(NULL);
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(memory);
+    return &g_startup_result;
+}
+
 const char *tmnf_startup_last_log(void) {
     return g_startup_log;
 }

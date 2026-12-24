@@ -111,6 +111,11 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(res.contains("end=0x0000FFFF"), res)
         XCTAssertTrue(res.contains("tokens=20"), res)
         XCTAssertTrue(res.contains("esp=0x100020"), res)
+        // 0.15.9: GetBufferPointer takes no args, returns the pointer in eax
+        // and pops only its return address and this (esp back to 0x100008).
+        XCTAssertTrue(res.contains("buf_abi=1"), res)
+        XCTAssertTrue(res.contains("ptr_esp=0x100008"), res)
+        XCTAssertTrue(res.contains("size_esp=0x100008"), res)
         // The handler log line lists the shader source.
         XCTAssertTrue(log.contains("d3dx9_30.dll!D3DXAssembleShader"), log)
         XCTAssertTrue(log.contains("d3dx9_30.dll shader source"), log)
@@ -147,6 +152,11 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(res.contains("translated=1"), res)
         XCTAssertTrue(res.contains("msl=1"), res)
         XCTAssertTrue(res.contains("esp=0x100020"), res)
+        // 0.15.9: GetBufferPointer/GetBufferSize take no args and return
+        // their value in eax (the game's copy loop gets a valid pointer).
+        XCTAssertTrue(res.contains("buf_abi=1"), res)
+        XCTAssertTrue(res.contains("ptr_esp=0x100008"), res)
+        XCTAssertTrue(res.contains("size_esp=0x100008"), res)
         // The handler log line lists the shader source and returns S_OK.
         XCTAssertTrue(log.contains("d3dx9_30.dll!D3DXAssembleShader"), log)
         XCTAssertTrue(log.contains("vs.1.1"), log)

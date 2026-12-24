@@ -1614,7 +1614,10 @@ static D3D9Query g_d3d9_query[D3D9_MAX_QUERY];
 
 /* D3DX buffer objects (ID3DXBuffer from D3DXCreateBuffer and
  * D3DXAssembleShader, 0.15.6): vtable slots 0..4 are QueryInterface,
- * AddRef, Release, GetBufferPointer and GetBufferSize. */
+ * AddRef, Release, GetBufferPointer and GetBufferSize. GetBufferPointer and
+ * GetBufferSize take no arguments and return their value in eax (0.15.9:
+ * GetBufferPointer used to take an out pointer and pop one arg, which
+ * shifted the game's stack and returned 0 as the shader pointer). */
 #define D3D9_MAX_D3DXBUF 16
 #define D3D9_D3DXBUF_BASE (D3D9_QUERY_BASE + D3D9_MAX_QUERY * D3D9_RES_STRIDE)
 typedef struct {
@@ -1711,7 +1714,7 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
         if (slot == 0u) { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, this_ptr); com_ret(c, 2u, 0u); return 1; }
         if (slot == 1u) { b->refs++; com_ret(c, 0u, (uint32_t)b->refs); return 1; }
         if (slot == 2u) { if (b->refs > 0) b->refs--; com_ret(c, 0u, (uint32_t)b->refs); return 1; }
-        if (slot == 3u) { uint32_t out = com_arg(c, 0); if (out) gw32(out, b->data_ptr); com_ret(c, 1u, 0u); return 1; }
+        if (slot == 3u) { com_ret(c, 0u, b->data_ptr); return 1; }
         if (slot == 4u) { com_ret(c, 0u, b->data_size); return 1; }
         com_ret(c, 0u, 0u);
         return 1;
