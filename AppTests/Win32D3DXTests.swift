@@ -250,4 +250,43 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("mesh_decl_ok=1"), log)
         XCTAssertTrue(log.contains("esp_ok=1"), log)
     }
+
+    func testD3DXPS11AssemblyGaps() {
+        // 0.16.1: the game's two ps_1.1 shaders use a leading + on a line,
+        // attached _bx2 source modifiers and the 1-r0 complement form; both
+        // assemble to real ps_1_1 bytecode (version token 0xFFFF0101).
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_ps11_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX ps11 self-test PASS"), log)
+        XCTAssertTrue(log.contains("one_ok=1"), log)
+        XCTAssertTrue(log.contains("two_ok=1"), log)
+        XCTAssertTrue(log.contains("asm_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+        XCTAssertTrue(log.contains("version=0xFFFF0101"), log)
+    }
+
+    func testD3DXCompileShaderHLSLPS20() {
+        // 0.16.1: D3DXCompileShader compiles a small HLSL ps_2_0 shader with
+        // #define, struct input, sampler2D and tex2D to real ps_2_0 bytecode
+        // (first token 0xFFFF0200), logs the source, and fails cleanly with a
+        // null shader and error buffer on a broken HLSL source.
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_hlsl_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX hlsl self-test PASS"), log)
+        XCTAssertTrue(log.contains("hlsl_ok=1"), log)
+        XCTAssertTrue(log.contains("err_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+        XCTAssertTrue(log.contains("log_ok=1"), log)
+        XCTAssertTrue(log.contains("bad_hr=0x8876086C"), log)
+        XCTAssertTrue(log.contains("bad_null=1"), log)
+        XCTAssertTrue(log.contains("version=0xFFFF0200"), log)
+    }
 }

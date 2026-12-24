@@ -47,5 +47,7 @@ int tmnf_win32_d3dx_compile_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_math_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_decl_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_resource_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_ps11_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_hlsl_self_test(char *log, size_t log_cap);
 
 #endif
