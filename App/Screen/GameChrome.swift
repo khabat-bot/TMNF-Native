@@ -79,65 +79,12 @@ struct GameTopBarLayout: Codable, Equatable {
     )
 }
 
-/// Positions of the two editor chrome views (the small top header and the
-/// compact bottom panel). Both can be dragged by the user and the place is
-/// saved, so a control under them can always be reached by moving the view.
-struct EditorChromeLayout: Codable, Equatable {
-    var headerCenter: NormalizedPoint
-    var panelCenter: NormalizedPoint
-
-    static let defaultLayout = EditorChromeLayout(
-        headerCenter: NormalizedPoint(x: 0.5, y: 0.07),
-        panelCenter: NormalizedPoint(x: 0.5, y: 0.86)
-    )
-}
-
-/// Size rules for the editor chrome. The views are deliberately compact so
-/// they cover the smallest possible part of the play area.
-enum EditorChromeMetrics {
-    static let headerSize = CGSize(width: 210, height: 44)
-    static let panelSize = CGSize(width: 300, height: 176)
-    static let collapsedSize = CGSize(width: 108, height: 36)
-    static let maxSmallArea = CGSize(width: 340, height: 200)
-
-    static func frame(center: NormalizedPoint, size: CGSize, in area: CGSize) -> CGRect {
-        CGRect(
-            x: center.x * area.width - size.width / 2,
-            y: center.y * area.height - size.height / 2,
-            width: size.width,
-            height: size.height
-        )
-    }
-
-    static func covers(point: CGPoint, center: NormalizedPoint, size: CGSize, in area: CGSize) -> Bool {
-        frame(center: center, size: size, in: area).contains(point)
-    }
-
-    /// Keeps a dragged view fully inside the play area.
-    static func clampCenter(_ center: NormalizedPoint, size: CGSize, in area: CGSize) -> NormalizedPoint {
-        guard area.width > 0, area.height > 0, size.width > 0, size.height > 0 else {
-            return center.clamped()
-        }
-        let halfW = size.width / 2 / area.width
-        let halfH = size.height / 2 / area.height
-        return NormalizedPoint(
-            x: min(1 - halfW, max(halfW, center.x)),
-            y: min(1 - halfH, max(halfH, center.y))
-        )
-    }
-
-    static func isSmall(_ size: CGSize) -> Bool {
-        size.width <= maxSmallArea.width && size.height <= maxSmallArea.height
-    }
-}
-
-/// Editor chrome rules. The editor's header and bar are small, movable
-/// overlays that only take touches on their own controls, never over a
-/// control key, and a panel can be collapsed so a control underneath can
-/// always be picked.
+/// Editor chrome rules. The editor's header and bar are SwiftUI overlays that
+/// only take touches on their own controls, never over a control key, and a
+/// panel can be collapsed so a control underneath can always be picked.
 enum ControlEditorChrome {
     static let chromeBlocksControls = false
-    static let collapsedBarHeight: CGFloat = 36
+    static let collapsedBarHeight: CGFloat = 44
 }
 
 extension Notification.Name {
@@ -151,25 +98,21 @@ struct GameChromeStore {
     static let topBarKey = "game.topBar.visible"
     static let menuLayoutKey = "game.menu.layout"
     static let topBarLayoutKey = "game.topBar.layout"
-    static let editorChromeKey = "game.editor.chrome"
     let defaults: UserDefaults
     let key: String
     let menuKey: String
     let topBarKey: String
-    let editorChromeKey: String
 
     init(
         defaults: UserDefaults = .standard,
         key: String = GameChromeStore.topBarKey,
         menuKey: String = GameChromeStore.menuLayoutKey,
-        topBarKey: String = GameChromeStore.topBarLayoutKey,
-        editorChromeKey: String = GameChromeStore.editorChromeKey
+        topBarKey: String = GameChromeStore.topBarLayoutKey
     ) {
         self.defaults = defaults
         self.key = key
         self.menuKey = menuKey
         self.topBarKey = topBarKey
-        self.editorChromeKey = editorChromeKey
     }
 
     func loadTopBarVisible() -> Bool {
@@ -208,20 +151,6 @@ struct GameChromeStore {
             defaults.set(data, forKey: topBarKey)
         }
     }
-
-    func loadEditorChrome() -> EditorChromeLayout {
-        guard let data = defaults.data(forKey: editorChromeKey),
-              let layout = try? JSONDecoder().decode(EditorChromeLayout.self, from: data) else {
-            return .defaultLayout
-        }
-        return layout
-    }
-
-    func saveEditorChrome(_ layout: EditorChromeLayout) {
-        if let data = try? JSONEncoder().encode(layout) {
-            defaults.set(data, forKey: editorChromeKey)
-        }
-    }
 }
 
 /// View model for the game screen chrome: top bar switch, menu position and
@@ -232,34 +161,24 @@ final class GameChromeModel: ObservableObject {
     @Published private(set) var topBarVisible: Bool
     @Published private(set) var menuLayout: GameMenuLayout
     @Published private(set) var topBarLayout: GameTopBarLayout
-    @Published private(set) var editorChrome: EditorChromeLayout
     @Published var isMenuOpen = false
 
     private let store: GameChromeStore
     private var draftMenu: GameMenuLayout?
     private var draftTopBar: GameTopBarLayout?
     private var draftTopBarVisible: Bool?
-    private var draftEditorChrome: EditorChromeLayout?
 
     init(
         defaults: UserDefaults = .standard,
         key: String = GameChromeStore.topBarKey,
         menuKey: String = GameChromeStore.menuLayoutKey,
-        topBarKey: String = GameChromeStore.topBarLayoutKey,
-        editorChromeKey: String = GameChromeStore.editorChromeKey
+        topBarKey: String = GameChromeStore.topBarLayoutKey
     ) {
-        let store = GameChromeStore(
-            defaults: defaults,
-            key: key,
-            menuKey: menuKey,
-            topBarKey: topBarKey,
-            editorChromeKey: editorChromeKey
-        )
+        let store = GameChromeStore(defaults: defaults, key: key, menuKey: menuKey, topBarKey: topBarKey)
         self.store = store
         self.topBarVisible = store.loadTopBarVisible()
         self.menuLayout = store.loadMenuLayout()
         self.topBarLayout = store.loadTopBarLayout()
-        self.editorChrome = store.loadEditorChrome()
     }
 
     // MARK: Top bar switch
@@ -301,18 +220,6 @@ final class GameChromeModel: ObservableObject {
         if draftTopBar == nil { store.saveTopBarLayout(topBarLayout) }
     }
 
-    // MARK: Editor chrome (movable header and bottom panel)
-
-    func moveEditorHeader(to center: NormalizedPoint) {
-        editorChrome.headerCenter = center.clamped()
-        if draftEditorChrome == nil { store.saveEditorChrome(editorChrome) }
-    }
-
-    func moveEditorPanel(to center: NormalizedPoint) {
-        editorChrome.panelCenter = center.clamped()
-        if draftEditorChrome == nil { store.saveEditorChrome(editorChrome) }
-    }
-
     // MARK: Editor draft (Save / Cancel)
 
     /// Keeps a copy of the chrome layout so Cancel restores it.
@@ -320,18 +227,15 @@ final class GameChromeModel: ObservableObject {
         draftMenu = menuLayout
         draftTopBar = topBarLayout
         draftTopBarVisible = topBarVisible
-        draftEditorChrome = editorChrome
     }
 
     func commitEditing() {
         draftMenu = nil
         draftTopBar = nil
         draftTopBarVisible = nil
-        draftEditorChrome = nil
         store.saveTopBarVisible(topBarVisible)
         store.saveMenuLayout(menuLayout)
         store.saveTopBarLayout(topBarLayout)
-        store.saveEditorChrome(editorChrome)
         NotificationCenter.default.post(name: .gameChromeDidChange, object: nil)
     }
 
@@ -339,11 +243,9 @@ final class GameChromeModel: ObservableObject {
         if let draftMenu { menuLayout = draftMenu }
         if let draftTopBar { topBarLayout = draftTopBar }
         if let draftTopBarVisible { topBarVisible = draftTopBarVisible }
-        if let draftEditorChrome { editorChrome = draftEditorChrome }
         draftMenu = nil
         draftTopBar = nil
         draftTopBarVisible = nil
-        draftEditorChrome = nil
         NotificationCenter.default.post(name: .gameChromeDidChange, object: nil)
     }
 
@@ -351,6 +253,5 @@ final class GameChromeModel: ObservableObject {
         topBarVisible = store.loadTopBarVisible()
         menuLayout = store.loadMenuLayout()
         topBarLayout = store.loadTopBarLayout()
-        editorChrome = store.loadEditorChrome()
     }
 }
