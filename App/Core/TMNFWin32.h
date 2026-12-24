@@ -51,5 +51,6 @@ int tmnf_win32_d3dx_ps11_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_samplers_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_semantics_self_test(char *log, size_t log_cap);
 
 #endif

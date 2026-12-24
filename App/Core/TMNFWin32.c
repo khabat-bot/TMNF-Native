@@ -8377,6 +8377,7 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
     tmnf_win32_set_log(wlog, sizeof(wlog));
     uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
     uint32_t th_samplers = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetShaderSamplers");
+    uint32_t th_outputsem = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetShaderOutputSemantics");
     uint32_t th_comment = tmnf_win32_register_import("d3dx9_30.dll", "D3DXFindShaderComment");
     static const char shader1[] =
         "struct PS_INPUT {\n"
@@ -8579,6 +8580,7 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
     uint32_t fn_main = 0x00372000u, prof = 0x00372020u;
     uint32_t pp_sh = 0x00373000u, pp_err = 0x00373004u;
     uint32_t sarr = 0x00374000u, scnt = 0x00374080u;
+    uint32_t osem = 0x00374100u, ocnt = 0x00374180u;
     t_d3dx_puts(fn_main, "psMain");
     t_d3dx_puts(prof, "ps_2_0");
     CpuState c;
@@ -8586,6 +8588,7 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
     int esp_ok = 1;
     int xlate_ok = 0;
     int samplers_ok = 0;
+    int output_ok = 0;
     uint32_t first_tok = 0u, data_size = 0u;
     static char msl[65536];
     char detail[512] = "";
@@ -8689,6 +8692,18 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
                 }
             }
             if (sok) samplers_ok++;
+            /* Output semantics: pCount is out-only (pre-fill it with the
+             * stale sampler count); oC0 decodes to COLOR0. */
+            memset(a, 0, sizeof(a));
+            gw32(osem, 0xA5A5A5A5u); gw32(osem + 4u, 0xA5A5A5A5u);
+            gw32(osem + 8u, 0xA5A5A5A5u); gw32(osem + 12u, 0xA5A5A5A5u);
+            gw32(ocnt, exp_counts[which]);
+            a[0] = data_ptr; a[1] = osem; a[2] = ocnt;
+            uint32_t ohr = win_self_call(&c, th_outputsem, a, 3);
+            if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+            if (ohr == 0u && gr32(ocnt) == 1u && gr32(osem) == 10u &&
+                gr32(osem + 4u) == 0u && gr32(osem + 8u) == 0xA5A5A5A5u)
+                output_ok++;
         }
     }
     /* A broken HLSL source still fails with a null shader and an error buffer. */
@@ -8727,15 +8742,15 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
         log_ok = (s_ok >= 5 && s_ver >= 5 && s_src >= 6) ? 1 : 0;
     }
     int pass = (shader_ok[0] && shader_ok[1] && shader_ok[2] && shader_ok[3] &&
-                shader_ok[4] && xlate_ok == 5 && samplers_ok == 5 && broken_ok &&
-                esp_ok && log_ok) ? 1 : 0;
+                shader_ok[4] && xlate_ok == 5 && samplers_ok == 5 && output_ok == 5 &&
+                broken_ok && esp_ok && log_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3DX hlsl real self-test %s: s1_ok=%d s2_ok=%d s3_ok=%d s4_ok=%d s5_ok=%d "
-                 "xlate_ok=%d samplers_ok=%d broken_ok=%d esp_ok=%d log_ok=%d version=0x%08X bytes=%u %.260s",
+                 "xlate_ok=%d samplers_ok=%d output_ok=%d broken_ok=%d esp_ok=%d log_ok=%d version=0x%08X bytes=%u %.260s",
                  pass ? "PASS" : "FAIL", shader_ok[0], shader_ok[1], shader_ok[2],
-                 shader_ok[3], shader_ok[4], xlate_ok, samplers_ok, broken_ok, esp_ok, log_ok,
-                 first_tok, data_size, detail);
+                 shader_ok[3], shader_ok[4], xlate_ok, samplers_ok, output_ok, broken_ok,
+                 esp_ok, log_ok, first_tok, data_size, detail);
     }
     tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);
@@ -9127,6 +9142,274 @@ int tmnf_win32_d3dx_samplers_self_test(char *log, size_t log_cap) {
                  sampler_names_ok, canary_ok, log_ok, nulls_ok, ctab_ok, table_ok, desc_ok,
                  query_ok, lookup_ok, index_ok, constdesc_ok, defaults_ok, getconst_ok, elem_ok,
                  setdefaults_ok, release_ok, esp_ok, size, ctab_size);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+
+/* 0.16.4: semantics/CTAB path on the third real ps_2_0 shader (4 inputs,
+ * 3 samplers). D3DXGetShaderInputSemantics/OutputSemantics must write every
+ * returned semantic even when *pCount still holds the previous call's value
+ * (the 0x6F646168 fault), and sampler/constant names must still point into
+ * the shader/table buffers with valid strings after HeapAlloc activity. */
+int tmnf_win32_d3dx_semantics_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX semantics self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    static char wlog[65536];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+    uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
+    uint32_t th_samplers = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetShaderSamplers");
+    uint32_t th_inputsem = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetShaderInputSemantics");
+    uint32_t th_outputsem = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetShaderOutputSemantics");
+    uint32_t th_heap = tmnf_win32_register_import("KERNEL32.dll", "HeapAlloc");
+    static const char src[] =
+        "struct PS_INPUT {\n"
+        "\tfloat4 Color0\t\t\t: COLOR0;\n"
+        "\tfloat4 TcShadowBuffer\t: TEXCOORD0;\n"
+        "\tfloat1 TcShadowIntens\t: TEXCOORD1;\n"
+        "\tfloat2 TcAlpha\t\t\t: TEXCOORD2;\n"
+        "};\n"
+        "struct PS_OUTPUT {float4 Color\t: COLOR0;};\n"
+        "sampler2D\tMapShadowBuffer;\n"
+        "sampler2D\tMapGrayShade;\n"
+        "sampler2D\tMapAlpha;\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT v,\n"
+        "\tuniform float4\t\tOneMinusLightIntens : register(c0)=float4(0,0,0,1))\n"
+        "{\n"
+        "\tPS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "\tfloat\tAlpha = tex2D(MapAlpha, v.TcAlpha).a;\n"
+        "\tclip(Alpha-0.5f);\n"
+        "\tfloat4\tDepthMask = tex2Dproj(MapShadowBuffer, v.TcShadowBuffer);\n"
+        "\tbool\t\tInLight = DepthMask.x>v.TcShadowBuffer.z;\n"
+        "\tif (InLight) {\n"
+        "\t\tOutput.Color = float4(1,1,1,1);\n"
+        "\t}\n"
+        "\telse {\n"
+        "\t\tfloat\tFactor = 1-saturate(8*(v.Color0.r+OneMinusLightIntens.a));\n"
+        "\t\tOutput.Color  = Factor+OneMinusLightIntens;\n"
+        "\t\tOutput.Color += tex2D(MapGrayShade, v.TcShadowIntens.xx);\n"
+        "\t}\n"
+        "\treturn Output;\n"
+        "}\n";
+    uint32_t src_ptr = 0x003C0000u, fn_ptr = 0x003C4000u, prof_ptr = 0x003C4100u;
+    uint32_t pp_sh = 0x003C4200u, pp_err = 0x003C4204u, pp_ct = 0x003C4208u;
+    uint32_t copy_ptr = 0x003D0000u, sarr = 0x003D2000u, scnt = 0x003D2100u;
+    uint32_t sem = 0x003D2200u, icnt = 0x003D2400u, icnt2 = 0x003D2404u;
+    uint32_t osem = 0x003D2410u, ocnt = 0x003D2500u, heapout = 0x003D2600u;
+    uint32_t desc = 0x003D2700u, cdesc = 0x003D2740u, cnt2 = 0x003D2780u;
+    uint32_t name_buf = 0x003D2800u;
+    t_d3dx_puts(src_ptr, src);
+    t_d3dx_puts(fn_ptr, "psMain");
+    t_d3dx_puts(prof_ptr, "ps_2_0");
+    CpuState c;
+    uint32_t a[16];
+    int esp_ok = 1;
+    int compile_ok = 0, tokens_ok = 0, samplers_ok = 0, semantics_ok = 0;
+    int nullsem_ok = 0, outputsem_ok = 0, log_ok = 0, heap_ok = 0;
+    int names_after_heap_ok = 0, table_ok = 0, ct_names_ok = 0, ct_defaults_ok = 0;
+    memset(a, 0, sizeof(a));
+    gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu); gw32(pp_ct, 0xDEADBEEFu);
+    a[0] = src_ptr; a[1] = (uint32_t)strlen(src); a[4] = fn_ptr; a[5] = prof_ptr;
+    a[7] = pp_sh; a[8] = pp_err; a[9] = pp_ct;
+    uint32_t hr = win_self_call(&c, th_compile, a, 10);
+    if (!t_d3dx_esp(&c, 10u)) esp_ok = 0;
+    uint32_t sh_obj = gr32(pp_sh), err_obj = gr32(pp_err), ct_obj = gr32(pp_ct);
+    uint32_t data_ptr = 0u, size = 0u;
+    if (hr == 0u && sh_obj != 0u && err_obj == 0u && ct_obj != 0u &&
+        t_d3dx_buffer_abi(sh_obj, &data_ptr, &size) && size >= 8u && size < 0x20000u) {
+        compile_ok = 1;
+        if (gr32(data_ptr) == 0xFFFF0200u && gr32(data_ptr + size - 4u) == 0x0000FFFFu)
+            tokens_ok = 1;
+        for (uint32_t i = 0u; i < size; i++) gw8(copy_ptr + i, gr8(data_ptr + i));
+    }
+    if (compile_ok) {
+        /* The game's sequence: D3DXGetShaderSamplers leaves count=3, then
+         * D3DXGetShaderInputSemantics is called with that stale count. */
+        for (uint32_t k = 0u; k < 16u; k++) gw32(sarr + k * 4u, 0xA5A5A5A5u);
+        gw32(scnt, 3u);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = sarr; a[2] = scnt;
+        uint32_t shr = win_self_call(&c, th_samplers, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        static const char *want[3] = { "MapAlpha", "MapGrayShade", "MapShadowBuffer" };
+        int sok = (shr == 0u && gr32(scnt) == 3u && gr32(sarr + 12u) == 0xA5A5A5A5u) ? 1 : 0;
+        if (sok) {
+            for (uint32_t k = 0u; k < 3u; k++) {
+                uint32_t np = gr32(sarr + k * 4u);
+                char nm[48];
+                nm[0] = '\0';
+                if (np < copy_ptr || np >= copy_ptr + size) { sok = 0; break; }
+                guest_cstr(np, nm, sizeof(nm));
+                if (strcmp(nm, want[k]) != 0) { sok = 0; break; }
+            }
+        }
+        if (sok) samplers_ok = 1;
+
+        for (uint32_t i = 0u; i < 128u; i++) gw32(sem + i * 4u, 0xA5A5A5A5u);
+        gw32(icnt, 3u);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = sem; a[2] = icnt;
+        uint32_t ihr = win_self_call(&c, th_inputsem, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        int sem_ok = (ihr == 0u && gr32(icnt) == 4u) ? 1 : 0;
+        static const uint32_t want_sem[4][2] = { {10u, 0u}, {5u, 0u}, {5u, 1u}, {5u, 2u} };
+        if (sem_ok) {
+            for (uint32_t k = 0u; k < 4u; k++) {
+                if (gr32(sem + k * 8u) != want_sem[k][0] ||
+                    gr32(sem + k * 8u + 4u) != want_sem[k][1]) { sem_ok = 0; break; }
+            }
+            if (gr32(sem + 32u) != 0xA5A5A5A5u || gr32(sem + 36u) != 0xA5A5A5A5u)
+                sem_ok = 0;
+        }
+        if (sem_ok) semantics_ok = 1;
+
+        gw32(icnt2, 0xDEADBEEFu);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = 0u; a[2] = icnt2;
+        uint32_t nhr = win_self_call(&c, th_inputsem, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        int nullsem_ok2 = (nhr == 0u && gr32(icnt2) == 4u) ? 1 : 0;
+
+        for (uint32_t i = 0u; i < 16u; i++) gw32(osem + i * 4u, 0xA5A5A5A5u);
+        gw32(ocnt, 3u);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = osem; a[2] = ocnt;
+        uint32_t ohr = win_self_call(&c, th_outputsem, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        int out_ok = (ohr == 0u && gr32(ocnt) == 1u && gr32(osem) == 10u &&
+                      gr32(osem + 4u) == 0u && gr32(osem + 8u) == 0xA5A5A5A5u) ? 1 : 0;
+        gw32(ocnt, 0u);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = 0u; a[2] = ocnt;
+        uint32_t nohr2 = win_self_call(&c, th_outputsem, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        if (nohr2 != 0u || gr32(ocnt) != 1u) out_ok = 0;
+        if (out_ok) outputsem_ok = 1;
+        nullsem_ok = (nullsem_ok2 && gr32(ocnt) == 1u) ? 1 : 0;
+
+        if (strstr(wlog, "D3DXGetShaderInputSemantics") != NULL &&
+            strstr(wlog, "count_read=3, count_write=4") != NULL &&
+            strstr(wlog, "-> S_OK count=4 [10,0] [5,0] [5,1] [5,2]") != NULL &&
+            strstr(wlog, "D3DXGetShaderOutputSemantics") != NULL &&
+            strstr(wlog, "count_read=3, count_write=1") != NULL &&
+            strstr(wlog, "-> S_OK count=1 [10,0]") != NULL)
+            log_ok = 1;
+
+        /* HeapAlloc activity between the name reads must not disturb the
+         * shader copy, sampler name pointers or the CTAB strings. */
+        int hok = 1;
+        memset(a, 0, sizeof(a));
+        a[0] = 0x00010001u; a[1] = 0u; a[2] = 0x22u;
+        for (uint32_t k = 0u; k < 8u; k++) {
+            uint32_t hp = win_self_call(&c, th_heap, a, 3);
+            if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+            if (!hp) { hok = 0; break; }
+            gw32(heapout + k * 4u, hp);
+            if (hp >= copy_ptr && hp < copy_ptr + size) hok = 0;
+        }
+        int n_ok = 1;
+        for (uint32_t k = 0u; k < 3u; k++) {
+            uint32_t np = gr32(sarr + k * 4u);
+            char nm[48];
+            nm[0] = '\0';
+            if (np < copy_ptr || np >= copy_ptr + size ||
+                (np >= 0x20202020u && np <= 0x7E7E7E7Eu)) { n_ok = 0; break; }
+            guest_cstr(np, nm, sizeof(nm));
+            if (strcmp(nm, want[k]) != 0) { n_ok = 0; break; }
+        }
+        if (n_ok) names_after_heap_ok = 1;
+        heap_ok = hok ? 1 : 0;
+
+        /* Constant table names/defaults after the heap allocations. */
+        CpuState *tc = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
+        memset(tc, 0, sizeof(*tc));
+        tc->eflags = 0x00000202u;
+        tc->fs_base = TEB_DEFAULT_ADDR;
+        tc->fpu_cw = 0x037Fu;
+        tc->fpu_tw = 0xFFFFu;
+        tc->mxcsr = 0x1F80u;
+        tc->mem_limit = g_tmnf_guest_size;
+        tc->gpr[REG_ESP] = 0x00800000u;
+        x86_set_recomp(0);
+        uint32_t buf_ptr = t_d3dx_ct_call(ct_obj, 3u, NULL, 0);
+        uint32_t buf_size = t_d3dx_ct_call(ct_obj, 4u, NULL, 0);
+        table_ok = (buf_ptr && buf_size >= 28u && buf_size <= 0x2000u &&
+                    gr32(buf_ptr) == 28u && buf_ptr != copy_ptr) ? 1 : 0;
+        uint32_t ar[8];
+        memset(ar, 0, sizeof(ar));
+        for (uint32_t i = 0u; i < 3u; i++) gw32(desc + i * 4u, 0xDEADBEEFu);
+        ar[0] = desc;
+        uint32_t dhr = t_d3dx_ct_call(ct_obj, 5u, ar, 1);
+        uint32_t creator = gr32(desc + 0u), ver = gr32(desc + 4u), consts = gr32(desc + 8u);
+        int creator_ok = (creator >= buf_ptr && creator < buf_ptr + buf_size) ? 1 : 0;
+        if (dhr != 0u || ver != 0xFFFF0200u || consts != 4u || !creator_ok) table_ok = 0;
+
+        static const char *wnames[4] = { "MapShadowBuffer", "MapGrayShade", "MapAlpha", "OneMinusLightIntens" };
+        static const uint32_t wsidx[4] = { 0u, 1u, 2u, 0xFFFFFFFFu };
+        int ctn = 1;
+        for (uint32_t k = 0u; k < 4u; k++) {
+            uint32_t nbuf = name_buf + k * 64u;
+            t_d3dx_puts(nbuf, wnames[k]);
+            memset(ar, 0, sizeof(ar));
+            ar[0] = 0u; ar[1] = nbuf;
+            uint32_t hnd = t_d3dx_ct_call(ct_obj, 9u, ar, 2);
+            if (!hnd) { ctn = 0; break; }
+            ar[0] = hnd;
+            uint32_t si = t_d3dx_ct_call(ct_obj, 7u, ar, 1);
+            if (si != wsidx[k]) { ctn = 0; break; }
+            memset(ar, 0, sizeof(ar));
+            for (uint32_t i = 0u; i < 12u; i++) gw32(cdesc + i * 4u, 0u);
+            gw32(cnt2, 0u);
+            ar[0] = hnd; ar[1] = cdesc; ar[2] = cnt2;
+            uint32_t chr = t_d3dx_ct_call(ct_obj, 6u, ar, 3);
+            uint32_t nptr = gr32(cdesc + 0u);
+            char nm[48];
+            nm[0] = '\0';
+            if (chr != 0u || gr32(cnt2) != 1u ||
+                nptr < buf_ptr || nptr >= buf_ptr + buf_size ||
+                (nptr >= 0x20202020u && nptr <= 0x7E7E7E7Eu)) { ctn = 0; break; }
+            guest_cstr(nptr, nm, sizeof(nm));
+            if (strcmp(nm, wnames[k]) != 0) { ctn = 0; break; }
+            if (k == 3u) {
+                uint32_t defp = gr32(cdesc + 44u);
+                int dok = (gr32(cdesc + 4u) == 2u && gr32(cdesc + 8u) == 0u &&
+                           gr32(cdesc + 16u) == 1u && gr32(cdesc + 20u) == 3u &&
+                           gr32(cdesc + 28u) == 4u && gr32(cdesc + 40u) == 16u &&
+                           defp >= buf_ptr && defp < buf_ptr + buf_size) ? 1 : 0;
+                if (dok) {
+                    float f0 = t_d3dx_rf(defp + 0u), f1 = t_d3dx_rf(defp + 4u);
+                    float f2 = t_d3dx_rf(defp + 8u), f3 = t_d3dx_rf(defp + 12u);
+                    if (!(f0 == 0.0f && f1 == 0.0f && f2 == 0.0f && f3 == 1.0f)) dok = 0;
+                }
+                if (!dok) ctn = 0;
+                ct_defaults_ok = dok;
+            }
+            if (!ctn) break;
+        }
+        ct_names_ok = ctn;
+    }
+    int pass = (esp_ok && compile_ok && tokens_ok && samplers_ok && semantics_ok &&
+                nullsem_ok && outputsem_ok && log_ok && heap_ok && names_after_heap_ok &&
+                table_ok && ct_names_ok && ct_defaults_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX semantics self-test %s: compile_ok=%d tokens_ok=%d samplers_ok=%d "
+                 "semantics_ok=%d nullsem_ok=%d outputsem_ok=%d log_ok=%d heap_ok=%d "
+                 "names_after_heap_ok=%d table_ok=%d ct_names_ok=%d ct_defaults_ok=%d "
+                 "esp_ok=%d bytes=%u",
+                 pass ? "PASS" : "FAIL", compile_ok, tokens_ok, samplers_ok, semantics_ok,
+                 nullsem_ok, outputsem_ok, log_ok, heap_ok, names_after_heap_ok, table_ok,
+                 ct_names_ok, ct_defaults_ok, esp_ok, size);
     }
     tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);

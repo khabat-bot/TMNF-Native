@@ -3820,7 +3820,7 @@ static int d3dx_semantics_common(const uint32_t *tokens, uint32_t count, int out
             uint32_t decl = tokens[i + 1u];
             uint32_t reg = tokens[i + 2u];
             uint32_t tex_type = (decl >> 27) & 0x1Fu;
-            uint32_t reg_type = (reg >> 28) & 7u;
+            uint32_t reg_type = ((reg >> 28) & 7u) | ((reg >> 8) & 0x18u);
             uint32_t reg_num = reg & 0x7FFu;
             uint32_t usage = decl & 0x1Fu;
             uint32_t uidx = (decl >> 16) & 0xFu;
@@ -3846,7 +3846,7 @@ static int d3dx_semantics_common(const uint32_t *tokens, uint32_t count, int out
         } else if (op != 31u && op != 47u && op != 48u && op != 81u && np >= 1u && i + 1u < count) {
             if (output) {
                 uint32_t dst = tokens[i + 1u];
-                uint32_t reg_type = (dst >> 28) & 7u;
+                uint32_t reg_type = ((dst >> 28) & 7u) | ((dst >> 8) & 0x18u);
                 uint32_t reg_num = dst & 0x7FFu;
                 uint32_t usage = 0xFFFFFFFFu, uidx = 0u;
                 if (reg_type == 4u) {
@@ -3903,7 +3903,7 @@ int tmnf_d3dx_shader_samplers(const uint32_t *tokens, uint32_t token_count,
             uint32_t decl = tokens[i + 1u];
             uint32_t reg = tokens[i + 2u];
             uint32_t tex_type = (decl >> 27) & 0x1Fu;
-            uint32_t reg_type = (reg >> 28) & 7u;
+            uint32_t reg_type = ((reg >> 28) & 7u) | ((reg >> 8) & 0x18u);
             uint32_t reg_num = reg & 0x7FFu;
             if (tex_type != 0u || reg_type == 10u) {
                 int dup = 0;
@@ -5966,32 +5966,55 @@ static uint32_t d3dx_guest_load_file(uint32_t path_ptr, int wide, uint8_t **data
 static uint32_t d3dx_guest_shader_semantics(const uint32_t *args, int nargs, int output,
                                             char *log, size_t log_cap) {
     uint32_t toks_guest = D3DX_ARG(0), out_guest = D3DX_ARG(1), count_guest = D3DX_ARG(2);
+    /* 0.16.4: pCount is an out parameter in D3DXGetShaderInputSemantics /
+     * OutputSemantics; the caller's pSemantics array holds MAXD3DDECLLENGTH
+     * entries. The old code read the current *pCount and clamped the write to
+     * it. The game reuses its sampler count DWORD here (2 for the first two
+     * shaders, 3 for the third), so for a 4-input shader only 3 semantics
+     * were written and the game read a garbage 4th entry (the 0x6F646168
+     * "hado" strlen fault in the 0.16.3 log). Always write every returned
+     * semantic; count_read is kept for the log. */
+    uint32_t count_read = count_guest ? d3dx_gr32(count_guest) : 0u;
+    if (!toks_guest) {
+        if (log && log_cap) {
+            d3dx_log_append(log, log_cap, "(shader=0x00000000, semantics=0x%08X, count=0x%08X) -> D3DERR_INVALIDCALL",
+                            out_guest, count_guest);
+        }
+        return D3DX_HR_D3DERR_INVALIDCALL;
+    }
     uint32_t tokens[4096];
     uint32_t count = 0u;
     if (!d3dx_tokens_from_guest(toks_guest, tokens, 4096u, &count)) {
-        if (log && log_cap) d3dx_log_append(log, log_cap, "(shader=0x%08X) -> D3DERR_INVALIDCALL (bad shader)", toks_guest);
-        return D3DX_HR_D3DERR_INVALIDCALL;
+        if (log && log_cap) {
+            d3dx_log_append(log, log_cap, "(shader=0x%08X, semantics=0x%08X, count=0x%08X) -> D3DXERR_INVALIDDATA (bad shader)",
+                            toks_guest, out_guest, count_guest);
+        }
+        return D3DX_HR_D3DXERR_INVALIDDATA;
     }
     TmnfD3dxSemantic sem[64];
     uint32_t cap = 64u;
     int ok = output ? tmnf_d3dx_shader_output_semantics(tokens, count, out_guest ? sem : NULL, &cap)
                     : tmnf_d3dx_shader_input_semantics(tokens, count, out_guest ? sem : NULL, &cap);
-    if (!ok) return D3DX_HR_D3DXERR_INVALIDDATA;
-    if (out_guest) {
-        uint32_t limit = cap;
-        if (count_guest) {
-            uint32_t capacity = d3dx_gr32(count_guest);
-            if (limit > capacity) limit = capacity;
+    if (!ok) {
+        if (log && log_cap) {
+            d3dx_log_append(log, log_cap, "(shader=0x%08X, semantics=0x%08X, count=0x%08X) -> D3DXERR_INVALIDDATA",
+                            toks_guest, out_guest, count_guest);
         }
-        for (uint32_t i = 0u; i < limit; i++) {
+        return D3DX_HR_D3DXERR_INVALIDDATA;
+    }
+    if (cap > 64u) cap = 64u;
+    if (out_guest) {
+        for (uint32_t i = 0u; i < cap; i++) {
             d3dx_gw32(out_guest + i * 8u, sem[i].usage);
             d3dx_gw32(out_guest + i * 8u + 4u, sem[i].usage_index);
         }
     }
     if (count_guest) d3dx_gw32(count_guest, cap);
     if (log && log_cap) {
-        d3dx_log_append(log, log_cap, "(shader=0x%08X, count=%u) -> S_OK count=%u",
-                        toks_guest, count, cap);
+        d3dx_log_append(log, log_cap,
+                        "(shader=0x%08X, semantics=0x%08X, count=0x%08X, count_read=%u, count_write=%u, tokens=%u) "
+                        "-> S_OK count=%u",
+                        toks_guest, out_guest, count_guest, count_read, cap, count, cap);
         for (uint32_t i = 0u; i < cap && i < 8u; i++) {
             d3dx_log_append(log, log_cap, " [%u,%u]", sem[i].usage, sem[i].usage_index);
         }
