@@ -76,3 +76,16 @@ common mobile game-shell practice.
 - Editor chrome (header, hints, edit bar) is an overlay that never takes
   touches over a control; it can be collapsed so a control underneath can
   always be picked and dragged.
+
+## Control editor
+
+- The editor has one floating panel (no second bar). It holds Exit/Save,
+  the selected control's label, key, size, fade and delete, Add/Reset, and
+  the Menu button / top bar options. Keep labels beside their sliders and
+  all rows aligned.
+- The panel can be dragged by its grip: move it by the drag translation so
+  it stays under the finger (never jump to the touch point). Its position is
+  saved.
+- Reset, Exit and Save always ask for confirmation with Confirm/Cancel.
+- The button size range goes up to 320 pt so keys can be made very large;
+  labels scale down to fit inside the cap.

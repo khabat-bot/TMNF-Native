@@ -98,21 +98,25 @@ struct GameChromeStore {
     static let topBarKey = "game.topBar.visible"
     static let menuLayoutKey = "game.menu.layout"
     static let topBarLayoutKey = "game.topBar.layout"
+    static let editorPanelKey = "game.editor.panel"
     let defaults: UserDefaults
     let key: String
     let menuKey: String
     let topBarKey: String
+    let editorPanelKey: String
 
     init(
         defaults: UserDefaults = .standard,
         key: String = GameChromeStore.topBarKey,
         menuKey: String = GameChromeStore.menuLayoutKey,
-        topBarKey: String = GameChromeStore.topBarLayoutKey
+        topBarKey: String = GameChromeStore.topBarLayoutKey,
+        editorPanelKey: String = GameChromeStore.editorPanelKey
     ) {
         self.defaults = defaults
         self.key = key
         self.menuKey = menuKey
         self.topBarKey = topBarKey
+        self.editorPanelKey = editorPanelKey
     }
 
     func loadTopBarVisible() -> Bool {
@@ -151,6 +155,20 @@ struct GameChromeStore {
             defaults.set(data, forKey: topBarKey)
         }
     }
+
+    func loadEditorPanelCenter() -> NormalizedPoint {
+        guard let data = defaults.data(forKey: editorPanelKey),
+              let center = try? JSONDecoder().decode(NormalizedPoint.self, from: data) else {
+            return NormalizedPoint(x: 0.5, y: 0.82)
+        }
+        return center
+    }
+
+    func saveEditorPanelCenter(_ center: NormalizedPoint) {
+        if let data = try? JSONEncoder().encode(center) {
+            defaults.set(data, forKey: editorPanelKey)
+        }
+    }
 }
 
 /// View model for the game screen chrome: top bar switch, menu position and
@@ -161,24 +179,34 @@ final class GameChromeModel: ObservableObject {
     @Published private(set) var topBarVisible: Bool
     @Published private(set) var menuLayout: GameMenuLayout
     @Published private(set) var topBarLayout: GameTopBarLayout
+    @Published private(set) var editorPanelCenter: NormalizedPoint
     @Published var isMenuOpen = false
 
     private let store: GameChromeStore
     private var draftMenu: GameMenuLayout?
     private var draftTopBar: GameTopBarLayout?
     private var draftTopBarVisible: Bool?
+    private var draftEditorPanel: NormalizedPoint?
 
     init(
         defaults: UserDefaults = .standard,
         key: String = GameChromeStore.topBarKey,
         menuKey: String = GameChromeStore.menuLayoutKey,
-        topBarKey: String = GameChromeStore.topBarLayoutKey
+        topBarKey: String = GameChromeStore.topBarLayoutKey,
+        editorPanelKey: String = GameChromeStore.editorPanelKey
     ) {
-        let store = GameChromeStore(defaults: defaults, key: key, menuKey: menuKey, topBarKey: topBarKey)
+        let store = GameChromeStore(
+            defaults: defaults,
+            key: key,
+            menuKey: menuKey,
+            topBarKey: topBarKey,
+            editorPanelKey: editorPanelKey
+        )
         self.store = store
         self.topBarVisible = store.loadTopBarVisible()
         self.menuLayout = store.loadMenuLayout()
         self.topBarLayout = store.loadTopBarLayout()
+        self.editorPanelCenter = store.loadEditorPanelCenter()
     }
 
     // MARK: Top bar switch
@@ -220,6 +248,16 @@ final class GameChromeModel: ObservableObject {
         if draftTopBar == nil { store.saveTopBarLayout(topBarLayout) }
     }
 
+    // MARK: Editor panel position
+
+    /// Moves the single editor panel. The caller passes the new normalized
+    /// center computed from the drag translation, so it stays under the
+    /// finger and never jumps.
+    func moveEditorPanel(to center: NormalizedPoint) {
+        editorPanelCenter = center.clamped()
+        if draftEditorPanel == nil { store.saveEditorPanelCenter(editorPanelCenter) }
+    }
+
     // MARK: Editor draft (Save / Cancel)
 
     /// Keeps a copy of the chrome layout so Cancel restores it.
@@ -227,15 +265,18 @@ final class GameChromeModel: ObservableObject {
         draftMenu = menuLayout
         draftTopBar = topBarLayout
         draftTopBarVisible = topBarVisible
+        draftEditorPanel = editorPanelCenter
     }
 
     func commitEditing() {
         draftMenu = nil
         draftTopBar = nil
         draftTopBarVisible = nil
+        draftEditorPanel = nil
         store.saveTopBarVisible(topBarVisible)
         store.saveMenuLayout(menuLayout)
         store.saveTopBarLayout(topBarLayout)
+        store.saveEditorPanelCenter(editorPanelCenter)
         NotificationCenter.default.post(name: .gameChromeDidChange, object: nil)
     }
 
@@ -243,9 +284,11 @@ final class GameChromeModel: ObservableObject {
         if let draftMenu { menuLayout = draftMenu }
         if let draftTopBar { topBarLayout = draftTopBar }
         if let draftTopBarVisible { topBarVisible = draftTopBarVisible }
+        if let draftEditorPanel { editorPanelCenter = draftEditorPanel }
         draftMenu = nil
         draftTopBar = nil
         draftTopBarVisible = nil
+        draftEditorPanel = nil
         NotificationCenter.default.post(name: .gameChromeDidChange, object: nil)
     }
 
@@ -253,5 +296,6 @@ final class GameChromeModel: ObservableObject {
         topBarVisible = store.loadTopBarVisible()
         menuLayout = store.loadMenuLayout()
         topBarLayout = store.loadTopBarLayout()
+        editorPanelCenter = store.loadEditorPanelCenter()
     }
 }

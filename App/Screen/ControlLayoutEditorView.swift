@@ -2,19 +2,24 @@ import SwiftUI
 
 /// Full-screen control layout editor.
 ///
-/// The controls are shown in their playing positions on the same play area
-/// (the pad uses normalized positions). The editor chrome is drawn as small
-/// overlays at the edges so it never sits over a control for touch; the
-/// header and bottom panel can be collapsed to reach a control underneath.
-/// Save applies both the control draft and the chrome layout; Cancel restores
-/// everything.
+/// There is one floating panel: header actions (Exit, Save), the selected
+/// control's properties (label, key, size, fade, delete), the add/reset
+/// actions and the Menu/top bar options all live in it. The panel is small
+/// and can be dragged by its grip: the move follows the finger by the drag
+/// translation, so it never jumps. Its place is saved. Reset, Exit and Save
+/// ask for confirmation first. The controls stay in their playing positions
+/// on the play area underneath and can always be selected and moved.
 struct ControlLayoutEditorView: View {
     @ObservedObject var inputModel: InputOverlayModel
     @ObservedObject var chrome: GameChromeModel
     let router: GameInputRouter
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var gate = EditorActionGate()
     @State private var pickerMode: KeyPickerMode?
     @State private var chromeSelection: ChromeSelection?
+    @State private var panelDragStart: NormalizedPoint?
+    @State private var menuDragStart: NormalizedPoint?
+    @State private var topBarDragStart: NormalizedPoint?
 
     private enum KeyPickerMode: String, Identifiable {
         case add
@@ -38,22 +43,9 @@ struct ControlLayoutEditorView: View {
                     topBarHandle(size: geo.size)
                 }
                 menuHandle(size: geo.size)
+                editorPanel(size: geo.size)
             }
             .coordinateSpace(name: "editor")
-            .overlay(alignment: .top) {
-                if inputModel.editorChromeCollapsed {
-                    collapsedToggle
-                } else {
-                    header
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if !inputModel.editorChromeCollapsed {
-                    propertyPanel(height: geo.size.height, width: geo.size.width)
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 10)
-                }
-            }
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -69,9 +61,311 @@ struct ControlLayoutEditorView: View {
                 }
             }
         }
+        .confirmationDialog(
+            gate.pending?.title ?? "",
+            isPresented: Binding(
+                get: { gate.isPresenting },
+                set: { presented in
+                    if !presented { gate.cancel() }
+                }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let action = gate.pending {
+                Button(action.confirmTitle, role: action == .reset ? .destructive : nil) {
+                    run(action)
+                }
+                Button("Cancel", role: .cancel) {
+                    gate.cancel()
+                }
+                if !action.message.isEmpty {
+                    Text(action.message)
+                }
+            }
+        }
     }
 
-    // MARK: Chrome handles (movable in the editor)
+    // MARK: Confirmed actions
+
+    private func run(_ action: EditorAction) {
+        switch arm(action) {
+        case .reset:
+            inputModel.resetLayout()
+        case .exit:
+            inputModel.cancelEditing()
+            chrome.cancelEditing()
+            dismiss()
+        case .save:
+            inputModel.commitEditing()
+            chrome.commitEditing()
+            dismiss()
+        case .none:
+            break
+        }
+    }
+
+    /// Applies the gate: the action only runs after `confirm()` returns it.
+    private func arm(_ action: EditorAction) -> EditorAction? {
+        if gate.pending != action {
+            gate.request(action)
+            return nil
+        }
+        return gate.confirm()
+    }
+
+    // MARK: The single editor panel
+
+    private func editorPanel(size: CGSize) -> some View {
+        let width = min(size.width - 20, EditorPanelMetrics.maxPanelWidth)
+        return VStack(alignment: .leading, spacing: 8) {
+            panelHeader(size: size)
+            Divider().overlay(TMNFTheme.stroke)
+            panelBody(height: size.height)
+        }
+        .padding(10)
+        .frame(width: width)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
+                .fill(TMNFTheme.surfaceStrong)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
+                .stroke(TMNFTheme.stroke, lineWidth: 1)
+        )
+        .position(
+            x: chrome.editorPanelCenter.x * size.width,
+            y: chrome.editorPanelCenter.y * size.height
+        )
+    }
+
+    private func panelHeader(size: CGSize) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(TMNFTheme.textSecondary)
+                .frame(width: 28, height: 36)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(coordinateSpace: .named("editor"))
+                        .onChanged { value in
+                            // Track the grab point: move by the drag delta so
+                            // the panel stays under the finger and never jumps.
+                            let start = panelDragStart ?? chrome.editorPanelCenter
+                            panelDragStart = start
+                            let raw = EditorDrag.center(
+                                start: start,
+                                translation: value.translation,
+                                in: size
+                            )
+                            chrome.moveEditorPanel(
+                                to: EditorDrag.clamped(
+                                    raw,
+                                    size: EditorPanelMetrics.panelSize,
+                                    in: size
+                                )
+                            )
+                        }
+                        .onEnded { _ in
+                            panelDragStart = nil
+                        }
+                )
+                .accessibilityLabel("Move editor panel")
+
+            Text("Edit controls")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(TMNFTheme.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                gate.request(.exit)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(TMNFTheme.danger)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(TMNFTheme.surface)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Exit editor")
+
+            Button {
+                gate.request(.save)
+            } label: {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(TMNFTheme.accent)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Save layout")
+        }
+    }
+
+    @ViewBuilder
+    private func panelBody(height: CGFloat) -> some View {
+        switch chromeSelection {
+        case .menu:
+            chromeTitle("Menu button") { chromeSelection = nil }
+            sliderRow(
+                title: "Size",
+                value: Binding(
+                    get: { Double(chrome.menuLayout.size) },
+                    set: { chrome.setMenuSize(CGFloat($0)) }
+                ),
+                range: Double(GameMenuLayout.minSize)...Double(GameMenuLayout.maxSize),
+                valueText: "\(Int((chrome.menuLayout.size * 100).rounded()))%"
+            )
+            sliderRow(
+                title: "Fade",
+                value: Binding(
+                    get: { Double(chrome.menuLayout.opacity) },
+                    set: { chrome.setMenuOpacity(CGFloat($0)) }
+                ),
+                range: Double(GameMenuLayout.minOpacity)...Double(GameMenuLayout.maxOpacity),
+                valueText: "\(Int((chrome.menuLayout.opacity * 100).rounded()))%"
+            )
+        case .topBar:
+            chromeTitle("Top bar") { chromeSelection = nil }
+            HStack(spacing: 8) {
+                Button("Move to top") {
+                    chrome.moveTopBar(to: NormalizedPoint(x: 0.5, y: 0.085))
+                }
+                .buttonStyle(.tmnfSecondary)
+                Button("Move to bottom") {
+                    chrome.moveTopBar(to: NormalizedPoint(x: 0.5, y: 0.915))
+                }
+                .buttonStyle(.tmnfSecondary)
+            }
+        case .none:
+            if let index = inputModel.selectedSpecIndex() {
+                let spec = inputModel.specs[index]
+                HStack(spacing: 6) {
+                    Text(spec.label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TMNFTheme.textPrimary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 32)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(TMNFTheme.surface)
+                        )
+                    Spacer(minLength: 2)
+                    iconButton("keyboard", label: "Change key") { pickerMode = .change }
+                    iconButton("trash", label: "Delete control") { inputModel.deleteSelected() }
+                }
+
+                sliderRow(
+                    title: "Size",
+                    value: Binding(
+                        get: { Double(inputModel.selectedSizePoints(height: height)) },
+                        set: { inputModel.setSelectedSizePoints($0, height: height) }
+                    ),
+                    range: Double(TouchControlLimits.minSide)...Double(TouchControlLimits.maxSide),
+                    valueText: "\(Int(inputModel.selectedSizePoints(height: height).rounded())) pt"
+                )
+
+                sliderRow(
+                    title: "Fade",
+                    value: Binding(
+                        get: { Double(inputModel.selectedOpacity()) },
+                        set: { inputModel.setSelectedOpacity($0) }
+                    ),
+                    range: Double(TouchControlLimits.minOpacity)...Double(TouchControlLimits.maxOpacity),
+                    valueText: "\(Int((inputModel.selectedOpacity() * 100).rounded()))%"
+                )
+            } else {
+                Text("Tap a control to select it. Drag it to move it.")
+                    .font(.caption)
+                    .foregroundStyle(TMNFTheme.textSecondary)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    pickerMode = .add
+                } label: {
+                    Label("Add control", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.tmnfSecondary)
+
+                Spacer(minLength: 2)
+
+                Button {
+                    gate.request(.reset)
+                } label: {
+                    Label("Reset", systemImage: "arrow.counterclockwise")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.tmnfDestructive)
+            }
+        }
+    }
+
+    private func chromeTitle(_ title: String, done: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(TMNFTheme.textPrimary)
+            Spacer()
+            Button("Done", action: done)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(TMNFTheme.accent)
+                .buttonStyle(.plain)
+        }
+    }
+
+    private func sliderRow(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        valueText: String
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(TMNFTheme.textSecondary)
+                .frame(width: 32, alignment: .leading)
+            Slider(value: value, in: range)
+                .tint(TMNFTheme.accent)
+                .frame(height: 24)
+            Text(valueText)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(TMNFTheme.textSecondary)
+                .frame(width: 44, alignment: .trailing)
+        }
+    }
+
+    private func iconButton(_ systemImage: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(TMNFTheme.textPrimary)
+                .frame(width: 34, height: 34)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(TMNFTheme.surface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(TMNFTheme.stroke, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    // MARK: Movable play chrome handles
 
     private func menuHandle(size: CGSize) -> some View {
         let minSide = min(size.width, size.height)
@@ -97,14 +391,20 @@ struct ControlLayoutEditorView: View {
             .gesture(
                 DragGesture(coordinateSpace: .named("editor"))
                     .onChanged { value in
+                        let start = menuDragStart ?? chrome.menuLayout.center
+                        menuDragStart = start
                         chromeSelection = .menu
                         inputModel.selectedID = nil
                         chrome.moveMenu(
-                            to: NormalizedPoint(
-                                x: value.location.x / max(1, size.width),
-                                y: value.location.y / max(1, size.height)
+                            to: EditorDrag.center(
+                                start: start,
+                                translation: value.translation,
+                                in: size
                             )
                         )
+                    }
+                    .onEnded { _ in
+                        menuDragStart = nil
                     }
             )
             .onTapGesture {
@@ -141,182 +441,25 @@ struct ControlLayoutEditorView: View {
         .gesture(
             DragGesture(coordinateSpace: .named("editor"))
                 .onChanged { value in
+                    let start = topBarDragStart ?? chrome.topBarLayout.center
+                    topBarDragStart = start
                     chromeSelection = .topBar
                     inputModel.selectedID = nil
                     chrome.moveTopBar(
-                        to: NormalizedPoint(
-                            x: value.location.x / max(1, size.width),
-                            y: value.location.y / max(1, size.height)
+                        to: EditorDrag.center(
+                            start: start,
+                            translation: value.translation,
+                            in: size
                         )
                     )
+                }
+                .onEnded { _ in
+                    topBarDragStart = nil
                 }
         )
         .onTapGesture {
             chromeSelection = .topBar
             inputModel.selectedID = nil
         }
-    }
-
-    // MARK: Header and panels
-
-    private var header: some View {
-        HStack(spacing: 6) {
-            Button("Cancel") {
-                inputModel.cancelEditing()
-                chrome.cancelEditing()
-                dismiss()
-            }
-            .buttonStyle(.tmnfSecondary)
-
-            Spacer(minLength: 4)
-
-            VStack(spacing: 0) {
-                Text("Edit controls")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TMNFTheme.textPrimary)
-                Text("Drag to move, tap to select")
-                    .font(.caption2)
-                    .foregroundStyle(TMNFTheme.textTertiary)
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                inputModel.editorChromeCollapsed = true
-            } label: {
-                Image(systemName: "chevron.down")
-            }
-            .buttonStyle(.tmnfSecondary)
-            .accessibilityLabel("Hide editor panel")
-
-            Button("Save") {
-                inputModel.commitEditing()
-                chrome.commitEditing()
-                dismiss()
-            }
-            .buttonStyle(.tmnfPrimary)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
-                .fill(TMNFTheme.surfaceStrong)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
-                .stroke(TMNFTheme.stroke, lineWidth: 1)
-        )
-        .padding(.horizontal, 8)
-        .padding(.top, 4)
-    }
-
-    private var collapsedToggle: some View {
-        Button {
-            inputModel.editorChromeCollapsed = false
-        } label: {
-            Label("Show panel", systemImage: "chevron.up")
-                .font(.caption.weight(.semibold))
-        }
-        .buttonStyle(.tmnfSecondary)
-        .padding(.top, 4)
-        .accessibilityLabel("Show editor panel")
-    }
-
-    @ViewBuilder
-    private func propertyPanel(height: CGFloat, width: CGFloat) -> some View {
-        switch chromeSelection {
-        case .menu:
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Menu button")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(TMNFTheme.textPrimary)
-                    Spacer()
-                    Button("Done") { chromeSelection = nil }
-                        .buttonStyle(.tmnfSecondary)
-                }
-                sliderRow(
-                    title: "Size",
-                    value: Binding(
-                        get: { Double(chrome.menuLayout.size) },
-                        set: { chrome.setMenuSize(CGFloat($0)) }
-                    ),
-                    range: Double(GameMenuLayout.minSize)...Double(GameMenuLayout.maxSize),
-                    valueText: "\(Int((min(width, height) * chrome.menuLayout.size).rounded())) pt"
-                )
-                sliderRow(
-                    title: "Fade",
-                    value: Binding(
-                        get: { Double(chrome.menuLayout.opacity) },
-                        set: { chrome.setMenuOpacity(CGFloat($0)) }
-                    ),
-                    range: Double(GameMenuLayout.minOpacity)...Double(GameMenuLayout.maxOpacity),
-                    valueText: "\(Int((chrome.menuLayout.opacity * 100).rounded()))%"
-                )
-            }
-            .padding(12)
-            .background(panelBackground)
-        case .topBar:
-            HStack(spacing: 8) {
-                Text("Top bar")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TMNFTheme.textPrimary)
-                Spacer(minLength: 4)
-                Button("Top") {
-                    chrome.moveTopBar(to: NormalizedPoint(x: 0.5, y: 0.085))
-                }
-                .buttonStyle(.tmnfSecondary)
-                Button("Bottom") {
-                    chrome.moveTopBar(to: NormalizedPoint(x: 0.5, y: 0.915))
-                }
-                .buttonStyle(.tmnfSecondary)
-                Button("Done") { chromeSelection = nil }
-                    .buttonStyle(.tmnfSecondary)
-            }
-            .padding(12)
-            .background(panelBackground)
-        case .none:
-            GameEditBar(
-                model: inputModel,
-                height: height,
-                onAddKey: {
-                    chromeSelection = nil
-                    pickerMode = .add
-                },
-                onChangeKey: {
-                    chromeSelection = nil
-                    pickerMode = .change
-                }
-            )
-        }
-    }
-
-    private func sliderRow(
-        title: String,
-        value: Binding<Double>,
-        range: ClosedRange<Double>,
-        valueText: String
-    ) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(TMNFTheme.textSecondary)
-                .frame(width: 34, alignment: .leading)
-            Slider(value: value, in: range)
-                .tint(TMNFTheme.accent)
-            Text(valueText)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(TMNFTheme.textSecondary)
-                .frame(width: 46, alignment: .trailing)
-        }
-    }
-
-    private var panelBackground: some View {
-        RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
-            .fill(TMNFTheme.surfaceStrong)
-            .overlay(
-                RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
-                    .stroke(TMNFTheme.stroke, lineWidth: 1)
-            )
     }
 }
