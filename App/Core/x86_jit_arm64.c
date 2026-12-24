@@ -162,7 +162,6 @@ static void jit_os_write_end(void) {}
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 /* pthread_jit_write_protect_np is macOS only (not available on iOS or the
  * simulator). On iOS the JIT pages are mapped read-write and switched with
  * mprotect, which succeeds when StikDebug has enabled JIT for the app. */
@@ -181,19 +180,11 @@ static int x86_jit_os_region_is_exec(void *p) {
     vm_address_t addr = (vm_address_t)(uintptr_t)p;
     vm_size_t size = 0;
     mach_port_t object = MACH_PORT_NULL;
-#if defined(__LP64__)
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size,
-                                    VM_REGION_BASIC_INFO_64,
-                                    (vm_region_info_t)&info, &count, &object);
-#else
     vm_region_basic_info_data_t info;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT;
     kern_return_t kr = vm_region(mach_task_self(), &addr, &size,
                                  VM_REGION_BASIC_INFO,
                                  (vm_region_info_t)&info, &count, &object);
-#endif
     if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     if (kr != KERN_SUCCESS) return 0;
     return (info.protection & VM_PROT_EXECUTE) != 0;
