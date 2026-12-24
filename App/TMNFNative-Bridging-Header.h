@@ -6,5 +6,6 @@
 #include "Core/TMNFD3DX.h"
 #include "Core/TMNFDInput8.h"
 #include "Core/TMNFInno.h"
+#include "Core/x86_jit_arm64.h"
 #include "Audio/TMNFAudio.h"
 #include "Steam/SteamPresence.h"
