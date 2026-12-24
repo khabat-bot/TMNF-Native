@@ -211,6 +211,94 @@ final class GameScreenChromeTests: XCTestCase {
         XCTAssertEqual(GameChromeModel(defaults: defaults).menuLayout.center.x, 0.3, accuracy: 0.001)
     }
 
+    func testEditorHasOnePanel() {
+        XCTAssertEqual(EditorPanelMetrics.viewCount, 1)
+    }
+
+    func testDraggingPanelFollowsTheFingerWithoutJumping() {
+        let area = CGSize(width: 400, height: 800)
+        let start = NormalizedPoint(x: 0.5, y: 0.8)
+
+        let atStart = EditorDrag.center(start: start, translation: .zero, in: area)
+        XCTAssertEqual(atStart, start, "zero drag must not move or jump")
+
+        let moved = EditorDrag.center(start: start, translation: CGSize(width: 40, height: -80), in: area)
+        XCTAssertEqual(moved.x, 0.6, accuracy: 0.0001)
+        XCTAssertEqual(moved.y, 0.7, accuracy: 0.0001)
+
+        let otherStart = NormalizedPoint(x: 0.2, y: 0.3)
+        let other = EditorDrag.center(start: otherStart, translation: CGSize(width: 40, height: -80), in: area)
+        XCTAssertEqual(other.x - otherStart.x, moved.x - start.x, accuracy: 0.0001)
+        XCTAssertEqual(other.y - otherStart.y, moved.y - start.y, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testEditorPanelPositionIsSavedRestoredAndDraftCancelled() {
+        let suite = "com.khabat.tmnf.chrome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = GameChromeModel(defaults: defaults)
+        first.moveEditorPanel(to: NormalizedPoint(x: 0.3, y: 0.5))
+        let second = GameChromeModel(defaults: defaults)
+        XCTAssertEqual(second.editorPanelCenter.x, 0.3, accuracy: 0.001)
+        XCTAssertEqual(second.editorPanelCenter.y, 0.5, accuracy: 0.001)
+
+        second.beginEditing()
+        second.moveEditorPanel(to: NormalizedPoint(x: 0.9, y: 0.1))
+        second.cancelEditing()
+        XCTAssertEqual(second.editorPanelCenter.x, 0.3, accuracy: 0.001)
+        XCTAssertEqual(second.editorPanelCenter.y, 0.5, accuracy: 0.001)
+        XCTAssertEqual(GameChromeModel(defaults: defaults).editorPanelCenter.x, 0.3, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testSizeSliderReachesLargeSizesAndSavedSizeRestores() {
+        XCTAssertGreaterThanOrEqual(TouchControlLimits.maxSide, 300)
+        var saved: [[TouchButtonSpec]] = []
+        let model = InputOverlayModel(specs: [spec("big")], persist: { saved.append($0) })
+        model.setEditing(true)
+        model.selectSpec(id: "big")
+        model.setSelectedSizePoints(300, height: 800)
+
+        XCTAssertEqual(model.selectedSizePoints(height: 800), 300, accuracy: 0.01)
+        XCTAssertEqual(model.specs.first?.size ?? -1, 300.0 / 800.0, accuracy: 0.001)
+        model.commitEditing()
+
+        let restored = InputOverlayModel(specs: saved.last ?? [], persist: { _ in })
+        restored.selectSpec(id: "big")
+        XCTAssertEqual(restored.selectedSizePoints(height: 800), 300, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testResetExitAndSaveWaitForConfirmation() {
+        let model = InputOverlayModel(specs: [spec("a"), spec("b")], persist: { _ in })
+        let gate = EditorActionGate()
+        model.setEditing(true)
+
+        gate.request(.exit)
+        XCTAssertEqual(gate.pending, .exit)
+        gate.cancel()
+        XCTAssertNil(gate.pending)
+        XCTAssertTrue(model.editing, "cancelling the confirm must keep the editor open")
+
+        gate.request(.save)
+        XCTAssertEqual(gate.pending, .save)
+        XCTAssertTrue(model.editing, "nothing happens before confirm")
+        XCTAssertEqual(gate.confirm(), .save)
+
+        gate.request(.reset)
+        XCTAssertEqual(gate.pending, .reset)
+        gate.cancel()
+        XCTAssertEqual(model.specs.count, 2, "cancelled Reset must not touch the layout")
+
+        gate.request(.reset)
+        XCTAssertEqual(gate.confirm(), .reset)
+        model.resetLayout()
+        XCTAssertEqual(model.specs, TouchButtonSpec.defaults())
+        XCTAssertTrue(model.editing, "Reset stays in the editor")
+    }
+
     @MainActor
     func testPerfReadoutPositionIsSaved() {
         let suite = "com.khabat.tmnf.perf.tests.\(UUID().uuidString)"

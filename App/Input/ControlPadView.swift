@@ -13,7 +13,8 @@ final class KeyCapView: UIView {
         labelView.textAlignment = .center
         labelView.textColor = .white
         labelView.adjustsFontSizeToFitWidth = true
-        labelView.minimumScaleFactor = 0.5
+        labelView.minimumScaleFactor = 0.4
+        labelView.numberOfLines = 1
         labelView.isUserInteractionEnabled = false
         addSubview(labelView)
     }

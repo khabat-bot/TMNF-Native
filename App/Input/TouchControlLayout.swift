@@ -6,7 +6,7 @@ import Foundation
 /// devices.
 enum TouchControlLimits {
     static let minSide: CGFloat = 36
-    static let maxSide: CGFloat = 220
+    static let maxSide: CGFloat = 320
     static let minOpacity: CGFloat = 0.15
     static let maxOpacity: CGFloat = 1
     static let defaultSizeFraction: CGFloat = 0.16
