@@ -69,7 +69,33 @@ struct FpsCapSheet: View {
                 .tint(TMNFTheme.accent)
                 .frame(minHeight: TMNFTheme.minTap)
                 .accessibilityIdentifier("perf.overlay.toggle")
-                Text("Shows FPS, the active cap, late frames and the drawable size at the top left of the game screen.")
+
+                if perfModel.isEnabled {
+                    Divider().overlay(TMNFTheme.stroke)
+                    HStack {
+                        Text("Readout position")
+                            .font(.subheadline)
+                            .foregroundStyle(TMNFTheme.textSecondary)
+                        Spacer()
+                        Picker(
+                            "Readout position",
+                            selection: Binding(
+                                get: { perfModel.position },
+                                set: { perfModel.setPosition($0) }
+                            )
+                        ) {
+                            ForEach(PerfOverlayPosition.allCases) { position in
+                                Text(position.label).tag(position)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(TMNFTheme.accent)
+                        .accessibilityIdentifier("perf.overlay.position")
+                    }
+                    .frame(minHeight: TMNFTheme.minTap)
+                }
+
+                Text("Shows FPS, the active cap, late frames and the drawable size at the chosen corner of the game screen.")
                     .font(.footnote)
                     .foregroundStyle(TMNFTheme.textTertiary)
             }

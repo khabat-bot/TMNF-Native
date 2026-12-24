@@ -1,11 +1,13 @@
 import SwiftUI
 
 /// Game screen shell: the Metal view fills the screen and the input overlay
-/// sits on top with a small top bar, the control pad, the on-screen keyboard,
-/// cursor mode, the edit bar and the log panel.
+/// sits on top. Play mode shows only the compact top bar (status, Start/Stop)
+/// and the Menu button; everything else is behind the Menu or opened on its
+/// own page (control layout editor, sheets).
 struct GameScreenView: View {
     @StateObject private var model = GameScreenModel()
     @StateObject private var perfSettings = PerfOverlaySettingsModel()
+    @StateObject private var chrome = GameChromeModel()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -15,10 +17,13 @@ struct GameScreenView: View {
             GameOverlayView(
                 model: model,
                 inputModel: model.inputModel,
-                showPerfOverlay: perfSettings.isEnabled
+                chrome: chrome,
+                showPerfOverlay: perfSettings.isEnabled,
+                perfPosition: perfSettings.position
             )
         }
         .background(Color.black)
+        .preferredColorScheme(.dark)
         .onAppear {
             model.prepareStartupLineIfNeeded()
         }
@@ -33,79 +38,84 @@ struct GameScreenView: View {
         .onReceive(NotificationCenter.default.publisher(for: .perfOverlayDidChange)) { _ in
             perfSettings.reload()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .gameChromeDidChange)) { _ in
+            chrome.reload()
+        }
     }
 }
 
-/// Safe-area aware overlay. The top bar, the edit bar and the keyboard panel
-/// are in one column, so the edit bar can never cover the top bar.
+/// Safe-area aware overlay. The control pad stays in its playing positions:
+/// opening the menu, the log or a sheet never moves it, and the edit bar
+/// lives on its own full-screen page.
 struct GameOverlayView: View {
     @ObservedObject var model: GameScreenModel
     @ObservedObject var inputModel: InputOverlayModel
+    @ObservedObject var chrome: GameChromeModel
     var showPerfOverlay = false
+    var perfPosition: PerfOverlayPosition = .topLeft
 
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .topLeading) {
-                VStack(spacing: 6) {
-                GameTopBar(model: model, inputModel: inputModel)
-
-                if inputModel.editing {
-                    GameEditBar(model: inputModel, height: geo.size.height)
+            ZStack {
+                if inputModel.cursorMode && !inputModel.editing && !inputModel.keyboardOpen {
+                    CursorTouchRepresentable(router: model.router)
                 }
-
+                if inputModel.buttonsVisible && !inputModel.keyboardOpen {
+                    ControlPadRepresentable(model: inputModel, router: model.router)
+                }
                 if inputModel.keyboardOpen {
-                    OnScreenKeyboardPanel(
-                        text: $inputModel.keyboardText,
-                        router: model.router,
-                        onDismiss: { inputModel.closeKeyboard() }
-                    )
-                    .frame(maxWidth: 720)
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture { inputModel.closeKeyboard() }
                 }
 
-                ZStack(alignment: .topTrailing) {
-                    ZStack {
-                        if inputModel.keyboardOpen {
-                            Color.black.opacity(0.001)
-                                .contentShape(Rectangle())
-                                .onTapGesture { inputModel.closeKeyboard() }
-                        }
-                        if inputModel.cursorMode && !inputModel.editing && !inputModel.keyboardOpen {
-                            CursorTouchRepresentable(router: model.router)
-                        }
-                        if inputModel.buttonsVisible && !inputModel.keyboardOpen {
-                            ControlPadRepresentable(model: inputModel, router: model.router)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 8) {
+                    GameTopBar(model: model, inputModel: inputModel, chrome: chrome)
 
-                    if model.showLog {
-                        InAppLogPanel(
-                            lines: model.logLines,
-                            onCopy: { model.copyLog() },
-                            onExport: { model.exportLog() }
+                    if inputModel.keyboardOpen {
+                        OnScreenKeyboardPanel(
+                            text: $inputModel.keyboardText,
+                            router: model.router,
+                            onDismiss: { inputModel.closeKeyboard() }
                         )
-                        .frame(width: 360)
-                        .frame(maxHeight: 230)
-                        .padding(.top, 2)
+                        .frame(maxWidth: 720)
                     }
+
+                    Spacer(minLength: 0)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8)
                 .padding(.top, 4)
                 .padding(.bottom, 4)
 
+                if model.showLog {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            InAppLogPanel(
+                                lines: model.logLines,
+                                onCopy: { model.copyLog() },
+                                onExport: { model.exportLog() }
+                            )
+                            .frame(width: min(360, geo.size.width - 24))
+                            .frame(maxHeight: 230)
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, 74)
+                    .padding(.horizontal, 12)
+                }
+
                 if showPerfOverlay {
                     PerfOverlayView(coordinator: model.metal)
-                        .padding(.top, 36)
-                        .padding(.leading, 14)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: perfPosition.alignment)
+                        .padding(perfPosition.edgePadding)
                 }
             }
         }
     }
 }
 
-/// Small translucent performance box at the top left: measured FPS, the
+/// Small translucent performance box in the chosen corner: measured FPS, the
 /// active cap, late frames and the drawable size. It never takes touches.
 private struct PerfOverlayView: View {
     let coordinator: GameMetalCoordinator
