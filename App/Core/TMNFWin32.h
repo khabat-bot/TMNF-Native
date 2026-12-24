@@ -24,6 +24,9 @@ int tmnf_win32_thunk(void *context, void *cpu, uint32_t thunk_id);
 void tmnf_win32_get_stats(TmnfWin32Stats *out);
 void tmnf_win32_log_line(const char *line);
 void tmnf_win32_log_summary(void);
+/* 0.16.5: runs due Win32 timers and reports a posted WM_QUIT between game
+ * frames. Returns 1 when WM_QUIT has been posted. */
+int tmnf_win32_pump_messages(void);
 uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero);
 void tmnf_win32_heap_free(uint32_t ptr);
 /* Guest heap cursor, for self-tests that swap in their own guest memory.

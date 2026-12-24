@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "TMNFMetalRenderer.h"
@@ -323,6 +325,37 @@ static MTLVertexDescriptor *g_scene_vd = nil;
 static NSMutableDictionary *g_scene_pipelines = nil;
 static id<MTLTexture> g_scene_white = nil;
 
+/* 0.16.5: latest rendered game scene, kept for the app's MTKView draw. */
+static NSLock *g_scene_latest_lock = nil;
+static id<MTLTexture> g_scene_latest = nil;
+static uint32_t g_scene_latest_width = 0u;
+static uint32_t g_scene_latest_height = 0u;
+
+static NSLock *scene_latest_lock(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_scene_latest_lock = [[NSLock alloc] init];
+    });
+    return g_scene_latest_lock;
+}
+
+int tmnf_metal_has_latest(void) {
+    NSLock *lock = scene_latest_lock();
+    [lock lock];
+    int has = g_scene_latest != nil ? 1 : 0;
+    [lock unlock];
+    return has;
+}
+
+void tmnf_metal_clear_latest(void) {
+    NSLock *lock = scene_latest_lock();
+    [lock lock];
+    g_scene_latest = nil;
+    g_scene_latest_width = 0u;
+    g_scene_latest_height = 0u;
+    [lock unlock];
+}
+
 static void scene_log(char *log, size_t cap, const char *fmt, ...) {
     if (!log || cap == 0u) return;
     va_list ap;
@@ -544,8 +577,134 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         return 0;
     }
     if (rb) memcpy(readback_rgba, rb.contents, need);
+    NSLock *latest_lock = scene_latest_lock();
+    [latest_lock lock];
+    g_scene_latest = target;
+    g_scene_latest_width = scene->width;
+    g_scene_latest_height = scene->height;
+    [latest_lock unlock];
     scene_log(log, log_cap, "Metal scene %ux%u: draws=%u triangles=%u%s",
               scene->width, scene->height, scene->draw_count, triangles,
               rb ? " (readback ok)" : "");
+    return 1;
+}
+
+/* Fullscreen present pass: samples the latest RGBA8 game scene into the
+ * MTKView's BGRA8 drawable, aspect fit with dark bars. */
+static id<MTLDevice> g_present_device = nil;
+static id<MTLCommandQueue> g_present_queue = nil;
+static id<MTLRenderPipelineState> g_present_pipeline = nil;
+static id<MTLSamplerState> g_present_sampler = nil;
+static MTLPixelFormat g_present_format = MTLPixelFormatInvalid;
+
+static int present_init(id<MTLDevice> device, MTLPixelFormat format, char *log, size_t cap) {
+    if (!device) {
+        scene_log(log, cap, "Metal present FAIL: no device");
+        return 0;
+    }
+    if (g_present_device == device && g_present_pipeline && g_present_sampler &&
+        g_present_queue && g_present_format == format) {
+        return 1;
+    }
+    g_present_device = device;
+    g_present_queue = [device newCommandQueue];
+    if (!g_present_queue) {
+        scene_log(log, cap, "Metal present FAIL: no command queue");
+        return 0;
+    }
+    NSString *src =
+        @"#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct POut { float4 pos [[position]]; float2 uv; };\n"
+        "vertex POut tmnf_present_vertex(uint vid [[vertex_id]]) {\n"
+        "  float2 p = float2(vid == 1u ? 3.0 : -1.0, vid == 2u ? -3.0 : 1.0);\n"
+        "  POut o; o.pos = float4(p, 0.0, 1.0);\n"
+        "  o.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);\n"
+        "  return o;\n"
+        "}\n"
+        "fragment float4 tmnf_present_fragment(POut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler samp [[sampler(0)]]) {\n"
+        "  return tex.sample(samp, in.uv);\n"
+        "}\n";
+    NSError *error = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&error];
+    if (!lib) {
+        scene_log(log, cap, "Metal present FAIL: shader compile: %s",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        return 0;
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:@"tmnf_present_vertex"];
+    id<MTLFunction> ps = [lib newFunctionWithName:@"tmnf_present_fragment"];
+    if (!vs || !ps) {
+        scene_log(log, cap, "Metal present FAIL: shader functions missing");
+        return 0;
+    }
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = ps;
+    pd.colorAttachments[0].pixelFormat = format;
+    g_present_pipeline = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (!g_present_pipeline) {
+        scene_log(log, cap, "Metal present FAIL: pipeline: %s",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        return 0;
+    }
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    g_present_sampler = [device newSamplerStateWithDescriptor:sd];
+    if (!g_present_sampler) {
+        scene_log(log, cap, "Metal present FAIL: sampler");
+        return 0;
+    }
+    g_present_format = format;
+    return 1;
+}
+
+int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    if (!mtk_view) return 0;
+    MTKView *view = (__bridge MTKView *)mtk_view;
+    NSLock *lock = scene_latest_lock();
+    [lock lock];
+    id<MTLTexture> tex = g_scene_latest;
+    uint32_t tex_w = g_scene_latest_width;
+    uint32_t tex_h = g_scene_latest_height;
+    [lock unlock];
+    if (!tex) return 0;
+    id<MTLDevice> device = view.device ?: MTLCreateSystemDefaultDevice();
+    if (!present_init(device, view.colorPixelFormat, log, log_cap)) return -1;
+    MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
+    id<CAMetalDrawable> drawable = view.currentDrawable;
+    if (!pass || !drawable) return 0;
+    id<MTLCommandBuffer> cmd = [g_present_queue commandBuffer];
+    if (!cmd) return 0;
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return 0;
+    CGSize ds = view.drawableSize;
+    double dw = (double)ds.width, dh = (double)ds.height;
+    if (dw > 0.0 && dh > 0.0 && tex_w > 0u && tex_h > 0u) {
+        double tex_aspect = (double)tex_w / (double)tex_h;
+        double view_aspect = dw / dh;
+        double vp_w = dw, vp_h = dh, vp_x = 0.0, vp_y = 0.0;
+        if (view_aspect > tex_aspect) {
+            vp_w = dh * tex_aspect;
+            vp_x = (dw - vp_w) * 0.5;
+        } else {
+            vp_h = dw / tex_aspect;
+            vp_y = (dh - vp_h) * 0.5;
+        }
+        MTLViewport vp = { vp_x, vp_y, vp_w, vp_h, 0.0, 1.0 };
+        [enc setViewport:vp];
+    }
+    [enc setRenderPipelineState:g_present_pipeline];
+    [enc setFragmentTexture:tex atIndex:0];
+    [enc setFragmentSamplerState:g_present_sampler atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cmd presentDrawable:drawable];
+    [cmd commit];
     return 1;
 }

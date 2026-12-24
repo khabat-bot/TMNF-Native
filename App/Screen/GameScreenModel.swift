@@ -227,6 +227,9 @@ final class GameScreenModel: ObservableObject {
                 for l in lines { self.appendLog(l) }
                 let render = MetalRenderer.runSelfTest()
                 for l in render.logLines { self.appendLog("[metal] \(l)") }
+                // The Metal self-test renders its own test scene; do not leave
+                // that as the latest frame before the game starts.
+                tmnf_metal_clear_latest()
             }
         }
     }

@@ -13,4 +13,14 @@ final class RendererTests: XCTestCase {
         XCTAssertLessThanOrEqual(result.centerB, 5)
         XCTAssertGreaterThanOrEqual(result.centerA, 250)
     }
+
+    func testLatestRenderedSceneIsKeptForTheMetalViewPresent() {
+        // 0.16.5: the scene rendered by D3D9 Present stays available as the
+        // latest frame until the next one replaces it or the game restarts.
+        let result = MetalRenderer.runSelfTest()
+        XCTAssertTrue(result.passed, result.logText)
+        XCTAssertEqual(tmnf_metal_has_latest(), 1)
+        tmnf_metal_clear_latest()
+        XCTAssertEqual(tmnf_metal_has_latest(), 0)
+    }
 }

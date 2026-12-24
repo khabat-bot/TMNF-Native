@@ -119,6 +119,57 @@ const char *tmnf_pe_last_log(void);
 /* Step 4 startup path: synthetic import test or an imported app-private exe. */
 const TmnfStartupResult *tmnf_startup_run_synthetic(void);
 const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root);
+/* 0.16.5: frame runner. After the imported game stops at its first Present
+ * (STOP_YIELD), these calls resume the CPU for one frame or a per-frame
+ * instruction budget, present/yield again, stop cleanly, or report a fault. */
+#define TMNF_FRAME_RESULT_BUDGET  0
+#define TMNF_FRAME_RESULT_PRESENT 1
+#define TMNF_FRAME_RESULT_STOPPED 2
+#define TMNF_FRAME_RESULT_FAULT   3
+#define TMNF_FRAME_DEFAULT_BUDGET 2000000u
+
+typedef struct TmnfFrameInfo {
+    int ready;
+    int running;
+    int faulted;
+    uint32_t last_result;
+    uint32_t stop_reason;
+    uint32_t stop_eip;
+    uint64_t frames;
+    uint64_t instructions;
+    uint32_t present_count;
+    uint32_t draws;
+    uint32_t triangles;
+} TmnfFrameInfo;
+
+int tmnf_game_frame_ready(void);
+/* Starts the frame loop after startup reached the first Present. */
+int tmnf_game_frame_start(void);
+/* Resumes the game until the next Present, the per-frame budget, Stop, or a
+ * stop/fault. max_instructions == 0 uses TMNF_FRAME_DEFAULT_BUDGET. */
+int tmnf_game_frame_step(uint32_t max_instructions);
+/* Safe to call from any thread; ends the current frame loop cleanly. */
+void tmnf_game_frame_request_stop(void);
+void tmnf_game_frame_get_info(TmnfFrameInfo *out);
+/* Incremental read of the game log (same buffer as tmnf_startup_last_log). */
+size_t tmnf_game_log_length(void);
+int tmnf_game_log_next_line(size_t offset, char *out, size_t cap, size_t *next_offset);
+/* 0.16.5: frame runner self-test: resume to next Present, frame counting,
+ * Stop ending the loop, and a fault stopping it with its full report. */
+typedef struct TmnfFrameSelfTestResult {
+    int passed;
+    int resume_reached_present;
+    int frames_increased;
+    int periodic_logged;
+    int stop_ended_loop;
+    int fault_stopped;
+    int fault_reported;
+    int log_has_start;
+    int log_has_stop;
+    uint64_t frames;
+    uint32_t fault_stop_reason;
+} TmnfFrameSelfTestResult;
+const TmnfFrameSelfTestResult *tmnf_frame_runner_self_test(void);
 /* 0.15.8: runs a guest data fault and leaves its report in the last log. */
 const TmnfStartupResult *tmnf_startup_fault_self_test(void);
 /* 0.15.9: runs the game's copy-loop read ([esi+3]) from a bad pointer. */
