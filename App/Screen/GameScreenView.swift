@@ -1,9 +1,9 @@
 import SwiftUI
 
 /// Game screen shell: the Metal view fills the screen and the input overlay
-/// sits on top. Play mode shows only the compact top bar (status, Start/Stop)
-/// and the Menu button; everything else is behind the Menu or opened on its
-/// own page (control layout editor, sheets).
+/// sits on top. Play mode shows only the movable top bar (status, Start/Stop)
+/// and the movable Menu button; everything else is behind the Menu or opened
+/// on its own page (control layout editor, sheets).
 struct GameScreenView: View {
     @StateObject private var model = GameScreenModel()
     @StateObject private var perfSettings = PerfOverlaySettingsModel()
@@ -44,9 +44,9 @@ struct GameScreenView: View {
     }
 }
 
-/// Safe-area aware overlay. The control pad stays in its playing positions:
-/// opening the menu, the log or a sheet never moves it, and the edit bar
-/// lives on its own full-screen page.
+/// Safe-area aware overlay. The control pad is its own layer; the top bar,
+/// menu, keyboard, log and FPS readout are separate overlays sized to their
+/// content, so they never block touches on the controls.
 struct GameOverlayView: View {
     @ObservedObject var model: GameScreenModel
     @ObservedObject var inputModel: InputOverlayModel
@@ -68,47 +68,41 @@ struct GameOverlayView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { inputModel.closeKeyboard() }
                 }
-
-                VStack(spacing: 8) {
-                    GameTopBar(model: model, inputModel: inputModel, chrome: chrome)
-
-                    if inputModel.keyboardOpen {
-                        OnScreenKeyboardPanel(
-                            text: $inputModel.keyboardText,
-                            router: model.router,
-                            onDismiss: { inputModel.closeKeyboard() }
-                        )
-                        .frame(maxWidth: 720)
-                    }
-
-                    Spacer(minLength: 0)
+            }
+            .overlay {
+                GameTopBar(model: model, inputModel: inputModel, chrome: chrome)
+            }
+            .overlay(alignment: .top) {
+                if inputModel.keyboardOpen {
+                    OnScreenKeyboardPanel(
+                        text: $inputModel.keyboardText,
+                        router: model.router,
+                        onDismiss: { inputModel.closeKeyboard() }
+                    )
+                    .frame(maxWidth: 720)
+                    .padding(.horizontal, 8)
+                    .padding(.top, 58)
                 }
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-                .padding(.bottom, 4)
-
+            }
+            .overlay(alignment: .topTrailing) {
                 if model.showLog {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            InAppLogPanel(
-                                lines: model.logLines,
-                                onCopy: { model.copyLog() },
-                                onExport: { model.exportLog() }
-                            )
-                            .frame(width: min(360, geo.size.width - 24))
-                            .frame(maxHeight: 230)
-                        }
-                        Spacer()
-                    }
-                    .padding(.top, 74)
-                    .padding(.horizontal, 12)
+                    InAppLogPanel(
+                        lines: model.logLines,
+                        onCopy: { model.copyLog() },
+                        onExport: { model.exportLog() }
+                    )
+                    .frame(width: min(360, geo.size.width - 24))
+                    .frame(maxHeight: 230)
+                    .padding(.top, 64)
+                    .padding(.trailing, 12)
                 }
-
+            }
+            .overlay {
                 if showPerfOverlay {
                     PerfOverlayView(coordinator: model.metal)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: perfPosition.alignment)
                         .padding(perfPosition.edgePadding)
+                        .allowsHitTesting(false)
                 }
             }
         }

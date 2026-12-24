@@ -11,6 +11,9 @@ final class InputOverlayModel: ObservableObject {
     @Published var cursorMode = false
     @Published var keyboardOpen = false
     @Published var keyboardText = ""
+    /// In the layout editor, collapses the header and edit bar so a control
+    /// sitting under them can be picked and dragged.
+    @Published var editorChromeCollapsed = false
 
     private let persist: ([TouchButtonSpec]) -> Void
     /// The layout as it was when the editor opened; Cancel restores it.
@@ -49,6 +52,7 @@ final class InputOverlayModel: ObservableObject {
             originalSpecs = specs
             editing = true
             keyboardOpen = false
+            editorChromeCollapsed = false
         } else {
             commitEditing()
         }
@@ -108,6 +112,21 @@ final class InputOverlayModel: ObservableObject {
             TouchControlLimits.minOpacity,
             min(TouchControlLimits.maxOpacity, CGFloat(value))
         )
+        persistIfNotEditing()
+    }
+
+    /// Selects a control by its stable id (used by the editor so every
+    /// control, including ones under a panel, can be picked).
+    func selectSpec(id: String) {
+        guard specs.contains(where: { $0.id == id }) else { return }
+        selectedID = id
+    }
+
+    /// Moves the selected control to a normalized point on the play area.
+    func moveSelected(to point: CGPoint) {
+        guard let index = selectedSpecIndex() else { return }
+        specs[index].cx = max(0, min(1, point.x))
+        specs[index].cy = max(0, min(1, point.y))
         persistIfNotEditing()
     }
 

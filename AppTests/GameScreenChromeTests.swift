@@ -107,6 +107,111 @@ final class GameScreenChromeTests: XCTestCase {
     }
 
     @MainActor
+    func testEveryControlCanBePickedAndMovedInTheEditor() {
+        let original = [
+            spec("a"),
+            spec("b", key: TmnfKeyCatalog.f2),
+            spec("c", key: TmnfKeyCatalog.delete)
+        ]
+        let model = InputOverlayModel(specs: original, persist: { _ in })
+        model.setEditing(true)
+
+        for (index, item) in original.enumerated() {
+            model.selectSpec(id: item.id)
+            XCTAssertEqual(model.selectedID, item.id, "could not pick \(item.id)")
+            let target = CGPoint(x: 0.15 + 0.1 * CGFloat(index), y: 0.25 + 0.05 * CGFloat(index))
+            model.moveSelected(to: target)
+            let moved = model.specs.first { $0.id == item.id }
+            XCTAssertEqual(moved?.cx ?? -1, target.x, accuracy: 0.0001)
+            XCTAssertEqual(moved?.cy ?? -1, target.y, accuracy: 0.0001)
+        }
+    }
+
+    @MainActor
+    func testEditorChromeDoesNotBlockControls() {
+        XCTAssertFalse(ControlEditorChrome.chromeBlocksControls)
+        let model = InputOverlayModel(specs: [spec("a")], persist: { _ in })
+        model.setEditing(true)
+        model.editorChromeCollapsed = true
+        model.selectSpec(id: "a")
+        model.moveSelected(to: CGPoint(x: 0.5, y: 0.5))
+        XCTAssertEqual(model.specs.first?.cx, 0.5)
+        XCTAssertEqual(model.specs.first?.cy, 0.5)
+    }
+
+    @MainActor
+    func testMenuLayoutIsSavedAndRestored() {
+        let suite = "com.khabat.tmnf.chrome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = GameChromeModel(defaults: defaults)
+        first.moveMenu(to: NormalizedPoint(x: 0.25, y: 0.75))
+        first.setMenuSize(0.18)
+        first.setMenuOpacity(0.6)
+
+        let second = GameChromeModel(defaults: defaults)
+        XCTAssertEqual(second.menuLayout.center.x, 0.25, accuracy: 0.001)
+        XCTAssertEqual(second.menuLayout.center.y, 0.75, accuracy: 0.001)
+        XCTAssertEqual(second.menuLayout.size, 0.18, accuracy: 0.001)
+        XCTAssertEqual(second.menuLayout.opacity, 0.6, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testTopBarPositionIsSavedWhenEnabled() {
+        let suite = "com.khabat.tmnf.chrome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = GameChromeModel(defaults: defaults)
+        XCTAssertTrue(first.topBarVisible)
+        first.moveTopBar(to: NormalizedPoint(x: 0.5, y: 0.9))
+
+        let second = GameChromeModel(defaults: defaults)
+        XCTAssertEqual(second.topBarLayout.center.x, 0.5, accuracy: 0.001)
+        XCTAssertEqual(second.topBarLayout.center.y, 0.9, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testMovingMenuOrTopBarNeverMovesOtherControls() {
+        let original = [spec("a"), spec("b", key: TmnfKeyCatalog.arrowLeft)]
+        let model = InputOverlayModel(specs: original, persist: { _ in })
+        let suite = "com.khabat.tmnf.chrome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let chrome = GameChromeModel(defaults: defaults)
+
+        chrome.moveMenu(to: NormalizedPoint(x: 0.1, y: 0.5))
+        chrome.setMenuSize(0.2)
+        chrome.moveTopBar(to: NormalizedPoint(x: 0.8, y: 0.2))
+
+        XCTAssertEqual(model.specs, original)
+    }
+
+    @MainActor
+    func testChromeEditingIsDraftUntilSaveAndCancelRestores() {
+        let suite = "com.khabat.tmnf.chrome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let chrome = GameChromeModel(defaults: defaults)
+        let savedMenu = chrome.menuLayout
+        let savedTopBar = chrome.topBarLayout
+
+        chrome.beginEditing()
+        chrome.moveMenu(to: NormalizedPoint(x: 0.4, y: 0.6))
+        chrome.moveTopBar(to: NormalizedPoint(x: 0.2, y: 0.2))
+        chrome.cancelEditing()
+        XCTAssertEqual(chrome.menuLayout, savedMenu)
+        XCTAssertEqual(chrome.topBarLayout, savedTopBar)
+        XCTAssertEqual(GameChromeModel(defaults: defaults).menuLayout, savedMenu)
+
+        chrome.beginEditing()
+        chrome.moveMenu(to: NormalizedPoint(x: 0.3, y: 0.7))
+        chrome.commitEditing()
+        XCTAssertEqual(GameChromeModel(defaults: defaults).menuLayout.center.x, 0.3, accuracy: 0.001)
+    }
+
+    @MainActor
     func testPerfReadoutPositionIsSaved() {
         let suite = "com.khabat.tmnf.perf.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
