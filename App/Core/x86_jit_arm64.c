@@ -2744,22 +2744,25 @@ int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_i
     if (!g_tmnf_guest_base) return 0;
     if (!jit_init() || !x86_jit_arm64_available()) return 0;
     uint8_t *code = g_tmnf_guest_base + 0x10000u;
-    memset(code, 0x90, 32);
+    for (int i = 0; i < 32; i++) code[i] = 0x90;
     uint32_t stop_eip = 0xFFFFFFFFu;
     if (mode == 0) {
         /* mov ecx,20000; L: dec ecx; jnz L */
         static const uint8_t kLoop[] = { 0xB9, 0x20, 0x4E, 0x00, 0x00, 0x49, 0x75, 0xFC };
-        memcpy(code, kLoop, sizeof(kLoop));
+        for (unsigned i = 0; i < sizeof(kLoop); i++) code[i] = kLoop[i];
     } else if (mode == 1) {
         static const uint8_t kBody[] = { 0x40, 0x40, 0xEB, 0xFC }; /* inc eax; inc eax; jmp -4 */
-        memcpy(code, kBody, sizeof(kBody));
+        for (unsigned i = 0; i < sizeof(kBody); i++) code[i] = kBody[i];
         stop_eip = 0x10000u; /* frame stop at the first instruction */
     } else {
         static const uint8_t kSelf[] = { 0xEB, 0xFE }; /* jmp $ */
-        memcpy(code, kSelf, sizeof(kSelf));
+        for (unsigned i = 0; i < sizeof(kSelf); i++) code[i] = kSelf[i];
     }
     CpuState c;
-    memset(&c, 0, sizeof(c));
+    {
+        uint8_t *zero = (uint8_t *)&c;
+        for (unsigned i = 0; i < sizeof(c); i++) zero[i] = 0;
+    }
     c.eflags = 0x202u;
     c.eip = 0x10000u;
     c.mem_limit = (uint32_t)g_tmnf_guest_size;
