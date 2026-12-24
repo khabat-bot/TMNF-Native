@@ -8,7 +8,7 @@ final class JitArm64Tests: XCTestCase {
         defer { mem.deallocate() }
         memset(mem, 0, memSize)
         let base = mem.assumingMemoryBound(to: UInt8.self)
-        XCTAssertTrue(tmnf_core_init(base, UInt32(memSize)))
+        XCTAssertTrue(tmnf_core_init(base, UInt32(memSize)) != 0)
 
         guard x86_jit_arm64_available() != 0 else {
             // Not arm64, or executable memory is not available (for example an
