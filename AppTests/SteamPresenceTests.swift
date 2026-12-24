@@ -800,7 +800,6 @@ final class SteamPresenceTests: XCTestCase {
             http: stub,
             deviceName: "TestDevice",
             pollTimeoutSeconds: 0.3,
-            savedSignIn: MemorySavedSignInStore(),
             log: { line in logs.append(line) }
         )
         _ = try await auth.begin(accountName: "test_user", password: "Secret123")
