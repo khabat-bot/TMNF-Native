@@ -417,6 +417,7 @@ static int jit_init(void) {
     if (J.inited) return J.available;
     J.inited = 1;
     jit_trace("init start", 0, 0);
+    jit_trace("init build", 3, 0); /* 3 = no x18 in emitted code */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
