@@ -161,7 +161,19 @@ void _start(void) {
     g_tmnf_guest_size = mem_size;
 
     static char log[4096];
+    int x86_jit_arm64_test_last_code(const uint8_t **out, uint32_t *len);
     int ok = tmnf_jit_arm64_self_test(log, sizeof(log));
+    {
+        const uint8_t *code = NULL; uint32_t clen = 0;
+        if (x86_jit_arm64_test_last_code(&code, &clen)) {
+            for (uint32_t i = 0; i < clen; i++) {
+                static const char hx[] = "0123456789abcdef";
+                char b[3] = { hx[code[i] >> 4], hx[code[i] & 15], 0 };
+                out(b);
+            }
+            out("\n");
+        }
+    }
     out(log);
     out("\n");
 

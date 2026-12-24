@@ -67,5 +67,6 @@ void x86_jit_arm64_test_force_unavailable(int on);
 int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_insns);
 void x86_jit_arm64_test_trace_start(void);
 int x86_jit_arm64_test_trace_contains(const char *needle);
+int x86_jit_arm64_test_last_code(const uint8_t **out, uint32_t *len);
 
 #endif

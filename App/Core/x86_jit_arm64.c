@@ -79,7 +79,8 @@ uint32_t x86_run(uint32_t max_steps);
 /* temporary register assignments */
 #define TBASE 8   /* scratch byte/word temps */
 #define TADDR 17  /* memory effective address / fault address */
-#define TSCR  18  /* scratch */
+/* NOTE: x18 (the old TSCR) is the reserved platform register on Apple arm64
+ * and must never be touched by emitted code; use memory/other temps instead. */
 
 #define C_REGS 19
 #define C_BASE 20
@@ -100,6 +101,7 @@ typedef struct JitTables {
     uint32_t pad0;              /* 284 */
     uint8_t *page_bitmap;       /* 288: self-modifying code page map */
     uint8_t *parity;            /* 296: PF_MASK per low byte value */
+    uint32_t inval_seen;        /* 304: set by a translating store, read at the exit */
 } JitTables;
 
 #define TBL_OFF_SUB      ((uint32_t)offsetof(JitTables, flags_sub))
@@ -110,6 +112,7 @@ typedef struct JitTables {
 #define TBL_OFF_LIM(n)   ((uint32_t)(offsetof(JitTables, lim1) + (uint32_t)(n) * 4u))
 #define TBL_OFF_BITMAP   ((uint32_t)offsetof(JitTables, page_bitmap))
 #define TBL_OFF_PARITY   ((uint32_t)offsetof(JitTables, parity))
+#define TBL_OFF_INVAL    ((uint32_t)offsetof(JitTables, inval_seen))
 
 static JitTables g_tables;
 static uint8_t g_parity[256];
@@ -281,6 +284,9 @@ typedef struct JitBlock {
 
 static uint8_t g_jit_page_bitmap[JIT_MAX_GUEST_PAGES];
 static JitBlock g_jit_blocks[JIT_BLOCK_SLOTS];
+
+static uint8_t *g_test_last_code = NULL;
+static uint32_t g_test_last_len = 0;
 
 static struct {
     int inited;
@@ -998,8 +1004,9 @@ static void em_store_mem(Ctx *x, uint32_t size, int rs) {
     EM(x, enc_ldr64_imm(16, C_TAB, TBL_OFF_BITMAP));
     EM(x, enc_lsr_imm(15, TADDR, 12));
     EM(x, enc_ldst_reg(0, 1, 15, 16, 15, OPT_UXTW, 0));
-    EM(x, enc_cbz(0, 0, 15, 8));            /* skip next if not translated */
-    EM(x, enc_movz(0, TSCR, 1, 0));         /* w18 = 1 */
+    EM(x, enc_cbz(0, 0, 15, 12));           /* skip the two stores if not translated */
+    EM(x, enc_movz(0, 15, 1, 0));
+    EM(x, enc_str32_imm(15, C_TAB, TBL_OFF_INVAL));
 }
 
 /* ------------------------------------------------ flag materialisation --- */
@@ -1239,7 +1246,9 @@ static void em_prologue(Ctx *x) {
     EM(x, enc_logical_reg(1, 0, 1, C_BASE, 31, 1, 0, 0));
     EM(x, enc_logical_reg(1, 0, 1, C_TAB, 31, 2, 0, 0));
     for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
-    EM(x, enc_movz(0, TSCR, 0, 0)); /* no self-modifying store seen yet */
+    /* no self-modifying store seen yet (flag lives in g_tables, not x18:
+     * x18 is the reserved platform register on Apple arm64) */
+    EM(x, enc_str32_imm(31, C_TAB, TBL_OFF_INVAL));
 }
 
 static void em_update_counts(Ctx *x, uint32_t n) {
@@ -2589,7 +2598,8 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
         }
         if (x.did_store && !x.terminal) {
             int il = new_label(&x);
-            em_cbz_fix(&x, 0, 1, TSCR, il); /* cbnz w18, inval stub */
+            EM(&x, enc_ldr32_imm(16, C_TAB, TBL_OFF_INVAL));
+            em_cbz_fix(&x, 0, 1, 16, il); /* cbnz w16, inval stub */
             JitStub *s = &x.inval_stubs[x.ninval_stubs++];
             s->label = il;
             s->eip = after;
@@ -2626,7 +2636,8 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
         int skip = new_label(&x), done = new_label(&x);
         EM(&x, enc_addsub_imm(1, 1, 0, 31, 0, JEXIT_FAULT, 0)); /* cmp w0, #2 */
         em_bc_fix(&x, COND_EQ, skip);
-        em_cbz_fix(&x, 0, 0, TSCR, done);
+        EM(&x, enc_ldr32_imm(16, C_TAB, TBL_OFF_INVAL));
+        em_cbz_fix(&x, 0, 0, 16, done);
         EM(&x, enc_movz(0, 0, JEXIT_INVALIDATE, 0));
         bind_label(&x, done);
         bind_label(&x, skip);
@@ -2645,6 +2656,8 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     uint8_t *dst = jit_chunk_take(len);
     if (!dst) return NULL;
     __builtin_memcpy(dst, tmp, len);
+    g_test_last_code = dst;
+    g_test_last_len = len;
     if (jit_chunk_seal() != 0) return NULL;
 
     uint32_t p0 = eip >> 12, p1 = (next_eip - 1u) >> 12;
@@ -2690,6 +2703,12 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
 
 /* ------------------------------------------------------------ dispatcher - */
 static int g_jit_test_threshold = 0;
+int x86_jit_arm64_test_last_code(const uint8_t **out, uint32_t *len) {
+    if (!g_test_last_code) return 0;
+    if (out) *out = g_test_last_code;
+    if (len) *len = g_test_last_len;
+    return 1;
+}
 
 static int jit_hot_hit(uint32_t eip, uint16_t threshold) {
     uint32_t h = (eip * 2654435761u) & (JIT_HOT_SLOTS - 1u);
@@ -3345,6 +3364,19 @@ static const JitTestInit kInitStackArgs = {
       { 0x003FF008u, 0x22222222u }, { 0x003FF00Cu, 0x33333333u },
       { 0x00408000u, 0x000000F4u } } };
 
+static uint8_t kCodeTestJne[0x4D] = {
+    0x8B,0x54,0x24,0x04,             /* mov edx,[esp+4] */
+    0x8B,0x4C,0x24,0x08,             /* mov ecx,[esp+8] */
+    0xF7,0xC2,0x03,0x00,0x00,0x00,   /* test edx,3 */
+    0x75,0x3C,                       /* jne +0x3C */
+    /* rest zero except a HLT at +0x4C below */
+};
+static const uint8_t kCodeTestJneEnd[1] = { 0xF4 };
+static const JitTestInit kInitTestJne = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 3,
+    { { 0x003FF004u, 0xFFFFFFFFu }, { 0x003FF008u, 0x12345678u },
+      { 0x0040004Cu, 0x000000F4u } } };
+
 static const JitTest kTests[] = {
     { "cmpx-mini", kCodeCmpx, sizeof(kCodeCmpx), &kInitCmpx, 32, 1, 0, 0 },
     { "xadd-mini", kCodeXadd, sizeof(kCodeXadd), &kInitXadd, 16, 1, 0, 0 },
@@ -3363,6 +3395,7 @@ static const JitTest kTests[] = {
     { "fault-push-esp", kCodeFaultPush, sizeof(kCodeFaultPush), &kInitFaultPush, 16, 1, 0, 0 },
     { "smc-invalidate", kCodeSmc, sizeof(kCodeSmc), &kInitSmc, 32, 1, 0, 1 },
     { "stack-args-ret", kCodeStackArgs, sizeof(kCodeStackArgs), &kInitStackArgs, 16, 1, 0, 0 },
+    { "test-jne", kCodeTestJne, sizeof(kCodeTestJne), &kInitTestJne, 16, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
