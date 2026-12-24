@@ -212,6 +212,87 @@ final class GameScreenChromeTests: XCTestCase {
     }
 
     @MainActor
+    func testEditorViewsCanBeMovedAndTheirPositionsAreSaved() {
+        let suite = "com.khabat.tmnf.chrome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = GameChromeModel(defaults: defaults)
+        XCTAssertEqual(first.editorChrome, .defaultLayout)
+        first.moveEditorHeader(to: NormalizedPoint(x: 0.2, y: 0.3))
+        first.moveEditorPanel(to: NormalizedPoint(x: 0.8, y: 0.7))
+
+        let second = GameChromeModel(defaults: defaults)
+        XCTAssertEqual(second.editorChrome.headerCenter.x, 0.2, accuracy: 0.001)
+        XCTAssertEqual(second.editorChrome.headerCenter.y, 0.3, accuracy: 0.001)
+        XCTAssertEqual(second.editorChrome.panelCenter.x, 0.8, accuracy: 0.001)
+        XCTAssertEqual(second.editorChrome.panelCenter.y, 0.7, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testMovingAnEditorViewFreesTheControlUnderItsOldPlace() {
+        let area = CGSize(width: 400, height: 800)
+        let headerSize = EditorChromeMetrics.headerSize
+        let oldPoint = CGPoint(x: 200, y: 56)
+        let defaultCenter = EditorChromeLayout.defaultLayout.headerCenter
+        XCTAssertTrue(
+            EditorChromeMetrics.covers(point: oldPoint, center: defaultCenter, size: headerSize, in: area),
+            "the default header should cover the top-center point"
+        )
+
+        let suite = "com.khabat.tmnf.chrome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let chrome = GameChromeModel(defaults: defaults)
+        chrome.beginEditing()
+        chrome.moveEditorHeader(to: NormalizedPoint(x: 0.5, y: 0.5))
+        chrome.commitEditing()
+
+        XCTAssertFalse(
+            EditorChromeMetrics.covers(
+                point: oldPoint,
+                center: chrome.editorChrome.headerCenter,
+                size: headerSize,
+                in: area
+            )
+        )
+
+        let model = InputOverlayModel(specs: [spec("blocked")], persist: { _ in })
+        model.setEditing(true)
+        model.selectSpec(id: "blocked")
+        model.moveSelected(to: CGPoint(x: oldPoint.x / area.width, y: oldPoint.y / area.height))
+        XCTAssertEqual(model.specs.first?.cx ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(model.specs.first?.cy ?? -1, 0.07, accuracy: 0.001)
+    }
+
+    func testEditorChromeViewsAreSmallAndCompact() {
+        XCTAssertTrue(EditorChromeMetrics.isSmall(EditorChromeMetrics.headerSize))
+        XCTAssertTrue(EditorChromeMetrics.isSmall(EditorChromeMetrics.panelSize))
+        XCTAssertLessThanOrEqual(EditorChromeMetrics.headerSize.height, 44)
+        XCTAssertLessThanOrEqual(EditorChromeMetrics.headerSize.width, 240)
+        XCTAssertLessThanOrEqual(EditorChromeMetrics.panelSize.width, 320)
+        XCTAssertLessThanOrEqual(EditorChromeMetrics.panelSize.height, 200)
+        XCTAssertLessThanOrEqual(EditorChromeMetrics.collapsedSize.width, 120)
+        XCTAssertLessThanOrEqual(EditorChromeMetrics.collapsedSize.height, 40)
+    }
+
+    @MainActor
+    func testEditorChromeDraftRestoresOnCancel() {
+        let suite = "com.khabat.tmnf.chrome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let chrome = GameChromeModel(defaults: defaults)
+
+        chrome.beginEditing()
+        chrome.moveEditorHeader(to: NormalizedPoint(x: 0.1, y: 0.1))
+        chrome.moveEditorPanel(to: NormalizedPoint(x: 0.9, y: 0.9))
+        chrome.cancelEditing()
+
+        XCTAssertEqual(chrome.editorChrome, .defaultLayout)
+        XCTAssertEqual(GameChromeModel(defaults: defaults).editorChrome, .defaultLayout)
+    }
+
+    @MainActor
     func testPerfReadoutPositionIsSaved() {
         let suite = "com.khabat.tmnf.perf.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
