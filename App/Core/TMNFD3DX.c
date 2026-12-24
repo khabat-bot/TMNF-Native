@@ -429,14 +429,14 @@ static int emit_src(D3DXAsm *a, const AsmOperand *op) {
     return 1;
 }
 
-static int parse_number(D3DXAsm *a, int *idx, int *is_float, uint32_t *bits) {
+static int parse_number(D3DXAsm *a, int *idx, int as_float, uint32_t *bits) {
     int i = *idx;
     while (i < a->ntoks && is_punct(&a->toks[i], ",")) i++;
     int neg = 0;
     if (i < a->ntoks && is_punct(&a->toks[i], "-")) { neg = 1; i++; }
     if (i >= a->ntoks || a->toks[i].kind != 1) return 0;
     const char *s = a->toks[i].text;
-    if (is_float) {
+    if (as_float) {
         char *end = NULL;
         double v = strtod(s, &end);
         if (!end || *end != '\0') return 0;
@@ -2392,8 +2392,10 @@ static uint32_t d3dx_create_texture_from_rgba(uint32_t device, const uint8_t *rg
 
 static uint32_t d3dx_emit_stub_ret(uint32_t addr, uint32_t ret_bytes) {
     uint32_t p = addr;
+    /* thiscall: pop return address, 'this' and the explicit arguments */
+    uint32_t bytes = ret_bytes + 4u;
     d3dx_gw8(p++, 0x31u); d3dx_gw8(p++, 0xC0u); /* xor eax, eax */
-    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, (uint8_t)ret_bytes); d3dx_gw8(p++, (uint8_t)(ret_bytes >> 8));
+    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, (uint8_t)bytes); d3dx_gw8(p++, (uint8_t)(bytes >> 8));
     return p;
 }
 
@@ -2401,7 +2403,7 @@ static uint32_t d3dx_emit_stub_getptr(uint32_t addr, uint32_t obj_off) {
     uint32_t p = addr;
     d3dx_gw8(p++, 0x8Bu); d3dx_gw8(p++, 0x44u); d3dx_gw8(p++, 0x24u); d3dx_gw8(p++, 0x04u);
     d3dx_gw8(p++, 0x8Bu); d3dx_gw8(p++, 0x40u); d3dx_gw8(p++, (uint8_t)obj_off);
-    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, 0x00u); d3dx_gw8(p++, 0x00u);
+    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, 0x04u); d3dx_gw8(p++, 0x00u);
     return p;
 }
 
@@ -2415,7 +2417,7 @@ static uint32_t d3dx_emit_stub_getdesc(uint32_t addr, uint32_t version, uint32_t
     d3dx_gw8(p++, 0xC7u); d3dx_gw8(p++, 0x40u); d3dx_gw8(p++, 0x08u);
     for (int i = 0; i < 4; i++) d3dx_gw8(p++, (uint8_t)(constants >> (i * 8)));
     d3dx_gw8(p++, 0x31u); d3dx_gw8(p++, 0xC0u);
-    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, 0x04u); d3dx_gw8(p++, 0x00u);
+    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, 0x08u); d3dx_gw8(p++, 0x00u);
     return p;
 }
 
@@ -3258,11 +3260,8 @@ int tmnf_d3dx_self_test_surface(char *log, size_t log_cap) {
         hr = d3dx_test_dispatch("D3DXSaveSurfaceToFileInMemory", a, 5, dlog, sizeof(dlog));
         uint32_t buf = d3dx_gr32(pp_buf);
         if (hr != 0u || !buf) { save_ok = 0; break; }
-        uint32_t outptr = tmnf_win32_heap_alloc(4u, 1);
-        memset(a, 0, sizeof(a)); a[0] = outptr;
-        (void)d3dx_d3d9_call(buf, 3u, a, 1);
-        uint32_t p = d3dx_gr32(outptr);
         memset(a, 0, sizeof(a));
+        uint32_t p = d3dx_d3d9_call(buf, 3u, a, 0);
         uint32_t sz = d3dx_d3d9_call(buf, 4u, a, 0);
         if (!p || !sz) { save_ok = 0; break; }
         const uint8_t *d = g_tmnf_guest_base + p;
