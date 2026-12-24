@@ -346,7 +346,7 @@ final class SteamCMClient {
         // Log the first frames: the next phone log then shows whether the
         // server answers at all, and which message came inside a Multi.
         if innerOfMulti {
-            if innerLogged < 8 {
+            if innerLogged < 16 {
                 innerLogged += 1
                 log("CM: frame EMsg=1 -> inner \(message.rawEMsg) (\(data.count) bytes)")
             }
@@ -355,12 +355,20 @@ final class SteamCMClient {
             log("CM: frame EMsg=\(message.rawEMsg) (\(data.count) bytes)")
         }
         if message.rawEMsg == SteamMessageCodec.multiEMsg {
-            if let parts = try? SteamMessageCodec.unpackMulti(message.body), !parts.isEmpty {
+            do {
+                let parts = try SteamMessageCodec.unpackMulti(message.body)
+                log("CM: multi unpacked \(parts.count) inner message(s) (\(message.body.count) body bytes)")
                 for part in parts {
                     handleMessageData(part, innerOfMulti: true)
                 }
-            } else {
-                log("CM: dropped a multi frame that did not unpack")
+            } catch {
+                let reason: String
+                if let presence = error as? SteamPresenceError, case .protobuf(let detail) = presence {
+                    reason = detail
+                } else {
+                    reason = "\(error)"
+                }
+                log("CM: dropped a multi frame that did not unpack: \(reason); body \(message.body.count) bytes starts \(SteamMessageCodec.hexPreview(message.body, max: 16))")
             }
             return
         }

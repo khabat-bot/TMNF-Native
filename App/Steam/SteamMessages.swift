@@ -69,9 +69,13 @@ enum SteamMessageCodec {
     static let multiEMsg: UInt32 = 1
 
     /// Unpacks a CMsgMulti body into the raw inner messages. The body holds
-    /// size_unzipped (1) and message_body (2); when size_unzipped is set the
-    /// body is zlib-compressed. Each inner entry is u32 length + message.
+    /// size_unzipped (1) and message_body (2). When size_unzipped is set,
+    /// message_body is gzip-compressed (Steam's CMsgMulti uses GZipStream);
+    /// a zlib stream is accepted too. Each inner entry is u32 little-endian
+    /// length + message. Throws with the sizes and first bytes on failure so
+    /// a phone log alone shows what was wrong.
     static func unpackMulti(_ body: Data) throws -> [Data] {
+        let bodyPreview = hexPreview(body, max: 16)
         var reader = SteamProtoReader(body)
         var sizeUnzipped: UInt32 = 0
         var payload = Data()
@@ -83,41 +87,112 @@ enum SteamMessageCodec {
             }
         }
         if sizeUnzipped > 0, !payload.isEmpty {
-            payload = try inflate(payload, expected: Int(sizeUnzipped))
+            payload = try inflateMulti(payload, expected: Int(sizeUnzipped))
+        }
+        guard !payload.isEmpty else {
+            throw SteamPresenceError.protobuf(
+                "multi payload empty (size_unzipped=\(sizeUnzipped), body=\(body.count) bytes, starts \(bodyPreview))"
+            )
         }
         var messages: [Data] = []
         var offset = 0
-        while offset + 4 <= payload.count {
+        while offset < payload.count {
+            guard offset + 4 <= payload.count else {
+                throw SteamPresenceError.protobuf(
+                    "multi missing inner size at offset \(offset) of \(payload.count)-byte payload; payload starts \(hexPreview(payload, max: 16))"
+                )
+            }
             let raw = payload.withUnsafeBytes {
                 $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
             }
             let length = Int(UInt32(littleEndian: raw))
             offset += 4
-            guard length >= 0, offset + length <= payload.count else { break }
+            guard length > 0, offset + length <= payload.count else {
+                throw SteamPresenceError.protobuf(
+                    "multi inner length \(length) at offset \(offset - 4) does not fit \(payload.count)-byte payload; inner sizes=\(innerSizePreview(payload)); payload starts \(hexPreview(payload, max: 16))"
+                )
+            }
             messages.append(payload.subdata(in: offset..<(offset + length)))
             offset += length
+        }
+        guard !messages.isEmpty else {
+            throw SteamPresenceError.protobuf(
+                "multi has no inner messages (size_unzipped=\(sizeUnzipped), payload=\(payload.count) bytes)"
+            )
         }
         return messages
     }
 
-    private static func inflate(_ data: Data, expected: Int) throws -> Data {
-        var output = Data(count: max(expected, 64))
-        var outputLength = uLongf(output.count)
-        let status = output.withUnsafeMutableBytes { outBuf in
-            data.withUnsafeBytes { inBuf in
-                uncompress(
-                    outBuf.baseAddress?.assumingMemoryBound(to: Bytef.self),
-                    &outputLength,
-                    inBuf.baseAddress?.assumingMemoryBound(to: Bytef.self),
-                    uLong(data.count)
-                )
+    /// First bytes of a body as hex, for unpack failure logs.
+    static func hexPreview(_ data: Data, max: Int = 24) -> String {
+        data.prefix(max).map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
+
+    /// Candidate inner size fields (u32 little-endian) for failure logs.
+    private static func innerSizePreview(_ payload: Data) -> String {
+        var sizes: [String] = []
+        var offset = 0
+        while offset + 4 <= payload.count && sizes.count < 4 {
+            let raw = payload.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            }
+            let length = Int(UInt32(littleEndian: raw))
+            sizes.append(String(length))
+            if length > 0, offset + 4 + length <= payload.count {
+                offset += 4 + length
+            } else {
+                offset += 4
             }
         }
-        guard status == Z_OK else {
-            throw SteamPresenceError.protobuf("multi inflate failed")
+        return "[" + sizes.joined(separator: ", ") + "]"
+    }
+
+    /// Inflates a CMsgMulti body: gzip first (what Steam sends), then zlib.
+    private static func inflateMulti(_ data: Data, expected: Int) throws -> Data {
+        let gzip = inflateStream(data, windowBits: 15 + 16)
+        if let output = gzip.data, !output.isEmpty { return output }
+        let zlib = inflateStream(data, windowBits: 15)
+        if let output = zlib.data, !output.isEmpty { return output }
+        throw SteamPresenceError.protobuf(
+            "multi inflate failed (size_unzipped=\(expected), payload=\(data.count) bytes, starts \(hexPreview(data, max: 10)), gzip status=\(gzip.status), zlib status=\(zlib.status))"
+        )
+    }
+
+    /// One streaming inflate (windowBits 15+16 = gzip, 15 = zlib).
+    private static func inflateStream(_ data: Data, windowBits: Int32) -> (data: Data?, status: Int32) {
+        guard !data.isEmpty else { return (nil, Z_DATA_ERROR) }
+        var stream = z_stream()
+        let initStatus = inflateInit2_(
+            &stream,
+            windowBits,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        guard initStatus == Z_OK else { return (nil, initStatus) }
+        defer { inflateEnd(&stream) }
+        var output = Data()
+        var chunk = [UInt8](repeating: 0, count: 16 * 1024)
+        var status: Int32 = Z_OK
+        data.withUnsafeBytes { inBuf in
+            guard let base = inBuf.baseAddress else { return }
+            stream.next_in = UnsafeMutablePointer(mutating: base.assumingMemoryBound(to: Bytef.self))
+            stream.avail_in = uInt(data.count)
+            repeat {
+                let produced = chunk.withUnsafeMutableBufferPointer { outBuf -> Int in
+                    stream.next_out = outBuf.baseAddress
+                    stream.avail_out = uInt(outBuf.count)
+                    status = inflate(&stream, Z_NO_FLUSH)
+                    return outBuf.count - Int(stream.avail_out)
+                }
+                if produced > 0 {
+                    output.append(contentsOf: chunk[0..<produced])
+                }
+                if status == Z_STREAM_END { break }
+                if status != Z_OK && status != Z_BUF_ERROR { break }
+                if stream.avail_in == 0 && produced == 0 { break }
+            } while true
         }
-        output.removeSubrange(Int(outputLength)..<output.count)
-        return output
+        return (status == Z_STREAM_END ? output : nil, status)
     }
 
     /// SteamID for pre-logon messages: universe Public, type Individual,
