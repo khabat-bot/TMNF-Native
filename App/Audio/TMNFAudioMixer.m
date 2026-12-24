@@ -113,6 +113,8 @@ void tmnf_audio_backend_log(NSString *text) {
     NSString *key = [self formatKeyFor:format];
     if (src.connected && [src.formatKey isEqualToString:key]) return YES;
     @try {
+        BOOL restart = self.running || self.engine.isRunning;
+        if (self.engine.isRunning) [self.engine stop];
         if (src.connected) {
             [self.engine disconnectNodeOutput:src.player];
             [self.engine disconnectNodeOutput:src.varispeed];
@@ -127,6 +129,18 @@ void tmnf_audio_backend_log(NSString *text) {
         [self.engine connect:src.varispeed to:self.engine.mainMixerNode format:format];
         src.connected = YES;
         src.formatKey = key;
+        if (restart) {
+            NSError *error = nil;
+            [self.engine prepare];
+            if (![self.engine startAndReturnError:&error] || !self.engine.isRunning) {
+                tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] connect restart failed: %@",
+                                        error.localizedDescription ?: @"not running"]);
+                self.running = NO;
+                src.connected = NO;
+                return NO;
+            }
+            self.running = YES;
+        }
         return YES;
     } @catch (NSException *ex) {
         tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] connect failed: %@", ex.reason ?: @"exception"]);

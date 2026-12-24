@@ -16,7 +16,7 @@ final class AudioSelfTestTests: XCTestCase {
         // the backend (not fall back to silent mode because the player was
         // disconnected from a stopped engine).
         if result.engineRunning {
-            XCTAssertTrue(result.logLines.contains(where: { $0.contains("source 1 start:") }),
+            XCTAssertTrue(result.logLines.contains(where: { $0.contains(" start: buffer=") }),
                           result.logLines.joined(separator: "\n"))
             XCTAssertFalse(result.logLines.contains(where: { $0.contains("backend refused") }),
                            result.logLines.joined(separator: "\n"))
