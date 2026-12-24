@@ -2353,6 +2353,10 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
         out->neg = 0;
         return 1;
     }
+    if (strcasecmp(name, "GbxSampler") == 0 && n >= 1) {
+        *out = args[0];
+        return 1;
+    }
     return h_fail(h, "unsupported HLSL function '%s'", name);
 }
 static int h_parse_const_index(HlslCtx *h, int *out) {
