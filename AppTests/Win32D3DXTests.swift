@@ -310,6 +310,7 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("s5_ok=1"), log)
         XCTAssertTrue(log.contains("xlate_ok=5"), log)
         XCTAssertTrue(log.contains("samplers_ok=5"), log)
+        XCTAssertTrue(log.contains("output_ok=5"), log)
         XCTAssertTrue(log.contains("broken_ok=1"), log)
         XCTAssertTrue(log.contains("esp_ok=1"), log)
         XCTAssertTrue(log.contains("log_ok=1"), log)
@@ -349,6 +350,33 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("elem_ok=1"), log)
         XCTAssertTrue(log.contains("setdefaults_ok=1"), log)
         XCTAssertTrue(log.contains("release_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+    }
+
+    func testD3DXShaderSemanticsAndCTABAfterHeapActivity() {
+        // 0.16.4: D3DXGetShaderInputSemantics/OutputSemantics always fill the
+        // caller's array even when *pCount still holds the previous sampler
+        // count, and sampler/constant names stay valid pointers into their
+        // buffers after HeapAlloc activity.
+        var buf = [CChar](repeating: 0, count: 4096)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_semantics_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX semantics self-test PASS"), log)
+        XCTAssertTrue(log.contains("compile_ok=1"), log)
+        XCTAssertTrue(log.contains("tokens_ok=1"), log)
+        XCTAssertTrue(log.contains("samplers_ok=1"), log)
+        XCTAssertTrue(log.contains("semantics_ok=1"), log)
+        XCTAssertTrue(log.contains("nullsem_ok=1"), log)
+        XCTAssertTrue(log.contains("outputsem_ok=1"), log)
+        XCTAssertTrue(log.contains("log_ok=1"), log)
+        XCTAssertTrue(log.contains("heap_ok=1"), log)
+        XCTAssertTrue(log.contains("names_after_heap_ok=1"), log)
+        XCTAssertTrue(log.contains("table_ok=1"), log)
+        XCTAssertTrue(log.contains("ct_names_ok=1"), log)
+        XCTAssertTrue(log.contains("ct_defaults_ok=1"), log)
         XCTAssertTrue(log.contains("esp_ok=1"), log)
     }
 }
