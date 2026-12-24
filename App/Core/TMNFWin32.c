@@ -8347,3 +8347,348 @@ int tmnf_win32_d3dx_hlsl_self_test(char *log, size_t log_cap) {
     t_d3dx_guest_end(temp, saved_base, saved_size);
     return pass;
 }
+
+
+
+/* 0.16.2: the game's five real HLSL ps_2_0 pixel shaders. Each one must
+ * compile through D3DXCompileShader to ps_2_0 bytecode (0xFFFF0200 ... END)
+ * and translate through TMNFShader.c to Metal. */
+int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX hlsl real self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    static char wlog[65536];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+    uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
+
+    static const char shader1[] =
+        "struct PS_INPUT {\n"
+        "\tfloat4 Color0\t\t\t: COLOR0;\n"
+        "\tfloat4 TcShadowBuffer\t: TEXCOORD0;\n"
+        "\tfloat1 TcShadowIntens\t: TEXCOORD1;\n"
+        "};\n"
+        "struct PS_OUTPUT {float4 Color\t: COLOR0;};\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT v,\n"
+        "\tuniform sampler2D\tMapShadowBuffer,\n"
+        "\tuniform sampler2D\tMapGrayShade,\n"
+        "\tuniform float4\t\tOneMinusLightIntens : register(c0)=float4(0,0,0,1))\n"
+        "{\n"
+        "\tPS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "\tbool\tInLight = tex2Dproj(MapShadowBuffer, v.TcShadowBuffer).x>v.TcShadowBuffer.z;\n"
+        "\tif (InLight) {\n"
+        "\t\tOutput.Color = float4(1,1,1,1);\n"
+        "\t}\n"
+        "\telse {\n"
+        "\t\tfloat\tFactor = 1-saturate(8*(v.Color0.r+OneMinusLightIntens.a));\n"
+        "\t\tOutput.Color  = Factor+OneMinusLightIntens;\n"
+        "\t\tOutput.Color += tex2D(MapGrayShade, v.TcShadowIntens.xx);\n"
+        "\t}\n"
+        "\treturn Output;\n"
+        "}\n";
+    static const char shader2[] =
+        "#include <Common.PHlsl.txt>\n"
+        "struct PS_INPUT {\n"
+        "\tfloat4 Color0\t\t\t: COLOR0;\n"
+        "\tfloat4 TcShadowBuffer\t: TEXCOORD0;\n"
+        "\tfloat1 TcShadowIntens\t: TEXCOORD1;\n"
+        "};\n"
+        "struct PS_OUTPUT {float4 Color\t: COLOR0;};\n"
+        "sampler2D\tMapShadowBuffer;\n"
+        "sampler2D\tMapGrayShade;\n"
+        "const fpart4\tOneMinusLightIntens : register(c0)=float4(0,0,0,1);\n"
+        "const fpart\tDistMaxSoft : register(c1)=0.3f;\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT v)\n"
+        "{\n"
+        "\tPS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "\tfloat4 DepthMask = tex2Dproj(MapShadowBuffer, v.TcShadowBuffer);\n"
+        "\tbool\tInLight = DepthMask.x>v.TcShadowBuffer.z;\n"
+        "\tif (InLight) {\n"
+        "\t\tOutput.Color = float4(1,1,1,1);\n"
+        "\t}\n"
+        "\telse {\n"
+        "\t\tfpart\tFactor = 1-saturate(8*(v.Color0.r+OneMinusLightIntens.a));\n"
+        "\t\tOutput.Color  = Factor+OneMinusLightIntens;\n"
+        "\t\tOutput.Color += tex2D(MapGrayShade, v.TcShadowIntens.xx);\n"
+        "\t\tfpart\tDelta = max(0.0001,v.TcShadowBuffer.z-DepthMask.x);\n"
+        "\t\tfpart\tMask = saturate(0.5 + (DepthMask.y-0.5)*max(1,DistMaxSoft/Delta));\n"
+        "\t\tOutput.Color = Output.Color + Mask*(1-Output.Color);\n"
+        "\t}\n"
+        "\treturn Output;\n"
+        "}\n";
+    static const char shader3[] =
+        "struct PS_INPUT {\n"
+        "\tfloat4 Color0\t\t\t: COLOR0;\n"
+        "\tfloat4 TcShadowBuffer\t: TEXCOORD0;\n"
+        "\tfloat1 TcShadowIntens\t: TEXCOORD1;\n"
+        "\tfloat2 TcAlpha\t\t\t: TEXCOORD2;\n"
+        "};\n"
+        "struct PS_OUTPUT {float4 Color\t: COLOR0;};\n"
+        "sampler2D\tMapShadowBuffer;\n"
+        "sampler2D\tMapGrayShade;\n"
+        "sampler2D\tMapAlpha;\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT v,\n"
+        "\tuniform float4\t\tOneMinusLightIntens : register(c0)=float4(0,0,0,1))\n"
+        "{\n"
+        "\tPS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "\tfloat\tAlpha = tex2D(MapAlpha, v.TcAlpha).a;\n"
+        "\tclip(Alpha-0.5f);\n"
+        "\tfloat4\tDepthMask = tex2Dproj(MapShadowBuffer, v.TcShadowBuffer);\n"
+        "\tbool\t\tInLight = DepthMask.x>v.TcShadowBuffer.z;\n"
+        "\tif (InLight) {\n"
+        "\t\tOutput.Color = float4(1,1,1,1);\n"
+        "\t}\n"
+        "\telse {\n"
+        "\t\tfloat\tFactor = 1-saturate(8*(v.Color0.r+OneMinusLightIntens.a));\n"
+        "\t\tOutput.Color  = Factor+OneMinusLightIntens;\n"
+        "\t\tOutput.Color += tex2D(MapGrayShade, v.TcShadowIntens.xx);\n"
+        "\t}\n"
+        "\treturn Output;\n"
+        "}\n";
+    static const char shader4[] =
+        "#include <Common.PHlsl.txt>\n"
+        "struct PS_INPUT {\n"
+        "\tfloat4 Color0\t\t\t: COLOR0;\n"
+        "\tfloat4 TcShadowBuffer\t: TEXCOORD0;\n"
+        "\tfloat1 TcShadowIntens\t: TEXCOORD1;\n"
+        "\tfloat2 TcAlpha\t\t\t: TEXCOORD2;\n"
+        "};\n"
+        "struct PS_OUTPUT {float4 Color\t: COLOR0;};\n"
+        "sampler2D\tMapShadowBuffer;\n"
+        "sampler2D\tMapGrayShade;\n"
+        "sampler2D\tMapAlpha;\n"
+        "const fpart4\tOneMinusLightIntens : register(c0)=float4(0,0,0,1);\n"
+        "const fpart\tDistMaxSoft : register(c1)=0.3f;\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT v)\n"
+        "{\n"
+        "\tPS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "\tfloat\tAlpha = tex2D(MapAlpha, v.TcAlpha).a;\n"
+        "\tclip(Alpha-0.5f);\n"
+        "\tfloat4 DepthMask = tex2Dproj(MapShadowBuffer, v.TcShadowBuffer);\n"
+        "\tbool\tInLight = DepthMask.x>v.TcShadowBuffer.z;\n"
+        "\tif (InLight) {\n"
+        "\t\tOutput.Color = float4(1,1,1,1);\n"
+        "\t}\n"
+        "\telse {\n"
+        "\t\tfpart\tFactor = 1-saturate(8*(v.Color0.r+OneMinusLightIntens.a));\n"
+        "\t\tOutput.Color  = Factor+OneMinusLightIntens;\n"
+        "\t\tOutput.Color += tex2D(MapGrayShade, v.TcShadowIntens.xx);\n"
+        "\t\tfpart\tDelta = max(0.0001,v.TcShadowBuffer.z-DepthMask.x);\n"
+        "\t\tfpart\tMask = saturate(0.5 + (DepthMask.y-0.5)*max(1,DistMaxSoft/Delta));\n"
+        "\t\tOutput.Color = Output.Color + Mask*(1-Output.Color);\n"
+        "\t}\n"
+        "\treturn Output;\n"
+        "}\n";
+    static const char shader5[] =
+        "struct PS_INPUT {\n"
+        "\tfloat4 Color0\t\t\t: COLOR0;\n"
+        "\tfloat4 TcShadowBuffer\t: TEXCOORD0;\n"
+        "\tfloat1 TcShadowIntens\t: TEXCOORD1;\n"
+        "};\n"
+        "struct PS_OUTPUT {float4 Color\t: COLOR0;};\n"
+        "const sampler2D MapShadowBuffer;\n"
+        "const sampler2D MapGrayShade;\n"
+        "const float4 OneMinusLightIntens : register(c0)=float4(0,0,0,1);\n"
+        "const float4 GbxShadowSoftCorners[4] : register(c1)={float4(0,0,0,0),float4(0,0,0,0),float4(0,0,0,0),float4(0,0,0,0)};\n"
+        "PS_OUTPUT Main(const PS_INPUT v)\n"
+        "{\n"
+        "\tPS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "#ifdef DShadow_NeedCmp\n"
+        "\tfloat ReceiverToOccluder = tex2Dproj(MapShadowBuffer, v.TcShadowBuffer).x-v.TcShadowBuffer.z;\n"
+        "\tbool InLight = ReceiverToOccluder>0;\n"
+        "#else\n"
+        "\tbool InLight = tex2Dproj(MapShadowBuffer, v.TcShadowBuffer).x;\n"
+        "#endif\n"
+        "\tif (InLight) {\n"
+        "\t\tOutput.Color = 1;\n"
+        "\t}\n"
+        "\telse {\n"
+        "\t\t// Here ReceiverToOccluder<0\n"
+        "\t\tOutput.Color = 0;\n"
+        "\t\t// SoftSize scale by ReceiverToOccluder does not work well (the dist. is always the min. Z, others Z are lost...)\n"
+        "\t\t// float MaxTcDelta = v.TcShadowBuffer.w*-ReceiverToOccluder;\n"
+        "\t\tfloat MaxTcDelta = v.TcShadowBuffer.w;\n"
+        "\t\tfloat4 TcCorners[4] = GbxShadowSoftCorners;\n"
+        "\t\tfloat4 TcDeltaLens = 0.5*MaxTcDelta;\n"
+        "\t\tfloat4 StepDelta = 0.5*MaxTcDelta;\n"
+        "\t\tfloat4 InLights;\n"
+        "\t\tconst int cDico = 3;\n"
+        "\t\tfor (int i=0; i<cDico; i++) {\n"
+        "\t\t\t// Faster if TcCorners & TcDeltaLens are in != RegisterSets\n"
+        "\t\t\t// /ex:\n"
+        "\t\t\t// TcCorners=const uniform => in cXX\n"
+        "\t\t\t// TcDeltaLens depend. of ReceiverToOccluder => in rXX\n"
+        "\t\t\t// => the following can use \"mad\"\n"
+        "\t\t\tfloat4 TcSamples[4] = {\n"
+        "\t\t\t\tv.TcShadowBuffer+TcCorners[0]*TcDeltaLens.x,\n"
+        "\t\t\t\tv.TcShadowBuffer+TcCorners[1]*TcDeltaLens.y,\n"
+        "\t\t\t\tv.TcShadowBuffer+TcCorners[2]*TcDeltaLens.z,\n"
+        "\t\t\t\tv.TcShadowBuffer+TcCorners[3]*TcDeltaLens.w,\n"
+        "\t\t\t};\n"
+        "#ifdef DShadow_NeedCmp\n"
+        "\t\t\tInLights.x = tex2Dproj(MapShadowBuffer, TcSamples[0]).x>v.TcShadowBuffer.z;\n"
+        "\t\t\tInLights.y = tex2Dproj(MapShadowBuffer, TcSamples[1]).x>v.TcShadowBuffer.z;\n"
+        "\t\t\tInLights.z = tex2Dproj(MapShadowBuffer, TcSamples[2]).x>v.TcShadowBuffer.z;\n"
+        "\t\t\tInLights.w = tex2Dproj(MapShadowBuffer, TcSamples[3]).x>v.TcShadowBuffer.z;\n"
+        "#else\n"
+        "\t\t\tInLights.x = tex2Dproj(MapShadowBuffer, TcSamples[0]).x;\n"
+        "\t\t\tInLights.y = tex2Dproj(MapShadowBuffer, TcSamples[1]).x;\n"
+        "\t\t\tInLights.z = tex2Dproj(MapShadowBuffer, TcSamples[2]).x;\n"
+        "\t\t\tInLights.w = tex2Dproj(MapShadowBuffer, TcSamples[3]).x;\n"
+        "#endif\n"
+        "\t\t\tStepDelta *= 0.5;\n"
+        "\t\t\tTcDeltaLens += InLights ? -StepDelta : +StepDelta;\n"
+        "\t\t}\n"
+        "\t\tfloat4 DistToEdges = TcDeltaLens;\n"
+        "\t\tfloat DistToEdge = min(DistToEdges.x, min(DistToEdges.y, min(DistToEdges.z, DistToEdges.w)));\n"
+        "\t\t// float DistToEdge = DistToEdges.w;\n"
+        "\t\tfloat DistToEdge01 = saturate(1-(DistToEdge)/(MaxTcDelta-StepDelta).x);\n"
+        "\t\tfloat Factor = 1-saturate(8*(v.Color0.x+OneMinusLightIntens.a));\n"
+        "\t\tfloat4 MinShadow = (Factor+OneMinusLightIntens);\n"
+        "\t\tMinShadow += tex2D(MapGrayShade, v.TcShadowIntens.xx);\n"
+        "\t\tOutput.Color = MinShadow + DistToEdge01*(1-MinShadow);\n"
+        "\t\t// Debug\n"
+        "\t\t// Output.Color = MinShadow;\n"
+        "\t\t// Output.Color = DistToEdge01;\n"
+        "\t\t// if ((InLights.x + InLights.y + InLights.z + InLights.w)%2)\n"
+        "\t\t// Output.Color += 0.3;\n"
+        "\t}\n"
+        "\treturn Output;\n"
+        "}\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT v) {return Main(v);}\n"
+        "ps_2_a PS_OUTPUT psMain(const PS_INPUT v) {return Main(v);}\n";
+    const char *sources[5] = { shader1, shader2, shader3, shader4, shader5 };
+    int shader_ok[5] = { 0, 0, 0, 0, 0 };
+    uint32_t src_ptr = 0x00370000u;
+    uint32_t fn_main = 0x00372000u, prof = 0x00372020u;
+    uint32_t pp_sh = 0x00373000u, pp_err = 0x00373004u;
+    t_d3dx_puts(fn_main, "psMain");
+    t_d3dx_puts(prof, "ps_2_0");
+    CpuState c;
+    uint32_t a[16];
+    int esp_ok = 1;
+    int xlate_ok = 0;
+    uint32_t first_tok = 0u, data_size = 0u;
+    static char msl[65536];
+    char detail[512] = "";
+    for (int which = 0; which < 5; which++) {
+        t_d3dx_puts(src_ptr, sources[which]);
+        memset(a, 0, sizeof(a));
+        gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+        a[0] = src_ptr; a[1] = (uint32_t)strlen(sources[which]);
+        a[4] = fn_main; a[5] = prof;
+        a[7] = pp_sh; a[8] = pp_err;
+        uint32_t hr = win_self_call(&c, th_compile, a, 10);
+        if (!t_d3dx_esp(&c, 10u)) esp_ok = 0;
+        uint32_t sh_obj = gr32(pp_sh), err_obj = gr32(pp_err);
+        uint32_t data_ptr = 0u, size = 0u;
+        int good = 0;
+        if (hr == 0u && sh_obj != 0xDEADBEEFu && sh_obj != 0u && err_obj == 0u &&
+            t_d3dx_buffer_abi(sh_obj, &data_ptr, &size) && data_ptr != 0u && size >= 8u) {
+            first_tok = gr32(data_ptr);
+            if (which == 0) data_size = size;
+            uint32_t last = gr32(data_ptr + size - 4u);
+            uint32_t ntok = size / 4u;
+            if (ntok > 4096u) ntok = 4096u;
+            static uint32_t host_tokens[4096];
+            for (uint32_t i = 0u; i < ntok; i++) host_tokens[i] = gr32(data_ptr + i * 4u);
+            int tex_ops = 0, proj_ops = 0, kill_ops = 0, cmp_ops = 0;
+            for (uint32_t i = 1u; i + 1u < ntok; i++) {
+                uint32_t inst = host_tokens[i];
+                uint32_t op = inst & 0xFFFFu;
+                if (op == 66u) { tex_ops++; if (inst & 0x00010000u) proj_ops++; }
+                else if (op == 65u) kill_ops++;
+                else if (op == 88u || op == 41u) cmp_ops++;
+            }
+            static char slog[512];
+            slog[0] = '\0';
+            msl[0] = '\0';
+            int tr = tmnf_translate_dx9_shader(host_tokens, ntok, 1,
+                                               msl, sizeof(msl), slog, sizeof(slog));
+            int shape_ok = 1;
+            if (which <= 3 && (tex_ops < 1 || proj_ops < 1)) shape_ok = 0;
+            if (which == 2 || which == 3) { if (kill_ops < 1) shape_ok = 0; }
+            if (which == 0 || which == 1 || which == 2 || which == 3) { if (cmp_ops < 1) shape_ok = 0; }
+            if (which == 4 && (cmp_ops < 1 || proj_ops < 1)) shape_ok = 0;
+            if (first_tok == 0xFFFF0200u && last == 0x0000FFFFu &&
+                tr && msl[0] != '\0' && shape_ok) {
+                good = 1;
+                xlate_ok++;
+            } else if (detail[0] == '\0') {
+                snprintf(detail, sizeof(detail), "shader %d: hr=0x%08X first=0x%08X last=0x%08X tr=%d tex=%d proj=%d kill=%d cmp=%d slog=%.120s",
+                         which + 1, hr, first_tok, last, tr, tex_ops, proj_ops, kill_ops, cmp_ops, slog);
+            }
+        } else if (detail[0] == '\0') {
+            char emsg[256] = "";
+            if (err_obj != 0u) {
+                uint32_t ep = 0u, es = 0u;
+                if (t_d3dx_buffer_abi(err_obj, &ep, &es) && ep != 0u && es > 0u) {
+                    uint32_t k = 0u;
+                    for (; k < es && k + 1u < sizeof(emsg); k++) {
+                        char ch = (char)gr8(ep + k);
+                        if (ch == '\n' || ch == '\r') break;
+                        emsg[k] = ch;
+                    }
+                    emsg[k] = '\0';
+                }
+            }
+            snprintf(detail, sizeof(detail), "shader %d: hr=0x%08X sh=0x%08X err=0x%08X %.180s",
+                     which + 1, hr, sh_obj, err_obj, emsg);
+        }
+        shader_ok[which] = good;
+    }
+    /* A broken HLSL source still fails with a null shader and an error buffer. */
+    static const char bad_src[] =
+        "struct PS_OUTPUT { float4 Color : COLOR0; };\n"
+        "ps_2_0 PS_OUTPUT psMain()\n"
+        "{\n"
+        "    PS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "    Output.Color = NoSuchVariable;\n"
+        "    return Output;\n"
+        "}\n";
+    t_d3dx_puts(src_ptr, bad_src);
+    memset(a, 0, sizeof(a));
+    gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+    a[0] = src_ptr; a[1] = (uint32_t)strlen(bad_src);
+    a[4] = fn_main; a[5] = prof;
+    a[7] = pp_sh; a[8] = pp_err;
+    uint32_t bad_hr = win_self_call(&c, th_compile, a, 10);
+    if (!t_d3dx_esp(&c, 10u)) esp_ok = 0;
+    int broken_ok = 0;
+    {
+        uint32_t err_obj = gr32(pp_err);
+        int eabi = 0;
+        if (err_obj != 0u && err_obj != 0xDEADBEEFu) {
+            uint32_t ep = 0u, es = 0u;
+            eabi = t_d3dx_buffer_abi(err_obj, &ep, &es);
+        }
+        broken_ok = (bad_hr == 0x8876086Cu && gr32(pp_sh) == 0u && eabi) ? 1 : 0;
+    }
+    int log_ok = 0;
+    {
+        int s_ok = 0, s_ver = 0, s_src = 0;
+        for (const char *p = wlog; (p = strstr(p, "-> S_OK bytes=")) != NULL; p++) s_ok++;
+        for (const char *p = wlog; (p = strstr(p, "version=0xFFFF0200")) != NULL; p++) s_ver++;
+        for (const char *p = wlog; (p = strstr(p, "D3DXCompileShader source")) != NULL; p++) s_src++;
+        log_ok = (s_ok >= 5 && s_ver >= 5 && s_src >= 6) ? 1 : 0;
+    }
+    int pass = (shader_ok[0] && shader_ok[1] && shader_ok[2] && shader_ok[3] &&
+                shader_ok[4] && xlate_ok == 5 && broken_ok && esp_ok && log_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX hlsl real self-test %s: s1_ok=%d s2_ok=%d s3_ok=%d s4_ok=%d s5_ok=%d "
+                 "xlate_ok=%d broken_ok=%d esp_ok=%d log_ok=%d version=0x%08X bytes=%u %.260s",
+                 pass ? "PASS" : "FAIL", shader_ok[0], shader_ok[1], shader_ok[2],
+                 shader_ok[3], shader_ok[4], xlate_ok, broken_ok, esp_ok, log_ok,
+                 first_tok, data_size, detail);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}

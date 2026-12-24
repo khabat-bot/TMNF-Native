@@ -289,4 +289,29 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("bad_null=1"), log)
         XCTAssertTrue(log.contains("version=0xFFFF0200"), log)
     }
+
+    func testD3DXCompileShaderRealGameShaders() {
+        // 0.16.2: all 5 of the game's real HLSL ps_2_0 pixel shaders compile
+        // through D3DXCompileShader to ps_2_0 bytecode (0xFFFF0200 ... END)
+        // and each compiled shader translates through TMNFShader.c to Metal.
+        // A broken HLSL source still fails with a null shader and an error
+        // buffer.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_hlsl_real_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX hlsl real self-test PASS"), log)
+        XCTAssertTrue(log.contains("s1_ok=1"), log)
+        XCTAssertTrue(log.contains("s2_ok=1"), log)
+        XCTAssertTrue(log.contains("s3_ok=1"), log)
+        XCTAssertTrue(log.contains("s4_ok=1"), log)
+        XCTAssertTrue(log.contains("s5_ok=1"), log)
+        XCTAssertTrue(log.contains("xlate_ok=5"), log)
+        XCTAssertTrue(log.contains("broken_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+        XCTAssertTrue(log.contains("log_ok=1"), log)
+        XCTAssertTrue(log.contains("version=0xFFFF0200"), log)
+    }
 }
