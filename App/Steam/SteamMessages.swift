@@ -84,7 +84,7 @@ enum SteamMessageCodec {
             }
         }
         if sizeUnzipped > 0, !payload.isEmpty {
-            payload = try inflate(payload, expected: Int(sizeUnzipped))
+            payload = try inflateMulti(payload, expected: Int(sizeUnzipped))
         }
         var messages: [Data] = []
         var offset = 0
@@ -111,7 +111,7 @@ enum SteamMessageCodec {
     }
 
     /// Inflates a CMsgMulti body: gzip first (what Steam sends), then zlib.
-    private static func inflate(_ data: Data, expected: Int) throws -> Data {
+    private static func inflateMulti(_ data: Data, expected: Int) throws -> Data {
         if let output = inflateStream(data, windowBits: 15 + 16), !output.isEmpty {
             return output
         }
