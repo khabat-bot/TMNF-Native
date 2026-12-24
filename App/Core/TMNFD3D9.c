@@ -518,6 +518,7 @@ static uint32_t d3d9_guest_alloc(uint32_t size) {
 }
 
 static void d3d9_free_d3dx_buffers(void);
+static void d3d9_free_extra_objects(void);
 
 static void d3d9_free_resources(void) {
     for (int i = 0; i < D3D9_MAX_TEX; i++) {
@@ -531,6 +532,7 @@ static void d3d9_free_resources(void) {
     memset(g_d3d9_vs, 0, sizeof(g_d3d9_vs));
     memset(g_d3d9_ps, 0, sizeof(g_d3d9_ps));
     d3d9_free_d3dx_buffers();
+    d3d9_free_extra_objects();
     g_d3d9_frame_vert_count = 0;
     g_d3d9_frame_draw_count = 0;
     g_d3d9_textures_created = 0;
@@ -1010,7 +1012,7 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                                                                   t->data_ptr, 0, 0);
                 }
                 if (out) gw32(out, t->surface_obj);
-                com_ret(c, 2u, 0u);
+                com_ret(c, 2u, t->surface_obj ? 0u : 0x8007000Eu);
                 return 1;
             }
             case 19u: {
@@ -1601,7 +1603,12 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
 
 #define D3D9_MAX_STATEMB 16
 #define D3D9_STATEMB_BASE (D3D9_PS_BASE + D3D9_MAX_PS * D3D9_RES_STRIDE)
-#define D3D9_MAX_QUERY 16
+/* 0.15.9 follow-up: the game creates and releases many occlusion queries;
+ * 16 slots ran out and CreateQuery then returned S_OK with a null out
+ * pointer (the 0x98B7E8 null deref). Release frees the slot now and the
+ * pool is large enough for a whole frame's queries (the low D3D9 object
+ * region has room for 1024 queries before the D3DX buffer objects). */
+#define D3D9_MAX_QUERY 1024
 #define D3D9_QUERY_BASE (D3D9_STATEMB_BASE + D3D9_MAX_STATEMB * D3D9_RES_STRIDE)
 #define D3D9_TYPE_STATEMB 9u
 #define D3D9_TYPE_QUERY 10u
@@ -1631,6 +1638,14 @@ static D3D9D3dxBuffer g_d3d9_d3dxbuf[D3D9_MAX_D3DXBUF];
 
 static void d3d9_free_d3dx_buffers(void) {
     memset(g_d3d9_d3dxbuf, 0, sizeof(g_d3d9_d3dxbuf));
+}
+
+/* State blocks and queries live in the same low guest region as the other
+ * D3D9 objects; clear them when the device is reset (a new startup run in
+ * the same app process starts from a clean device). */
+static void d3d9_free_extra_objects(void) {
+    memset(g_d3d9_sb, 0, sizeof(g_d3d9_sb));
+    memset(g_d3d9_query, 0, sizeof(g_d3d9_query));
 }
 
 uint32_t tmnf_d3d9_d3dx_create_buffer(const void *data, uint32_t size) {
@@ -1672,7 +1687,12 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
         if (!sb->used || sb->obj != this_ptr) return 0;
         if (slot == 0u) { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, this_ptr); com_ret(c, 2u, 0u); return 1; }
         if (slot == 1u) { sb->refs++; com_ret(c, 0u, (uint32_t)sb->refs); return 1; }
-        if (slot == 2u) { if (sb->refs > 0) sb->refs--; com_ret(c, 0u, (uint32_t)sb->refs); return 1; }
+        if (slot == 2u) {
+            if (sb->refs > 0) sb->refs--;
+            if (sb->refs == 0) sb->used = 0;
+            com_ret(c, 0u, (uint32_t)sb->refs);
+            return 1;
+        }
         if (slot == 3u) { uint32_t out = com_arg(c, 0); if (out) gw32(out, D3D9_DEV_OBJ); com_ret(c, 1u, 0u); return 1; }
         if (slot == 4u) { com_ret(c, 0u, 0u); return 1; }
         if (slot == 5u) { com_ret(c, 0u, 0u); return 1; }
@@ -1689,7 +1709,12 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
         if (!q->used || q->obj != this_ptr) return 0;
         if (slot == 0u) { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, this_ptr); com_ret(c, 2u, 0u); return 1; }
         if (slot == 1u) { q->refs++; com_ret(c, 0u, (uint32_t)q->refs); return 1; }
-        if (slot == 2u) { if (q->refs > 0) q->refs--; com_ret(c, 0u, (uint32_t)q->refs); return 1; }
+        if (slot == 2u) {
+            if (q->refs > 0) q->refs--;
+            if (q->refs == 0) q->used = 0;
+            com_ret(c, 0u, (uint32_t)q->refs);
+            return 1;
+        }
         if (slot == 3u) { uint32_t out = com_arg(c, 0); if (out) gw32(out, D3D9_DEV_OBJ); com_ret(c, 1u, 0u); return 1; }
         if (slot == 4u) { com_ret(c, 0u, q->qtype); return 1; }
         if (slot == 5u) { com_ret(c, 0u, 4u); return 1; }
@@ -1713,7 +1738,12 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
         if (!b->used || b->obj != this_ptr) return 0;
         if (slot == 0u) { uint32_t ppv = com_arg(c, 1); if (ppv) gw32(ppv, this_ptr); com_ret(c, 2u, 0u); return 1; }
         if (slot == 1u) { b->refs++; com_ret(c, 0u, (uint32_t)b->refs); return 1; }
-        if (slot == 2u) { if (b->refs > 0) b->refs--; com_ret(c, 0u, (uint32_t)b->refs); return 1; }
+        if (slot == 2u) {
+            if (b->refs > 0) b->refs--;
+            if (b->refs == 0) b->used = 0;
+            com_ret(c, 0u, (uint32_t)b->refs);
+            return 1;
+        }
         if (slot == 3u) { com_ret(c, 0u, b->data_ptr); return 1; }
         if (slot == 4u) { com_ret(c, 0u, b->data_size); return 1; }
         com_ret(c, 0u, 0u);
@@ -1862,6 +1892,21 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             com_ret(c, 1u, 0u);
             return 1;
         }
+        case 10u: com_ret(c, 3u, 0u); return 1;  /* SetCursorProperties */
+        case 11u: com_ret(c, 3u, 0u); return 1;  /* SetCursorPosition */
+        case 12u: com_ret(c, 1u, 1u); return 1;  /* ShowCursor -> previous TRUE */
+        case 13u: {                               /* CreateAdditionalSwapChain */
+            uint32_t out = com_arg(c, 1);
+            if (out) gw32(out, 0u);
+            com_ret(c, 2u, 0x80004001u);
+            return 1;
+        }
+        case 14u: {                               /* GetSwapChain */
+            uint32_t out = com_arg(c, 1);
+            if (out) gw32(out, 0u);
+            com_ret(c, 2u, 0x80004001u);
+            return 1;
+        }
         case 15u: com_ret(c, 0u, 1u); return 1;
         case 16u: {
             uint32_t pp = com_arg(c, 0);
@@ -1911,6 +1956,18 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                          w, h, fmt, lvls, obj);
             }
             com_ret(c, 8u, obj ? 0u : 0x8007000Eu);
+            return 1;
+        }
+        case 24u: {                               /* CreateVolumeTexture */
+            uint32_t out = com_arg(c, 7);
+            if (out) gw32(out, 0u);
+            com_ret(c, 9u, 0x80004001u);
+            return 1;
+        }
+        case 25u: {                               /* CreateCubeTexture */
+            uint32_t out = com_arg(c, 5);
+            if (out) gw32(out, 0u);
+            com_ret(c, 7u, 0x80004001u);
             return 1;
         }
         case 26u: {
@@ -1973,7 +2030,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 1u, 0u, 0u, 0u, 0, 0);
             if (out) gw32(out, obj);
             log_line("D3D9 CreateRenderTarget(%ux%u fmt=%u) -> 0x%08X\n", w, h, fmt, obj);
-            com_ret(c, 8u, 0u);
+            com_ret(c, 8u, obj ? 0u : 0x8007000Eu);
             return 1;
         }
         case 29u: {
@@ -1982,15 +2039,21 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 2u, 0u, 0u, 0u, 1, 0);
             if (out) gw32(out, obj);
             log_line("D3D9 CreateDepthStencilSurface(%ux%u fmt=%u) -> 0x%08X\n", w, h, fmt, obj);
-            com_ret(c, 8u, 0u);
+            com_ret(c, 8u, obj ? 0u : 0x8007000Eu);
             return 1;
         }
+        case 30u: com_ret(c, 4u, 0u); return 1;  /* UpdateSurface */
+        case 31u: com_ret(c, 2u, 0u); return 1;  /* UpdateTexture */
+        case 32u: com_ret(c, 2u, 0u); return 1;  /* GetRenderTargetData */
+        case 33u: com_ret(c, 2u, 0u); return 1;  /* GetFrontBufferData */
+        case 34u: com_ret(c, 5u, 0u); return 1;  /* StretchRect */
+        case 35u: com_ret(c, 3u, 0u); return 1;  /* ColorFill */
         case 36u: {
             uint32_t w = com_arg(c, 0), h = com_arg(c, 1), fmt = com_arg(c, 2);
             uint32_t pool = com_arg(c, 3), out = com_arg(c, 4);
             uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 0u, pool, 0u, 0u, 0, 0);
             if (out) gw32(out, obj);
-            com_ret(c, 6u, 0u);
+            com_ret(c, 6u, obj ? 0u : 0x8007000Eu);
             return 1;
         }
         case 37u: {
@@ -2108,6 +2171,27 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             com_ret(c, 1u, 0u);
             return 1;
         }
+        case 51u: com_ret(c, 2u, 0u); return 1;  /* SetLight */
+        case 52u: {                               /* GetLight */
+            uint32_t out = com_arg(c, 1);
+            if (out && guest_ok(out, 104u)) gzero(out, 104u);
+            com_ret(c, 2u, 0u);
+            return 1;
+        }
+        case 53u: com_ret(c, 2u, 0u); return 1;  /* LightEnable */
+        case 54u: {                               /* GetLightEnable */
+            uint32_t out = com_arg(c, 1);
+            if (out) gw32(out, 0u);
+            com_ret(c, 2u, 0u);
+            return 1;
+        }
+        case 55u: com_ret(c, 2u, 0u); return 1;  /* SetClipPlane */
+        case 56u: {                               /* GetClipPlane */
+            uint32_t out = com_arg(c, 1);
+            if (out && guest_ok(out, 16u)) gzero(out, 16u);
+            com_ret(c, 2u, 0u);
+            return 1;
+        }
         case 57u: {
             uint32_t st = com_arg(c, 0), val = com_arg(c, 1);
             if (st < 512u) d->render_state[st] = val;
@@ -2133,10 +2217,17 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 obj = g_d3d9_sb[idx].obj;
             }
             if (out) gw32(out, obj);
-            com_ret(c, kD3d9DevNargs[slot], 0u);
+            com_ret(c, kD3d9DevNargs[slot], obj ? 0u : 0x8007000Eu);
             return 1;
         }
         case 60u: com_ret(c, 0u, 0u); return 1;
+        case 62u: com_ret(c, 1u, 0u); return 1;  /* SetClipStatus */
+        case 63u: {                               /* GetClipStatus */
+            uint32_t out = com_arg(c, 0);
+            if (out && guest_ok(out, 8u)) gzero(out, 8u);
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
         case 64u: { uint32_t st = com_arg(c, 0), out = com_arg(c, 1); if (out) gw32(out, d->textures[st & 15u]); com_ret(c, 2u, 0u); return 1; }
         case 65u: { uint32_t st = com_arg(c, 0), val = com_arg(c, 1); if (st < 16u) d->textures[st] = val; com_ret(c, 2u, 0u); return 1; }
         case 66u: {
@@ -2166,6 +2257,32 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             return 1;
         }
         case 70u: { uint32_t out = com_arg(c, 0); if (out) gw32(out, 1u); com_ret(c, 1u, 0u); return 1; }
+        case 71u: com_ret(c, 2u, 0u); return 1;  /* SetPaletteEntries */
+        case 72u: {                               /* GetPaletteEntries */
+            uint32_t out = com_arg(c, 1);
+            if (out && guest_ok(out, 1024u)) gzero(out, 1024u);
+            com_ret(c, 2u, 0u);
+            return 1;
+        }
+        case 73u: com_ret(c, 1u, 0u); return 1;  /* SetCurrentTexturePalette */
+        case 74u: {                               /* GetCurrentTexturePalette */
+            uint32_t out = com_arg(c, 0);
+            if (out) gw32(out, 0u);
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
+        case 75u: com_ret(c, 1u, 0u); return 1;  /* SetScissorRect */
+        case 76u: {                               /* GetScissorRect */
+            uint32_t out = com_arg(c, 0);
+            if (out && guest_ok(out, 16u)) {
+                gw32(out + 0u, 0u);
+                gw32(out + 4u, 0u);
+                gw32(out + 8u, d->width);
+                gw32(out + 12u, d->height);
+            }
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
         case 77u: com_ret(c, 1u, 0u); return 1;
         case 78u: com_ret(c, 0u, 0u); return 1;
         case 79u: com_ret(c, 1u, 0u); return 1;
@@ -2214,6 +2331,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             com_ret(c, 8u, 0u);
             return 1;
         }
+        case 85u: com_ret(c, 6u, 0u); return 1;  /* ProcessVertices */
         case 86u: {
             uint32_t pElems = com_arg(c, 0), out = com_arg(c, 1);
             int idx = -1;
@@ -2241,7 +2359,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 obj = v->obj;
             }
             if (out) gw32(out, obj);
-            com_ret(c, 2u, 0u);
+            com_ret(c, 2u, obj ? 0u : 0x8007000Eu);
             return 1;
         }
         case 87u: d->vdecl_obj = com_arg(c, 0); d->fvf = 0u; com_ret(c, 1u, 0u); return 1;
@@ -2405,6 +2523,9 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             com_ret(c, 3u, 0u);
             return 1;
         }
+        case 115u: com_ret(c, 3u, 0u); return 1;  /* DrawRectPatch */
+        case 116u: com_ret(c, 3u, 0u); return 1;  /* DrawTriPatch */
+        case 117u: com_ret(c, 1u, 0u); return 1;  /* DeletePatch */
         case 118u: {
             uint32_t qtype = com_arg(c, 0), out = com_arg(c, 1);
             int idx = -1;
@@ -2419,7 +2540,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 obj = g_d3d9_query[idx].obj;
             }
             if (out) gw32(out, obj);
-            com_ret(c, 2u, 0u);
+            com_ret(c, 2u, obj ? 0u : 0x8007000Eu);
             return 1;
         }
         default: break;
@@ -2768,6 +2889,244 @@ done:
                      stage, draws, cap_w, saved_heap, tmnf_win32_heap_mark());
         }
     }
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.15.9 follow-up: dispatch a D3D9 vtable slot with the real COM stack
+ * layout ([esp]=ret, [esp+4]=this, [esp+8...]=args) and report eax/esp. */
+static int d3d9_test_call(CpuState *c, uint32_t this_ptr, uint32_t slot,
+                          const uint32_t *args, uint32_t nargs,
+                          uint32_t *eax_out, uint32_t *esp_out) {
+    const uint32_t e = 0x00100000u;
+    gzero(e, 0x40u + nargs * 4u);
+    gw32(e, 0x00001000u);
+    gw32(e + 4u, this_ptr);
+    for (uint32_t i = 0u; i < nargs; i++) gw32(e + 8u + i * 4u, args ? args[i] : 0u);
+    memset(c, 0, sizeof(*c));
+    c->gpr[REG_ESP] = e;
+    int h = tmnf_d3d9_dispatch_hle(c, (uint8_t)(0x80u + slot));
+    if (eax_out) *eax_out = c->gpr[REG_EAX];
+    if (esp_out) *esp_out = c->gpr[REG_ESP];
+    return h;
+}
+
+/* 0.15.9 (freemilk 10): every IDirect3DDevice9 call must pop exactly its
+ * stdcall arguments and set its out pointers. CreateQuery (slot 118) takes
+ * two args (type, ppQuery); the game's query pointer came back NULL once
+ * the small query pool filled up (Release never freed a slot) and the game
+ * called Issue on NULL at 0x0098B7E8. This self-test checks CreateQuery's
+ * stack balance and out pointer, filling the pool + a proper failure
+ * return, release/reuse, and the other device slots fixed in this step. */
+int tmnf_d3d9_device_dispatch_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 device dispatch self-test FAIL: no guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+
+    const uint32_t e = 0x00100000u;
+    CpuState c;
+    uint32_t a[16];
+    memset(a, 0, sizeof(a));
+    uint32_t eax = 0u, esp = 0u;
+
+    int query_ok = 0, pool_ok = 0, release_ok = 0, reuse_ok = 0, create_ok = 0;
+    uint32_t made = 0u, fail_hr = 0u;
+    int fail_null = 0;
+    uint32_t *qptrs = (uint32_t *)malloc(sizeof(uint32_t) * D3D9_MAX_QUERY);
+
+    /* CreateQuery(D3DQUERYTYPE_OCCLUSION, &out) with two arguments. */
+    uint32_t out_q = 0x00310000u;
+    gw32(out_q, 0xDEADBEEFu);
+    a[0] = 9u; a[1] = out_q;
+    int h = d3d9_test_call(&c, D3D9_DEV_OBJ, 118u, a, 2u, &eax, &esp);
+    uint32_t qobj = gr32(out_q);
+    if (h && eax == 0u && esp == e + 16u && qobj != 0u && guest_ok(qobj, 16u) &&
+        gr32(qobj + 4u) == D3D9_MAGIC && gr32(qobj + 8u) == D3D9_TYPE_QUERY) {
+        int listed = 0;
+        for (int i = 0; i < D3D9_MAX_QUERY; i++) {
+            if (g_d3d9_query[i].used && g_d3d9_query[i].obj == qobj && g_d3d9_query[i].qtype == 9u) { listed = 1; break; }
+        }
+        if (listed) {
+            /* query->Issue(D3DISSUE_END): slot 6 takes one argument. */
+            a[0] = 1u;
+            int h2 = d3d9_test_call(&c, qobj, 6u, a, 1u, &eax, &esp);
+            if (h2 && eax == 0u && esp == e + 12u) {
+                /* Release the query: slot 2 takes no args and frees the slot. */
+                int h3 = d3d9_test_call(&c, qobj, 2u, NULL, 0u, &eax, &esp);
+                query_ok = (h3 && eax == 0u && esp == e + 8u) ? 1 : 0;
+            }
+        }
+    }
+
+    /* Fill the whole query pool: each creation must set *out and balance
+     * esp; the next one must fail (not S_OK) and set *out to 0. */
+    if (qptrs) {
+        uint32_t out_pool = 0x00310010u;
+        int all_ok = 1;
+        for (uint32_t i = 0u; i < D3D9_MAX_QUERY; i++) {
+            gw32(out_pool, 0xDEADBEEFu);
+            a[0] = 9u; a[1] = out_pool;
+            h = d3d9_test_call(&c, D3D9_DEV_OBJ, 118u, a, 2u, &eax, &esp);
+            uint32_t Obj = gr32(out_pool);
+            if (!h || eax != 0u || esp != e + 16u || Obj == 0u ||
+                gr32(Obj + 8u) != D3D9_TYPE_QUERY) { all_ok = 0; break; }
+            qptrs[made++] = Obj;
+        }
+        if (all_ok && made == D3D9_MAX_QUERY) {
+            gw32(out_pool, 0xDEADBEEFu);
+            a[0] = 9u; a[1] = out_pool;
+            h = d3d9_test_call(&c, D3D9_DEV_OBJ, 118u, a, 2u, &eax, &esp);
+            fail_hr = eax;
+            fail_null = (gr32(out_pool) == 0u) ? 1 : 0;
+            pool_ok = (h && eax != 0u && fail_null && esp == e + 16u) ? 1 : 0;
+        }
+        /* Release all queries, then one more CreateQuery must succeed. */
+        release_ok = (made > 0u) ? 1 : 0;
+        for (uint32_t i = 0u; i < made; i++) {
+            h = d3d9_test_call(&c, qptrs[i], 2u, NULL, 0u, &eax, &esp);
+            if (!h || eax != 0u || esp != e + 8u) { release_ok = 0; break; }
+        }
+        if (release_ok) {
+            uint32_t out_reuse = 0x00310020u;
+            gw32(out_reuse, 0u);
+            a[0] = 8u; a[1] = out_reuse;
+            h = d3d9_test_call(&c, D3D9_DEV_OBJ, 118u, a, 2u, &eax, &esp);
+            uint32_t q2 = gr32(out_reuse);
+            reuse_ok = (h && eax == 0u && esp == e + 16u && q2 != 0u &&
+                        gr32(q2 + 8u) == D3D9_TYPE_QUERY) ? 1 : 0;
+            if (reuse_ok) (void)d3d9_test_call(&c, q2, 2u, NULL, 0u, &eax, &esp);
+        }
+        free(qptrs);
+    }
+
+    /* Device slots fixed in this step: no out pointers here, only the exact
+     * argument pop count and S_OK (ShowCursor returns its previous state). */
+    static const struct { uint32_t slot, nargs, eax; } kSimpleSlots[] = {
+        {10u, 3u, 0u}, {11u, 3u, 0u}, {12u, 1u, 1u}, {30u, 4u, 0u}, {31u, 2u, 0u},
+        {32u, 2u, 0u}, {33u, 2u, 0u}, {34u, 5u, 0u}, {35u, 3u, 0u}, {51u, 2u, 0u},
+        {53u, 2u, 0u}, {55u, 2u, 0u}, {62u, 1u, 0u}, {71u, 2u, 0u}, {73u, 1u, 0u},
+        {75u, 1u, 0u}, {85u, 6u, 0u}, {115u, 3u, 0u}, {116u, 3u, 0u}, {117u, 1u, 0u},
+    };
+    int simple_ok = 1;
+    for (size_t i = 0u; i < sizeof(kSimpleSlots) / sizeof(kSimpleSlots[0]); i++) {
+        memset(a, 0, sizeof(a));
+        h = d3d9_test_call(&c, D3D9_DEV_OBJ, kSimpleSlots[i].slot, a, kSimpleSlots[i].nargs, &eax, &esp);
+        if (!h || eax != kSimpleSlots[i].eax ||
+            esp != e + (2u + kSimpleSlots[i].nargs) * 4u) { simple_ok = 0; break; }
+    }
+
+    /* Out-parameter slots must write their output and pop exact args. */
+    int outs_ok = 1;
+    {
+        uint32_t pLight = 0x00310100u, pEnable = 0x00310200u, pPlane = 0x00310300u;
+        uint32_t pClip = 0x00310400u, pPal = 0x00310500u, pCurPal = 0x00310600u, pRect = 0x00310700u;
+        gzero(pLight, 104u); gzero(pEnable, 8u); gzero(pPlane, 16u);
+        gzero(pClip, 8u); gzero(pPal, 1024u); gzero(pCurPal, 4u); gzero(pRect, 16u);
+        memset(a, 0xEE, sizeof(a));
+        a[0] = 0u; a[1] = pLight;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 52u, a, 2u, &eax, &esp) || eax != 0u ||
+            esp != e + 16u || gr32(pLight) != 0u || gr32(pLight + 100u) != 0u) outs_ok = 0;
+        memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = pEnable;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 54u, a, 2u, &eax, &esp) || eax != 0u ||
+            esp != e + 16u || gr32(pEnable) != 0u) outs_ok = 0;
+        memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = pPlane;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 56u, a, 2u, &eax, &esp) || eax != 0u ||
+            esp != e + 16u || gr32(pPlane) != 0u || gr32(pPlane + 12u) != 0u) outs_ok = 0;
+        memset(a, 0, sizeof(a)); a[0] = pClip;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 63u, a, 1u, &eax, &esp) || eax != 0u ||
+            esp != e + 12u || gr32(pClip) != 0u || gr32(pClip + 4u) != 0u) outs_ok = 0;
+        memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = pPal;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 72u, a, 2u, &eax, &esp) || eax != 0u ||
+            esp != e + 16u || gr32(pPal) != 0u || gr32(pPal + 1020u) != 0u) outs_ok = 0;
+        memset(a, 0, sizeof(a)); a[0] = pCurPal;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 74u, a, 1u, &eax, &esp) || eax != 0u ||
+            esp != e + 12u || gr32(pCurPal) != 0u) outs_ok = 0;
+        memset(a, 0, sizeof(a)); a[0] = pRect;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 76u, a, 1u, &eax, &esp) || eax != 0u ||
+            esp != e + 12u || gr32(pRect) != 0u || gr32(pRect + 4u) != 0u ||
+            gr32(pRect + 8u) != 800u || gr32(pRect + 12u) != 600u) outs_ok = 0;
+    }
+
+    /* Creation slots that fail (E_NOTIMPL) must still pop all args and zero
+     * the out pointer; the ones that succeed must return a real object. */
+    int creates_ok = 1;
+    {
+        uint32_t out = 0x00310800u;
+        gw32(out, 0xDEADBEEFu); memset(a, 0, sizeof(a)); a[1] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 13u, a, 2u, &eax, &esp) ||
+            eax != 0x80004001u || esp != e + 16u || gr32(out) != 0u) creates_ok = 0;
+        gw32(out, 0xDEADBEEFu); memset(a, 0, sizeof(a)); a[1] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 14u, a, 2u, &eax, &esp) ||
+            eax != 0x80004001u || esp != e + 16u || gr32(out) != 0u) creates_ok = 0;
+        gw32(out, 0xDEADBEEFu); memset(a, 0, sizeof(a)); a[7] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 24u, a, 9u, &eax, &esp) ||
+            eax != 0x80004001u || esp != e + 44u || gr32(out) != 0u) creates_ok = 0;
+        gw32(out, 0xDEADBEEFu); memset(a, 0, sizeof(a)); a[5] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 25u, a, 7u, &eax, &esp) ||
+            eax != 0x80004001u || esp != e + 36u || gr32(out) != 0u) creates_ok = 0;
+
+        gw32(out, 0u); memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 59u, a, 2u, &eax, &esp) ||
+            eax != 0u || esp != e + 16u || gr32(out) == 0u ||
+            gr32(gr32(out) + 8u) != D3D9_TYPE_STATEMB) creates_ok = 0;
+        gw32(out, 0u); memset(a, 0, sizeof(a)); a[0] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 61u, a, 1u, &eax, &esp) ||
+            eax != 0u || esp != e + 12u || gr32(out) == 0u ||
+            gr32(gr32(out) + 8u) != D3D9_TYPE_STATEMB) creates_ok = 0;
+
+        uint32_t pElems = 0x00310A00u;
+        gzero(pElems, 16u);
+        gw8(pElems + 0u, 0xFFu);
+        gw8(pElems + 4u, 17u);
+        gw32(out, 0u); memset(a, 0, sizeof(a)); a[0] = pElems; a[1] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 86u, a, 2u, &eax, &esp) ||
+            eax != 0u || esp != e + 16u || gr32(out) == 0u ||
+            gr32(gr32(out) + 8u) != D3D9_TYPE_VDECL) creates_ok = 0;
+
+        gw32(out, 0u); memset(a, 0, sizeof(a));
+        a[0] = 4u; a[1] = 4u; a[2] = 21u; a[6] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 28u, a, 8u, &eax, &esp) ||
+            eax != 0u || esp != e + 40u || gr32(out) == 0u ||
+            gr32(gr32(out) + 8u) != D3D9_TYPE_SURF) creates_ok = 0;
+        gw32(out, 0u); memset(a, 0, sizeof(a));
+        a[0] = 4u; a[1] = 4u; a[2] = 75u; a[6] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 29u, a, 8u, &eax, &esp) ||
+            eax != 0u || esp != e + 40u || gr32(out) == 0u ||
+            gr32(gr32(out) + 8u) != D3D9_TYPE_SURF) creates_ok = 0;
+        gw32(out, 0u); memset(a, 0, sizeof(a));
+        a[0] = 4u; a[1] = 4u; a[2] = 21u; a[4] = out;
+        if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 36u, a, 6u, &eax, &esp) ||
+            eax != 0u || esp != e + 32u || gr32(out) == 0u ||
+            gr32(gr32(out) + 8u) != D3D9_TYPE_SURF) creates_ok = 0;
+    }
+
+    create_ok = simple_ok && outs_ok && creates_ok;
+    int pass = (query_ok && pool_ok && release_ok && reuse_ok && create_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 device dispatch self-test %s: query_ok=%d pool_ok=%d made=%u fail_hr=0x%08X "
+                 "fail_null=%d release_ok=%d reuse_ok=%d simple_ok=%d outs_ok=%d creates_ok=%d",
+                 pass ? "PASS" : "FAIL", query_ok, pool_ok, made, fail_hr,
+                 fail_null, release_ok, reuse_ok, simple_ok, outs_ok, creates_ok);
+    }
+    d3d9_reset_state();
     if (temp) {
         g_tmnf_guest_base = saved_base;
         g_tmnf_guest_size = saved_size;
