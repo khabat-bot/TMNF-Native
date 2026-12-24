@@ -1,5 +1,54 @@
 import SwiftUI
 
+/// Pure scroll decision so panels that fit their container never scroll.
+enum TMNFScrollPolicy {
+    static func needsScroll(content: CGFloat, available: CGFloat) -> Bool {
+        content > available + 1
+    }
+}
+
+/// Content that only becomes a `ScrollView` when it is taller than its
+/// container. Panels whose content fits stay fixed (no needless scrolling).
+struct TMNFAdaptiveScroll<Content: View>: View {
+    private let content: Content
+    @State private var contentHeight: CGFloat = 0
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            if TMNFScrollPolicy.needsScroll(content: contentHeight, available: geo.size.height) {
+                ScrollView(showsIndicators: false) {
+                    measured
+                }
+            } else {
+                measured
+            }
+        }
+    }
+
+    private var measured: some View {
+        content
+            .background(
+                GeometryReader { inner in
+                    Color.clear.preference(key: TMNFContentHeightKey.self, value: inner.size.height)
+                }
+            )
+            .onPreferenceChange(TMNFContentHeightKey.self) { height in
+                contentHeight = height
+            }
+    }
+}
+
+private struct TMNFContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// Shared design system for the app shell (`docs/UI_DESIGN_RULES.md`).
 /// One dark game look: blue-black backdrop, translucent cards, one blue
 /// accent, 8 pt spacing grid and 44 pt touch targets.
@@ -196,7 +245,7 @@ struct TMNFSheetScaffold<Content: View>: View {
         NavigationStack {
             ZStack {
                 TMNFBackdrop()
-                ScrollView {
+                TMNFAdaptiveScroll {
                     VStack(alignment: .leading, spacing: TMNFTheme.spacing) {
                         content
                     }

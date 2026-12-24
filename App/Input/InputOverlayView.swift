@@ -12,12 +12,26 @@ final class InputOverlayModel: ObservableObject {
     @Published var keyboardOpen = false
     @Published var keyboardText = ""
 
-    init(specs: [TouchButtonSpec] = TouchControlStore.load()) {
+    private let persist: ([TouchButtonSpec]) -> Void
+    /// The layout as it was when the editor opened; Cancel restores it.
+    private var originalSpecs: [TouchButtonSpec]?
+
+    init(
+        specs: [TouchButtonSpec] = TouchControlStore.load(),
+        persist: @escaping ([TouchButtonSpec]) -> Void = TouchControlStore.save
+    ) {
         self.specs = specs
+        self.persist = persist
     }
 
     func save() {
-        TouchControlStore.save(specs)
+        persist(specs)
+    }
+
+    /// Saves immediately only outside the layout editor; inside the editor
+    /// the changes are applied on Save and thrown away on Cancel.
+    private func persistIfNotEditing() {
+        if !editing { save() }
     }
 
     // MARK: Selection and editing
@@ -27,15 +41,36 @@ final class InputOverlayModel: ObservableObject {
         return specs.firstIndex(where: { $0.id == id })
     }
 
+    /// Opens (true) or saves (false) the layout editor. Entering the editor
+    /// keeps a copy of the current layout so Cancel can restore it.
     func setEditing(_ on: Bool) {
-        editing = on
         if on {
+            guard !editing else { return }
+            originalSpecs = specs
+            editing = true
             keyboardOpen = false
+        } else {
+            commitEditing()
         }
-        if !on {
-            selectedID = nil
-            save()
+    }
+
+    /// Applies the edited layout: the controls on the game screen stay where
+    /// they were, only their saved values change.
+    func commitEditing() {
+        originalSpecs = nil
+        editing = false
+        selectedID = nil
+        save()
+    }
+
+    /// Discards every change made in the layout editor.
+    func cancelEditing() {
+        if let originalSpecs {
+            specs = originalSpecs
         }
+        originalSpecs = nil
+        editing = false
+        selectedID = nil
     }
 
     /// Closes the on-screen keyboard (Close button, Done, Return or a tap
@@ -56,7 +91,7 @@ final class InputOverlayModel: ObservableObject {
         guard let index = selectedSpecIndex(), height > 0 else { return }
         let side = max(TouchControlLimits.minSide, min(TouchControlLimits.maxSide, CGFloat(points)))
         specs[index].size = side / height
-        save()
+        persistIfNotEditing()
     }
 
     func selectedOpacity() -> Double {
@@ -73,7 +108,15 @@ final class InputOverlayModel: ObservableObject {
             TouchControlLimits.minOpacity,
             min(TouchControlLimits.maxOpacity, CGFloat(value))
         )
-        save()
+        persistIfNotEditing()
+    }
+
+    /// Change the key and label of the selected button.
+    func setSelectedKey(_ key: TmnfKey) {
+        guard let index = selectedSpecIndex() else { return }
+        specs[index].keyName = key.name
+        specs[index].label = key.label
+        persistIfNotEditing()
     }
 
     func addKey(_ key: TmnfKey) {
@@ -89,20 +132,20 @@ final class InputOverlayModel: ObservableObject {
         )
         specs.append(spec)
         selectedID = spec.id
-        save()
+        persistIfNotEditing()
     }
 
     func deleteSelected() {
         guard let index = selectedSpecIndex() else { return }
         specs.remove(at: index)
         selectedID = nil
-        save()
+        persistIfNotEditing()
     }
 
     func resetLayout() {
         specs = TouchButtonSpec.defaults()
         selectedID = nil
-        save()
+        persistIfNotEditing()
     }
 
     /// Called by `ControlPadView` while a button is dragged in edit mode.

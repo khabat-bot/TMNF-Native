@@ -54,3 +54,18 @@ common mobile game-shell practice.
   card style and button styles. Do not hard-code new colors in views.
 - Same terminology everywhere: Start/Stop for the game, Connect/Disconnect
   for Steam, Import for game files.
+
+## Game screen
+
+- Play mode shows only what playing needs: the compact top bar (status and
+  Start/Stop) and the Menu button. Everything else (Edit controls, Frame rate,
+  Game files, Steam, Log, Diagnostics, Sound, top bar switch) lives in the
+  Menu, which is closed by default.
+- The top bar is a switch. With it off, only the Menu button stays visible.
+- Nothing overlays the play area unless the user opens it. The FPS readout is
+  an opt-in overlay with a selectable corner (top/bottom left/right).
+- Control editing is its own full-screen page: the controls stay in their
+  playing positions, Save applies the draft and Cancel restores the original
+  layout. Open menus never shift the controls.
+- Panels scroll only when their content does not fit; use
+  `TMNFAdaptiveScroll`/`TMNFScrollPolicy`.

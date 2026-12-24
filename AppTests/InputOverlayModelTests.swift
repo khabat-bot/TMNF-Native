@@ -7,7 +7,7 @@ import XCTest
 final class InputOverlayModelTests: XCTestCase {
     @MainActor
     func testCloseKeyboardEndsTypeMode() {
-        let model = InputOverlayModel(specs: [])
+        let model = InputOverlayModel(specs: [], persist: { _ in })
         model.keyboardOpen = true
         model.closeKeyboard()
         XCTAssertFalse(model.keyboardOpen)
@@ -15,7 +15,7 @@ final class InputOverlayModelTests: XCTestCase {
 
     @MainActor
     func testEnteringEditClosesTheKeyboard() {
-        let model = InputOverlayModel(specs: [])
+        let model = InputOverlayModel(specs: [], persist: { _ in })
         model.keyboardOpen = true
         model.setEditing(true)
         XCTAssertTrue(model.editing)
@@ -34,7 +34,7 @@ final class InputOverlayModelTests: XCTestCase {
             opacity: 1,
             tapOnly: false
         )
-        let model = InputOverlayModel(specs: [spec])
+        let model = InputOverlayModel(specs: [spec], persist: { _ in })
         model.selectedID = spec.id
 
         model.setSelectedSizePoints(80, height: 800)

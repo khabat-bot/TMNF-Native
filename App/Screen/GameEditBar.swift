@@ -1,27 +1,44 @@
 import SwiftUI
 
-/// Edit bar for the on-screen controls: drag a button to move it, change its
-/// size and opacity, delete it, add a key from the catalog, or reset the
-/// layout. It sits in the overlay column below the top bar, so it can never
-/// cover the top bar.
+/// Bottom editor bar shown on the control layout editor page. It never
+/// scrolls: the selected control's label, size, opacity and actions sit in
+/// two compact rows. The play screen is never shifted by this bar.
 struct GameEditBar: View {
     @ObservedObject var model: InputOverlayModel
     let height: CGFloat
-    @State private var showKeyPicker = false
+    let onAddKey: () -> Void
+    let onChangeKey: () -> Void
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if let index = model.selectedSpecIndex() {
-                    let spec = model.specs[index]
+        VStack(spacing: 8) {
+            if let index = model.selectedSpecIndex() {
+                let spec = model.specs[index]
+                HStack(spacing: 8) {
                     Text(spec.label)
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(TMNFTheme.textPrimary)
                         .lineLimit(1)
-                        .frame(minWidth: 30)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 36)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(TMNFTheme.surface)
+                        )
+
+                    Spacer(minLength: 4)
+
+                    Button("Change key") { onChangeKey() }
+                        .buttonStyle(.tmnfSecondary)
+
+                    Button("Delete") { model.deleteSelected() }
+                        .buttonStyle(.tmnfDestructive)
+                }
+
+                HStack(spacing: 8) {
                     Text("Size")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.85))
+                        .font(.caption)
+                        .foregroundStyle(TMNFTheme.textSecondary)
+                        .frame(width: 34, alignment: .leading)
                     Slider(
                         value: Binding(
                             get: { model.selectedSizePoints(height: height) },
@@ -29,10 +46,18 @@ struct GameEditBar: View {
                         ),
                         in: Double(TouchControlLimits.minSide)...Double(TouchControlLimits.maxSide)
                     )
-                    .frame(width: 110)
+                    .tint(TMNFTheme.accent)
+                    Text("\(Int(model.selectedSizePoints(height: height).rounded())) pt")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(TMNFTheme.textSecondary)
+                        .frame(width: 42, alignment: .trailing)
+                }
+
+                HStack(spacing: 8) {
                     Text("Fade")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.85))
+                        .font(.caption)
+                        .foregroundStyle(TMNFTheme.textSecondary)
+                        .frame(width: 34, alignment: .leading)
                     Slider(
                         value: Binding(
                             get: { model.selectedOpacity() },
@@ -40,52 +65,43 @@ struct GameEditBar: View {
                         ),
                         in: Double(TouchControlLimits.minOpacity)...Double(TouchControlLimits.maxOpacity)
                     )
-                    .frame(width: 90)
-                    barButton("Delete", tint: .red) { model.deleteSelected() }
-                } else {
-                    Text("Tap a button to select it. Drag it to move.")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .lineLimit(1)
+                    .tint(TMNFTheme.accent)
+                    Text("\(Int((model.selectedOpacity() * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(TMNFTheme.textSecondary)
+                        .frame(width: 42, alignment: .trailing)
                 }
-                barButton("+ Key", tint: .green) { showKeyPicker = true }
-                barButton("Reset", tint: .gray) { model.resetLayout() }
-                barButton("Done", tint: .blue) { model.setEditing(false) }
+            } else {
+                Text("Tap a control to select it. Drag it to move it on the play area.")
+                    .font(.footnote)
+                    .foregroundStyle(TMNFTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+
+            HStack(spacing: 8) {
+                Button {
+                    onAddKey()
+                } label: {
+                    Label("Add control", systemImage: "plus")
+                }
+                .buttonStyle(.tmnfSecondary)
+
+                Spacer(minLength: 4)
+
+                Button("Reset layout") {
+                    model.resetLayout()
+                }
+                .buttonStyle(.tmnfSecondary)
+            }
         }
+        .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
                 .fill(TMNFTheme.surfaceStrong)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+            RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
                 .stroke(TMNFTheme.stroke, lineWidth: 1)
         )
-        .sheet(isPresented: $showKeyPicker) {
-            KeyPickerView { key in
-                model.addKey(key)
-            }
-        }
-    }
-
-    private func barButton(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .frame(minHeight: TMNFTheme.minTap)
-                .background(
-                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                        .fill(tint.opacity(0.5))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                        .stroke(tint.opacity(0.7), lineWidth: 1)
-                )
-        }
-        .buttonStyle(.plain)
     }
 }
