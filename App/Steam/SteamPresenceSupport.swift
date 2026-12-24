@@ -189,6 +189,23 @@ final class SteamReconnectLoop {
         }
     }
 
+    @objc(forgetSavedSignIn)
+    static func forgetSavedSignIn() {
+        Task { @MainActor in
+            SteamPresenceRuntime.shared.forgetSavedSignIn()
+        }
+    }
+
+    @objc(hasSavedSignIn)
+    static func hasSavedSignIn() -> Bool {
+        SteamKeychainSignInStore().load()?.hasToken ?? false
+    }
+
+    @objc(savedAccountName)
+    static func savedAccountName() -> String {
+        SteamKeychainSignInStore().load()?.accountName ?? ""
+    }
+
     @objc(getState)
     static func getState() -> Int32 {
         SteamPresenceStatusBox.shared.state

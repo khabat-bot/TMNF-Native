@@ -50,6 +50,17 @@ void steam_presence_set_game(uint64_t app_id, const char *name, int playing);
 /// Give the Steam Guard code when the state is STEAM_PRESENCE_GUARD_REQUIRED.
 void steam_presence_submit_guard_code(const char *code);
 
+/// Delete the saved refresh token (the account name stays for prefill) and
+/// log off. The next launch asks for a Steam Guard code again.
+void steam_presence_forget_saved_sign_in(void);
+
+/// 1 when this device has a saved refresh token that can sign in without a
+/// Steam Guard code.
+int steam_presence_has_saved_sign_in(void);
+
+/// Account name of the saved sign-in (or an empty string). Never the token.
+const char *steam_presence_saved_account_name(void);
+
 /// Current state; one of the steam_presence_state values.
 int steam_presence_get_state(void);
 

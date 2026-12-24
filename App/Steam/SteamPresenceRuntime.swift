@@ -18,6 +18,7 @@ final class SteamPresenceRuntime {
     private let auth: SteamAuthClient
     private let cm: SteamCMClient
     private let reconnect: SteamReconnectLoop
+    private let savedSignIn: SteamSavedSignInStore
     private let statusBox = SteamPresenceStatusBox.shared
     private let defaults = UserDefaults.standard
     private let log: @MainActor (String) -> Void
@@ -52,10 +53,12 @@ final class SteamPresenceRuntime {
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         },
         pollTimeoutSeconds: Double = 300,
+        savedSignIn: SteamSavedSignInStore = SteamKeychainSignInStore(),
         log: @escaping @MainActor (String) -> Void = { line in
             GameScreenBridge.shared.model?.appendLog("[steam] \(line)")
         }
     ) {
+        self.savedSignIn = savedSignIn
         self.log = log
         self.auth = SteamAuthClient(http: http, pollTimeoutSeconds: pollTimeoutSeconds, log: log)
         self.cm = SteamCMClient(http: http, sockets: sockets, log: log)
@@ -102,7 +105,11 @@ final class SteamPresenceRuntime {
         if password.isEmpty, rememberPassword, let savedPassword = SteamPasswordStore.load() {
             password = savedPassword
         }
-        guard !account.isEmpty, !password.isEmpty else {
+        let saved = savedSignIn.load()
+        if account.isEmpty, let saved, !saved.accountName.isEmpty {
+            account = saved.accountName
+        }
+        guard !account.isEmpty else {
             log("sign-in: account name and password are required")
             statusBox.set(state: SteamPresenceState.failed.rawValue, line: "Steam presence: account name and password are required")
             return
@@ -115,9 +122,23 @@ final class SteamPresenceRuntime {
         reconnect.reset()
         guardTask?.cancel()
         guardTask = nil
+        loginTask?.cancel()
+        if let saved, saved.hasToken, saved.accountName.isEmpty || saved.accountName == account {
+            // A saved refresh token signs in without a Steam Guard code.
+            statusBox.set(state: SteamPresenceState.signingIn.rawValue, line: "Steam presence: signing in with saved sign-in")
+            log("sign-in: using saved sign-in")
+            loginTask = Task { @MainActor [weak self] in
+                await self?.runSavedTokenLogin(token: saved.refreshToken)
+            }
+            return
+        }
+        guard !password.isEmpty else {
+            log("sign-in: account name and password are required")
+            statusBox.set(state: SteamPresenceState.failed.rawValue, line: "Steam presence: account name and password are required")
+            return
+        }
         statusBox.set(state: SteamPresenceState.signingIn.rawValue, line: "Steam presence: signing in")
         log("sign-in: starting")
-        loginTask?.cancel()
         loginTask = Task { @MainActor [weak self] in
             await self?.runLogin()
         }
@@ -245,6 +266,8 @@ final class SteamPresenceRuntime {
                 await cm.logoffAndClose()
                 return
             }
+            savedSignIn.save(SteamSavedSignIn(accountName: account, refreshToken: newTokens.refreshToken))
+            log("sign-in: saved sign-in stored")
             loggedIn = true
             heartbeatSeconds = Double(max(10, cm.heartbeatSeconds))
             startHeartbeat()
@@ -260,6 +283,61 @@ final class SteamPresenceRuntime {
         } catch {
             if !running { return }
             fail(.connectionFailed("network error"))
+        }
+    }
+
+    /// Sign in with a saved refresh token (no Steam Guard). When Steam rejects
+    /// the token, the saved token is deleted and the normal sign-in runs when
+    /// a password is available.
+    private func runSavedTokenLogin(token: String) async {
+        do {
+            try await cm.connectAndLogon(token: token, accountName: account)
+            guard running else {
+                await cm.logoffAndClose()
+                return
+            }
+            tokens = SteamTokens(accountName: account, refreshToken: token, accessToken: "")
+            loggedIn = true
+            heartbeatSeconds = Double(max(10, cm.heartbeatSeconds))
+            startHeartbeat()
+            if playing && gameAppID != 0 {
+                try? await cm.sendGamesPlayed(appID: gameAppID, gameName: gameName)
+            }
+            updateOnlineStatus()
+        } catch is CancellationError {
+            return
+        } catch let error as SteamPresenceError {
+            if error == .cancelled || !running { return }
+            if case .logonDenied = error {
+                savedSignIn.clearToken()
+                log("sign-in: saved sign-in rejected, signing in again")
+                if !password.isEmpty {
+                    await runLogin()
+                } else {
+                    running = false
+                    log("failed: saved sign-in expired, sign in again")
+                    statusBox.set(
+                        state: SteamPresenceState.failed.rawValue,
+                        line: "Steam presence: saved sign-in expired, sign in again"
+                    )
+                }
+            } else {
+                fail(error)
+            }
+        } catch {
+            if running { fail(.connectionFailed("network error")) }
+        }
+    }
+
+    /// Deletes the saved refresh token (keeps the account name for prefill)
+    /// and logs off, so the next launch asks for a Steam Guard code again.
+    func forgetSavedSignIn() {
+        savedSignIn.clearToken()
+        log("sign-in: saved sign-in deleted")
+        if running {
+            stop()
+        } else {
+            statusBox.set(state: SteamPresenceState.idle.rawValue, line: "Steam presence: saved sign-in deleted")
         }
     }
 
