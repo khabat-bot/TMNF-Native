@@ -2652,14 +2652,20 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     for (uint32_t p = p0; p <= p1 && p < JIT_MAX_GUEST_PAGES; p++) g_jit_page_bitmap[p] = 1;
 
     {
-        uint32_t g0 = 0, g1 = 0;
-        if (eip + 8u <= c->mem_limit) {
+        uint32_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+        if (eip + 16u <= c->mem_limit) {
+            g0 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip);
+            g1 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip + 4u);
+            g2 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip + 8u);
+            g3 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip + 12u);
+        } else if (eip + 8u <= c->mem_limit) {
             g0 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip);
             g1 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip + 4u);
         } else if (eip + 4u <= c->mem_limit) {
             g0 = *(const uint32_t *)(const void *)(g_tmnf_guest_base + eip);
         }
         jit_trace("guest bytes", g0, g1);
+        if (g2 || g3) jit_trace("guest bytes2", g2, g3);
         uint32_t c0 = 0, c1 = 0;
         if (len >= 8u) {
             c0 = *(const uint32_t *)(const void *)dst;
@@ -3327,6 +3333,18 @@ static const uint8_t kCodeXadd[] = {
 static const JitTestInit kInitXadd = {
     { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 1, {{ 0x00408000u, 0x11223344u }} };
 
+static const uint8_t kCodeStackArgs[] = {
+    0x8B,0x54,0x24,0x04,             /* mov edx,[esp+4] */
+    0x8B,0x4C,0x24,0x08,             /* mov ecx,[esp+8] */
+    0x8B,0x44,0x24,0x0C,             /* mov eax,[esp+0Ch] */
+    0xC3                             /* ret */
+};
+static const JitTestInit kInitStackArgs = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 5,
+    { { 0x003FF000u, 0x00408000u }, { 0x003FF004u, 0x11111111u },
+      { 0x003FF008u, 0x22222222u }, { 0x003FF00Cu, 0x33333333u },
+      { 0x00408000u, 0x000000F4u } } };
+
 static const JitTest kTests[] = {
     { "cmpx-mini", kCodeCmpx, sizeof(kCodeCmpx), &kInitCmpx, 32, 1, 0, 0 },
     { "xadd-mini", kCodeXadd, sizeof(kCodeXadd), &kInitXadd, 16, 1, 0, 0 },
@@ -3344,6 +3362,7 @@ static const JitTest kTests[] = {
     { "fault-store", kCodeFaultStore, sizeof(kCodeFaultStore), &kInitFaultStore, 16, 1, 0, 0 },
     { "fault-push-esp", kCodeFaultPush, sizeof(kCodeFaultPush), &kInitFaultPush, 16, 1, 0, 0 },
     { "smc-invalidate", kCodeSmc, sizeof(kCodeSmc), &kInitSmc, 32, 1, 0, 1 },
+    { "stack-args-ret", kCodeStackArgs, sizeof(kCodeStackArgs), &kInitStackArgs, 16, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
