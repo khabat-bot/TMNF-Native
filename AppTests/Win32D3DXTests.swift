@@ -309,9 +309,46 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("s4_ok=1"), log)
         XCTAssertTrue(log.contains("s5_ok=1"), log)
         XCTAssertTrue(log.contains("xlate_ok=5"), log)
+        XCTAssertTrue(log.contains("samplers_ok=5"), log)
         XCTAssertTrue(log.contains("broken_ok=1"), log)
         XCTAssertTrue(log.contains("esp_ok=1"), log)
         XCTAssertTrue(log.contains("log_ok=1"), log)
         XCTAssertTrue(log.contains("version=0xFFFF0200"), log)
+    }
+
+    func testD3DXGetShaderSamplersCompiledPS20() {
+        // 0.16.3: compiled HLSL ps_2_0 bytecode carries a real CTAB comment;
+        // D3DXGetShaderSamplers returns the sampler names from it as pointers
+        // into the caller's shader copy and writes the count; the constant
+        // table fills GetDesc/GetConstantDesc/defaults and never clobbers
+        // its own vtable.
+        var buf = [CChar](repeating: 0, count: 4096)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_samplers_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX samplers self-test PASS"), log)
+        XCTAssertTrue(log.contains("compile_ok=1"), log)
+        XCTAssertTrue(log.contains("tokens_ok=1"), log)
+        XCTAssertTrue(log.contains("dcl_ok=1"), log)
+        XCTAssertTrue(log.contains("count_ok=1"), log)
+        XCTAssertTrue(log.contains("names_ok=1"), log)
+        XCTAssertTrue(log.contains("canary_ok=1"), log)
+        XCTAssertTrue(log.contains("log_ok=1"), log)
+        XCTAssertTrue(log.contains("nulls_ok=1"), log)
+        XCTAssertTrue(log.contains("ctab_ok=1"), log)
+        XCTAssertTrue(log.contains("table_ok=1"), log)
+        XCTAssertTrue(log.contains("desc_ok=1"), log)
+        XCTAssertTrue(log.contains("query_ok=1"), log)
+        XCTAssertTrue(log.contains("lookup_ok=1"), log)
+        XCTAssertTrue(log.contains("index_ok=1"), log)
+        XCTAssertTrue(log.contains("constdesc_ok=1"), log)
+        XCTAssertTrue(log.contains("defaults_ok=1"), log)
+        XCTAssertTrue(log.contains("getconst_ok=1"), log)
+        XCTAssertTrue(log.contains("elem_ok=1"), log)
+        XCTAssertTrue(log.contains("setdefaults_ok=1"), log)
+        XCTAssertTrue(log.contains("release_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
     }
 }

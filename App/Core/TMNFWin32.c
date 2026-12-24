@@ -5719,6 +5719,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_oa_str_count = 0;
     memset(g_oa_str_text, 0, sizeof(g_oa_str_text));
     tmnf_dinput8_reset();
+    tmnf_d3dx_reset_state();
     g_main_wndproc = 0u;
     g_main_title[0] = '\0';
     g_cursor_x = 400;
@@ -8304,9 +8305,17 @@ int tmnf_win32_d3dx_hlsl_self_test(char *log, size_t log_cap) {
         uint32_t last = gr32(data_ptr + data_size - 4u);
         uint32_t ntok = data_size / 4u;
         int seen_tex = 0, seen_dp3 = 0, seen_mul = 0, seen_dcl2d = 0, seen_def = 0;
+        int seen_ctab = 0;
         for (uint32_t i = 1u; i + 1u < ntok; i++) {
             uint32_t tok = gr32(data_ptr + i * 4u);
             uint32_t op = tok & 0xFFFFu;
+            if (op == 0xFFFEu) {
+                uint32_t skip = (tok >> 16) & 0x7FFFu;
+                if (skip >= 1u && i + 1u < ntok && gr32(data_ptr + (i + 1u) * 4u) == 0x42415443u)
+                    seen_ctab = 1;
+                i += skip;
+                continue;
+            }
             if (op == 66u) seen_tex = 1;
             if (op == 8u) seen_dp3 = 1;
             if (op == 5u) seen_mul = 1;
@@ -8317,7 +8326,7 @@ int tmnf_win32_d3dx_hlsl_self_test(char *log, size_t log_cap) {
             }
         }
         hlsl_ok = (first_tok == 0xFFFF0200u && last == 0x0000FFFFu && data_size > 0u &&
-                   seen_tex && seen_dp3 && seen_mul && seen_dcl2d && seen_def) ? 1 : 0;
+                   seen_tex && seen_dp3 && seen_mul && seen_dcl2d && seen_def && seen_ctab) ? 1 : 0;
     }
     memset(a, 0, sizeof(a));
     gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
@@ -8367,7 +8376,8 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
     wlog[0] = '\0';
     tmnf_win32_set_log(wlog, sizeof(wlog));
     uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
-
+    uint32_t th_samplers = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetShaderSamplers");
+    uint32_t th_comment = tmnf_win32_register_import("d3dx9_30.dll", "D3DXFindShaderComment");
     static const char shader1[] =
         "struct PS_INPUT {\n"
         "\tfloat4 Color0\t\t\t: COLOR0;\n"
@@ -8568,12 +8578,14 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
     uint32_t src_ptr = 0x00370000u;
     uint32_t fn_main = 0x00372000u, prof = 0x00372020u;
     uint32_t pp_sh = 0x00373000u, pp_err = 0x00373004u;
+    uint32_t sarr = 0x00374000u, scnt = 0x00374080u;
     t_d3dx_puts(fn_main, "psMain");
     t_d3dx_puts(prof, "ps_2_0");
     CpuState c;
     uint32_t a[16];
     int esp_ok = 1;
     int xlate_ok = 0;
+    int samplers_ok = 0;
     uint32_t first_tok = 0u, data_size = 0u;
     static char msl[65536];
     char detail[512] = "";
@@ -8599,9 +8611,17 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
             static uint32_t host_tokens[4096];
             for (uint32_t i = 0u; i < ntok; i++) host_tokens[i] = gr32(data_ptr + i * 4u);
             int tex_ops = 0, proj_ops = 0, kill_ops = 0, cmp_ops = 0;
+            int ctab_ok = 0;
             for (uint32_t i = 1u; i + 1u < ntok; i++) {
                 uint32_t inst = host_tokens[i];
                 uint32_t op = inst & 0xFFFFu;
+                if (op == 0xFFFEu) {
+                    uint32_t skip = (inst >> 16) & 0x7FFFu;
+                    if (skip >= 1u && i + 1u < ntok && host_tokens[i + 1u] == 0x42415443u)
+                        ctab_ok = 1;
+                    i += skip;
+                    continue;
+                }
                 if (op == 66u) { tex_ops++; if (inst & 0x00010000u) proj_ops++; }
                 else if (op == 65u) kill_ops++;
                 else if (op == 88u || op == 41u) cmp_ops++;
@@ -8617,7 +8637,7 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
             if (which == 0 || which == 1 || which == 2 || which == 3) { if (cmp_ops < 1) shape_ok = 0; }
             if (which == 4 && (cmp_ops < 1 || proj_ops < 1)) shape_ok = 0;
             if (first_tok == 0xFFFF0200u && last == 0x0000FFFFu &&
-                tr && msl[0] != '\0' && shape_ok) {
+                tr && msl[0] != '\0' && shape_ok && ctab_ok) {
                 good = 1;
                 xlate_ok++;
             } else if (detail[0] == '\0') {
@@ -8642,6 +8662,34 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
                      which + 1, hr, sh_obj, err_obj, emsg);
         }
         shader_ok[which] = good;
+        if (good) {
+            static const char *exp_names[5][3] = {
+                { "MapGrayShade", "MapShadowBuffer", NULL },
+                { "MapGrayShade", "MapShadowBuffer", NULL },
+                { "MapAlpha", "MapGrayShade", "MapShadowBuffer" },
+                { "MapAlpha", "MapGrayShade", "MapShadowBuffer" },
+                { "MapGrayShade", "MapShadowBuffer", NULL }
+            };
+            static const uint32_t exp_counts[5] = { 2u, 2u, 3u, 3u, 2u };
+            memset(a, 0, sizeof(a));
+            for (uint32_t k = 0u; k < 16u; k++) gw32(sarr + k * 4u, 0xA5A5A5A5u);
+            gw32(scnt, 16u);
+            a[0] = data_ptr; a[1] = sarr; a[2] = scnt;
+            uint32_t shr = win_self_call(&c, th_samplers, a, 3);
+            if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+            int sok = (shr == 0u && gr32(scnt) == exp_counts[which]) ? 1 : 0;
+            if (sok) {
+                for (uint32_t k = 0u; k < exp_counts[which]; k++) {
+                    uint32_t np = gr32(sarr + k * 4u);
+                    char nm[48];
+                    nm[0] = '\0';
+                    if (np < data_ptr || np >= data_ptr + size) { sok = 0; break; }
+                    guest_cstr(np, nm, sizeof(nm));
+                    if (strcmp(nm, exp_names[which][k]) != 0) { sok = 0; break; }
+                }
+            }
+            if (sok) samplers_ok++;
+        }
     }
     /* A broken HLSL source still fails with a null shader and an error buffer. */
     static const char bad_src[] =
@@ -8679,14 +8727,406 @@ int tmnf_win32_d3dx_hlsl_real_self_test(char *log, size_t log_cap) {
         log_ok = (s_ok >= 5 && s_ver >= 5 && s_src >= 6) ? 1 : 0;
     }
     int pass = (shader_ok[0] && shader_ok[1] && shader_ok[2] && shader_ok[3] &&
-                shader_ok[4] && xlate_ok == 5 && broken_ok && esp_ok && log_ok) ? 1 : 0;
+                shader_ok[4] && xlate_ok == 5 && samplers_ok == 5 && broken_ok &&
+                esp_ok && log_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3DX hlsl real self-test %s: s1_ok=%d s2_ok=%d s3_ok=%d s4_ok=%d s5_ok=%d "
-                 "xlate_ok=%d broken_ok=%d esp_ok=%d log_ok=%d version=0x%08X bytes=%u %.260s",
+                 "xlate_ok=%d samplers_ok=%d broken_ok=%d esp_ok=%d log_ok=%d version=0x%08X bytes=%u %.260s",
                  pass ? "PASS" : "FAIL", shader_ok[0], shader_ok[1], shader_ok[2],
-                 shader_ok[3], shader_ok[4], xlate_ok, broken_ok, esp_ok, log_ok,
+                 shader_ok[3], shader_ok[4], xlate_ok, samplers_ok, broken_ok, esp_ok, log_ok,
                  first_tok, data_size, detail);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+
+
+/* 0.16.3: D3DXGetShaderSamplers on compiled ps_2_0 bytecode and the real
+ * CTAB-backed ID3DXConstantTable methods. The game copies the compiled shader
+ * and passes its copy to D3DXGetShaderSamplers; names must come from the CTAB
+ * comment, point into that shader copy, and match the dcl_2d sampler registers.
+ * GetDesc/GetConstantDesc/GetConstantByName must fill the caller's buffers
+ * (the 0.16.2 fault was an uninitialised constant desc after GetDesc wrote
+ * into 'this'). */
+static uint32_t t_d3dx_ct_call(uint32_t table, uint32_t slot, const uint32_t *args, int nargs) {
+    uint32_t vt = gr32(table);
+    if (!vt || vt >= g_tmnf_guest_size) return 0xFFFFFFFFu;
+    uint32_t fn = gr32(vt + slot * 4u);
+    if (!fn || fn >= g_tmnf_guest_size) return 0xFFFFFFFFu;
+    uint32_t ca[8];
+    memset(ca, 0, sizeof(ca));
+    ca[0] = table;
+    for (int i = 0; i < nargs && i < 7; i++) ca[i + 1] = args ? args[i] : 0u;
+    return tmnf_core_call_guest(fn, ca, nargs + 1);
+}
+static uint32_t t_d3dx_dev_call(uint32_t device, uint32_t slot, const uint32_t *args, int nargs) {
+    CpuState dc;
+    memset(&dc, 0, sizeof(dc));
+    uint32_t e = 0x00100000u;
+    gw32(e, 0x00001000u);
+    gw32(e + 4u, device);
+    for (int i = 0; i < nargs && i < 8; i++) gw32(e + 8u + (uint32_t)i * 4u, args ? args[i] : 0u);
+    dc.gpr[REG_ESP] = e;
+    (void)tmnf_d3d9_dispatch_hle(&dc, (uint8_t)(0x80u + slot));
+    return dc.gpr[REG_EAX];
+}
+
+int tmnf_win32_d3dx_samplers_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX samplers self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    static char wlog[32768];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+    uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
+    uint32_t th_samplers = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetShaderSamplers");
+    uint32_t th_comment = tmnf_win32_register_import("d3dx9_30.dll", "D3DXFindShaderComment");
+    uint32_t th_ctable = tmnf_win32_register_import("d3dx9_30.dll", "D3DXGetShaderConstantTable");
+    static const char src[] =
+        "struct PS_INPUT {\n"
+        "\tfloat4 Color0\t\t\t: COLOR0;\n"
+        "\tfloat4 TcShadowBuffer\t: TEXCOORD0;\n"
+        "\tfloat1 TcShadowIntens\t: TEXCOORD1;\n"
+        "};\n"
+        "struct PS_OUTPUT {float4 Color\t: COLOR0;};\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT v,\n"
+        "\tuniform sampler2D\tMapShadowBuffer,\n"
+        "\tuniform sampler2D\tMapGrayShade,\n"
+        "\tuniform float4\t\tOneMinusLightIntens : register(c0)=float4(0,0,0,1))\n"
+        "{\n"
+        "\tPS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "\tbool\tInLight = tex2Dproj(MapShadowBuffer, v.TcShadowBuffer).x>v.TcShadowBuffer.z;\n"
+        "\tif (InLight) {\n"
+        "\t\tOutput.Color = float4(1,1,1,1);\n"
+        "\t}\n"
+        "\telse {\n"
+        "\t\tfloat\tFactor = 1-saturate(8*(v.Color0.r+OneMinusLightIntens.a));\n"
+        "\t\tOutput.Color  = Factor+OneMinusLightIntens;\n"
+        "\t\tOutput.Color += tex2D(MapGrayShade, v.TcShadowIntens.xx);\n"
+        "\t}\n"
+        "\treturn Output;\n"
+        "}\n";
+    uint32_t src_ptr = 0x003A0000u, fn_ptr = 0x003A4000u, prof_ptr = 0x003A4100u;
+    uint32_t pp_sh = 0x003A4200u, pp_err = 0x003A4204u, pp_ct = 0x003A4208u;
+    uint32_t copy_ptr = 0x003B0000u, names = 0x003B2000u, cnt = 0x003B2100u;
+    uint32_t pp_data = 0x003B2104u, pp_size = 0x003B2108u;
+    uint32_t desc = 0x003B2200u, cdesc = 0x003B2240u, cnt2 = 0x003B2280u, ppv = 0x003B2284u;
+    uint32_t name_buf = 0x003B2300u, pp_tbl = 0x003B2400u, floats_out = 0x003B2500u;
+    uint32_t device = 0x000A1440u;
+    t_d3dx_puts(src_ptr, src);
+    t_d3dx_puts(fn_ptr, "psMain");
+    t_d3dx_puts(prof_ptr, "ps_2_0");
+    CpuState c;
+    uint32_t a[16];
+    int esp_ok = 1;
+    int dcl_ok = 0;
+    memset(a, 0, sizeof(a));
+    gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu); gw32(pp_ct, 0xDEADBEEFu);
+    a[0] = src_ptr; a[1] = (uint32_t)strlen(src); a[4] = fn_ptr; a[5] = prof_ptr;
+    a[7] = pp_sh; a[8] = pp_err; a[9] = pp_ct;
+    uint32_t hr = win_self_call(&c, th_compile, a, 10);
+    if (!t_d3dx_esp(&c, 10u)) esp_ok = 0;
+    uint32_t sh_obj = gr32(pp_sh), err_obj = gr32(pp_err), ct_compile = gr32(pp_ct);
+    uint32_t data_ptr = 0u, size = 0u;
+    int compile_ok = 0, first_last_ok = 0;
+    if (hr == 0u && sh_obj != 0u && err_obj == 0u && ct_compile != 0u &&
+        t_d3dx_buffer_abi(sh_obj, &data_ptr, &size) && size >= 8u && size < 0x20000u) {
+        compile_ok = 1;
+        if (gr32(data_ptr) == 0xFFFF0200u && gr32(data_ptr + size - 4u) == 0x0000FFFFu)
+            first_last_ok = 1;
+        for (uint32_t i = 0u; i < size; i++) gw8(copy_ptr + i, gr8(data_ptr + i));
+        uint32_t ntok = size / 4u;
+        uint32_t i = 1u, dcl_mask = 0u;
+        int ndcl = 0;
+        while (i < ntok) {
+            uint32_t tok = gr32(copy_ptr + i * 4u);
+            if (tok == 0x0000FFFFu) break;
+            if ((tok & 0xFFFFu) == 0xFFFEu) {
+                uint32_t n = (tok >> 16) & 0x7FFFu;
+                if (n == 0u) break;
+                i += 1u + n;
+                continue;
+            }
+            uint32_t op = tok & 0xFFFFu;
+            uint32_t np = (tok >> 24) & 0xFu;
+            if (op == 31u && np >= 2u && i + 2u < ntok) {
+                uint32_t decl = gr32(copy_ptr + (i + 1u) * 4u);
+                uint32_t reg = gr32(copy_ptr + (i + 2u) * 4u);
+                uint32_t tt = (decl >> 27) & 0x1Fu;
+                uint32_t rt = (reg >> 28) & 7u;
+                if (tt != 0u || rt == 10u) {
+                    if (ndcl < 8 && (reg & 0x7FFu) < 16u) {
+                        dcl_mask |= 1u << (reg & 0x7FFu);
+                        ndcl++;
+                    }
+                }
+            }
+            i += 1u + np;
+        }
+        if (ndcl == 2 && dcl_mask == 3u) dcl_ok = 1;
+    }
+
+    int sampler_count_ok = 0, sampler_names_ok = 0, canary_ok = 0, log_ok = 0;
+    int nulls_ok = 0;
+    if (compile_ok) {
+        memset(a, 0, sizeof(a));
+        for (uint32_t k = 0u; k < 16u; k++) gw32(names + k * 4u, 0xA5A5A5A5u);
+        gw32(cnt, 16u);
+        a[0] = copy_ptr; a[1] = names; a[2] = cnt;
+        hr = win_self_call(&c, th_samplers, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        uint32_t nread = gr32(cnt);
+        if (hr == 0u && nread == 2u) sampler_count_ok = 1;
+        uint32_t n0 = gr32(names + 0u), n1 = gr32(names + 4u);
+        char s0[64], s1[64];
+        s0[0] = '\0'; s1[0] = '\0';
+        guest_cstr(n0, s0, sizeof(s0));
+        guest_cstr(n1, s1, sizeof(s1));
+        if (n0 >= copy_ptr && n0 < copy_ptr + size && n1 >= copy_ptr && n1 < copy_ptr + size &&
+            strcmp(s0, "MapGrayShade") == 0 && strcmp(s1, "MapShadowBuffer") == 0)
+            sampler_names_ok = 1;
+        canary_ok = (gr32(names + 8u) == 0xA5A5A5A5u) ? 1 : 0;
+        if (strstr(wlog, "D3DXGetShaderSamplers") != NULL &&
+            strstr(wlog, "count_read=16") != NULL &&
+            strstr(wlog, "count_write=2") != NULL &&
+            strstr(wlog, "source=ctab") != NULL &&
+            strstr(wlog, "MapGrayShade,MapShadowBuffer") != NULL)
+            log_ok = 1;
+
+        /* pSamplers NULL still writes the count. */
+        gw32(cnt, 7u);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = 0u; a[2] = cnt;
+        uint32_t hr_null_s = win_self_call(&c, th_samplers, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        int null_s_ok = (hr_null_s == 0u && gr32(cnt) == 2u &&
+                         strstr(wlog, "count_read=7, count_write=2") != NULL) ? 1 : 0;
+        /* pCount NULL still fills pSamplers. */
+        for (uint32_t k = 0u; k < 16u; k++) gw32(names + k * 4u, 0xA5A5A5A5u);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = names; a[2] = 0u;
+        uint32_t hr_null_c = win_self_call(&c, th_samplers, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        int null_c_ok = 0;
+        if (hr_null_c == 0u) {
+            char q0[64];
+            q0[0] = '\0';
+            guest_cstr(gr32(names), q0, sizeof(q0));
+            null_c_ok = (strcmp(q0, "MapGrayShade") == 0 &&
+                         gr32(names + 8u) == 0xA5A5A5A5u) ? 1 : 0;
+        }
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = 0u; a[2] = 0u;
+        uint32_t hr_both = win_self_call(&c, th_samplers, a, 3);
+        if (!t_d3dx_esp(&c, 3u)) esp_ok = 0;
+        nulls_ok = (null_s_ok && null_c_ok && hr_both == 0u) ? 1 : 0;
+    }
+
+    int ctab_ok = 0, table_ok = 0, desc_ok = 0, query_ok = 0, lookup_ok = 0;
+    int index_ok = 0, constdesc_ok = 0, defaults_ok = 0, getconst_ok = 0, elem_ok = 0;
+    int setdefaults_ok = 0, release_ok = 0;
+    uint32_t ctab_data = 0u, ctab_size = 0u;
+    if (compile_ok) {
+        gw32(pp_data, 0u); gw32(pp_size, 0u);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = 0x42415443u; a[2] = pp_data; a[3] = pp_size;
+        hr = win_self_call(&c, th_comment, a, 4);
+        if (!t_d3dx_esp(&c, 4u)) esp_ok = 0;
+        ctab_data = gr32(pp_data); ctab_size = gr32(pp_size);
+        if (hr == 0u && ctab_data >= copy_ptr && ctab_data < copy_ptr + size &&
+            ctab_size >= 28u && gr32(ctab_data) == 28u) ctab_ok = 1;
+
+        gw32(pp_tbl, 0u);
+        memset(a, 0, sizeof(a));
+        a[0] = copy_ptr; a[1] = pp_tbl;
+        hr = win_self_call(&c, th_ctable, a, 2);
+        if (!t_d3dx_esp(&c, 2u)) esp_ok = 0;
+        uint32_t table = gr32(pp_tbl);
+        table_ok = (hr == 0u && table != 0u && ct_compile != 0u) ? 1 : 0;
+        if (table_ok) {
+            uint32_t tv = gr32(table);
+            if (!tv || tv >= g_tmnf_guest_size || !gr32(tv)) table_ok = 0;
+        }
+
+        if (table_ok) {
+            CpuState *tc = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
+            memset(tc, 0, sizeof(*tc));
+            tc->eflags = 0x00000202u;
+            tc->fs_base = TEB_DEFAULT_ADDR;
+            tc->fpu_cw = 0x037Fu;
+            tc->fpu_tw = 0xFFFFu;
+            tc->mxcsr = 0x1F80u;
+            tc->mem_limit = g_tmnf_guest_size;
+            tc->gpr[REG_ESP] = 0x00800000u;
+            x86_set_recomp(0);
+
+            uint32_t vt_before = gr32(table);
+            uint32_t buf_ptr = t_d3dx_ct_call(table, 3u, NULL, 0);
+            uint32_t buf_size = t_d3dx_ct_call(table, 4u, NULL, 0);
+            int buf_match = 0;
+            if (buf_ptr && buf_size == ctab_size && buf_size <= 0x2000u && buf_ptr != ctab_data) {
+                buf_match = 1;
+                for (uint32_t i = 0u; i < buf_size; i++) {
+                    if (gr8(buf_ptr + i) != gr8(ctab_data + i)) { buf_match = 0; break; }
+                }
+            }
+            uint32_t ar[8];
+            memset(ar, 0, sizeof(ar));
+            for (uint32_t i = 0u; i < 12u; i++) gw32(desc + i * 4u, 0xDEADBEEFu);
+            ar[0] = desc;
+            uint32_t dhr = t_d3dx_ct_call(table, 5u, ar, 1);
+            uint32_t creator = gr32(desc + 0u), ver = gr32(desc + 4u), consts = gr32(desc + 8u);
+            int creator_ok = 0;
+            if (creator >= buf_ptr && creator < buf_ptr + buf_size) creator_ok = 1;
+            desc_ok = (dhr == 0u && gr32(table) == vt_before && ver == 0xFFFF0200u &&
+                       consts == 3u && creator_ok && buf_match) ? 1 : 0;
+            ar[0] = 0u;
+            uint32_t null_dhr = t_d3dx_ct_call(table, 5u, ar, 1);
+            if (null_dhr != 0x8876086Cu) desc_ok = 0;
+
+            /* GetDesc on the table returned directly by D3DXCompileShader. */
+            int ctdesc_ok = 0;
+            if (ct_compile != 0u) {
+                uint32_t vt2 = gr32(ct_compile);
+                memset(ar, 0, sizeof(ar));
+                for (uint32_t i = 0u; i < 3u; i++) gw32(desc + i * 4u, 0u);
+                ar[0] = desc;
+                uint32_t h2 = t_d3dx_ct_call(ct_compile, 5u, ar, 1);
+                ctdesc_ok = (h2 == 0u && gr32(ct_compile) == vt2 &&
+                             gr32(desc + 4u) == 0xFFFF0200u && gr32(desc + 8u) == 3u) ? 1 : 0;
+            }
+            if (!ctdesc_ok) desc_ok = 0;
+
+            gw32(ppv, 0xDEADBEEFu);
+            memset(ar, 0, sizeof(ar));
+            ar[0] = 0u; ar[1] = ppv;
+            hr = t_d3dx_ct_call(table, 0u, ar, 2);
+            uint32_t aref = t_d3dx_ct_call(table, 1u, NULL, 0);
+            uint32_t arel = t_d3dx_ct_call(table, 2u, NULL, 0);
+            query_ok = (hr == 0u && gr32(ppv) == table && aref == 2u && arel == 1u &&
+                        gr32(table) == vt_before) ? 1 : 0;
+
+            uint32_t n_shadow = name_buf + 0u, n_gray = name_buf + 64u;
+            uint32_t n_light = name_buf + 128u, n_none = name_buf + 192u;
+            t_d3dx_puts(n_shadow, "MapShadowBuffer");
+            t_d3dx_puts(n_gray, "MapGrayShade");
+            t_d3dx_puts(n_light, "OneMinusLightIntens");
+            t_d3dx_puts(n_none, "NoSuchConstant");
+            uint32_t h_shadow = 0u, h_gray = 0u, h_light = 0u, h_none = 0u;
+            memset(ar, 0, sizeof(ar));
+            ar[0] = 0u; ar[1] = n_shadow; h_shadow = t_d3dx_ct_call(table, 9u, ar, 2);
+            ar[1] = n_gray; h_gray = t_d3dx_ct_call(table, 9u, ar, 2);
+            ar[1] = n_light; h_light = t_d3dx_ct_call(table, 9u, ar, 2);
+            ar[1] = n_none; h_none = t_d3dx_ct_call(table, 9u, ar, 2);
+            lookup_ok = (h_shadow != 0u && h_gray != 0u && h_light != 0u && h_none == 0u) ? 1 : 0;
+
+            uint32_t idx_shadow = 0u, idx_gray = 0u, idx_light = 0u;
+            ar[0] = h_shadow; idx_shadow = t_d3dx_ct_call(table, 7u, ar, 1);
+            ar[0] = h_gray; idx_gray = t_d3dx_ct_call(table, 7u, ar, 1);
+            ar[0] = h_light; idx_light = t_d3dx_ct_call(table, 7u, ar, 1);
+            index_ok = (idx_shadow == 0u && idx_gray == 1u && idx_light == 0xFFFFFFFFu) ? 1 : 0;
+
+            int sdesc_ok = 0, ldesc_ok = 0;
+            memset(ar, 0, sizeof(ar));
+            for (uint32_t i = 0u; i < 12u; i++) gw32(cdesc + i * 4u, 0u);
+            gw32(cnt2, 0u);
+            ar[0] = h_shadow; ar[1] = cdesc; ar[2] = cnt2;
+            uint32_t shr = t_d3dx_ct_call(table, 6u, ar, 3);
+            char dn[64];
+            dn[0] = '\0';
+            guest_cstr(gr32(cdesc + 0u), dn, sizeof(dn));
+            if (shr == 0u && gr32(cnt2) == 1u && strcmp(dn, "MapShadowBuffer") == 0 &&
+                gr32(cdesc + 4u) == 3u && gr32(cdesc + 8u) == 0u &&
+                gr32(cdesc + 12u) == 1u && gr32(cdesc + 16u) == 4u &&
+                gr32(cdesc + 20u) == 12u && gr32(cdesc + 24u) == 1u &&
+                gr32(cdesc + 28u) == 1u && gr32(cdesc + 32u) == 1u &&
+                gr32(cdesc + 36u) == 0u && gr32(cdesc + 40u) == 4u &&
+                gr32(cdesc + 44u) == 0u)
+                sdesc_ok = 1;
+            for (uint32_t i = 0u; i < 12u; i++) gw32(cdesc + i * 4u, 0u);
+            gw32(cnt2, 0u);
+            ar[0] = h_light; ar[1] = cdesc; ar[2] = cnt2;
+            shr = t_d3dx_ct_call(table, 6u, ar, 3);
+            dn[0] = '\0';
+            guest_cstr(gr32(cdesc + 0u), dn, sizeof(dn));
+            uint32_t defp = gr32(cdesc + 44u);
+            int def_ok = 0;
+            if (defp && defp >= buf_ptr && defp < buf_ptr + buf_size) {
+                float d0 = t_d3dx_rf(defp + 0u), d1 = t_d3dx_rf(defp + 4u);
+                float d2 = t_d3dx_rf(defp + 8u), d3 = t_d3dx_rf(defp + 12u);
+                if (d0 == 0.0f && d1 == 0.0f && d2 == 0.0f && d3 == 1.0f) def_ok = 1;
+            }
+            if (shr == 0u && gr32(cnt2) == 1u && strcmp(dn, "OneMinusLightIntens") == 0 &&
+                gr32(cdesc + 4u) == 2u && gr32(cdesc + 8u) == 0u &&
+                gr32(cdesc + 12u) == 1u && gr32(cdesc + 16u) == 1u &&
+                gr32(cdesc + 20u) == 3u && gr32(cdesc + 24u) == 1u &&
+                gr32(cdesc + 28u) == 4u && gr32(cdesc + 32u) == 1u &&
+                gr32(cdesc + 36u) == 0u && gr32(cdesc + 40u) == 16u && def_ok)
+                ldesc_ok = 1;
+            constdesc_ok = (sdesc_ok && ldesc_ok) ? 1 : 0;
+            /* Invalid handle -> D3DERR_INVALIDCALL. */
+            ar[0] = 0u; ar[1] = cdesc; ar[2] = cnt2;
+            if (t_d3dx_ct_call(table, 6u, ar, 3) != 0x8876086Cu) constdesc_ok = 0;
+            defaults_ok = def_ok;
+
+            memset(ar, 0, sizeof(ar));
+            ar[0] = 0u; ar[1] = 0u;
+            uint32_t h0 = t_d3dx_ct_call(table, 8u, ar, 2);
+            int g_ok = 0;
+            if (h0 != 0u) {
+                ar[0] = h0;
+                g_ok = (t_d3dx_ct_call(table, 7u, ar, 1) == 1u) ? 1 : 0;
+            }
+            ar[0] = 0u; ar[1] = 999u;
+            uint32_t h99 = t_d3dx_ct_call(table, 8u, ar, 2);
+            ar[0] = 0u; ar[1] = n_gray;
+            uint32_t h_gray_name = t_d3dx_ct_call(table, 9u, ar, 2);
+            ar[0] = h_gray_name; ar[1] = 0u;
+            uint32_t hint = t_d3dx_ct_call(table, 10u, ar, 2);
+            ar[0] = h_shadow; ar[1] = 0u;
+            uint32_t helem = t_d3dx_ct_call(table, 10u, ar, 2);
+            getconst_ok = (g_ok && h99 == 0u) ? 1 : 0;
+            elem_ok = (hint == 0u && helem == 0u) ? 1 : 0;
+
+            memset(ar, 0, sizeof(ar));
+            for (uint32_t i = 0u; i < 4u; i++) gw32(floats_out + i * 4u, 0u);
+            ar[0] = device;
+            uint32_t sdh = t_d3dx_ct_call(table, 11u, ar, 1);
+            uint32_t dargs[3] = { 0u, floats_out, 1u };
+            uint32_t ghr = t_d3dx_dev_call(device, 110u, dargs, 3);
+            float f0 = t_d3dx_rf(floats_out + 0u), f1 = t_d3dx_rf(floats_out + 4u);
+            float f2 = t_d3dx_rf(floats_out + 8u), f3 = t_d3dx_rf(floats_out + 12u);
+            setdefaults_ok = (sdh == 0u && ghr == 0u && f0 == 0.0f && f1 == 0.0f &&
+                              f2 == 0.0f && f3 == 1.0f) ? 1 : 0;
+
+            uint32_t rel = t_d3dx_ct_call(table, 2u, NULL, 0);
+            release_ok = (rel == 0u) ? 1 : 0;
+        }
+    }
+    int pass = (esp_ok && compile_ok && first_last_ok && dcl_ok && sampler_count_ok &&
+                sampler_names_ok &&
+                canary_ok && log_ok && nulls_ok && ctab_ok && table_ok && desc_ok &&
+                query_ok && lookup_ok && index_ok && constdesc_ok && defaults_ok &&
+                getconst_ok && elem_ok && setdefaults_ok && release_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX samplers self-test %s: compile_ok=%d tokens_ok=%d dcl_ok=%d count_ok=%d names_ok=%d "
+                 "canary_ok=%d log_ok=%d nulls_ok=%d ctab_ok=%d table_ok=%d desc_ok=%d query_ok=%d "
+                 "lookup_ok=%d index_ok=%d constdesc_ok=%d defaults_ok=%d getconst_ok=%d elem_ok=%d "
+                 "setdefaults_ok=%d release_ok=%d esp_ok=%d bytes=%u ctab=%u",
+                 pass ? "PASS" : "FAIL", compile_ok, first_last_ok, dcl_ok, sampler_count_ok,
+                 sampler_names_ok, canary_ok, log_ok, nulls_ok, ctab_ok, table_ok, desc_ok,
+                 query_ok, lookup_ok, index_ok, constdesc_ok, defaults_ok, getconst_ok, elem_ok,
+                 setdefaults_ok, release_ok, esp_ok, size, ctab_size);
     }
     tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);

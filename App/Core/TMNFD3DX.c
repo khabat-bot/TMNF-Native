@@ -3199,6 +3199,198 @@ static int h_parse_statement(HlslCtx *h) {
     return 1;
 }
 
+/* 0.16.3: D3DXSHADER_CONSTANTTABLE (CTAB) comment for compiled HLSL.
+ * Real d3dx9 writes a CTAB comment right after the version token. The game
+ * and D3DXGetShaderSamplers / ID3DXConstantTable read sampler names, register
+ * bindings and defaults from it. */
+#define D3DX_CTAB_MAX_ENTRIES 64
+#define D3DX_CTAB_CREATOR "TMNF-Native HLSL compiler"
+typedef struct {
+    char name[48];
+    uint16_t regset;
+    uint16_t regindex;
+    uint16_t regcount;
+    uint16_t cls;
+    uint16_t type;
+    uint16_t rows;
+    uint16_t cols;
+    uint16_t elements;
+    uint16_t struct_members;
+    float def[HLSL_MAX_ARRAY * 4];
+    int def_count;
+} D3dxCtabBuild;
+
+static void ctab_put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+static void ctab_put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static uint32_t ctab_align4(uint32_t n) { return (n + 3u) & ~3u; }
+static int ctab_append_str(uint8_t *buf, uint32_t cap, uint32_t *off, const char *s) {
+    size_t len = s ? strlen(s) : 0u;
+    uint32_t total = ctab_align4((uint32_t)len + 1u);
+    if (*off > cap || total > cap - *off) return 0;
+    memset(buf + *off, 0, total);
+    if (len) memcpy(buf + *off, s, len);
+    *off += total;
+    return 1;
+}
+static uint32_t ctab_f32_bits(float f) {
+    uint32_t b;
+    memcpy(&b, &f, 4u);
+    return b;
+}
+
+/* Builds the CTAB payload bytes for an HLSL compile. Returns 1 and a malloc'd
+ * buffer in *out_buf with *out_len bytes (padded to a DWORD). */
+static int hlsl_build_ctab(const HlslCtx *h, const char *target, uint32_t version,
+                           uint8_t **out_buf, uint32_t *out_len) {
+    D3dxCtabBuild *ent = (D3dxCtabBuild *)calloc(D3DX_CTAB_MAX_ENTRIES, sizeof(*ent));
+    if (!ent) return 0;
+    int n = 0;
+    for (int i = 0; i < h->nsamplers && n < D3DX_CTAB_MAX_ENTRIES; i++) {
+        D3dxCtabBuild *e = &ent[n++];
+        snprintf(e->name, sizeof(e->name), "%s", h->samplers[i].name);
+        e->regset = 3u; /* D3DXRS_SAMPLER */
+        e->regindex = (uint16_t)h->samplers[i].index;
+        e->regcount = 1u;
+        e->cls = 4u;  /* D3DXPC_OBJECT */
+        e->type = 12u; /* D3DXPT_SAMPLER2D */
+        e->rows = 1u; e->cols = 1u; e->elements = 1u;
+    }
+    for (int i = 0; i < h->nglobals && n < D3DX_CTAB_MAX_ENTRIES; i++) {
+        const HGlobal *g = &h->globals[i];
+        D3dxCtabBuild *e = &ent[n++];
+        snprintf(e->name, sizeof(e->name), "%s", g->name);
+        e->regset = 2u; /* D3DXRS_FLOAT4 */
+        e->regindex = (uint16_t)(g->reg < 0 ? 0 : g->reg);
+        int elements = g->array_count > 0 ? g->array_count : 1;
+        int cols = g->width > 0 ? g->width : 1;
+        if (cols > 4) cols = 4;
+        if (elements > HLSL_MAX_ARRAY) elements = HLSL_MAX_ARRAY;
+        e->regcount = (uint16_t)elements;
+        e->cls = (cols == 1) ? 0u : 1u; /* SCALAR / VECTOR */
+        e->type = 3u; /* D3DXPT_FLOAT */
+        e->rows = 1u;
+        e->cols = (uint16_t)cols;
+        e->elements = (uint16_t)elements;
+        e->def_count = 0;
+        if (elements > 1) {
+            if (g->elem_def_count > 0) {
+                for (int el = 0; el < elements; el++) {
+                    for (int k = 0; k < cols; k++) {
+                        e->def[e->def_count++] = (el < HLSL_MAX_ARRAY) ? g->elem_def[el][k] : 0.0f;
+                    }
+                }
+            }
+        } else if (g->has_def) {
+            for (int k = 0; k < cols; k++) e->def[e->def_count++] = g->def[k];
+        }
+    }
+    for (int i = 1; i < n; i++) {
+        D3dxCtabBuild tmp = ent[i];
+        int j = i - 1;
+        while (j >= 0 && strcmp(ent[j].name, tmp.name) > 0) {
+            ent[j + 1] = ent[j];
+            j--;
+        }
+        ent[j + 1] = tmp;
+    }
+    const uint32_t cap = 16384u;
+    uint8_t *buf = (uint8_t *)calloc(1u, cap);
+    if (!buf) { free(ent); return 0; }
+    uint32_t off = 28u + (uint32_t)n * 20u;
+    uint32_t name_off[D3DX_CTAB_MAX_ENTRIES], type_off[D3DX_CTAB_MAX_ENTRIES];
+    uint32_t def_off[D3DX_CTAB_MAX_ENTRIES];
+    int ok = 1;
+    for (int i = 0; i < n && ok; i++) {
+        name_off[i] = off;
+        if (!ctab_append_str(buf, cap, &off, ent[i].name)) { ok = 0; break; }
+        type_off[i] = off;
+        if (off > cap || 16u > cap - off) { ok = 0; break; }
+        ctab_put16(buf + off + 0u, ent[i].cls);
+        ctab_put16(buf + off + 2u, ent[i].type);
+        ctab_put16(buf + off + 4u, ent[i].rows);
+        ctab_put16(buf + off + 6u, ent[i].cols);
+        ctab_put16(buf + off + 8u, ent[i].elements);
+        ctab_put16(buf + off + 10u, ent[i].struct_members);
+        ctab_put32(buf + off + 12u, 0u);
+        off += 16u;
+        if (ent[i].def_count > 0) {
+            def_off[i] = off;
+            uint32_t dbytes = (uint32_t)ent[i].def_count * 4u;
+            if (off > cap || dbytes > cap - off) { ok = 0; break; }
+            for (int k = 0; k < ent[i].def_count; k++) {
+                ctab_put32(buf + off + (uint32_t)k * 4u, ctab_f32_bits(ent[i].def[k]));
+            }
+            off += dbytes;
+        } else {
+            def_off[i] = 0u;
+        }
+    }
+    uint32_t target_off = 0u, creator_off = 0u;
+    if (ok) {
+        target_off = off;
+        if (!ctab_append_str(buf, cap, &off, target)) ok = 0;
+    }
+    if (ok) {
+        creator_off = off;
+        if (!ctab_append_str(buf, cap, &off, D3DX_CTAB_CREATOR)) ok = 0;
+    }
+    if (ok) {
+        uint32_t aligned = ctab_align4(off);
+        if (aligned <= cap) off = aligned;
+        ctab_put32(buf + 0u, 28u);
+        ctab_put32(buf + 4u, creator_off);
+        ctab_put32(buf + 8u, version);
+        ctab_put32(buf + 12u, (uint32_t)n);
+        ctab_put32(buf + 16u, 28u);
+        ctab_put32(buf + 20u, 0u);
+        ctab_put32(buf + 24u, target_off);
+        for (int i = 0; i < n; i++) {
+            uint8_t *info = buf + 28u + (uint32_t)i * 20u;
+            ctab_put32(info + 0u, name_off[i]);
+            ctab_put16(info + 4u, ent[i].regset);
+            ctab_put16(info + 6u, ent[i].regindex);
+            ctab_put16(info + 8u, ent[i].regcount);
+            ctab_put16(info + 10u, 0u);
+            ctab_put32(info + 12u, type_off[i]);
+            ctab_put32(info + 16u, def_off[i]);
+        }
+    }
+    free(ent);
+    if (!ok) { free(buf); return 0; }
+    *out_buf = buf;
+    *out_len = off;
+    return 1;
+}
+
+/* Inserts a comment (FourCC + payload) right after the version token. */
+static int hlsl_insert_ctab(uint32_t *tokens, uint32_t token_cap, uint32_t *io_count,
+                            const uint8_t *buf, uint32_t len) {
+    uint32_t words = (len + 3u) / 4u;
+    uint32_t size = 1u + words; /* DWORDs following the comment token */
+    if (size > 0x7FFFu) return 0;
+    uint32_t insert = 1u + size;
+    if (*io_count < 2u || *io_count + insert > token_cap) return 0;
+    memmove(tokens + 1u + insert, tokens + 1u,
+            (size_t)(*io_count - 1u) * sizeof(uint32_t));
+    tokens[1] = 0xFFFEu | (size << 16);
+    tokens[2] = 0x42415443u; /* 'CTAB' */
+    for (uint32_t w = 0u; w < words; w++) {
+        uint32_t v = 0u;
+        for (uint32_t k = 0u; k < 4u; k++) {
+            uint32_t idx = w * 4u + k;
+            if (idx < len) v |= (uint32_t)buf[idx] << (k * 8u);
+        }
+        tokens[3u + w] = v;
+    }
+    *io_count += insert;
+    return 1;
+}
+
 /* ---- Entry point: HLSL -> ps_2_0 tokens --------------------------------- */
 
 static int h_semantic_index(const char *sem, const char *prefix, int *next) {
@@ -3425,6 +3617,16 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
             free(h.toks);
             return 0;
         }
+        uint8_t *ctab = NULL;
+        uint32_t ctab_len = 0u;
+        if (!hlsl_build_ctab(&h, "ps_2_0", tokens[0], &ctab, &ctab_len) ||
+            !hlsl_insert_ctab(tokens, token_cap, out_count, ctab, ctab_len)) {
+            free(ctab);
+            if (log && log_cap) snprintf(log, log_cap, "hlsl error: constant table too large");
+            free(h.toks);
+            return 0;
+        }
+        free(ctab);
         if (log && log_cap) snprintf(log, log_cap, "hlsl compiled %s (%d tokens)", prof, out_count ? (int)*out_count : 0);
         free(h.toks);
         return 1;
@@ -3567,11 +3769,23 @@ static uint32_t d3dx_d3d9_call(uint32_t obj, uint32_t slot, const uint32_t *args
 
 static int d3dx_tokens_from_guest(uint32_t ptr, uint32_t *out, uint32_t cap, uint32_t *count) {
     if (!ptr) return 0;
-    for (uint32_t i = 0u; i < cap; i++) {
+    uint32_t i = 0u;
+    while (i < cap) {
         if (!d3dx_guest_ok(ptr + i * 4u, 4u)) return 0;
         uint32_t tok = d3dx_gr32(ptr + i * 4u);
+        if ((tok & 0xFFFFu) == 0xFFFEu) {
+            uint32_t n = (tok >> 16) & 0x7FFFu;
+            if (n == 0u || n > cap - 1u - i) return 0;
+            out[i++] = tok;
+            for (uint32_t k = 0u; k < n; k++, i++) {
+                if (!d3dx_guest_ok(ptr + i * 4u, 4u)) return 0;
+                out[i] = d3dx_gr32(ptr + i * 4u);
+            }
+            continue;
+        }
         out[i] = tok;
         if (tok == 0x0000FFFFu) { *count = i + 1u; return 1; }
+        i++;
     }
     return 0;
 }
@@ -3594,6 +3808,12 @@ static int d3dx_semantics_common(const uint32_t *tokens, uint32_t count, int out
     while (i < count) {
         uint32_t tok = tokens[i];
         if (tok == 0x0000FFFFu) break;
+        if ((tok & 0xFFFFu) == 0xFFFEu) {
+            uint32_t n = (tok >> 16) & 0x7FFFu;
+            if (n == 0u) break;
+            i += 1u + n;
+            continue;
+        }
         uint32_t op = tok & 0xFFFFu;
         uint32_t np = (tok >> 24) & 0xFu;
         if (op == 31u && np >= 2u && i + 2u < count) {
@@ -3671,6 +3891,12 @@ int tmnf_d3dx_shader_samplers(const uint32_t *tokens, uint32_t token_count,
     while (i < token_count) {
         uint32_t tok = tokens[i];
         if (tok == 0x0000FFFFu) break;
+        if ((tok & 0xFFFFu) == 0xFFFEu) {
+            uint32_t n = (tok >> 16) & 0x7FFFu;
+            if (n == 0u) break;
+            i += 1u + n;
+            continue;
+        }
         uint32_t op = tok & 0xFFFFu;
         uint32_t np = (tok >> 24) & 0xFu;
         if (op == 31u && np >= 2u && i + 2u < token_count) {
@@ -3699,12 +3925,136 @@ int tmnf_d3dx_shader_constant_count(const uint32_t *tokens, uint32_t token_count
     while (i < token_count) {
         uint32_t tok = tokens[i];
         if (tok == 0x0000FFFFu) break;
+        if ((tok & 0xFFFFu) == 0xFFFEu) {
+            uint32_t n = (tok >> 16) & 0x7FFFu;
+            if (n == 0u) break;
+            i += 1u + n;
+            continue;
+        }
         uint32_t op = tok & 0xFFFFu;
         uint32_t np = (tok >> 24) & 0xFu;
         if (op == 81u || op == 48u || op == 47u) count++;
         i += 1u + np;
     }
     return count;
+}
+
+/* ---- CTAB (D3DXSHADER_CONSTANTTABLE) parsing ---------------------------- */
+
+#define D3DX_CTAB_MAX_CONST 64
+#define D3DX_CTAB_FOURCC 0x42415443u /* 'CTAB' */
+
+typedef struct {
+    uint16_t regset;
+    uint16_t regindex;
+    uint16_t regcount;
+    uint16_t cls;
+    uint16_t type;
+    uint16_t rows;
+    uint16_t cols;
+    uint16_t elements;
+    uint16_t struct_members;
+    uint32_t struct_member_info;
+    uint32_t bytes;
+    uint32_t name_ptr;
+    uint32_t default_ptr;
+    char name[48];
+} D3DXConstEntry;
+
+typedef struct {
+    int valid;
+    uint32_t creator_off;
+    uint32_t creator_ptr;
+    uint32_t version;
+    uint32_t nconst;
+    uint32_t target_off;
+    D3DXConstEntry entries[D3DX_CTAB_MAX_CONST];
+} D3DXCtab;
+
+static int d3dx_ctab_string_ok(uint32_t data_ptr, uint32_t size, uint32_t off) {
+    if (off >= size) return 0;
+    for (uint32_t i = off; i < size; i++) {
+        if (!d3dx_guest_ok(data_ptr + i, 1u)) return 0;
+        if (d3dx_gr8(data_ptr + i) == 0u) return 1;
+    }
+    return 0;
+}
+
+static int d3dx_ctab_parse(uint32_t data_ptr, uint32_t size, D3DXCtab *out) {
+    memset(out, 0, sizeof(*out));
+    if (!data_ptr || size < 28u || !d3dx_guest_ok(data_ptr, size)) return 0;
+    uint32_t hdr_size = d3dx_gr32(data_ptr + 0u);
+    uint32_t creator_off = d3dx_gr32(data_ptr + 4u);
+    uint32_t version = d3dx_gr32(data_ptr + 8u);
+    uint32_t nconst = d3dx_gr32(data_ptr + 12u);
+    uint32_t info_off = d3dx_gr32(data_ptr + 16u);
+    uint32_t target_off = d3dx_gr32(data_ptr + 24u);
+    if (hdr_size < 28u || nconst > D3DX_CTAB_MAX_CONST) return 0;
+    if (info_off < 28u || info_off > size || nconst * 20u > size - info_off) return 0;
+    if (!d3dx_ctab_string_ok(data_ptr, size, creator_off)) return 0;
+    if (!d3dx_ctab_string_ok(data_ptr, size, target_off)) return 0;
+    out->creator_off = creator_off;
+    out->creator_ptr = data_ptr + creator_off;
+    out->version = version;
+    out->nconst = nconst;
+    out->target_off = target_off;
+    for (uint32_t i = 0u; i < nconst; i++) {
+        uint32_t info = data_ptr + info_off + i * 20u;
+        uint32_t name_off = d3dx_gr32(info + 0u);
+        uint32_t type_off = d3dx_gr32(info + 12u);
+        uint32_t def_off = d3dx_gr32(info + 16u);
+        if (!d3dx_ctab_string_ok(data_ptr, size, name_off)) return 0;
+        if (type_off > size || size - type_off < 16u) return 0;
+        if (def_off != 0u && def_off >= size) return 0;
+        D3DXConstEntry *e = &out->entries[i];
+        e->regset = d3dx_gr16(info + 4u);
+        e->regindex = d3dx_gr16(info + 6u);
+        e->regcount = d3dx_gr16(info + 8u);
+        uint32_t tp = data_ptr + type_off;
+        e->cls = d3dx_gr16(tp + 0u);
+        e->type = d3dx_gr16(tp + 2u);
+        e->rows = d3dx_gr16(tp + 4u);
+        e->cols = d3dx_gr16(tp + 6u);
+        e->elements = d3dx_gr16(tp + 8u);
+        e->struct_members = d3dx_gr16(tp + 10u);
+        e->struct_member_info = d3dx_gr32(tp + 12u);
+        if (e->rows == 0u) e->rows = 1u;
+        if (e->cols == 0u) e->cols = 1u;
+        if (e->elements == 0u) e->elements = 1u;
+        uint64_t bytes64 = (e->cls == 4u) ? 4ull
+                         : (uint64_t)e->rows * e->cols * e->elements * 4ull;
+        if (bytes64 > 0xFFFFu) bytes64 = 0xFFFFu;
+        e->bytes = (uint32_t)bytes64;
+        e->name_ptr = data_ptr + name_off;
+        e->default_ptr = def_off ? data_ptr + def_off : 0u;
+        d3dx_guest_cstr(e->name_ptr, e->name, sizeof(e->name));
+    }
+    out->valid = 1;
+    return 1;
+}
+
+static int d3dx_tokens_find_ctab(const uint32_t *tokens, uint32_t count,
+                                 uint32_t *out_index, uint32_t *out_size) {
+    if (!tokens || count < 2u) return 0;
+    uint32_t i = 1u;
+    while (i < count) {
+        uint32_t tok = tokens[i];
+        if (tok == 0x0000FFFFu) break;
+        if ((tok & 0xFFFFu) == 0xFFFEu) {
+            uint32_t n = (tok >> 16) & 0x7FFFu;
+            if (n == 0u || i + 1u + n > count) break;
+            if (tokens[i + 1u] == D3DX_CTAB_FOURCC) {
+                if (out_index) *out_index = i;
+                if (out_size) *out_size = (n - 1u) * 4u;
+                return 1;
+            }
+            i += 1u + n;
+            continue;
+        }
+        uint32_t np = (tok >> 24) & 0xFu;
+        i += 1u + np;
+    }
+    return 0;
 }
 
 /* ---- Matrix and plane math ---------------------------------------------- */
@@ -5034,69 +5384,570 @@ static uint32_t d3dx_create_texture_from_rgba(uint32_t device, const uint8_t *rg
 
 /* ---- ID3DXConstantTable object ------------------------------------------ */
 
-static uint32_t d3dx_emit_stub_ret(uint32_t addr, uint32_t ret_bytes) {
-    uint32_t p = addr;
-    /* thiscall: pop return address, 'this' and the explicit arguments */
-    uint32_t bytes = ret_bytes + 4u;
-    d3dx_gw8(p++, 0x31u); d3dx_gw8(p++, 0xC0u); /* xor eax, eax */
-    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, (uint8_t)bytes); d3dx_gw8(p++, (uint8_t)(bytes >> 8));
-    return p;
+/* 0.16.3: the old constant table was a set of pure x86 stubs. GetDesc wrote
+ * its desc into 'this' (destroying the vtable), QueryInterface never wrote
+ * *ppv, and every lookup returned NULL/S_OK without filling anything, so the
+ * game read an uninitialised D3DXCONSTANT_DESC and faulted scanning its Name
+ * (a small garbage pointer). The object now runs its methods in the host via
+ * HLE ids 0x80..0x9A (tmnf_d3dx_dispatch_hle, called from TMNFCore) and reads
+ * the CTAB comment in the shader bytecode. */
+#define D3DX_CT_MAGIC 0x43544D54u
+#define D3DX_CT_MAX_TABLES 64
+#define D3DX_CT_SLOTS 27
+
+typedef struct {
+    int used;
+    int refs;
+    uint32_t obj;
+    uint32_t buf_ptr;
+    uint32_t buf_size;
+    uint32_t version;
+    uint32_t constants;
+    uint32_t creator_ptr;
+    int has_ctab;
+    D3DXCtab ctab;
+    uint32_t elem_handles[D3DX_CTAB_MAX_CONST][8];
+    int elem_handle_count[D3DX_CTAB_MAX_CONST];
+} D3DXConstTable;
+static D3DXConstTable g_d3dx_ct[D3DX_CT_MAX_TABLES];
+
+void tmnf_d3dx_reset_state(void) {
+    memset(g_d3dx_ct, 0, sizeof(g_d3dx_ct));
 }
 
-static uint32_t d3dx_emit_stub_getptr(uint32_t addr, uint32_t obj_off) {
-    uint32_t p = addr;
-    d3dx_gw8(p++, 0x8Bu); d3dx_gw8(p++, 0x44u); d3dx_gw8(p++, 0x24u); d3dx_gw8(p++, 0x04u);
-    d3dx_gw8(p++, 0x8Bu); d3dx_gw8(p++, 0x40u); d3dx_gw8(p++, (uint8_t)obj_off);
-    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, 0x04u); d3dx_gw8(p++, 0x00u);
-    return p;
+static D3DXConstTable *d3dx_ct_lookup(uint32_t obj) {
+    if (!obj) return NULL;
+    for (int i = 0; i < D3DX_CT_MAX_TABLES; i++) {
+        if (g_d3dx_ct[i].used && g_d3dx_ct[i].obj == obj) return &g_d3dx_ct[i];
+    }
+    return NULL;
 }
 
-static uint32_t d3dx_emit_stub_getdesc(uint32_t addr, uint32_t version, uint32_t constants) {
-    uint32_t p = addr;
-    d3dx_gw8(p++, 0x8Bu); d3dx_gw8(p++, 0x44u); d3dx_gw8(p++, 0x24u); d3dx_gw8(p++, 0x04u);
-    d3dx_gw8(p++, 0xC7u); d3dx_gw8(p++, 0x00u);
-    for (int i = 0; i < 4; i++) d3dx_gw8(p++, 0x00u);
-    d3dx_gw8(p++, 0xC7u); d3dx_gw8(p++, 0x40u); d3dx_gw8(p++, 0x04u);
-    for (int i = 0; i < 4; i++) d3dx_gw8(p++, (uint8_t)(version >> (i * 8)));
-    d3dx_gw8(p++, 0xC7u); d3dx_gw8(p++, 0x40u); d3dx_gw8(p++, 0x08u);
-    for (int i = 0; i < 4; i++) d3dx_gw8(p++, (uint8_t)(constants >> (i * 8)));
-    d3dx_gw8(p++, 0x31u); d3dx_gw8(p++, 0xC0u);
-    d3dx_gw8(p++, 0xC2u); d3dx_gw8(p++, 0x08u); d3dx_gw8(p++, 0x00u);
-    return p;
+static uint32_t d3dx_hle_arg(CpuState *c, int i) {
+    return d3dx_gr32(c->gpr[REG_ESP] + 8u + (uint32_t)i * 4u);
+}
+static void d3dx_hle_ret(CpuState *c, uint32_t nargs, uint32_t eax) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret = d3dx_gr32(esp);
+    c->gpr[REG_EAX] = eax;
+    c->gpr[REG_ESP] = esp + (nargs + 2u) * 4u;
+    c->eip = ret;
+}
+
+static int d3dx_ct_is_ps(const D3DXConstTable *t) {
+    return (t->version >> 16) == 0xFFFFu;
+}
+
+static uint32_t d3dx_ct_up_regs(D3DXConstTable *t, uint32_t regset, uint32_t device,
+                                uint32_t start, uint32_t data_ptr, uint32_t nregs) {
+    if (!device || nregs == 0u) return D3DX_HR_D3DERR_INVALIDCALL;
+    int is_ps = d3dx_ct_is_ps(t);
+    uint32_t a[3] = { start, data_ptr, nregs };
+    uint32_t hr;
+    if (regset == 2u) hr = d3dx_d3d9_call(device, is_ps ? 109u : 94u, a, 3);
+    else if (regset == 1u) hr = d3dx_d3d9_call(device, is_ps ? 111u : 96u, a, 3);
+    else hr = d3dx_d3d9_call(device, is_ps ? 113u : 98u, a, 3);
+    if (hr == 0u) return D3DX_HR_OK;
+    return hr == 0xFFFFFFFFu ? D3DX_HR_D3DERR_INVALIDCALL
+                             : ((hr & 0x80000000u) ? hr : D3DX_HR_OK);
+}
+
+static uint32_t d3dx_ct_scratch_zero(uint32_t nregs) {
+    uint32_t tmp = g_d3dx_scratch + 0x80u;
+    if (!d3dx_guest_ok(tmp, 128u) || nregs > 8u) return 0u;
+    for (uint32_t i = 0u; i < nregs * 16u; i++) d3dx_gw8(tmp + i, 0u);
+    return tmp;
+}
+
+static uint32_t d3dx_ct_coerce(uint32_t regset, int kind, uint32_t bits) {
+    /* kind: 0 bool, 1 int, 2 float. FLOAT4 stores raw bits for int/float;
+     * bool values become float 1.0/0.0. INT4 keeps raw bits; BOOL converts
+     * to 0/1. */
+    if (regset == 2u) {
+        if (kind == 0) return bits ? 0x3F800000u : 0u;
+        return bits;
+    }
+    if (regset == 1u) {
+        if (kind == 0) return bits ? 1u : 0u;
+        return bits;
+    }
+    return bits ? 1u : 0u;
+}
+
+static uint32_t d3dx_ct_upload_float_data(D3DXConstTable *t, uint32_t device,
+                                          uint32_t start, uint32_t data_ptr,
+                                          uint32_t elements, uint32_t cols) {
+    if (!device || elements == 0u) return D3DX_HR_D3DERR_INVALIDCALL;
+    if (cols == 0u || cols > 4u) cols = 4u;
+    if (cols == 4u) {
+        if (!d3dx_guest_ok(data_ptr, elements * 16u)) return D3DX_HR_D3DERR_INVALIDCALL;
+        return d3dx_ct_up_regs(t, 2u, device, start, data_ptr, elements);
+    }
+    if (elements > 8u) elements = 8u;
+    uint32_t tmp = d3dx_ct_scratch_zero(elements);
+    if (!tmp) return D3DX_HR_D3DERR_INVALIDCALL;
+    for (uint32_t el = 0u; el < elements; el++) {
+        for (uint32_t c = 0u; c < cols; c++) {
+            d3dx_gw32(tmp + el * 16u + c * 4u,
+                      d3dx_gr32(data_ptr + (el * cols + c) * 4u));
+        }
+    }
+    return d3dx_ct_up_regs(t, 2u, device, start, tmp, elements);
 }
 
 static uint32_t d3dx_create_constant_table(const uint32_t *tokens, uint32_t count, uint32_t pp_table) {
     if (!tokens || count == 0u || !pp_table) return D3DX_HR_D3DERR_INVALIDCALL;
-    uint32_t code = tmnf_win32_heap_alloc(27u * 48u, 1);
-    uint32_t vtbl = tmnf_win32_heap_alloc(27u * 4u, 1);
+    D3DXCtab parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    uint32_t ctab_i = 0u, ctab_size = 0u;
+    int have_ctab_tok = d3dx_tokens_find_ctab(tokens, count, &ctab_i, &ctab_size);
+    uint32_t buf = 0u, buf_size = 0u, version = tokens[0], constants = 0u, creator_ptr = 0u;
+    int has_ctab = 0;
+    if (have_ctab_tok && ctab_size >= 28u) {
+        uint32_t gbuf = tmnf_win32_heap_alloc(ctab_size, 1);
+        if (!gbuf) return D3DX_HR_E_OUTOFMEMORY;
+        uint32_t dwords = (ctab_size + 3u) / 4u;
+        for (uint32_t w = 0u; w < dwords; w++) {
+            d3dx_gw32(gbuf + w * 4u, tokens[ctab_i + 2u + w]);
+        }
+        if (d3dx_ctab_parse(gbuf, ctab_size, &parsed)) {
+            has_ctab = 1;
+            buf = gbuf;
+            buf_size = ctab_size;
+            version = tokens[0];
+            constants = parsed.nconst;
+            creator_ptr = parsed.creator_ptr;
+        }
+    }
+    if (!has_ctab) {
+        buf_size = count * 4u;
+        buf = tmnf_win32_heap_alloc(buf_size, 0);
+        if (!buf) return D3DX_HR_E_OUTOFMEMORY;
+        for (uint32_t i = 0u; i < count; i++) d3dx_gw32(buf + i * 4u, tokens[i]);
+        version = tokens[0];
+        constants = (uint32_t)tmnf_d3dx_shader_constant_count(tokens, count);
+        size_t clen = strlen(D3DX_CTAB_CREATOR) + 1u;
+        creator_ptr = tmnf_win32_heap_alloc((uint32_t)clen, 1);
+        if (!creator_ptr) return D3DX_HR_E_OUTOFMEMORY;
+        for (size_t k = 0u; k < clen; k++)
+            d3dx_gw8(creator_ptr + (uint32_t)k, (uint8_t)D3DX_CTAB_CREATOR[k]);
+    }
+    uint32_t code = tmnf_win32_heap_alloc(D3DX_CT_SLOTS * 8u, 1);
+    uint32_t vtbl = tmnf_win32_heap_alloc(D3DX_CT_SLOTS * 4u, 1);
     uint32_t obj = tmnf_win32_heap_alloc(32u, 1);
-    uint32_t bytes = count * 4u;
-    uint32_t buf = tmnf_win32_heap_alloc(bytes, 0);
-    if (!code || !vtbl || !obj || !buf) return D3DX_HR_E_OUTOFMEMORY;
-    for (uint32_t i = 0u; i < count; i++) d3dx_gw32(buf + i * 4u, tokens[i]);
-    static const uint16_t ret_args[27] = {
-        8, 0, 0, 0, 0, 4, 12, 4, 8, 8, 8, 4, 16, 12, 16, 12, 16,
-        12, 16, 12, 16, 12, 16, 16, 12, 16, 16
-    };
-    uint32_t constants = (uint32_t)tmnf_d3dx_shader_constant_count(tokens, count);
-    uint32_t version = tokens[0];
-    for (uint32_t slot = 0u; slot < 27u; slot++) {
-        uint32_t stub = code + slot * 48u;
-        if (slot == 3u) (void)d3dx_emit_stub_getptr(stub, 12u);
-        else if (slot == 4u) (void)d3dx_emit_stub_getptr(stub, 16u);
-        else if (slot == 5u) (void)d3dx_emit_stub_getdesc(stub, version, constants);
-        else (void)d3dx_emit_stub_ret(stub, ret_args[slot]);
+    if (!code || !vtbl || !obj) return D3DX_HR_E_OUTOFMEMORY;
+    for (uint32_t slot = 0u; slot < D3DX_CT_SLOTS; slot++) {
+        uint32_t stub = code + slot * 8u;
+        d3dx_gw8(stub + 0u, 0x0Fu);
+        d3dx_gw8(stub + 1u, 0x3Fu);
+        d3dx_gw8(stub + 2u, (uint8_t)(0x80u + slot));
+        d3dx_gw8(stub + 3u, 0xC3u);
+        d3dx_gw32(stub + 4u, 0u);
         d3dx_gw32(vtbl + slot * 4u, stub);
     }
     d3dx_gw32(obj + 0u, vtbl);
-    d3dx_gw32(obj + 4u, 0x4B554C42u); /* 'BULK' marker */
+    d3dx_gw32(obj + 4u, D3DX_CT_MAGIC);
     d3dx_gw32(obj + 8u, 0u);
     d3dx_gw32(obj + 12u, buf);
-    d3dx_gw32(obj + 16u, bytes);
+    d3dx_gw32(obj + 16u, buf_size);
     d3dx_gw32(obj + 20u, version);
     d3dx_gw32(obj + 24u, constants);
+    d3dx_gw32(obj + 28u, creator_ptr);
+    int idx = -1;
+    for (int i = 0; i < D3DX_CT_MAX_TABLES; i++) if (!g_d3dx_ct[i].used) { idx = i; break; }
+    if (idx < 0) {
+        for (int i = 0; i < D3DX_CT_MAX_TABLES; i++) if (g_d3dx_ct[i].refs <= 0) { idx = i; break; }
+    }
+    if (idx < 0) idx = 0;
+    D3DXConstTable *t = &g_d3dx_ct[idx];
+    memset(t, 0, sizeof(*t));
+    t->used = 1;
+    t->refs = 1;
+    t->obj = obj;
+    t->buf_ptr = buf;
+    t->buf_size = buf_size;
+    t->version = version;
+    t->constants = constants;
+    t->creator_ptr = creator_ptr;
+    t->has_ctab = has_ctab;
+    if (has_ctab) {
+        t->ctab = parsed;
+        for (uint32_t i = 0u; i < parsed.nconst; i++) {
+            D3DXConstEntry *e = &t->ctab.entries[i];
+            if (e->elements > 1u && e->elements <= 8u) {
+                for (uint32_t el = 0u; el < e->elements; el++) {
+                    char hname[64];
+                    snprintf(hname, sizeof(hname), "%s[%u]", e->name, el);
+                    uint32_t len = (uint32_t)strlen(hname) + 1u;
+                    uint32_t hp = tmnf_win32_heap_alloc(len, 1);
+                    if (!hp) break;
+                    for (uint32_t k = 0u; k < len; k++) d3dx_gw8(hp + k, (uint8_t)hname[k]);
+                    t->elem_handles[i][el] = hp;
+                    t->elem_handle_count[i] = (int)el + 1;
+                }
+            }
+        }
+    }
     d3dx_gw32(pp_table, obj);
     return D3DX_HR_OK;
+}
+
+static int d3dx_ct_resolve(D3DXConstTable *t, uint32_t handle, int *out_i, int *out_elem) {
+    *out_elem = -1;
+    if (!handle || !t->has_ctab) return 0;
+    for (uint32_t i = 0u; i < t->ctab.nconst; i++) {
+        D3DXConstEntry *e = &t->ctab.entries[i];
+        if (handle == e->name_ptr) { *out_i = (int)i; return 1; }
+        for (int el = 0; el < t->elem_handle_count[i]; el++) {
+            if (handle == t->elem_handles[i][el]) { *out_i = (int)i; *out_elem = el; return 1; }
+        }
+    }
+    char h[64];
+    if (!d3dx_guest_cstr(handle, h, sizeof(h)) || !h[0]) return 0;
+    for (uint32_t i = 0u; i < t->ctab.nconst; i++) {
+        if (strcmp(t->ctab.entries[i].name, h) == 0) { *out_i = (int)i; return 1; }
+    }
+    char *br = strchr(h, '[');
+    if (!br) return 0;
+    *br = '\0';
+    char *end = NULL;
+    unsigned long idx = strtoul(br + 1, &end, 10);
+    if (!end || *end != ']' || end[1] != '\0') return 0;
+    for (uint32_t i = 0u; i < t->ctab.nconst; i++) {
+        if (strcmp(t->ctab.entries[i].name, h) == 0 &&
+            t->ctab.entries[i].elements > 1u && idx < t->ctab.entries[i].elements) {
+            *out_i = (int)i; *out_elem = (int)idx; return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t d3dx_ct_handle_element(D3DXConstTable *t, int idx, uint32_t index) {
+    if (idx < 0 || idx >= (int)t->ctab.nconst) return 0u;
+    const D3DXConstEntry *e = &t->ctab.entries[idx];
+    if (e->elements <= 1u || index >= e->elements) return 0u;
+    if (index < (uint32_t)t->elem_handle_count[idx] && t->elem_handles[idx][index])
+        return t->elem_handles[idx][index];
+    return e->name_ptr;
+}
+
+int tmnf_d3dx_dispatch_hle(void *cpu, uint8_t id) {
+    if (!g_tmnf_guest_base || !cpu) return 0;
+    CpuState *c = (CpuState *)cpu;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t thisp = d3dx_gr32(esp + 4u);
+    if (d3dx_gr32(thisp + 4u) != D3DX_CT_MAGIC) return 0;
+    uint32_t slot = (uint32_t)id - 0x80u;
+    if (slot >= D3DX_CT_SLOTS) return 0;
+    static const uint8_t nargs_tbl[D3DX_CT_SLOTS] = {
+        2, 0, 0, 0, 0, 1, 3, 1, 2, 2, 2, 1, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 4, 3, 4, 4
+    };
+    uint32_t base = (esp > 0x1000u) ? ((esp - 0x400u) & ~0xFu) : (esp & ~0xFu);
+    if (!d3dx_guest_ok(base, 0x400u)) base = esp & ~0xFu;
+    g_d3dx_scratch = base;
+    uint32_t nargs = nargs_tbl[slot];
+    D3DXConstTable *t = d3dx_ct_lookup(thisp);
+    if (!t) { d3dx_hle_ret(c, nargs, 0u); return 1; }
+    uint32_t a0 = d3dx_hle_arg(c, 0), a1 = d3dx_hle_arg(c, 1);
+    uint32_t a2 = d3dx_hle_arg(c, 2), a3 = d3dx_hle_arg(c, 3);
+    switch (slot) {
+        case 0u: { /* QueryInterface */
+            if (a1) d3dx_gw32(a1, thisp);
+            d3dx_hle_ret(c, 2u, D3DX_HR_OK); return 1;
+        }
+        case 1u: /* AddRef */
+            t->refs++;
+            d3dx_hle_ret(c, 0u, (uint32_t)t->refs); return 1;
+        case 2u: { /* Release */
+            if (t->refs > 0) t->refs--;
+            uint32_t r = (uint32_t)t->refs;
+            if (t->refs == 0) t->used = 0;
+            d3dx_hle_ret(c, 0u, r); return 1;
+        }
+        case 3u: /* GetBufferPointer */
+            d3dx_hle_ret(c, 0u, t->buf_ptr); return 1;
+        case 4u: /* GetBufferSize */
+            d3dx_hle_ret(c, 0u, t->buf_size); return 1;
+        case 5u: { /* GetDesc(pDesc) */
+            if (!a0) { d3dx_hle_ret(c, 1u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            d3dx_gw32(a0 + 0u, t->creator_ptr);
+            d3dx_gw32(a0 + 4u, t->version);
+            d3dx_gw32(a0 + 8u, t->constants);
+            d3dx_hle_ret(c, 1u, D3DX_HR_OK); return 1;
+        }
+        case 6u: { /* GetConstantDesc(h, pDesc, pCount) */
+            int idx = -1, el = -1;
+            if (!a1 || !d3dx_ct_resolve(t, a0, &idx, &el)) {
+                d3dx_hle_ret(c, 3u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            uint32_t regindex = e->regindex, regcount = e->regcount;
+            uint32_t elements = e->elements, bytes = e->bytes, def = e->default_ptr;
+            if (el >= 0) {
+                regindex = e->regindex + (uint32_t)el;
+                regcount = 1u; elements = 1u;
+                bytes = (uint32_t)e->cols * 4u;
+                if (def) def += (uint32_t)el * (uint32_t)e->cols * 4u;
+            }
+            d3dx_gw32(a1 + 0u, e->name_ptr);
+            d3dx_gw32(a1 + 4u, e->regset);
+            d3dx_gw32(a1 + 8u, regindex);
+            d3dx_gw32(a1 + 12u, regcount);
+            d3dx_gw32(a1 + 16u, e->cls);
+            d3dx_gw32(a1 + 20u, e->type);
+            d3dx_gw32(a1 + 24u, e->rows);
+            d3dx_gw32(a1 + 28u, e->cols);
+            d3dx_gw32(a1 + 32u, elements);
+            d3dx_gw32(a1 + 36u, e->struct_members);
+            d3dx_gw32(a1 + 40u, bytes);
+            d3dx_gw32(a1 + 44u, def);
+            if (a2) d3dx_gw32(a2, 1u);
+            d3dx_hle_ret(c, 3u, D3DX_HR_OK); return 1;
+        }
+        case 7u: { /* GetSamplerIndex(h) */
+            int idx = -1, el = -1;
+            uint32_t r = 0xFFFFFFFFu;
+            if (d3dx_ct_resolve(t, a0, &idx, &el) && t->ctab.entries[idx].regset == 3u)
+                r = t->ctab.entries[idx].regindex;
+            d3dx_hle_ret(c, 1u, r); return 1;
+        }
+        case 8u: { /* GetConstant(h, Index) */
+            uint32_t r = 0u;
+            if (t->has_ctab) {
+                if (!a0) {
+                    if (a1 < t->ctab.nconst) r = t->ctab.entries[a1].name_ptr;
+                } else {
+                    int idx = -1, el = -1;
+                    if (d3dx_ct_resolve(t, a0, &idx, &el)) {
+                        if (el < 0) {
+                            if (t->ctab.entries[idx].elements > 1u)
+                                r = d3dx_ct_handle_element(t, idx, a1);
+                        } else if (a1 == 0u) {
+                            r = a0;
+                        }
+                    }
+                }
+            }
+            d3dx_hle_ret(c, 2u, r); return 1;
+        }
+        case 9u: { /* GetConstantByName(hConstant, name) */
+            uint32_t r = 0u;
+            if (a1 && t->has_ctab) {
+                int idx = -1, el = -1;
+                if (d3dx_ct_resolve(t, a1, &idx, &el)) {
+                    if (el >= 0) {
+                        r = (el < t->elem_handle_count[idx] && t->elem_handles[idx][el])
+                                ? t->elem_handles[idx][el] : t->ctab.entries[idx].name_ptr;
+                    } else {
+                        r = t->ctab.entries[idx].name_ptr;
+                    }
+                }
+            }
+            d3dx_hle_ret(c, 2u, r); return 1;
+        }
+        case 10u: { /* GetConstantElement(h, Index) */
+            uint32_t r = 0u;
+            int idx = -1, el = -1;
+            if (a0 && t->has_ctab && d3dx_ct_resolve(t, a0, &idx, &el))
+                r = d3dx_ct_handle_element(t, idx, a1);
+            d3dx_hle_ret(c, 2u, r); return 1;
+        }
+        case 11u: { /* SetDefaults(device) */
+            uint32_t device = a0;
+            if (!device) { d3dx_hle_ret(c, 1u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            if (t->has_ctab) {
+                for (uint32_t i = 0u; i < t->ctab.nconst; i++) {
+                    const D3DXConstEntry *e = &t->ctab.entries[i];
+                    if (!e->default_ptr || e->regset != 2u) continue;
+                    (void)d3dx_ct_upload_float_data(t, device, e->regindex, e->default_ptr,
+                                                    e->elements, e->cols);
+                }
+            }
+            d3dx_hle_ret(c, 1u, D3DX_HR_OK); return 1;
+        }
+        case 12u: { /* SetValue(device, h, data, data_size) */
+            int idx = -1, el = -1;
+            if (!a0 || !d3dx_ct_resolve(t, a1, &idx, &el)) {
+                d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            if (e->regset == 3u) { d3dx_hle_ret(c, 4u, D3DX_HR_OK); return 1; }
+            uint32_t start = e->regindex + (el >= 0 ? (uint32_t)el : 0u);
+            uint32_t nregs = (a3 + 15u) / 16u;
+            if (nregs == 0u) nregs = 1u;
+            if (nregs > 8u) nregs = 8u;
+            uint32_t tmp = d3dx_ct_scratch_zero(nregs);
+            if (!tmp) { d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            for (uint32_t i = 0u; i < a3 && i < nregs * 16u; i++)
+                d3dx_gw8(tmp + i, d3dx_gr8(a2 + i));
+            uint32_t hr = d3dx_ct_up_regs(t, e->regset, a0, start, tmp, nregs);
+            d3dx_hle_ret(c, 4u, hr); return 1;
+        }
+        case 13u: case 15u: case 17u: { /* SetBool / SetInt / SetFloat */
+            int idx = -1, el = -1;
+            if (!a0 || !d3dx_ct_resolve(t, a1, &idx, &el)) {
+                d3dx_hle_ret(c, 3u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            if (e->regset == 3u) { d3dx_hle_ret(c, 3u, D3DX_HR_OK); return 1; }
+            uint32_t start = e->regindex + (el >= 0 ? (uint32_t)el : 0u);
+            int kind = (slot == 13u) ? 0 : (slot == 15u ? 1 : 2);
+            uint32_t tmp = d3dx_ct_scratch_zero(1u);
+            if (!tmp) { d3dx_hle_ret(c, 3u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            d3dx_gw32(tmp, d3dx_ct_coerce(e->regset, kind, a2));
+            uint32_t hr = d3dx_ct_up_regs(t, e->regset, a0, start, tmp, 1u);
+            d3dx_hle_ret(c, 3u, hr); return 1;
+        }
+        case 14u: case 16u: case 18u: { /* SetBoolArray / SetIntArray / SetFloatArray */
+            int idx = -1, el = -1;
+            if (!a0 || !d3dx_ct_resolve(t, a1, &idx, &el)) {
+                d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            if (e->regset == 3u) { d3dx_hle_ret(c, 4u, D3DX_HR_OK); return 1; }
+            uint32_t start = e->regindex + (el >= 0 ? (uint32_t)el : 0u);
+            int kind = (slot == 14u) ? 0 : (slot == 16u ? 1 : 2);
+            uint32_t count = a3;
+            if (el >= 0) count = e->cols;
+            if (count == 0u) count = (uint32_t)e->elements * (uint32_t)e->cols;
+            uint32_t cols = e->cols;
+            uint32_t nregs;
+            if (cols <= 1u) nregs = count;
+            else nregs = (count + cols - 1u) / cols;
+            if (nregs == 0u) nregs = 1u;
+            if (nregs > 8u) nregs = 8u;
+            uint32_t tmp = d3dx_ct_scratch_zero(nregs);
+            if (!tmp) { d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            if (e->regset == 2u && cols == 4u && kind == 2u) {
+                uint32_t bytes = nregs * 16u;
+                for (uint32_t i = 0u; i < bytes; i++) d3dx_gw8(tmp + i, d3dx_gr8(a2 + i));
+            } else {
+                for (uint32_t r = 0u; r < nregs; r++) {
+                    uint32_t comps = cols < 4u ? cols : 4u;
+                    for (uint32_t c = 0u; c < comps; c++) {
+                        uint32_t src_idx = r * comps + c;
+                        uint32_t bits = d3dx_gr32(a2 + src_idx * 4u);
+                        d3dx_gw32(tmp + r * 16u + c * 4u, d3dx_ct_coerce(e->regset, kind, bits));
+                    }
+                }
+            }
+            uint32_t hr = d3dx_ct_up_regs(t, e->regset, a0, start, tmp, nregs);
+            d3dx_hle_ret(c, 4u, hr); return 1;
+        }
+        case 19u: { /* SetVector(device, h, value) */
+            int idx = -1, el = -1;
+            if (!a0 || !d3dx_ct_resolve(t, a1, &idx, &el)) {
+                d3dx_hle_ret(c, 3u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            if (e->regset == 3u) { d3dx_hle_ret(c, 3u, D3DX_HR_OK); return 1; }
+            uint32_t start = e->regindex + (el >= 0 ? (uint32_t)el : 0u);
+            uint32_t tmp = d3dx_ct_scratch_zero(1u);
+            if (!tmp) { d3dx_hle_ret(c, 3u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            for (uint32_t k = 0u; k < 4u; k++) {
+                uint32_t bits = d3dx_gr32(a2 + k * 4u);
+                if (e->regset != 2u) bits = d3dx_ct_coerce(e->regset, 1, bits);
+                d3dx_gw32(tmp + k * 4u, bits);
+            }
+            uint32_t hr = d3dx_ct_up_regs(t, e->regset, a0, start, tmp, 1u);
+            d3dx_hle_ret(c, 3u, hr); return 1;
+        }
+        case 20u: { /* SetVectorArray(device, h, values, count) */
+            int idx = -1, el = -1;
+            if (!a0 || !d3dx_ct_resolve(t, a1, &idx, &el)) {
+                d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            if (e->regset == 3u) { d3dx_hle_ret(c, 4u, D3DX_HR_OK); return 1; }
+            uint32_t start = e->regindex + (el >= 0 ? (uint32_t)el : 0u);
+            uint32_t count = a3;
+            if (count == 0u) count = el >= 0 ? 1u : e->elements;
+            if (count > 8u) count = 8u;
+            uint32_t tmp = d3dx_ct_scratch_zero(count);
+            if (!tmp) { d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            for (uint32_t r = 0u; r < count; r++) {
+                for (uint32_t k = 0u; k < 4u; k++) {
+                    uint32_t bits = d3dx_gr32(a2 + (r * 4u + k) * 4u);
+                    if (e->regset != 2u) bits = d3dx_ct_coerce(e->regset, 1, bits);
+                    d3dx_gw32(tmp + r * 16u + k * 4u, bits);
+                }
+            }
+            uint32_t hr = d3dx_ct_up_regs(t, e->regset, a0, start, tmp, count);
+            d3dx_hle_ret(c, 4u, hr); return 1;
+        }
+        case 21u: case 24u: { /* SetMatrix / SetMatrixTranspose */
+            int idx = -1, el = -1;
+            if (!a0 || !d3dx_ct_resolve(t, a1, &idx, &el)) {
+                d3dx_hle_ret(c, 3u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            if (e->regset == 3u) { d3dx_hle_ret(c, 3u, D3DX_HR_OK); return 1; }
+            uint32_t start = e->regindex + (el >= 0 ? (uint32_t)el : 0u);
+            uint32_t tmp = d3dx_ct_scratch_zero(4u);
+            if (!tmp) { d3dx_hle_ret(c, 3u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            for (uint32_t r = 0u; r < 4u; r++) {
+                for (uint32_t c = 0u; c < 4u; c++) {
+                    uint32_t src = (slot == 24u) ? (c * 4u + r) : (r * 4u + c);
+                    d3dx_gw32(tmp + (r * 4u + c) * 4u, d3dx_gr32(a2 + src * 4u));
+                }
+            }
+            uint32_t hr = d3dx_ct_up_regs(t, e->regset, a0, start, tmp, 4u);
+            d3dx_hle_ret(c, 3u, hr); return 1;
+        }
+        case 22u: case 25u: { /* SetMatrixArray / SetMatrixTransposeArray */
+            int idx = -1, el = -1;
+            if (!a0 || !d3dx_ct_resolve(t, a1, &idx, &el)) {
+                d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            if (e->regset == 3u) { d3dx_hle_ret(c, 4u, D3DX_HR_OK); return 1; }
+            uint32_t start = e->regindex + (el >= 0 ? (uint32_t)el : 0u);
+            uint32_t count = a3;
+            if (count == 0u) count = el >= 0 ? 1u : e->elements;
+            if (count > 2u) count = 2u;
+            uint32_t tmp = d3dx_ct_scratch_zero(count * 4u);
+            if (!tmp) { d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            for (uint32_t m = 0u; m < count; m++) {
+                for (uint32_t r = 0u; r < 4u; r++) {
+                    for (uint32_t c = 0u; c < 4u; c++) {
+                        uint32_t src = (slot == 25u) ? (c * 4u + r) : (r * 4u + c);
+                        d3dx_gw32(tmp + (m * 16u + r * 4u + c) * 4u,
+                                  d3dx_gr32(a2 + (m * 16u + src) * 4u));
+                    }
+                }
+            }
+            uint32_t hr = d3dx_ct_up_regs(t, e->regset, a0, start, tmp, count * 4u);
+            d3dx_hle_ret(c, 4u, hr); return 1;
+        }
+        case 23u: case 26u: { /* SetMatrixPointerArray / TransposePointerArray */
+            int idx = -1, el = -1;
+            if (!a0 || !d3dx_ct_resolve(t, a1, &idx, &el)) {
+                d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1;
+            }
+            const D3DXConstEntry *e = &t->ctab.entries[idx];
+            if (e->regset == 3u) { d3dx_hle_ret(c, 4u, D3DX_HR_OK); return 1; }
+            uint32_t start = e->regindex + (el >= 0 ? (uint32_t)el : 0u);
+            uint32_t count = a3;
+            if (count == 0u) count = el >= 0 ? 1u : e->elements;
+            if (count > 2u) count = 2u;
+            uint32_t tmp = d3dx_ct_scratch_zero(count * 4u);
+            if (!tmp) { d3dx_hle_ret(c, 4u, D3DX_HR_D3DERR_INVALIDCALL); return 1; }
+            for (uint32_t m = 0u; m < count; m++) {
+                uint32_t mp = d3dx_gr32(a2 + m * 4u);
+                for (uint32_t r = 0u; r < 4u; r++) {
+                    for (uint32_t c = 0u; c < 4u; c++) {
+                        uint32_t src = (slot == 26u) ? (c * 4u + r) : (r * 4u + c);
+                        d3dx_gw32(tmp + (m * 16u + r * 4u + c) * 4u,
+                                  d3dx_gr32(mp + src * 4u));
+                    }
+                }
+            }
+            uint32_t hr = d3dx_ct_up_regs(t, e->regset, a0, start, tmp, count * 4u);
+            d3dx_hle_ret(c, 4u, hr); return 1;
+        }
+        default:
+            d3dx_hle_ret(c, nargs, D3DX_HR_OK); return 1;
+    }
 }
 
 /* ---- Guest dispatch ----------------------------------------------------- */
@@ -5151,34 +6002,70 @@ static uint32_t d3dx_guest_shader_semantics(const uint32_t *args, int nargs, int
 static uint32_t d3dx_guest_shader_samplers(const uint32_t *args, int nargs,
                                            char *log, size_t log_cap) {
     uint32_t toks_guest = D3DX_ARG(0), out_guest = D3DX_ARG(1), count_guest = D3DX_ARG(2);
+    uint32_t count_read = count_guest ? d3dx_gr32(count_guest) : 0u;
     uint32_t tokens[4096];
     uint32_t count = 0u;
     if (!d3dx_tokens_from_guest(toks_guest, tokens, 4096u, &count)) {
         if (log && log_cap) d3dx_log_append(log, log_cap, "(shader=0x%08X) -> D3DERR_INVALIDCALL (bad shader)", toks_guest);
         return D3DX_HR_D3DERR_INVALIDCALL;
     }
-    int regs[32];
     uint32_t n = 0u;
-    if (!tmnf_d3dx_shader_samplers(tokens, count, regs, &n)) return D3DX_HR_D3DXERR_INVALIDDATA;
+    uint32_t name_ptrs[16];
+    int from_ctab = 0;
+    int regs[32];
+    uint32_t ci = 0u, ctab_size = 0u;
+    if (d3dx_tokens_find_ctab(tokens, count, &ci, &ctab_size)) {
+        D3DXCtab *ct = (D3DXCtab *)malloc(sizeof(*ct));
+        if (ct) {
+            uint32_t data_guest = toks_guest + (ci + 2u) * 4u;
+            if (d3dx_ctab_parse(data_guest, ctab_size, ct)) {
+                for (uint32_t i = 0u; i < ct->nconst && n < 16u; i++) {
+                    if (ct->entries[i].regset == 3u)
+                        name_ptrs[n++] = ct->entries[i].name_ptr;
+                }
+                from_ctab = 1;
+            }
+            free(ct);
+        }
+    }
+    if (!from_ctab) {
+        uint32_t n_dcl = 0u;
+        if (!tmnf_d3dx_shader_samplers(tokens, count, regs, &n_dcl))
+            return D3DX_HR_D3DXERR_INVALIDDATA;
+        n = n_dcl > 16u ? 16u : n_dcl;
+    }
     if (out_guest) {
-        for (uint32_t i = 0u; i < n && i < 16u; i++) {
-            char name[8];
-            snprintf(name, sizeof(name), "s%d", regs[i]);
-            uint32_t len = (uint32_t)strlen(name) + 1u;
-            uint32_t str = tmnf_win32_heap_alloc(len, 1);
-            if (str) {
-                for (uint32_t k = 0u; k < len; k++) d3dx_gw8(str + k, (uint8_t)name[k]);
-                d3dx_gw32(out_guest + i * 4u, str);
+        for (uint32_t i = 0u; i < n; i++) {
+            if (from_ctab) {
+                d3dx_gw32(out_guest + i * 4u, name_ptrs[i]);
             } else {
-                d3dx_gw32(out_guest + i * 4u, 0u);
+                char name[8];
+                snprintf(name, sizeof(name), "s%d", regs[i]);
+                uint32_t len = (uint32_t)strlen(name) + 1u;
+                uint32_t str = tmnf_win32_heap_alloc(len, 1);
+                if (str) {
+                    for (uint32_t k = 0u; k < len; k++) d3dx_gw8(str + k, (uint8_t)name[k]);
+                    d3dx_gw32(out_guest + i * 4u, str);
+                } else {
+                    d3dx_gw32(out_guest + i * 4u, 0u);
+                }
             }
         }
     }
     if (count_guest) d3dx_gw32(count_guest, n);
     if (log && log_cap) {
-        d3dx_log_append(log, log_cap, "(shader=0x%08X, count=%u) -> S_OK samplers=%u",
-                        toks_guest, count, n);
-        for (uint32_t i = 0u; i < n && i < 8u; i++) d3dx_log_append(log, log_cap, " s%d", regs[i]);
+        d3dx_log_append(log, log_cap,
+                        "(shader=0x%08X, samplers=0x%08X, count=0x%08X, count_read=%u, count_write=%u, source=%s) "
+                        "-> S_OK samplers=%u names=",
+                        toks_guest, out_guest, count_guest, count_read, n,
+                        from_ctab ? "ctab" : "dcl_2d", n);
+        for (uint32_t i = 0u; i < n && i < 12u; i++) {
+            char nm[48];
+            nm[0] = '\0';
+            if (from_ctab) d3dx_guest_cstr(name_ptrs[i], nm, sizeof(nm));
+            else snprintf(nm, sizeof(nm), "s%d", regs[i]);
+            d3dx_log_append(log, log_cap, "%s%s", i ? "," : "", nm);
+        }
     }
     return D3DX_HR_OK;
 }

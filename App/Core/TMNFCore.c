@@ -1,5 +1,6 @@
 #include "TMNFCore.h"
 #include "TMNFD3D9.h"
+#include "TMNFD3DX.h"
 #include "TMNFDInput8.h"
 #include "TMNFWin32.h"
 #include "tmnf_guest.h"
@@ -170,6 +171,7 @@ int tmnf_core_dispatch_hle(void *cpu, uint8_t id) {
         return 1;
     }
     if (tmnf_dinput8_dispatch_hle(cpu, id)) return 1;
+    if (tmnf_d3dx_dispatch_hle(cpu, id)) return 1;
     if (!g_callbacks.hle) return 0;
     return g_callbacks.hle(g_callbacks.context, cpu, id);
 }

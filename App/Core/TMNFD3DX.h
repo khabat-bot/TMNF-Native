@@ -66,6 +66,10 @@ uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int na
                                   uint32_t guest_esp, char *log, size_t log_cap);
 /* 0.16.0: nonzero when the named D3DX call returns a float in ST(0). */
 int tmnf_d3dx_guest_returns_float(const char *name);
+/* 0.16.3: host dispatch for the guest ID3DXConstantTable COM stubs (HLE ids
+ * 0x80..0x9A) and the per-run state reset called from tmnf_win32_reset. */
+int tmnf_d3dx_dispatch_hle(void *cpu, uint8_t id);
+void tmnf_d3dx_reset_state(void);
 
 /* File helpers implemented in TMNFWin32.c (resolve through the Game folder). */
 int tmnf_d3dx_read_file_path(const char *winpath, uint8_t **data, uint32_t *size);
