@@ -154,6 +154,8 @@ void tmnf_game_frame_get_info(TmnfFrameInfo *out);
 /* Incremental read of the game log (same buffer as tmnf_startup_last_log). */
 size_t tmnf_game_log_length(void);
 int tmnf_game_log_next_line(size_t offset, char *out, size_t cap, size_t *next_offset);
+/* 0.16.6: milliseconds since this game startup began (0 before startup). */
+uint64_t tmnf_core_elapsed_ms(void);
 /* 0.16.5: frame runner self-test: resume to next Present, frame counting,
  * Stop ending the loop, and a fault stopping it with its full report. */
 typedef struct TmnfFrameSelfTestResult {

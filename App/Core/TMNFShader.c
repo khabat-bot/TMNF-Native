@@ -108,7 +108,14 @@ static int dest_name(uint32_t tok, int is_pixel, char *out, size_t cap) {
             else snprintf(out, cap, "out.pts");
             return 1;
         }
-        if (rt == 6) { snprintf(out, cap, "out.uv"); return 1; }
+        if (rt == 5) { snprintf(out, cap, "out.color"); return 1; }
+        if (rt == 6) {
+            if (rn == 0) snprintf(out, cap, "out.uv");
+            else if (rn == 1) snprintf(out, cap, "out.uv1");
+            else snprintf(out, cap, "out.uv");
+            return 1;
+        }
+        if (rt == 9) { snprintf(out, cap, "out.pts"); return 1; }
     } else {
         if (rt == 8) {
             if (rn == 0) snprintf(out, cap, "outColor");
@@ -232,9 +239,17 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             }
         }
         if (!any) append_text(out_msl, out_cap, &used, "    float4 v0 [[attribute(0)]];\n");
-        append_text(out_msl, out_cap, &used, "};\nstruct VSOut {\n    float4 position [[position]];\n    float4 uv;\n};\n");
-        append_text(out_msl, out_cap, &used, "vertex VSOut tmnf_vertex(VSIn in [[stage_in]], constant float4 *vc [[buffer(1)]]) {\n");
-        append_text(out_msl, out_cap, &used, "    (void)vc;\n    VSOut out;\n    out.position = float4(0.0);\n    out.uv = float4(0.0);\n");
+        append_text(out_msl, out_cap, &used, "};\nstruct VSOut {\n    float4 position [[position]];\n    float4 uv;\n    float4 uv1;\n    float4 color;\n    float4 fog;\n    float4 pts;\n};\n");
+        append_text(out_msl, out_cap, &used, "vertex VSOut tmnf_vertex(VSIn in [[stage_in]]");
+        for (int i = 0; i < 16; i++) {
+            if (used_sampler[i]) {
+                append_text(out_msl, out_cap, &used,
+                            ", texture2d<float> u_samp%d [[texture(%d)]], sampler u_samp%d_sampler [[sampler(%d)]]",
+                            i, i, i, i);
+            }
+        }
+        append_text(out_msl, out_cap, &used, ", constant float4 *vc [[buffer(1)]]) {\n");
+        append_text(out_msl, out_cap, &used, "    (void)vc;\n    VSOut out;\n    out.position = float4(0.0);\n    out.uv = float4(0.0);\n    out.uv1 = float4(0.0);\n    out.color = float4(0.0);\n    out.fog = float4(0.0);\n    out.pts = float4(0.0);\n");
     } else {
         append_text(out_msl, out_cap, &used, "struct PSIn {\n    float4 position [[position]];\n    float4 uv;\n};\n");
         append_text(out_msl, out_cap, &used, "fragment float4 tmnf_fragment(PSIn in [[stage_in]]");
