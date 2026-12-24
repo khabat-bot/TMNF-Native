@@ -1242,13 +1242,7 @@ static int h_preprocess_and_lex(HlslCtx *h, const char *src, uint32_t len) {
 
 /* ---- Constant expression evaluator -------------------------------------- */
 
-static int h_const_expr(HTok *toks, int *p, int end, float out[4], int *out_w) {
-    /* recursive descent with + - * / precedence over a token slice */
-    int i = *p;
-    /* use an inner prototype-like approach via local struct: implement helper below */
-    (void)i;
-    return 0;
-}
+static int h_const_expr(HTok *toks, int *p, int end, float out[4], int *out_w);
 
 static float h_parse_num(const char *s) {
     char buf[64];
