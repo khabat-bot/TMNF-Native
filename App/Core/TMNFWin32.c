@@ -7941,14 +7941,14 @@ int tmnf_win32_d3dx_decl_self_test(char *log, size_t log_cap) {
     if (!t_d3dx_esp(&c, 1u)) esp_ok = 0;
     memset(a, 0, sizeof(a));
     a[0] = decl_b; a[1] = 0u;
-    uint32_t b_size = win_self_call(&c, th_vsize, a, 2);
+    uint32_t b_vsize = win_self_call(&c, th_vsize, a, 2);
     if (!t_d3dx_esp(&c, 2u)) esp_ok = 0;
     memset(a, 0, sizeof(a));
     gw32(out_fvf, 0u);
     a[0] = decl_b; a[1] = out_fvf;
     hr = win_self_call(&c, th_fvf, a, 2);
     if (!t_d3dx_esp(&c, 2u)) esp_ok = 0;
-    xyz_ok = (b_decl && b_len == 2u && b_size == 16u && hr == 0u && gr32(out_fvf) == 0x006u) ? 1 : 0;
+    xyz_ok = (b_decl && b_len == 2u && b_vsize == 16u && hr == 0u && gr32(out_fvf) == 0x006u) ? 1 : 0;
     memset(a, 0, sizeof(a));
     a[0] = 0u; a[1] = decl_b;
     hr = win_self_call(&c, th_decl, a, 2);
