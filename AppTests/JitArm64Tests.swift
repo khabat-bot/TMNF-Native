@@ -35,4 +35,35 @@ final class JitArm64Tests: XCTestCase {
         XCTAssertGreaterThan(ipsJit, 0.0)
         print("JIT arm64 bench: interp_ips=\(ipsInterp) jit_ips=\(ipsJit) insns=\(insns)")
     }
+
+    func testHookRespectsBudgetFrameStopAndSelfLoop() {
+        guard x86_jit_arm64_available() != 0 else { return }
+        var insns: UInt64 = 0
+
+        XCTAssertEqual(x86_jit_arm64_test_hook_limits(0, 50, &insns), 1)
+        XCTAssertGreaterThan(insns, 0)
+        XCTAssertLessThanOrEqual(insns, 50)
+
+        XCTAssertEqual(x86_jit_arm64_test_hook_limits(1, 50, &insns), 1)
+        XCTAssertEqual(insns, 0, "a frame stop at the entry must run nothing")
+
+        XCTAssertEqual(x86_jit_arm64_test_hook_limits(2, 10000, &insns), 1)
+    }
+
+    func testUnavailableJitReportsOffAndInstallsNoHook() {
+        x86_set_jit_hook(nil, nil, nil)
+        x86_jit_arm64_test_force_unavailable(1)
+        defer { x86_jit_arm64_test_force_unavailable(0) }
+
+        x86_jit_arm64_install_default()
+        XCTAssertEqual(x86_jit_arm64_available(), 0)
+        XCTAssertEqual(x86_jit_arm64_enabled(), 0)
+        XCTAssertEqual(JitDiagnostics.currentStateText, "Off")
+
+        var context: UnsafeMutableRawPointer?
+        var execute: TmnfJitExecuteFn?
+        var clear: TmnfJitClearFn?
+        x86_get_jit_hook(&context, &execute, &clear)
+        XCTAssertNil(execute, "the JIT hook must not be installed when memory is not executable")
+    }
 }

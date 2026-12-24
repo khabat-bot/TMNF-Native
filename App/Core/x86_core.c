@@ -17,9 +17,9 @@ void x86_set_jit_hook(void *context, TmnfJitExecuteFn execute, TmnfJitClearFn cl
     g_jit_hook_clear = clear;
 }
 
-int x86_jit_execute_hook(CpuState *c, uint64_t stop_insn, int depth, uint16_t threshold) {
+int x86_jit_execute_hook(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth, uint16_t threshold) {
     if (!g_jit_hook_execute || !c) return 0;
-    return g_jit_hook_execute(g_jit_hook_context, c, stop_insn, depth, threshold);
+    return g_jit_hook_execute(g_jit_hook_context, c, stop_eip, stop_insn, depth, threshold);
 }
 
 void x86_jit_clear_hook(void) {
@@ -41,7 +41,7 @@ static inline void try_recomp_t(CpuState *c, uint32_t stop_eip, uint64_t stop_in
     while (c->eip != stop_eip &&
            c->stop_reason == STOP_LIMIT && c->insn_count < stop_insn) {
         uint32_t before = c->eip;
-        if (!jit_try_exec_d(c, stop_insn, depth, thresh)) break;
+        if (!jit_try_exec_d(c, stop_eip, stop_insn, depth, thresh)) break;
         if (c->eip == before) break;
     }
 }

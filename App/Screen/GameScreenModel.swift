@@ -149,6 +149,7 @@ final class GameScreenModel: ObservableObject {
     let inputBridge: GameInputBridge
 
     init(session: GameSession? = nil, inputSink: GameInputSink? = nil) {
+        PersistentLogFile.reset()
         let box = GameScreenStateBox()
         self.stateBox = box
         self.router = GameInputRouter()
@@ -241,6 +242,7 @@ final class GameScreenModel: ObservableObject {
         if logLines.count > 20000 {
             logLines.removeFirst(logLines.count - 20000)
         }
+        PersistentLogFile.append(line)
     }
 
     func toggleLog() {

@@ -19,4 +19,20 @@ final class JitDiagnosticsTests: XCTestCase {
         let lines = StartupResult.failedRead().logLines
         XCTAssertTrue(lines.contains { $0.hasPrefix("JIT: ") }, "lines: \(lines)")
     }
+
+    func testPersistentLogFileAppendsAsLinesAreMade() {
+        let old = PersistentLogFile.url
+        defer { PersistentLogFile.url = old }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tmnf-log-test-\(UUID().uuidString).txt")
+        PersistentLogFile.url = tmp
+        PersistentLogFile.reset()
+
+        PersistentLogFile.append("JIT: off (test)")
+        PersistentLogFile.append("startup line")
+
+        XCTAssertEqual(PersistentLogFile.read(), "JIT: off (test)\nstartup line\n")
+        PersistentLogFile.reset()
+        XCTAssertEqual(PersistentLogFile.read(), "")
+    }
 }

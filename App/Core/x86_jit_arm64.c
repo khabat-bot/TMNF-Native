@@ -161,6 +161,8 @@ static void jit_os_write_end(void) {}
 #include <sys/mman.h>
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 /* pthread_jit_write_protect_np is macOS only (not available on iOS or the
  * simulator). On iOS the JIT pages are mapped read-write and switched with
  * mprotect, which succeeds when StikDebug has enabled JIT for the app. */
@@ -170,12 +172,45 @@ static void jit_os_write_end(void) {}
 #define X86_JIT_APPLE_WRITE_PROTECT 0
 #endif
 static int g_os_mapjit = 0;
+
+/* Does the region that contains `p` really have VM_PROT_EXECUTE? On iOS a
+ * plain mprotect(PROT_READ|PROT_EXEC) can return 0 while the kernel keeps
+ * the page r-- (no JIT permission); executing it then kills the app. The
+ * kernel region query is the real answer. */
+static int x86_jit_os_region_is_exec(void *p) {
+    vm_address_t addr = (vm_address_t)(uintptr_t)p;
+    vm_size_t size = 0;
+    mach_port_t object = MACH_PORT_NULL;
+#if defined(__LP64__)
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &count, &object);
+#else
+    vm_region_basic_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT;
+    kern_return_t kr = vm_region(mach_task_self(), &addr, &size,
+                                 VM_REGION_BASIC_INFO,
+                                 (vm_region_info_t)&info, &count, &object);
+#endif
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (kr != KERN_SUCCESS) return 0;
+    return (info.protection & VM_PROT_EXECUTE) != 0;
+}
+
 static void *x86_jit_os_alloc(size_t len) {
     g_os_mapjit = 0;
-#if X86_JIT_APPLE_WRITE_PROTECT && defined(__arm64__)
+#if X86_JIT_APPLE_WRITE_PROTECT && defined(__arm64__) && defined(MAP_JIT)
     if (pthread_jit_write_protect_supported_np()) {
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
         if (p != MAP_FAILED) { g_os_mapjit = 1; return p; }
+    }
+#endif
+#if defined(MAP_JIT)
+    {
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (p != MAP_FAILED) return p;
     }
 #endif
     void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -185,7 +220,10 @@ static int x86_jit_os_rx(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(1); return 0; }
 #endif
-    return mprotect(p, len, PROT_READ | PROT_EXEC) == 0 ? 0 : -1;
+    if (mprotect(p, len, PROT_READ | PROT_EXEC) != 0) return -1;
+    /* The kernel must really allow executes there; otherwise the JIT stays
+     * off and the interpreter runs (no SIGKILL on the first compiled block). */
+    return x86_jit_os_region_is_exec(p) ? 0 : -1;
 }
 static int x86_jit_os_rw(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
@@ -252,6 +290,7 @@ static struct {
     int inited;
     int available;
     int enabled;
+    int force_unavailable;
     uint8_t *guest_base;
     uint32_t mem_limit;
     uint8_t *chunks[JIT_MAX_CHUNKS];
@@ -338,6 +377,7 @@ static int jit_chunk_seal(void) {
 static int jit_init(void) {
     if (J.inited) return J.available;
     J.inited = 1;
+    if (J.force_unavailable) { J.available = 0; return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
     J.enabled = 1;
@@ -364,9 +404,9 @@ static int jit_init(void) {
     return 1;
 }
 
-int x86_jit_arm64_available(void) { return J.available; }
+int x86_jit_arm64_available(void) { return J.available && !J.force_unavailable; }
 void x86_jit_arm64_set_enabled(int enabled) { J.enabled = enabled ? 1 : 0; }
-int x86_jit_arm64_enabled(void) { return J.enabled && J.available; }
+int x86_jit_arm64_enabled(void) { return J.enabled && x86_jit_arm64_available(); }
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out) { if (out) *out = J.stats; }
 void x86_jit_arm64_flush(void) { jit_flush_internal(); }
 
@@ -2604,8 +2644,12 @@ static int jit_hot_hit(uint32_t eip, uint16_t threshold) {
     return 1;
 }
 
-static int jit_hook_execute(void *context, CpuState *c, uint64_t stop_insn,
-                            int depth, uint16_t threshold) {
+/* Upper bound on blocks run in one hook call, so a bad block or a tight
+ * guest loop can never hold the game thread indefinitely. */
+#define JIT_MAX_BLOCKS_PER_HOOK 1024
+
+static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
+                            uint64_t stop_insn, int depth, uint16_t threshold) {
     (void)context;
     (void)depth;
     if (!J.available || !J.enabled || !c) return 0;
@@ -2620,10 +2664,15 @@ static int jit_hook_execute(void *context, CpuState *c, uint64_t stop_insn,
     jit_tables_set_limits(c->mem_limit);
 
     int ran = 0;
+    int blocks = 0;
     for (;;) {
         if (c->stop_reason != STOP_LIMIT) break;
         if (c->insn_count >= stop_insn) break;
+        if (blocks >= JIT_MAX_BLOCKS_PER_HOOK) break;
         uint32_t eip = c->eip;
+        /* The frame stop (where the interpreter must return to the host):
+         * never run a block past it. */
+        if (eip == stop_eip) break;
         if (eip >= THUNK_BASE_ADDR && eip < THUNK_END_ADDR) break;
         if (eip == HOST_RETURN_ADDR) break;
         JitBlock *b = jit_lookup(eip);
@@ -2635,6 +2684,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint64_t stop_insn,
         if (c->insn_count + (uint64_t)b->insn_count > stop_insn) break;
         uint64_t before = c->insn_count;
         J.stats.blocks_executed++;
+        blocks++;
         uint32_t r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
         J.stats.guest_instructions += c->insn_count - before;
         ran = 1;
@@ -2653,6 +2703,11 @@ static int jit_hook_execute(void *context, CpuState *c, uint64_t stop_insn,
         }
         if (r == JEXIT_FALLTHROUGH) {
             J.stats.exit_fallthrough++;
+            /* A block that jumps back to itself would spin here forever:
+             * hand it back to the interpreter, which checks the budget and
+             * the frame stop each instruction. */
+            if (c->eip == eip) break;
+            if (c->eip == stop_eip) break;
             continue;
         }
         break;
@@ -2670,9 +2725,62 @@ static void jit_hook_clear(void *context) {
 
 void x86_jit_arm64_install_default(void) {
     if (!jit_init()) return;
+    if (!x86_jit_arm64_available()) return;
     if (x86_jit_arm64_enabled()) x86_set_jit_hook(NULL, jit_hook_execute, jit_hook_clear);
 }
 
+
+/* ---- test helpers ---- */
+
+/* Simulate "no usable executable memory" (used by the unit tests). When set,
+ * the JIT reports unavailable and its hook is never installed. */
+void x86_jit_arm64_test_force_unavailable(int on) {
+    J.force_unavailable = on ? 1 : 0;
+    if (J.force_unavailable) J.available = 0;
+}
+
+/* Exercise the hook limits on a tiny guest program:
+ *   mode 0: a counted loop with stop_insn budget (must not overshoot)
+ *   mode 1: frame stop at the entry (must run 0 instructions)
+ *   mode 2: a jump-to-self block (must yield to the interpreter, not spin)
+ * Returns 1 when the hook behaved. */
+int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_insns) {
+    if (!g_tmnf_guest_base) return 0;
+    if (!jit_init() || !x86_jit_arm64_available()) return 0;
+    uint8_t *code = g_tmnf_guest_base + 0x10000u;
+    memset(code, 0x90, 32);
+    uint32_t stop_eip = 0xFFFFFFFFu;
+    if (mode == 0) {
+        /* mov ecx,20000; L: dec ecx; jnz L */
+        static const uint8_t kLoop[] = { 0xB9, 0x20, 0x4E, 0x00, 0x00, 0x49, 0x75, 0xFC };
+        memcpy(code, kLoop, sizeof(kLoop));
+    } else if (mode == 1) {
+        static const uint8_t kBody[] = { 0x40, 0x40, 0xEB, 0xFC }; /* inc eax; inc eax; jmp -4 */
+        memcpy(code, kBody, sizeof(kBody));
+        stop_eip = 0x10000u; /* frame stop at the first instruction */
+    } else {
+        static const uint8_t kSelf[] = { 0xEB, 0xFE }; /* jmp $ */
+        memcpy(code, kSelf, sizeof(kSelf));
+    }
+    CpuState c;
+    memset(&c, 0, sizeof(c));
+    c.eflags = 0x202u;
+    c.eip = 0x10000u;
+    c.mem_limit = (uint32_t)g_tmnf_guest_size;
+    c.stop_reason = STOP_LIMIT;
+    J.enabled = 1;
+    J.guest_base = g_tmnf_guest_base;
+    J.mem_limit = c.mem_limit;
+    jit_flush_internal();
+    J.guest_base = g_tmnf_guest_base;
+    J.mem_limit = c.mem_limit;
+    (void)jit_hook_execute(NULL, &c, stop_eip, stop_insn, 0, 1u);
+    if (out_insns) *out_insns = c.insn_count;
+    if (c.insn_count > stop_insn) return 0;
+    if (mode == 1) return c.insn_count == 0;
+    if (mode == 0) return c.insn_count > 0 && c.insn_count <= stop_insn;
+    return c.eip == 0x10000u; /* self-loop yielded */
+}
 
 /* -------------------------------------------------------------- logging -- */
 static void jlog(char *log, size_t cap, int *pos, const char *s) {

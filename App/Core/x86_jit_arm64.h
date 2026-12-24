@@ -57,4 +57,8 @@ int x86_jit_arm64_enabled(void);
 void x86_jit_arm64_flush(void);
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out);
 
+/* Test helpers (unit tests only). */
+void x86_jit_arm64_test_force_unavailable(int on);
+int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_insns);
+
 #endif
