@@ -64,4 +64,26 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("outs_ok=1"), log)
         XCTAssertTrue(log.contains("creates_ok=1"), log)
     }
+
+    func testPresentLogLineHasElapsedMilliseconds() {
+        // 0.16.6: the D3D9 Present log line carries elapsed_ms so the next
+        // phone log shows the real time to the menu.
+        var capBuf = [CChar](repeating: 0, count: 32768)
+        var ok: Int32 = 0
+        var runLog = ""
+        var captured = ""
+        capBuf.withUnsafeMutableBufferPointer { logPtr in
+            tmnf_win32_set_log(logPtr.baseAddress, logPtr.count)
+            var buf = [CChar](repeating: 0, count: 1024)
+            ok = buf.withUnsafeMutableBufferPointer { ptr in
+                tmnf_d3d9_self_test(ptr.baseAddress, ptr.count)
+            }
+            runLog = String(cString: buf)
+            captured = String(cString: logPtr.baseAddress!)
+            tmnf_win32_set_log(nil, 0)
+        }
+        XCTAssertEqual(ok, 1, runLog)
+        XCTAssertTrue(captured.contains("D3D9 Present #1 -> Metal:"), captured)
+        XCTAssertTrue(captured.contains("elapsed_ms="), captured)
+    }
 }

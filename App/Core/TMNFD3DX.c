@@ -875,6 +875,8 @@ typedef struct {
     char name[40];
     char profile[16];
     int ret_width;
+    int ret_struct;
+    char ret_sem[32];
     int body_start;
     int body_end;
     int nparams;
@@ -948,6 +950,10 @@ typedef struct {
     char ins[HLSL_ASM_CAP];
     int ins_used;
     int saw_return;
+    int is_vertex;
+    int next_in;
+    int cur_ret_struct;
+    char cur_ret_sem[32];
     int failed;
     char err[256];
 } HlslCtx;
@@ -1674,13 +1680,14 @@ static void h_parse_register_binding(HlslCtx *h, int *reg_out) {
         }
     }
 }
-static int h_parse_function(HlslCtx *h, int ret_width, const char *fname, const char *profile) {
+static int h_parse_function(HlslCtx *h, int ret_width, int ret_struct, const char *fname, const char *profile) {
     if (h->nfuncs >= HLSL_MAX_FUNCS) return h_fail(h, "too many functions");
     HFunc *fn = &h->funcs[h->nfuncs];
     memset(fn, 0, sizeof(*fn));
     snprintf(fn->name, sizeof(fn->name), "%s", fname);
     if (profile && profile[0]) snprintf(fn->profile, sizeof(fn->profile), "%s", profile);
     fn->ret_width = ret_width;
+    fn->ret_struct = ret_struct;
     if (!h_accept_punct(h, "(")) return h_fail(h, "expected '(' after function name");
     if (!h_punct(h_at(h, 0), ")")) {
         for (;;) {
@@ -1773,7 +1780,10 @@ static int h_parse_function(HlslCtx *h, int ret_width, const char *fname, const 
     }
     if (!h_accept_punct(h, ")")) return h_fail(h, "expected ')' after parameters");
     if (h_accept_punct(h, ":")) {
-        if (h_at(h, 0) && h_at(h, 0)->kind == 1) h->pos++;
+        if (h_at(h, 0) && h_at(h, 0)->kind == 1) {
+            snprintf(fn->ret_sem, sizeof(fn->ret_sem), "%s", h_at(h, 0)->text);
+            h->pos++;
+        }
     }
     if (h_accept_punct(h, ";")) return 1; /* prototype */
     if (!h_accept_punct(h, "{")) return h_fail(h, "expected function body");
@@ -1930,8 +1940,10 @@ static int h_parse_top(HlslCtx *h) {
         char name[40];
         snprintf(name, sizeof(name), "%s", nt->text);
         h->pos++;
+        int ret_struct = -1;
+        if (h_type_width(type_name) == 0) ret_struct = h_find_struct(h, type_name);
         if (h_punct(h_at(h, 0), "(")) {
-            if (!h_parse_function(h, width, name, pending_profile)) return 0;
+            if (!h_parse_function(h, width, ret_struct, name, pending_profile)) return 0;
             pending_profile[0] = '\0';
         } else {
             if (width == 0) return h_fail(h, "void variable '%s'", name);
@@ -2035,6 +2047,7 @@ static int h_apply_swz(HlslCtx *h, HVal *v, const char *word) {
     return 1;
 }
 static int h_parse_expr(HlslCtx *h, HVal *out);
+static int h_vs_output_reg(const char *sem, char *name, size_t cap);
 static int h_make_ctor(HlslCtx *h, int target, HVal *args, int nargs, HVal *out) {
     int dst = h_alloc_temp(h, 0);
     if (dst < 0) return 0;
@@ -2172,6 +2185,11 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
     if (strcasecmp(name, "dot") == 0 && n == 2) return h_emit_dot(h, &args[0], &args[1], out);
     if ((strcasecmp(name, "mul") == 0 || strcasecmp(name, "add") == 0 || strcasecmp(name, "sub") == 0) && n == 2)
         return h_emit_bin(h, name[0] == 'm' ? '*' : (name[0] == 'a' ? '+' : '-'), &args[0], &args[1], out);
+    if (strcasecmp(name, "mad") == 0 && n == 3) {
+        HVal t;
+        if (!h_emit_bin(h, '*', &args[0], &args[1], &t)) return 0;
+        return h_emit_bin(h, '+', &t, &args[2], out);
+    }
     if (strcasecmp(name, "normalize") == 0 && n == 1) {
         HVal d;
         if (!h_emit_dot(h, &args[0], &args[0], &d)) return 0;
@@ -2334,6 +2352,10 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
         strcpy(out->swz, "xyzw");
         out->width = w;
         out->neg = 0;
+        return 1;
+    }
+    if (strcasecmp(name, "GbxSampler") == 0 && n >= 1) {
+        *out = args[0];
         return 1;
     }
     return h_fail(h, "unsupported HLSL function '%s'", name);
@@ -3063,6 +3085,46 @@ static int h_parse_statement(HlslCtx *h) {
     if (h_punct(t, "{")) return h_parse_block(h);
     if (h_word(t, "return")) {
         h->pos++;
+        if (h->is_vertex) {
+            if (h_accept_punct(h, ";")) return h_fail(h, "vertex shader return needs a value");
+            const HTok *rv = h_at(h, 0);
+            int li = -1;
+            if (rv && rv->kind == 1 && h_punct(h_at(h, 1), ";"))
+                li = h_find_local(h, rv->text);
+            if (li >= 0 && h->vars[li].is_struct) {
+                HLocal *lv = &h->vars[li];
+                if (lv->struct_idx < 0 || lv->struct_idx >= h->nstructs)
+                    return h_fail(h, "bad vertex return struct");
+                HStruct *st = &h->structs[lv->struct_idx];
+                h->pos += 2; /* name ; */
+                for (int f = 0; f < st->nfields; f++) {
+                    char oname[16];
+                    if (!h_vs_output_reg(st->fields[f].sem, oname, sizeof(oname)))
+                        return h_fail(h, "unsupported vertex output semantic '%s'",
+                                      st->fields[f].sem[0] ? st->fields[f].sem : "(none)");
+                    h_emit(h, "mov %s, r%d\n", oname, lv->field_reg[f]);
+                }
+                h->saw_return = 1;
+                return 1;
+            }
+            HVal v;
+            if (!h_parse_expr(h, &v)) return 0;
+            if (!h_accept_punct(h, ";")) return h_fail(h, "expected ';' after return");
+            const char *rsem = h->cur_ret_sem[0] ? h->cur_ret_sem : NULL;
+            if (h->cur_ret_struct >= 0 && h->cur_ret_struct < h->nstructs) {
+                HStruct *st = &h->structs[h->cur_ret_struct];
+                if (st->nfields > 0) rsem = st->fields[0].sem;
+            }
+            if (!rsem) rsem = "POSITION";
+            char oname[16];
+            if (!h_vs_output_reg(rsem, oname, sizeof(oname)))
+                return h_fail(h, "unsupported vertex return semantic '%s'", rsem);
+            char sv[96];
+            h_val_src_width(&v, 4, sv, sizeof(sv));
+            h_emit(h, "mov %s, %s\n", oname, sv);
+            h->saw_return = 1;
+            return 1;
+        }
         if (h_accept_punct(h, ";")) return h_fail(h, "pixel shader return needs a value");
         HVal v;
         if (!h_parse_expr(h, &v)) return 0;
@@ -3405,7 +3467,83 @@ static int h_semantic_index(const char *sem, const char *prefix, int *next) {
     }
     return (*next)++;
 }
+static int h_sem_prefix_idx(const char *norm, const char *prefix, int *idx_out) {
+    size_t pl = strlen(prefix);
+    if (strncasecmp(norm, prefix, pl) != 0) return 0;
+    const char *p = norm + pl;
+    while (*p == '_') p++;
+    int idx = 0;
+    if (isdigit((unsigned char)*p)) idx = atoi(p);
+    if (idx_out) *idx_out = idx;
+    return 1;
+}
+static void h_sem_lower(const char *sem, char *norm, size_t cap) {
+    size_t k = 0u;
+    for (; sem && sem[k] && k < cap - 1u; k++)
+        norm[k] = (char)tolower((unsigned char)sem[k]);
+    norm[k] = '\0';
+}
+static int h_map_vs_semantic(HlslCtx *h, const char *sem, int width, const char *key) {
+    if (!sem || !sem[0]) return h_fail(h, "input '%s' has no semantic", key);
+    char norm[32];
+    h_sem_lower(sem, norm, sizeof(norm));
+    int idx = 0;
+    const char *dclname = NULL;
+    if (h_sem_prefix_idx(norm, "positiont", &idx)) dclname = "positiont";
+    else if (h_sem_prefix_idx(norm, "position", &idx)) dclname = "position";
+    else if (h_sem_prefix_idx(norm, "texcoord", &idx)) dclname = "texcoord";
+    else if (h_sem_prefix_idx(norm, "color", &idx)) dclname = "color";
+    else if (h_sem_prefix_idx(norm, "normal", &idx)) dclname = "normal";
+    else if (h_sem_prefix_idx(norm, "binormal", &idx)) dclname = "binormal";
+    else if (h_sem_prefix_idx(norm, "tangent", &idx)) dclname = "tangent";
+    else if (h_sem_prefix_idx(norm, "blendweight", &idx)) dclname = "blendweight";
+    else if (h_sem_prefix_idx(norm, "blendindices", &idx)) dclname = "blendindices";
+    else if (h_sem_prefix_idx(norm, "psize", &idx)) dclname = "psize";
+    else if (h_sem_prefix_idx(norm, "fog", &idx)) dclname = "fog";
+    else if (h_sem_prefix_idx(norm, "tessellatefactor", &idx)) dclname = "tessellatefactor";
+    else return h_fail(h, "unsupported vertex input semantic '%s'", sem);
+    if (h->next_in >= 16) return h_fail(h, "too many vertex inputs");
+    int reg = h->next_in++;
+    char base[16], dcl[48];
+    snprintf(base, sizeof(base), "v%d", reg);
+    if (idx > 0) snprintf(dcl, sizeof(dcl), "dcl_%s%d v%d\n", dclname, idx, reg);
+    else snprintf(dcl, sizeof(dcl), "dcl_%s v%d\n", dclname, reg);
+    if (h->naccess >= HLSL_MAX_ACCESS) return h_fail(h, "too many shader inputs");
+    HAccess *ac = &h->access[h->naccess++];
+    memset(ac, 0, sizeof(*ac));
+    snprintf(ac->key, sizeof(ac->key), "%s", key);
+    snprintf(ac->base, sizeof(ac->base), "%s", base);
+    ac->width = width > 0 ? width : 1;
+    if (!strstr(h->dcls, dcl))
+        h_buf_append(h, h->dcls, &h->dcls_used, (int)sizeof(h->dcls), "%s", dcl);
+    return 1;
+}
+static int h_vs_output_reg(const char *sem, char *name, size_t cap) {
+    if (!sem || !sem[0]) return 0;
+    char norm[32];
+    h_sem_lower(sem, norm, sizeof(norm));
+    int idx = 0;
+    if (h_sem_prefix_idx(norm, "positiont", &idx) || h_sem_prefix_idx(norm, "position", &idx)) {
+        snprintf(name, cap, "oPos");
+        return 1;
+    }
+    if (h_sem_prefix_idx(norm, "texcoord", &idx)) {
+        if (idx < 0 || idx > 7) return 0;
+        snprintf(name, cap, "oT%d", idx);
+        return 1;
+    }
+    if (h_sem_prefix_idx(norm, "color", &idx)) {
+        if (idx < 0 || idx > 1) return 0;
+        snprintf(name, cap, "oD%d", idx);
+        return 1;
+    }
+    if (h_sem_prefix_idx(norm, "fog", &idx)) { snprintf(name, cap, "oFog"); return 1; }
+    if (h_sem_prefix_idx(norm, "psize", &idx)) { snprintf(name, cap, "oPts"); return 1; }
+    if (h_sem_prefix_idx(norm, "depth", &idx)) { snprintf(name, cap, "oDepth"); return 1; }
+    return 0;
+}
 static int h_map_semantic(HlslCtx *h, const char *sem, int width, const char *key) {
+    if (h->is_vertex) return h_map_vs_semantic(h, sem, width, key);
     if (!sem || !sem[0]) return h_fail(h, "input '%s' has no semantic", key);
     char norm[32];
     size_t k = 0;
@@ -3471,21 +3609,25 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
     if (log && log_cap) log[0] = '\0';
     if (out_count) *out_count = 0u;
     const char *prof = (profile && profile[0]) ? profile : "ps_2_0";
-    int major = 0, minor = 0;
-    if (strncasecmp(prof, "ps", 2) != 0 || (prof[2] != '_' && prof[2] != '.'))
-        return 0;
-    major = atoi(prof + 3);
-    const char *dot = strchr(prof + 3, prof[2] == '.' ? '_' : '.');
-    if (prof[2] == '.') { const char *p2 = strchr(prof + 3, '.'); if (p2) minor = atoi(p2 + 1); }
-    else { const char *p2 = strchr(prof + 3, '_'); if (p2) minor = atoi(p2 + 1); }
-    (void)dot;
-    if (major != 2) {
-        if (log && log_cap) snprintf(log, log_cap, "hlsl error: only ps_2_0 HLSL is supported (profile %s)", prof);
+    int is_pixel = 0;
+    if (strncasecmp(prof, "ps", 2) == 0) is_pixel = 1;
+    else if (strncasecmp(prof, "vs", 2) == 0) is_pixel = 0;
+    else {
+        if (log && log_cap) snprintf(log, log_cap, "hlsl error: unsupported profile '%s'", prof);
         return 0;
     }
-    (void)minor;
+    if (prof[2] != '_' && prof[2] != '.') {
+        if (log && log_cap) snprintf(log, log_cap, "hlsl error: unsupported profile '%s'", prof);
+        return 0;
+    }
+    int major = atoi(prof + 3);
+    if (major != 2) {
+        if (log && log_cap) snprintf(log, log_cap, "hlsl error: only ps_2_0/vs_2_0 HLSL is supported (profile %s)", prof);
+        return 0;
+    }
     HlslCtx h;
     memset(&h, 0, sizeof(h));
+    h.is_vertex = !is_pixel;
     if (!h_preprocess_and_lex(&h, src, len)) {
         if (log && log_cap) snprintf(log, log_cap, "%s", h.err[0] ? h.err : "hlsl lex error");
         free(h.toks);
@@ -3504,7 +3646,10 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
         int score = 0;
         if (!h.funcs[i].profile[0]) score = 2;
         else if (strcasecmp(h.funcs[i].profile, prof) == 0) score = 3;
-        else if (strncasecmp(h.funcs[i].profile, "ps_2_a", 6) == 0 && strncasecmp(prof, "ps_2_0", 6) == 0) score = 1;
+        else if (is_pixel && strncasecmp(h.funcs[i].profile, "ps_2_a", 6) == 0 &&
+                 strncasecmp(prof, "ps_2_0", 6) == 0) score = 1;
+        else if (is_pixel && strncasecmp(h.funcs[i].profile, "ps", 2) == 0) score = 1;
+        else if (!is_pixel && strncasecmp(h.funcs[i].profile, "vs", 2) == 0) score = 1;
         if (score > best_score) { best_score = score; fi = i; }
     }
     if (fi < 0) {
@@ -3545,12 +3690,16 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
     }
     h.pos = fn->body_start;
     h.fn_body_end = fn->body_end;
+    h.cur_ret_struct = fn->ret_struct;
+    snprintf(h.cur_ret_sem, sizeof(h.cur_ret_sem), "%s", fn->ret_sem);
     /* Map parameters and samplers into input registers and dcl tokens. */
     if (!h_build_inputs(&h, fn)) goto fail;
-    for (int i = 0; i < h.nsamplers; i++) {
-        char line[32];
-        snprintf(line, sizeof(line), "dcl_2d s%d\n", h.samplers[i].index);
-        if (!strstr(h.dcls, line)) h_buf_append(&h, h.dcls, &h.dcls_used, (int)sizeof(h.dcls), "%s", line);
+    if (is_pixel) {
+        for (int i = 0; i < h.nsamplers; i++) {
+            char line[32];
+            snprintf(line, sizeof(line), "dcl_2d s%d\n", h.samplers[i].index);
+            if (!strstr(h.dcls, line)) h_buf_append(&h, h.dcls, &h.dcls_used, (int)sizeof(h.dcls), "%s", line);
+        }
     }
     /* Constant globals with known values get a def at their register. */
     for (int i = 0; i < h.nglobals; i++) {
@@ -3598,8 +3747,10 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
             free(h.toks);
             return 0;
         }
+        const char *verline = (prof[2] == '.') ? (is_pixel ? "ps.2.0" : "vs.2.0")
+                                              : (is_pixel ? "ps_2_0" : "vs_2_0");
         int asm_len = snprintf(asm_text, asm_cap, "%s\n%s%s%s",
-                               (prof[2] == '.') ? "ps.2.0" : "ps_2_0",
+                               verline,
                                h.dcls, h.defs, h.ins);
         if (asm_len < 0 || (size_t)asm_len >= asm_cap) {
             free(asm_text);
@@ -3619,7 +3770,7 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
         }
         uint8_t *ctab = NULL;
         uint32_t ctab_len = 0u;
-        if (!hlsl_build_ctab(&h, "ps_2_0", tokens[0], &ctab, &ctab_len) ||
+        if (!hlsl_build_ctab(&h, is_pixel ? "ps_2_0" : "vs_2_0", tokens[0], &ctab, &ctab_len) ||
             !hlsl_insert_ctab(tokens, token_cap, out_count, ctab, ctab_len)) {
             free(ctab);
             if (log && log_cap) snprintf(log, log_cap, "hlsl error: constant table too large");

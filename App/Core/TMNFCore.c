@@ -50,6 +50,7 @@ static uint64_t g_frame_start_insn = 0u;
 static uint32_t g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
 static uint32_t g_frame_last_stop = 0u;
 static uint32_t g_frame_last_eip = 0u;
+static double g_run_start_seconds = 0.0;
 static int (*g_frame_thunk_fn)(void *, void *, uint32_t) = NULL;
 
 static void frame_runner_reset_state(void);
@@ -63,6 +64,13 @@ static double core_now_seconds(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
+
+uint64_t tmnf_core_elapsed_ms(void) {
+    if (g_run_start_seconds <= 0.0) return 0u;
+    double now = core_now_seconds();
+    if (now <= g_run_start_seconds) return 0u;
+    return (uint64_t)((now - g_run_start_seconds) * 1000.0);
 }
 
 static uint8_t *ensure_test_memory(void) {
@@ -569,6 +577,7 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     g_startup_log[0] = '\0';
     frame_runner_reset_state();
     tmnf_metal_clear_latest();
+    g_run_start_seconds = core_now_seconds();
     g_startup_result.used_synthetic = synthetic ? 1 : 0;
     g_startup_result.pe_bytes = size;
 
@@ -842,9 +851,10 @@ static void frame_runner_log_stop(const char *reason, uint32_t stop, const CpuSt
     tmnf_d3d9_get_frame_stats(&fs);
     uint64_t insns = 0u;
     if (c && c->insn_count >= g_frame_start_insn) insns = c->insn_count - g_frame_start_insn;
-    startup_log_append("[game] frame loop stop: reason=%s frames=%llu presents=%u stop=%u eip=0x%08X instructions=%llu\n",
+    startup_log_append("[game] frame loop stop: reason=%s frames=%llu presents=%u stop=%u eip=0x%08X instructions=%llu elapsed_ms=%llu\n",
                        reason, (unsigned long long)g_frame_frames, fs.present_count,
-                       stop, c ? c->eip : g_frame_last_eip, (unsigned long long)insns);
+                       stop, c ? c->eip : g_frame_last_eip, (unsigned long long)insns,
+                       (unsigned long long)tmnf_core_elapsed_ms());
 }
 
 int tmnf_game_frame_start(void) {
@@ -863,8 +873,9 @@ int tmnf_game_frame_start(void) {
     TmnfD3D9FrameStats fs;
     memset(&fs, 0, sizeof(fs));
     tmnf_d3d9_get_frame_stats(&fs);
-    startup_log_append("[game] frame loop start: eip=0x%08X presents=%u draws=%u triangles=%u\n",
-                       c->eip, fs.present_count, fs.frame_draws, fs.frame_triangles);
+    startup_log_append("[game] frame loop start: eip=0x%08X presents=%u draws=%u triangles=%u elapsed_ms=%llu\n",
+                       c->eip, fs.present_count, fs.frame_draws, fs.frame_triangles,
+                       (unsigned long long)tmnf_core_elapsed_ms());
     return 1;
 }
 
@@ -935,8 +946,9 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         memset(&fs, 0, sizeof(fs));
         tmnf_d3d9_get_frame_stats(&fs);
         if ((g_frame_frames % 60u) == 0u) {
-            startup_log_append("[game] frame %llu: draws=%u triangles=%u\n",
-                               (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles);
+            startup_log_append("[game] frame %llu: draws=%u triangles=%u elapsed_ms=%llu\n",
+                               (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles,
+                               (unsigned long long)tmnf_core_elapsed_ms());
         }
         return TMNF_FRAME_RESULT_PRESENT;
     }

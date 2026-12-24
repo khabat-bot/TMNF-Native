@@ -102,7 +102,7 @@ static void gzero(uint32_t a, uint32_t n) {
 }
 
 static void log_line(const char *fmt, ...) {
-    char line[256];
+    char line[512];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(line, sizeof(line), fmt, ap);
@@ -1840,10 +1840,12 @@ static int d3d9_present_device(void) {
     }
     int ok = tmnf_metal_render_scene(&scene, rb, rb_cap, metal_log, sizeof(metal_log));
     if (!ok) {
-        log_line("D3D9 Present #%d -> Metal present FAILED: %s\n", g_d3d9_present_count, metal_log);
+        log_line("D3D9 Present #%d -> Metal present FAILED: %s elapsed_ms=%llu\n",
+                 g_d3d9_present_count, metal_log, (unsigned long long)tmnf_core_elapsed_ms());
     } else if (g_d3d9_present_count <= 3) {
-        log_line("D3D9 Present #%d -> Metal: %s (game draws=%u triangles=%u)\n",
-                 g_d3d9_present_count, metal_log, dc, triangles);
+        log_line("D3D9 Present #%d -> Metal: %s (game draws=%u triangles=%u) elapsed_ms=%llu\n",
+                 g_d3d9_present_count, metal_log, dc, triangles,
+                 (unsigned long long)tmnf_core_elapsed_ms());
     }
     g_d3d9_last_draws = dc;
     g_d3d9_last_triangles = triangles;

@@ -379,4 +379,26 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("ct_defaults_ok=1"), log)
         XCTAssertTrue(log.contains("esp_ok=1"), log)
     }
+
+    func testD3DXCompileShaderMenuVertexShaderVs20() {
+        // 0.16.6: the menu vs_2_0 vertex shader (VS_INPUT Position.xy,
+        // GbxSampler texcoord math, vs_1_1 and vs_2_0 versions of vsMain)
+        // compiles through D3DXCompileShader to vs_2_0 bytecode and the
+        // bytecode translates through TMNFShader.c to Metal.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_hlsl_vs_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX hlsl vs self-test PASS"), log)
+        XCTAssertTrue(log.contains("compile_ok=1"), log)
+        XCTAssertTrue(log.contains("xlate_ok=1"), log)
+        XCTAssertTrue(log.contains("dcl_ok=1"), log)
+        XCTAssertTrue(log.contains("output_ok=1"), log)
+        XCTAssertTrue(log.contains("ctab_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+        XCTAssertTrue(log.contains("log_ok=1"), log)
+        XCTAssertTrue(log.contains("version=0xFFFE0200"), log)
+    }
 }

@@ -3986,6 +3986,149 @@ static int win_wsa_fd_is_set(CpuState *c) {
 
 static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
 
+/* 0.16.6: WININET.dll imports. InternetCheckConnectionA takes 3 stdcall
+ * arguments; offline it returns FALSE and sets ERROR_INTERNET_CANNOT_CONNECT
+ * (12029). Every WININET handler returns with its exact arg count so the
+ * caller's stack stays intact. */
+#define WININET_ERROR_INVALID_HANDLE 6u
+#define WININET_ERROR_CANNOT_CONNECT 12029u
+static void wininet_set_last_error(uint32_t err) {
+    g_last_error = err;
+    if (gw_valid(TEB_DEFAULT_ADDR + 0x34u, 4u)) gw32(TEB_DEFAULT_ADDR + 0x34u, err);
+}
+static int wininet_check_connection_a(CpuState *c) {
+    char url[256];
+    url[0] = '\0';
+    if (arg(c, 0)) guest_cstr(arg(c, 0), url, sizeof(url));
+    uint32_t flags = arg(c, 1), reserved = arg(c, 2);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    log_append("WININET InternetCheckConnectionA(\"%s\", flags=0x%X, reserved=0x%X) -> FALSE (no connection, err=%u, nargs=3)\n",
+               url, flags, reserved, WININET_ERROR_CANNOT_CONNECT);
+    return win_ret(c, 3u, 0u);
+}
+static int wininet_check_connection_w(CpuState *c) {
+    char url[256];
+    url[0] = '\0';
+    if (arg(c, 0)) guest_wstr(arg(c, 0), url, sizeof(url));
+    uint32_t flags = arg(c, 1), reserved = arg(c, 2);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    log_append("WININET InternetCheckConnectionW(\"%s\", flags=0x%X, reserved=0x%X) -> FALSE (no connection, err=%u, nargs=3)\n",
+               url, flags, reserved, WININET_ERROR_CANNOT_CONNECT);
+    return win_ret(c, 3u, 0u);
+}
+static int wininet_get_connected_state(CpuState *c) {
+    uint32_t flags_ptr = arg(c, 0), reserved = arg(c, 1);
+    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 0u);
+    wininet_set_last_error(0u);
+    log_append("WININET InternetGetConnectedState(flags=0x%08X, reserved=0x%X) -> FALSE (flags=0)\n",
+               flags_ptr, reserved);
+    return win_ret(c, 2u, 0u);
+}
+static int wininet_get_connected_state_ex_a(CpuState *c) {
+    uint32_t flags_ptr = arg(c, 0), name_ptr = arg(c, 1), name_len = arg(c, 2), reserved = arg(c, 3);
+    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 0u);
+    if (name_ptr && name_len > 0u && gw_valid(name_ptr, 1u)) gw8(name_ptr, 0u);
+    wininet_set_last_error(0u);
+    log_append("WININET InternetGetConnectedStateExA(flags=0x%08X, nameLen=%u, reserved=0x%X) -> FALSE (flags=0)\n",
+               flags_ptr, name_len, reserved);
+    return win_ret(c, 4u, 0u);
+}
+static int wininet_get_connected_state_ex_w(CpuState *c) {
+    uint32_t flags_ptr = arg(c, 0), name_ptr = arg(c, 1), name_len = arg(c, 2), reserved = arg(c, 3);
+    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 0u);
+    if (name_ptr && name_len > 0u) guest_write_wstr(name_ptr, "", name_len);
+    wininet_set_last_error(0u);
+    log_append("WININET InternetGetConnectedStateExW(flags=0x%08X, nameLen=%u, reserved=0x%X) -> FALSE (flags=0)\n",
+               flags_ptr, name_len, reserved);
+    return win_ret(c, 4u, 0u);
+}
+static int wininet_attempt_connect(CpuState *c) {
+    uint32_t reserved = arg(c, 0);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    log_append("WININET InternetAttemptConnect(reserved=0x%X) -> 1 (no connection, err=%u)\n",
+               reserved, WININET_ERROR_CANNOT_CONNECT);
+    return win_ret(c, 1u, 1u);
+}
+static int wininet_open_a(CpuState *c) {
+    char agent[128];
+    agent[0] = '\0';
+    if (arg(c, 0)) guest_cstr(arg(c, 0), agent, sizeof(agent));
+    uint32_t access = arg(c, 1), flags = arg(c, 4);
+    wininet_set_last_error(0u);
+    log_append("WININET InternetOpenA(agent=\"%s\", access=%u, flags=0x%X) -> handle 0x0A100001 (nargs=5)\n",
+               agent, access, flags);
+    return win_ret(c, 5u, 0x0A100001u);
+}
+static int wininet_open_w(CpuState *c) {
+    char agent[128];
+    agent[0] = '\0';
+    if (arg(c, 0)) guest_wstr(arg(c, 0), agent, sizeof(agent));
+    uint32_t access = arg(c, 1), flags = arg(c, 4);
+    wininet_set_last_error(0u);
+    log_append("WININET InternetOpenW(agent=\"%s\", access=%u, flags=0x%X) -> handle 0x0A100001 (nargs=5)\n",
+               agent, access, flags);
+    return win_ret(c, 5u, 0x0A100001u);
+}
+static int wininet_open_url_a(CpuState *c) {
+    char url[256];
+    url[0] = '\0';
+    if (arg(c, 1)) guest_cstr(arg(c, 1), url, sizeof(url));
+    uint32_t flags = arg(c, 4);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    log_append("WININET InternetOpenUrlA(handle=0x%08X, url=\"%s\", flags=0x%X) -> NULL (no connection, err=%u, nargs=6)\n",
+               arg(c, 0), url, flags, WININET_ERROR_CANNOT_CONNECT);
+    return win_ret(c, 6u, 0u);
+}
+static int wininet_open_url_w(CpuState *c) {
+    char url[256];
+    url[0] = '\0';
+    if (arg(c, 1)) guest_wstr(arg(c, 1), url, sizeof(url));
+    uint32_t flags = arg(c, 4);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    log_append("WININET InternetOpenUrlW(handle=0x%08X, url=\"%s\", flags=0x%X) -> NULL (no connection, err=%u, nargs=6)\n",
+               arg(c, 0), url, flags, WININET_ERROR_CANNOT_CONNECT);
+    return win_ret(c, 6u, 0u);
+}
+static int wininet_close_handle(CpuState *c) {
+    uint32_t h = arg(c, 0);
+    wininet_set_last_error(0u);
+    log_append("WININET InternetCloseHandle(0x%08X) -> TRUE (nargs=1)\n", h);
+    return win_ret(c, 1u, 1u);
+}
+static int wininet_read_file(CpuState *c) {
+    uint32_t h = arg(c, 0), buf = arg(c, 1), want = arg(c, 2), out_read = arg(c, 3);
+    if (out_read && gw_valid(out_read, 4u)) gw32(out_read, 0u);
+    if (!h) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        log_append("WININET InternetReadFile(handle=0x%08X, buf=0x%08X, want=%u) -> FALSE (invalid handle, read=0)\n",
+                   h, buf, want);
+        return win_ret(c, 4u, 0u);
+    }
+    wininet_set_last_error(0u);
+    log_append("WININET InternetReadFile(handle=0x%08X, buf=0x%08X, want=%u) -> TRUE (EOF, read=0)\n",
+               h, buf, want);
+    return win_ret(c, 4u, 1u);
+}
+static int wininet_query_option_a(CpuState *c) {
+    uint32_t h = arg(c, 0), opt = arg(c, 1), buf = arg(c, 2), len_ptr = arg(c, 3);
+    (void)buf;
+    if (!h || !len_ptr || !gw_valid(len_ptr, 4u)) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 4u, 0u);
+    }
+    gw32(len_ptr, gr32(len_ptr));
+    wininet_set_last_error(0u);
+    log_append("WININET InternetQueryOptionA(handle=0x%08X, option=%u) -> TRUE (nargs=4)\n", h, opt);
+    return win_ret(c, 4u, 1u);
+}
+static int wininet_set_option_a(CpuState *c) {
+    uint32_t h = arg(c, 0), opt = arg(c, 1);
+    (void)h;
+    wininet_set_last_error(0u);
+    log_append("WININET InternetSetOptionA(handle=0x%08X, option=%u) -> TRUE (nargs=4)\n", h, opt);
+    return win_ret(c, 4u, 1u);
+}
+
 #define K_SIMPLE(name, nargs, ret) { "kernel32.dll", name, nargs, ret, NULL }
 #define K_FN(name, nargs, fn) { "kernel32.dll", name, nargs, 0u, fn }
 #define U_SIMPLE(name, nargs, ret) { "user32.dll", name, nargs, ret, NULL }
@@ -3999,6 +4142,8 @@ static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u,
 #define O_SIMPLE(name, nargs, ret) { "OpenAL32.dll", name, nargs, ret, NULL }
 #define O_FN(name, nargs, fn) { "OpenAL32.dll", name, nargs, 0u, fn }
 #define R_FN(name, nargs, fn) { "rpcrt4.dll", name, nargs, 0u, fn }
+#define WI_SIMPLE(name, nargs, ret) { "wininet.dll", name, nargs, ret, NULL }
+#define WI_FN(name, nargs, fn) { "wininet.dll", name, nargs, 0u, fn }
 /* binkw32 exports are stdcall-decorated: the game imports them with and
  * without the leading underscore. */
 #define B_FN(name, nargs, fn) \
@@ -4752,6 +4897,69 @@ static const Win32Def g_defs[] = {
     R_FN("UuidEqual", 3, win_rpc_uuid_equal),
     R_FN("UuidIsNil", 2, win_rpc_uuid_is_nil),
     R_FN("UuidHash", 2, win_rpc_uuid_hash),
+    /* WININET (0.16.6): real stdcall handlers with exact arg counts. The
+     * game calls InternetCheckConnectionA after the menu draws; the old
+     * guessed 4-arg stub corrupted the stack. Extra imports use exact
+     * arg-count entries below so none fall back to the guessed count. */
+    WI_FN("InternetCheckConnectionA", 3, wininet_check_connection_a),
+    WI_FN("InternetCheckConnectionW", 3, wininet_check_connection_w),
+    WI_FN("InternetGetConnectedState", 2, wininet_get_connected_state),
+    WI_FN("InternetGetConnectedStateExA", 4, wininet_get_connected_state_ex_a),
+    WI_FN("InternetGetConnectedStateExW", 4, wininet_get_connected_state_ex_w),
+    WI_FN("InternetAttemptConnect", 1, wininet_attempt_connect),
+    WI_FN("InternetOpenA", 5, wininet_open_a),
+    WI_FN("InternetOpenW", 5, wininet_open_w),
+    WI_FN("InternetOpenUrlA", 6, wininet_open_url_a),
+    WI_FN("InternetOpenUrlW", 6, wininet_open_url_w),
+    WI_FN("InternetCloseHandle", 1, wininet_close_handle),
+    WI_FN("InternetReadFile", 4, wininet_read_file),
+    WI_FN("InternetQueryOptionA", 4, wininet_query_option_a),
+    WI_FN("InternetQueryOptionW", 4, wininet_query_option_a),
+    WI_FN("InternetSetOptionA", 4, wininet_set_option_a),
+    WI_FN("InternetSetOptionW", 4, wininet_set_option_a),
+    WI_SIMPLE("InternetQueryDataAvailable", 4, 0u),
+    WI_SIMPLE("InternetSetStatusCallback", 2, 0u),
+    WI_SIMPLE("InternetConnectA", 8, 0u),
+    WI_SIMPLE("InternetConnectW", 8, 0u),
+    WI_SIMPLE("HttpOpenRequestA", 8, 0u),
+    WI_SIMPLE("HttpOpenRequestW", 8, 0u),
+    WI_SIMPLE("HttpSendRequestA", 5, 0u),
+    WI_SIMPLE("HttpSendRequestW", 5, 0u),
+    WI_SIMPLE("HttpQueryInfoA", 5, 0u),
+    WI_SIMPLE("HttpQueryInfoW", 5, 0u),
+    WI_SIMPLE("InternetReadFileExA", 4, 0u),
+    WI_SIMPLE("InternetReadFileExW", 4, 0u),
+    WI_SIMPLE("InternetSetFilePointer", 5, 0u),
+    WI_SIMPLE("InternetWriteFile", 4, 0u),
+    WI_SIMPLE("InternetFindNextFileA", 2, 0u),
+    WI_SIMPLE("InternetFindNextFileW", 2, 0u),
+    WI_SIMPLE("InternetGetLastResponseInfoA", 3, 0u),
+    WI_SIMPLE("InternetGetLastResponseInfoW", 3, 0u),
+    WI_SIMPLE("InternetGetCookieA", 4, 0u),
+    WI_SIMPLE("InternetGetCookieW", 4, 0u),
+    WI_SIMPLE("InternetGetCookieExA", 6, 0u),
+    WI_SIMPLE("InternetGetCookieExW", 6, 0u),
+    WI_SIMPLE("InternetSetCookieA", 3, 0u),
+    WI_SIMPLE("InternetSetCookieW", 3, 0u),
+    WI_SIMPLE("InternetSetCookieExA", 5, 0u),
+    WI_SIMPLE("InternetSetCookieExW", 5, 0u),
+    WI_SIMPLE("InternetCrackUrlA", 4, 0u),
+    WI_SIMPLE("InternetCrackUrlW", 4, 0u),
+    WI_SIMPLE("InternetCreateUrlA", 4, 0u),
+    WI_SIMPLE("InternetCreateUrlW", 4, 0u),
+    WI_SIMPLE("InternetCanonicalizeUrlA", 4, 0u),
+    WI_SIMPLE("InternetCanonicalizeUrlW", 4, 0u),
+    WI_SIMPLE("InternetGoOnlineA", 3, 0u),
+    WI_SIMPLE("InternetGoOnlineW", 3, 0u),
+    WI_SIMPLE("InternetAutodial", 2, 0u),
+    WI_SIMPLE("InternetAutodialHangup", 1, 0u),
+    WI_SIMPLE("InternetDialA", 5, 0u),
+    WI_SIMPLE("InternetDialW", 5, 0u),
+    WI_SIMPLE("InternetHangUp", 2, 0u),
+    WI_SIMPLE("HttpEndRequestA", 4, 0u),
+    WI_SIMPLE("HttpEndRequestW", 4, 0u),
+    WI_SIMPLE("HttpAddRequestHeadersA", 4, 0u),
+    WI_SIMPLE("HttpAddRequestHeadersW", 4, 0u),
     /* d3dx9_30.dll (0.15.4): real stdcall handlers for the calls that
      * stopped the game (D3DXCheckVersion, D3DXGetVertexShaderProfile,
      * D3DXGetPixelShaderProfile) and, in 0.15.5, D3DXGetDriverLevel. Other
@@ -5610,6 +5818,41 @@ static const Win32StubDef g_stub_defs[] = {
     DX9_STUB("D3DXSHMultiply2", 3), DX9_STUB("D3DXSHMultiply3", 3), DX9_STUB("D3DXSHMultiply4", 3),
     DX9_STUB("D3DXSHProjectCubeMap", 5), DX9_STUB("D3DXSHRotate", 4),
     DX9_STUB("D3DXSHRotateZ", 4), DX9_STUB("D3DXSHScale", 4),
+    /* WININET arg counts: exact stdcall counts for every common export so
+     * a missing WININET import never falls back to the guessed 4 args. */
+    { "wininet.dll", "InternetCheckConnectionA", 3 }, { "wininet.dll", "InternetCheckConnectionW", 3 },
+    { "wininet.dll", "InternetGetConnectedState", 2 },
+    { "wininet.dll", "InternetGetConnectedStateExA", 4 }, { "wininet.dll", "InternetGetConnectedStateExW", 4 },
+    { "wininet.dll", "InternetAttemptConnect", 1 },
+    { "wininet.dll", "InternetOpenA", 5 }, { "wininet.dll", "InternetOpenW", 5 },
+    { "wininet.dll", "InternetOpenUrlA", 6 }, { "wininet.dll", "InternetOpenUrlW", 6 },
+    { "wininet.dll", "InternetCloseHandle", 1 },
+    { "wininet.dll", "InternetReadFile", 4 }, { "wininet.dll", "InternetReadFileExA", 4 },
+    { "wininet.dll", "InternetReadFileExW", 4 },
+    { "wininet.dll", "InternetQueryOptionA", 4 }, { "wininet.dll", "InternetQueryOptionW", 4 },
+    { "wininet.dll", "InternetSetOptionA", 4 }, { "wininet.dll", "InternetSetOptionW", 4 },
+    { "wininet.dll", "InternetQueryDataAvailable", 4 },
+    { "wininet.dll", "InternetSetStatusCallback", 2 },
+    { "wininet.dll", "InternetConnectA", 8 }, { "wininet.dll", "InternetConnectW", 8 },
+    { "wininet.dll", "HttpOpenRequestA", 8 }, { "wininet.dll", "HttpOpenRequestW", 8 },
+    { "wininet.dll", "HttpSendRequestA", 5 }, { "wininet.dll", "HttpSendRequestW", 5 },
+    { "wininet.dll", "HttpQueryInfoA", 5 }, { "wininet.dll", "HttpQueryInfoW", 5 },
+    { "wininet.dll", "HttpEndRequestA", 4 }, { "wininet.dll", "HttpEndRequestW", 4 },
+    { "wininet.dll", "HttpAddRequestHeadersA", 4 }, { "wininet.dll", "HttpAddRequestHeadersW", 4 },
+    { "wininet.dll", "InternetSetFilePointer", 5 }, { "wininet.dll", "InternetWriteFile", 4 },
+    { "wininet.dll", "InternetFindNextFileA", 2 }, { "wininet.dll", "InternetFindNextFileW", 2 },
+    { "wininet.dll", "InternetGetLastResponseInfoA", 3 }, { "wininet.dll", "InternetGetLastResponseInfoW", 3 },
+    { "wininet.dll", "InternetGetCookieA", 4 }, { "wininet.dll", "InternetGetCookieW", 4 },
+    { "wininet.dll", "InternetGetCookieExA", 6 }, { "wininet.dll", "InternetGetCookieExW", 6 },
+    { "wininet.dll", "InternetSetCookieA", 3 }, { "wininet.dll", "InternetSetCookieW", 3 },
+    { "wininet.dll", "InternetSetCookieExA", 5 }, { "wininet.dll", "InternetSetCookieExW", 5 },
+    { "wininet.dll", "InternetCrackUrlA", 4 }, { "wininet.dll", "InternetCrackUrlW", 4 },
+    { "wininet.dll", "InternetCreateUrlA", 4 }, { "wininet.dll", "InternetCreateUrlW", 4 },
+    { "wininet.dll", "InternetCanonicalizeUrlA", 4 }, { "wininet.dll", "InternetCanonicalizeUrlW", 4 },
+    { "wininet.dll", "InternetGoOnlineA", 3 }, { "wininet.dll", "InternetGoOnlineW", 3 },
+    { "wininet.dll", "InternetAutodial", 2 }, { "wininet.dll", "InternetAutodialHangup", 1 },
+    { "wininet.dll", "InternetDialA", 5 }, { "wininet.dll", "InternetDialW", 5 },
+    { "wininet.dll", "InternetHangUp", 2 },
 
     { NULL, NULL, 0 }
 };
@@ -9435,6 +9678,256 @@ int tmnf_win32_d3dx_semantics_self_test(char *log, size_t log_cap) {
                  pass ? "PASS" : "FAIL", compile_ok, tokens_ok, samplers_ok, semantics_ok,
                  nullsem_ok, outputsem_ok, log_ok, heap_ok, names_after_heap_ok, table_ok,
                  ct_names_ok, ct_defaults_ok, esp_ok, size);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+
+/* 0.16.6: WININET imports use exact stdcall arg counts. InternetCheckConnectionA
+ * takes 3 args and returns FALSE offline with the stack intact. */
+int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "WININET self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    static char wlog[16384];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+    uint32_t th_check = tmnf_win32_register_import("WININET.dll", "InternetCheckConnectionA");
+    uint32_t th_state = tmnf_win32_register_import("WININET.dll", "InternetGetConnectedState");
+    uint32_t th_open = tmnf_win32_register_import("WININET.dll", "InternetOpenA");
+    uint32_t th_open_url = tmnf_win32_register_import("WININET.dll", "InternetOpenUrlA");
+    uint32_t th_close = tmnf_win32_register_import("WININET.dll", "InternetCloseHandle");
+    uint32_t th_read = tmnf_win32_register_import("WININET.dll", "InternetReadFile");
+    const uint32_t url_ptr = 0x00350000u, flags_ptr = 0x00350100u, read_ptr = 0x00350104u;
+    const uint32_t buf_ptr = 0x00350200u;
+    t_d3dx_puts(url_ptr, "http://www.trackmania.com/");
+    gw32(flags_ptr, 0xDEADBEEFu);
+    gw32(read_ptr, 0xDEADBEEFu);
+    const uint32_t base_esp = 0x00100000u;
+    CpuState c;
+    uint32_t a[8];
+
+    /* InternetCheckConnectionA(url, flags, reserved) -> FALSE, pops 3. */
+    memset(a, 0, sizeof(a));
+    a[0] = url_ptr;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 3; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 3u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_check - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    uint32_t esp = c.gpr[REG_ESP], eax = c.gpr[REG_EAX], eip = c.eip;
+    uint32_t canary = gr32(base_esp + 16u);
+    int check_ok = (eax == 0u && eip == 0x00001000u && esp == base_esp + 16u &&
+                    canary == 0xCAFEBABEu && gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+    int state_ok = 0, open_ok = 0, read_ok = 0, close_ok = 0, openurl_ok = 0;
+
+    /* InternetGetConnectedState(flags, 0) -> FALSE, writes flags 0, pops 2. */
+    memset(&c, 0, sizeof(c));
+    gw32(flags_ptr, 0xDEADBEEFu);
+    gw32(base_esp + 0u, 0x00001000u);
+    gw32(base_esp + 4u, flags_ptr);
+    gw32(base_esp + 8u, 0u);
+    gw32(base_esp + 12u, 0xCAFEBABEu);
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_state - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    state_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 12u &&
+                gr32(flags_ptr) == 0u && gr32(base_esp + 12u) == 0xCAFEBABEu) ? 1 : 0;
+
+    /* InternetOpenA(agent, access, proxy, bypass, flags) -> handle, pops 5. */
+    memset(a, 0, sizeof(a));
+    a[0] = url_ptr;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_open - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    uint32_t handle = c.gpr[REG_EAX];
+    open_ok = (handle != 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+               gr32(base_esp + 24u) == 0xCAFEBABEu) ? 1 : 0;
+
+    /* InternetOpenUrlA(handle, url, headers, len, flags, ctx) -> NULL, pops 6. */
+    memset(a, 0, sizeof(a));
+    a[0] = handle; a[1] = url_ptr;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 6; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 6u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_open_url - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    openurl_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 28u &&
+                  gr32(base_esp + 28u) == 0xCAFEBABEu) ? 1 : 0;
+
+    /* InternetReadFile(handle, buf, want, &read) -> TRUE EOF, writes read=0, pops 4. */
+    gw32(read_ptr, 0xDEADBEEFu);
+    gw32(base_esp + 0u, 0x00001000u);
+    gw32(base_esp + 4u, handle);
+    gw32(base_esp + 8u, buf_ptr);
+    gw32(base_esp + 12u, 16u);
+    gw32(base_esp + 16u, read_ptr);
+    gw32(base_esp + 20u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_read - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    read_ok = (c.gpr[REG_EAX] == 1u && c.gpr[REG_ESP] == base_esp + 20u &&
+               gr32(read_ptr) == 0u && gr32(base_esp + 20u) == 0xCAFEBABEu) ? 1 : 0;
+
+    /* InternetCloseHandle(handle) -> TRUE, pops 1. */
+    gw32(base_esp + 0u, 0x00001000u);
+    gw32(base_esp + 4u, handle);
+    gw32(base_esp + 8u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_close - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    close_ok = (c.gpr[REG_EAX] == 1u && c.gpr[REG_ESP] == base_esp + 8u &&
+                gr32(base_esp + 8u) == 0xCAFEBABEu) ? 1 : 0;
+
+    int log_ok = (strstr(wlog, "WININET InternetCheckConnectionA") != NULL &&
+                  strstr(wlog, "nargs=3") != NULL) ? 1 : 0;
+    int pass = (check_ok && state_ok && open_ok && openurl_ok && read_ok &&
+                close_ok && log_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "WININET self-test %s: check3_ok=%d stack=0x%X eax=0x%X eip=0x%X canary=0x%X "
+                 "state_ok=%d open_ok=%d openurl_ok=%d read_ok=%d close_ok=%d log_ok=%d",
+                 pass ? "PASS" : "FAIL", check_ok, esp, eax, eip, canary,
+                 state_ok, open_ok, openurl_ok, read_ok, close_ok, log_ok);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+/* 0.16.6: the menu vs_2_0 vertex shader (VS_INPUT Position.xy, GbxSampler
+ * texcoord math, vs_1_1 and vs_2_0 versions of vsMain) compiles through
+ * D3DXCompileShader to vs_2_0 bytecode that translates to Metal. */
+int tmnf_win32_d3dx_hlsl_vs_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX hlsl vs self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    static char wlog[32768];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+    uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
+    static const char vs_src[] =
+        "sampler2D GbxSampler : register(s0);\n"
+        "struct VS_INPUT {\n"
+        "    float2 Position : POSITION;\n"
+        "    float2 TexCoord : TEXCOORD0;\n"
+        "};\n"
+        "struct VS_OUTPUT {\n"
+        "    float4 Position : POSITION;\n"
+        "    float2 TexCoord : TEXCOORD0;\n"
+        "};\n"
+        "vs_1_1 VS_OUTPUT vsMain(VS_INPUT Input) {\n"
+        "    VS_OUTPUT Out = (VS_OUTPUT)0;\n"
+        "    Out.Position = float4(Input.Position.xy, 0, 1);\n"
+        "    Out.TexCoord = Input.TexCoord.xy;\n"
+        "    return Out;\n"
+        "}\n"
+        "vs_2_0 VS_OUTPUT vsMain(VS_INPUT Input) {\n"
+        "    VS_OUTPUT Out = (VS_OUTPUT)0;\n"
+        "    float2 uv = tex2D(GbxSampler, Input.TexCoord.xy).xy;\n"
+        "    Out.Position = float4(Input.Position.xy, 0, 1);\n"
+        "    Out.TexCoord = uv + 0.5;\n"
+        "    return Out;\n"
+        "}\n";
+    uint32_t src_ptr = 0x00370000u;
+    uint32_t fn_main = 0x00372000u, prof = 0x00372020u;
+    uint32_t pp_sh = 0x00373000u, pp_err = 0x00373004u;
+    t_d3dx_puts(src_ptr, vs_src);
+    t_d3dx_puts(fn_main, "vsMain");
+    t_d3dx_puts(prof, "vs_2_0");
+    CpuState c;
+    uint32_t a[16];
+    memset(a, 0, sizeof(a));
+    gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+    a[0] = src_ptr; a[1] = (uint32_t)strlen(vs_src);
+    a[4] = fn_main; a[5] = prof; a[7] = pp_sh; a[8] = pp_err;
+    uint32_t hr = win_self_call(&c, th_compile, a, 10);
+    int esp_ok = t_d3dx_esp(&c, 10u);
+    uint32_t sh_obj = gr32(pp_sh), err_obj = gr32(pp_err);
+    uint32_t data_ptr = 0u, data_size = 0u;
+    int compile_ok = 0, xlate_ok = 0, dcl_ok = 0, output_ok = 0, ctab_ok = 0;
+    uint32_t first_tok = 0u;
+    if (hr == 0u && sh_obj != 0u && sh_obj != 0xDEADBEEFu && err_obj == 0u &&
+        t_d3dx_buffer_abi(sh_obj, &data_ptr, &data_size) && data_ptr != 0u && data_size >= 8u) {
+        first_tok = gr32(data_ptr);
+        uint32_t last = gr32(data_ptr + data_size - 4u);
+        uint32_t ntok = data_size / 4u;
+        if (ntok > 4096u) ntok = 4096u;
+        static uint32_t host_tokens[4096];
+        for (uint32_t i = 0u; i < ntok; i++) host_tokens[i] = gr32(data_ptr + i * 4u);
+        int seen_pos_dcl = 0, seen_tex_dcl = 0, seen_texld = 0;
+        int seen_opos = 0, seen_ot0 = 0;
+        for (uint32_t i = 1u; i + 1u < ntok; i++) {
+            uint32_t inst = host_tokens[i];
+            uint32_t op = inst & 0xFFFFu;
+            if (op == 0xFFFEu) {
+                uint32_t skip = (inst >> 16) & 0x7FFFu;
+                if (skip >= 1u && i + 1u < ntok && host_tokens[i + 1u] == 0x42415443u)
+                    ctab_ok = 1;
+                i += skip;
+                continue;
+            }
+            if (op == 31u && i + 2u < ntok) {
+                uint32_t decl = host_tokens[i + 1u];
+                uint32_t reg = host_tokens[i + 2u];
+                uint32_t rt = ((reg >> 28) & 7u) | ((reg >> 8) & 0x18u);
+                if (rt == 1u) {
+                    if ((decl & 0x1Fu) == 0u) seen_pos_dcl = 1;
+                    if ((decl & 0x1Fu) == 5u) seen_tex_dcl = 1;
+                }
+                i += 2u;
+                continue;
+            }
+            if (op == 66u) seen_texld = 1;
+            if (op == 1u && i + 1u < ntok) {
+                uint32_t dst = host_tokens[i + 1u];
+                uint32_t rt = ((dst >> 28) & 7u) | ((dst >> 8) & 0x18u);
+                uint32_t rn = dst & 0x7FFu;
+                if (rt == 4u && rn == 0u) seen_opos = 1;
+                if (rt == 6u && rn == 0u) seen_ot0 = 1;
+            }
+        }
+        dcl_ok = (seen_pos_dcl && seen_tex_dcl && seen_texld) ? 1 : 0;
+        output_ok = (seen_opos && seen_ot0) ? 1 : 0;
+        compile_ok = (first_tok == 0xFFFE0200u && last == 0x0000FFFFu &&
+                      ctab_ok && dcl_ok && output_ok) ? 1 : 0;
+        static char msl[65536];
+        char slog[512];
+        slog[0] = '\0';
+        msl[0] = '\0';
+        int tr = tmnf_translate_dx9_shader(host_tokens, ntok, 0,
+                                           msl, sizeof(msl), slog, sizeof(slog));
+        xlate_ok = (tr && msl[0] != '\0' && strstr(msl, "tmnf_vertex") != NULL &&
+                    strstr(msl, "u_samp0") != NULL) ? 1 : 0;
+    }
+    int log_ok = (strstr(wlog, "D3DXCompileShader source") != NULL &&
+                  strstr(wlog, "profile=\"vs_2_0\"") != NULL &&
+                  strstr(wlog, "-> S_OK bytes=") != NULL &&
+                  strstr(wlog, "version=0xFFFE0200") != NULL) ? 1 : 0;
+    int pass = (esp_ok && compile_ok && xlate_ok && log_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX hlsl vs self-test %s: compile_ok=%d xlate_ok=%d dcl_ok=%d output_ok=%d "
+                 "ctab_ok=%d esp_ok=%d log_ok=%d hr=0x%08X version=0x%08X bytes=%u",
+                 pass ? "PASS" : "FAIL", compile_ok, xlate_ok, dcl_ok, output_ok,
+                 ctab_ok, esp_ok, log_ok, hr, first_tok, data_size);
     }
     tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);

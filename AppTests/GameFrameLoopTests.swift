@@ -102,6 +102,7 @@ final class GameFrameLoopTests: XCTestCase {
         }
         let log = String(cString: logPtr)
         XCTAssertTrue(log.contains("[game] frame loop start: eip=0x00401000"), log)
+        XCTAssertTrue(log.contains("elapsed_ms="), log)
         XCTAssertTrue(log.contains("[game] frame 60: draws="), log)
         XCTAssertTrue(log.contains("[game] frame loop stop: reason=user"), log)
         XCTAssertTrue(log.contains("[game] stop: stop=4 (fault) eip=0x00401000"), log)
