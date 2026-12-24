@@ -157,13 +157,22 @@ extern void x86_jit_os_flush(void *p, size_t len);
 static void jit_os_write_begin(void) {}
 static void jit_os_write_end(void) {}
 #elif defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <sys/mman.h>
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
+/* pthread_jit_write_protect_np is macOS only (not available on iOS or the
+ * simulator). On iOS the JIT pages are mapped read-write and switched with
+ * mprotect, which succeeds when StikDebug has enabled JIT for the app. */
+#if TARGET_OS_OSX
+#define X86_JIT_APPLE_WRITE_PROTECT 1
+#else
+#define X86_JIT_APPLE_WRITE_PROTECT 0
+#endif
 static int g_os_mapjit = 0;
 static void *x86_jit_os_alloc(size_t len) {
     g_os_mapjit = 0;
-#if defined(__arm64__)
+#if X86_JIT_APPLE_WRITE_PROTECT && defined(__arm64__)
     if (pthread_jit_write_protect_supported_np()) {
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
         if (p != MAP_FAILED) { g_os_mapjit = 1; return p; }
@@ -173,18 +182,28 @@ static void *x86_jit_os_alloc(size_t len) {
     return p == MAP_FAILED ? NULL : p;
 }
 static int x86_jit_os_rx(void *p, size_t len) {
-    (void)p; (void)len;
-    if (g_os_mapjit) { pthread_jit_write_protect_np(1); return 0; }
+#if X86_JIT_APPLE_WRITE_PROTECT
+    if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(1); return 0; }
+#endif
     return mprotect(p, len, PROT_READ | PROT_EXEC) == 0 ? 0 : -1;
 }
 static int x86_jit_os_rw(void *p, size_t len) {
-    (void)p; (void)len;
-    if (g_os_mapjit) { pthread_jit_write_protect_np(0); return 0; }
+#if X86_JIT_APPLE_WRITE_PROTECT
+    if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(0); return 0; }
+#endif
     return mprotect(p, len, PROT_READ | PROT_WRITE) == 0 ? 0 : -1;
 }
 static void x86_jit_os_flush(void *p, size_t len) { sys_icache_invalidate(p, len); }
-static void jit_os_write_begin(void) { if (g_os_mapjit) pthread_jit_write_protect_np(0); }
-static void jit_os_write_end(void) { if (g_os_mapjit) pthread_jit_write_protect_np(1); }
+static void jit_os_write_begin(void) {
+#if X86_JIT_APPLE_WRITE_PROTECT
+    if (g_os_mapjit) pthread_jit_write_protect_np(0);
+#endif
+}
+static void jit_os_write_end(void) {
+#if X86_JIT_APPLE_WRITE_PROTECT
+    if (g_os_mapjit) pthread_jit_write_protect_np(1);
+#endif
+}
 #elif defined(__linux__)
 #include <sys/mman.h>
 static void *x86_jit_os_alloc(size_t len) {
