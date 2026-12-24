@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -675,7 +676,7 @@ int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap)
     if (!tex) return 0;
     id<MTLDevice> device = view.device ?: MTLCreateSystemDefaultDevice();
     if (!present_init(device, view.colorPixelFormat, log, log_cap)) return -1;
-    id<MTLRenderPassDescriptor> pass = view.currentRenderPassDescriptor;
+    MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
     id<CAMetalDrawable> drawable = view.currentDrawable;
     if (!pass || !drawable) return 0;
     id<MTLCommandBuffer> cmd = [g_present_queue commandBuffer];
