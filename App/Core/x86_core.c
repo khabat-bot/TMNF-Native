@@ -41,8 +41,12 @@ static inline void try_recomp_t(CpuState *c, uint32_t stop_eip, uint64_t stop_in
     while (c->eip != stop_eip &&
            c->stop_reason == STOP_LIMIT && c->insn_count < stop_insn) {
         uint32_t before = c->eip;
+        uint64_t insns_before = c->insn_count;
         if (!jit_try_exec_d(c, stop_eip, stop_insn, depth, thresh)) break;
         if (c->eip == before) break;
+        /* A block that did not advance the instruction count would loop
+         * here forever; hand the work back to the interpreter. */
+        if (c->insn_count <= insns_before) break;
     }
 }
 

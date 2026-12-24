@@ -305,14 +305,18 @@ static struct {
  * the last JIT step reached. Capped so it never floods the log. */
 static TmnfJitLogFn g_jit_trace_fn = NULL;
 static int g_jit_trace_count = 0;
+static uint32_t g_jit_hook_calls = 0;
+static uint32_t g_jit_blocks_total = 0;
 
 void x86_jit_arm64_set_log(TmnfJitLogFn fn) {
     g_jit_trace_fn = fn;
     g_jit_trace_count = 0;
+    g_jit_hook_calls = 0;
+    g_jit_blocks_total = 0;
 }
 
 static void jit_trace(const char *what, uint32_t a, uint32_t b) {
-    if (!g_jit_trace_fn || g_jit_trace_count >= 120) return;
+    if (!g_jit_trace_fn || g_jit_trace_count >= 400) return;
     g_jit_trace_count++;
     static const char hx[] = "0123456789ABCDEF";
     char buf[96];
@@ -2690,7 +2694,10 @@ static int jit_hot_hit(uint32_t eip, uint16_t threshold) {
 static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
                             uint64_t stop_insn, int depth, uint16_t threshold) {
     (void)context;
-    jit_trace("hook enter", c ? c->eip : 0, (uint32_t)stop_insn);
+    g_jit_hook_calls++;
+    if (g_jit_hook_calls <= 24 || (g_jit_hook_calls % 512u) == 0u) {
+        jit_trace("hook enter", c ? c->eip : 0, (uint32_t)c->insn_count);
+    }
     if (!J.available || !J.enabled || !c) return 0;
     if (depth > 256) return 0; /* nested guest calls fall back to the interpreter */
     if (!g_tmnf_guest_base) return 0;
@@ -2727,7 +2734,18 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         blocks++;
         uint32_t r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
         J.stats.guest_instructions += c->insn_count - before;
-        jit_trace("hook run", eip, r);
+        g_jit_blocks_total++;
+        if (g_jit_blocks_total <= 16u || (g_jit_blocks_total % 512u) == 0u) {
+            jit_trace("block run", eip, c->insn_count);
+        } else {
+            jit_trace("block run", eip, r);
+        }
+        /* A block that made no instruction progress must not spin the hook
+         * or the recomp loop: stop and let the interpreter run it. */
+        if (c->insn_count <= before) {
+            ran = 0;
+            break;
+        }
         ran = 1;
         if (r == JEXIT_FAULT) {
             c->stop_reason = STOP_FAULT;
@@ -2778,23 +2796,30 @@ void x86_jit_arm64_install_default(void) {
 
 /* ---- test helpers ---- */
 
-static char g_test_trace_last[128];
+#define JIT_TEST_TRACE_LOG 2048
+static char g_test_trace_log[JIT_TEST_TRACE_LOG];
+static int g_test_trace_len = 0;
+
 static void test_trace_cb(const char *line) {
-    int i = 0;
-    if (line) { while (line[i] && i < 127) { g_test_trace_last[i] = line[i]; i++; } }
-    g_test_trace_last[i] = '\0';
+    if (!line) return;
+    for (int i = 0; line[i] && g_test_trace_len < JIT_TEST_TRACE_LOG - 2; i++) {
+        g_test_trace_log[g_test_trace_len++] = line[i];
+    }
+    g_test_trace_log[g_test_trace_len++] = '\n';
+    g_test_trace_log[g_test_trace_len] = '\0';
 }
 
 void x86_jit_arm64_test_trace_start(void) {
-    g_test_trace_last[0] = '\0';
+    g_test_trace_len = 0;
+    g_test_trace_log[0] = '\0';
     x86_jit_arm64_set_log(test_trace_cb);
 }
 
 int x86_jit_arm64_test_trace_contains(const char *needle) {
     if (!needle || !needle[0]) return 0;
-    for (int i = 0; g_test_trace_last[i]; i++) {
+    for (int i = 0; g_test_trace_log[i]; i++) {
         int j = 0;
-        while (needle[j] && g_test_trace_last[i + j] == needle[j]) j++;
+        while (needle[j] && g_test_trace_log[i + j] == needle[j]) j++;
         if (!needle[j]) return 1;
     }
     return 0;

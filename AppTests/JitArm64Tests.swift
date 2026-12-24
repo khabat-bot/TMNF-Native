@@ -74,7 +74,11 @@ final class JitArm64Tests: XCTestCase {
 
         var insns: UInt64 = 0
         XCTAssertEqual(x86_jit_arm64_test_hook_limits(0, 50, &insns), 1)
-        XCTAssertEqual(x86_jit_arm64_test_trace_contains("hook"), 1,
-                       "the trace must name the last hook step")
+        XCTAssertEqual(x86_jit_arm64_test_trace_contains("hook enter"), 1,
+                       "the trace must record hook entries")
+        XCTAssertEqual(x86_jit_arm64_test_trace_contains("block run"), 1,
+                       "the trace must record executed blocks")
+        XCTAssertEqual(x86_jit_arm64_test_trace_contains("compile"), 1,
+                       "the trace must record compiled blocks")
     }
 }
