@@ -1235,11 +1235,15 @@ static FILE *file_for_handle(uint32_t h) {
 static int win_create_file_a(CpuState *c) {
     char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
     uint32_t h = file_open_handle(name, arg(c, 1), arg(c, 4));
+    if (h == 0xFFFFFFFFu) log_append("[diag] CreateFileA failed: \"%s\" err=%u access=0x%08X creation=%u\n",
+                                     name, g_last_error, arg(c, 1), arg(c, 4));
     return win_ret(c, 7u, h);
 }
 static int win_create_file_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
     uint32_t h = file_open_handle(name, arg(c, 1), arg(c, 4));
+    if (h == 0xFFFFFFFFu) log_append("[diag] CreateFileW failed: \"%s\" err=%u access=0x%08X creation=%u\n",
+                                     name, g_last_error, arg(c, 1), arg(c, 4));
     return win_ret(c, 7u, h);
 }
 static int win_read_file(CpuState *c) {
