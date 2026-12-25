@@ -184,6 +184,36 @@ static void jit_os_write_end(void) {}
 #define X86_JIT_IOS_TRUE_DEVICE 0
 #endif
 #if X86_JIT_IOS_TRUE_DEVICE
+#include <mach/mach.h>
+#ifndef VM_FLAGS_ANYWHERE
+#define VM_FLAGS_ANYWHERE 0x0001
+#endif
+extern kern_return_t mach_vm_remap(vm_map_t target_task,
+                                   mach_vm_address_t *target_address,
+                                   mach_vm_size_t size,
+                                   mach_vm_offset_t mask,
+                                   int flags,
+                                   vm_map_t src_task,
+                                   mach_vm_address_t src_address,
+                                   boolean_t copy,
+                                   vm_prot_t *cur_protection,
+                                   vm_prot_t *max_protection,
+                                   vm_inherit_t inheritance);
+/* Split W^X: the prepared page is RX; write the code through a writable
+ * alias of the same physical pages (mach_vm_remap), execute from the RX
+ * address. */
+static void *x86_jit26_writable_alias(void *rx, size_t len) {
+    mach_vm_address_t alias = 0;
+    vm_prot_t cur = VM_PROT_READ | VM_PROT_WRITE;
+    vm_prot_t max = VM_PROT_READ | VM_PROT_WRITE;
+    kern_return_t kr = mach_vm_remap(mach_task_self(), &alias,
+                                     (mach_vm_size_t)len, 0,
+                                     VM_FLAGS_ANYWHERE, mach_task_self(),
+                                     (mach_vm_address_t)(uintptr_t)rx, TRUE,
+                                     &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS || alias == 0) return NULL;
+    return (void *)(uintptr_t)alias;
+}
 __attribute__((noinline, naked))
 static void *x86_jit26_prepare_region(void *address, size_t length) {
     __asm__ volatile(
@@ -328,7 +358,8 @@ static struct {
     int force_unavailable;
     uint8_t *guest_base;
     uint32_t mem_limit;
-    uint8_t *chunks[JIT_MAX_CHUNKS];
+    uint8_t *chunks[JIT_MAX_CHUNKS];     /* executable (RX) chunk base */
+    uint8_t *wchunks[JIT_MAX_CHUNKS];    /* writable alias of the same pages */
     int nchunks;
     int cur_chunk;
     uint32_t chunk_used;
@@ -429,7 +460,7 @@ static uint8_t *jit_chunk_take(uint32_t need) {
             J.chunk_rx = 0;
         }
         jit_os_write_begin();
-        uint8_t *p = &J.chunks[J.cur_chunk][J.chunk_used];
+        uint8_t *p = &J.wchunks[J.cur_chunk][J.chunk_used];
         J.chunk_used += need;
         return p;
     }
@@ -459,7 +490,7 @@ static int jit_init(void) {
     }
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 8, 0); /* 8 = prepared RX pages written directly */
+    jit_trace("init build", 9, 0); /* 9 = writable alias + prepared RX pages */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
@@ -469,6 +500,7 @@ static int jit_init(void) {
         uint8_t *p = (uint8_t *)x86_jit_os_alloc(JIT_CHUNK_SIZE);
         if (p == NULL) break;
         J.chunks[i] = p;
+        J.wchunks[i] = p;
         J.nchunks = i + 1;
     }
     jit_trace("init chunks", (uint32_t)J.nchunks, (uint32_t)JIT_CHUNK_SIZE);
@@ -483,6 +515,15 @@ static int jit_init(void) {
             jit_trace("init prepare failed", (uint32_t)i, 0);
             return 0;
         }
+    }
+    for (int i = 0; i < J.nchunks; i++) {
+        void *w = x86_jit26_writable_alias(J.chunks[i], JIT_CHUNK_SIZE);
+        if (w == NULL) {
+            J.available = 0;
+            jit_trace("init alias failed", (uint32_t)i, 0);
+            return 0;
+        }
+        J.wchunks[i] = (uint8_t *)w;
     }
     x86_jit26_detach();
     g_ios_prepared = 1;
@@ -2725,6 +2766,9 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     g_test_last_code = dst;
     g_test_last_len = len;
     if (jit_chunk_seal() != 0) return NULL;
+    /* On iOS dst is in the writable alias; execute from the matching RX
+     * address in the prepared chunk. */
+    uint8_t *dst_rx = J.chunks[J.cur_chunk] + (dst - J.wchunks[J.cur_chunk]);
 
     uint32_t p0 = eip >> 12, p1 = (next_eip - 1u) >> 12;
     if (p1 < p0) p1 = p0;
@@ -2759,7 +2803,7 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     b->guest_eip = eip;
     b->next_eip = next_eip;
     b->insn_count = n;
-    b->code = dst;
+    b->code = dst_rx;
     uint32_t h = (eip * 2654435761u) & (JIT_TABLE_SIZE - 1u);
     b->next = J.table[h];
     J.table[h] = b;
