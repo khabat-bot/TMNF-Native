@@ -1051,6 +1051,10 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
     id<MTLTexture> depthTex = [g_scene_device newTextureWithDescriptor:depthDesc];
     if (!depthTex) { scene_log(log, log_cap, "Metal scene FAIL: depth target"); return 0; }
     id<MTLCommandBuffer> cmd = [g_scene_queue commandBuffer];
+    BOOL has_clear_markers = NO;
+    for (uint32_t i = 0u; i < scene->draw_count; i++) {
+        if (scene->draws[i].is_clear) { has_clear_markers = YES; break; }
+    }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = target;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -1059,13 +1063,45 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                                                          scene->clear_color[2], scene->clear_color[3]);
     rp.depthAttachment.texture = depthTex;
     rp.depthAttachment.loadAction = MTLLoadActionClear;
-    rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rp.depthAttachment.storeAction = has_clear_markers ? MTLStoreActionStore : MTLStoreActionDontCare;
     rp.depthAttachment.clearDepth = 1.0;
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
     if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: encoder"); return 0; }
     uint32_t triangles = 0u;
     for (uint32_t i = 0u; i < scene->draw_count; i++) {
         const TmnfMetalDrawCall *dc = &scene->draws[i];
+        /* 0.16.16: D3D9 Clear in the middle of a frame ends this pass and starts
+         * the next on the same colour/depth targets, clearing the attachments
+         * the game asked for and keeping the ones it did not. */
+        if (dc->is_clear) {
+            if (dc->clear_flags == 0u) continue;
+            [enc endEncoding];
+            MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp2.colorAttachments[0].texture = target;
+            if (dc->clear_flags & 1u) {
+                uint32_t cc = dc->clear_color;
+                rp2.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp2.colorAttachments[0].clearColor = MTLClearColorMake(
+                    (double)((cc >> 16) & 0xFFu) / 255.0,
+                    (double)((cc >> 8) & 0xFFu) / 255.0,
+                    (double)(cc & 0xFFu) / 255.0,
+                    (double)((cc >> 24) & 0xFFu) / 255.0);
+            } else {
+                rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            }
+            rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp2.depthAttachment.texture = depthTex;
+            if (dc->clear_flags & 2u) {
+                rp2.depthAttachment.loadAction = MTLLoadActionClear;
+                rp2.depthAttachment.clearDepth = (double)dc->clear_z;
+            } else {
+                rp2.depthAttachment.loadAction = MTLLoadActionLoad;
+            }
+            rp2.depthAttachment.storeAction = MTLStoreActionStore;
+            enc = [cmd renderCommandEncoderWithDescriptor:rp2];
+            if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: clear pass encoder"); return 0; }
+            continue;
+        }
         if (dc->shader) {
             if (dc->shader->vertex_count < 3u) continue;
             if (!scene_render_shader_draw(enc, dc, scene->width, scene->height, log, log_cap)) {

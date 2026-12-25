@@ -39,6 +39,9 @@ int tmnf_d3d9_texture_levels_self_test(char *log, size_t log_cap);
 /* 0.16.15: fixed-function texture coordinate generation (camera-space normal /
  * reflection), texture transform matrices and multi-stream vertex declarations. */
 int tmnf_d3d9_texgen_self_test(char *log, size_t log_cap);
+/* 0.16.16: mid-frame Clear clears the render target (splitting the Metal pass)
+ * without discarding the draws already collected in the frame. */
+int tmnf_d3d9_midframe_clear_self_test(char *log, size_t log_cap);
 void tmnf_d3d9_log_missing_summary(void);
 /* FPS cap for D3D9 Present pacing: 0 = uncapped. Set from tmnf.display.fpsCap. */
 void tmnf_d3d9_set_fps_cap(uint32_t fps);

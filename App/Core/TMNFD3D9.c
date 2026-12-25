@@ -368,6 +368,13 @@ typedef struct {
     uint32_t scissor_enable;
     float scissor[4];
     uint32_t color_write_mask;
+    /* 0.16.16: shader ids for the steady-frame draw table, and mid-frame
+     * D3D9 Clear markers (a clear after draws were already collected). */
+    uint32_t vs_obj, ps_obj;
+    uint32_t is_clear;
+    uint32_t clear_flags;
+    uint32_t clear_color;
+    float clear_z;
 } D3D9FrameDraw;
 
 typedef struct {
@@ -456,6 +463,8 @@ static int g_d3d9_surface_load_logs = 0;
 static int g_d3d9_tss_logs = 0;
 static int g_d3d9_shader_set_logs = 0;
 static uint8_t g_d3d9_draw_index_logged[64];
+static int g_d3d9_menu_table_logged = 0;
+static int g_d3d9_clear_logs = 0;
 static int g_d3d9_last_ds_valid = 0;
 static uint32_t g_d3d9_last_ds_vs = 0u, g_d3d9_last_ds_ps = 0u;
 static uint32_t g_d3d9_last_ds_tex = 0u, g_d3d9_last_ds_fmt = 0u;
@@ -713,6 +722,8 @@ static void d3d9_free_resources(void) {
     g_d3d9_surface_load_logs = 0;
     g_d3d9_tss_logs = 0;
     g_d3d9_shader_set_logs = 0;
+    g_d3d9_menu_table_logged = 0;
+    g_d3d9_clear_logs = 0;
     memset(g_d3d9_draw_index_logged, 0, sizeof(g_d3d9_draw_index_logged));
     g_d3d9_last_ds_valid = 0;
     g_d3d9_last_ds_vs = 0u;
@@ -975,6 +986,14 @@ static void d3d9_sweep_retired_objects(void) {
                 memset(s, 0, sizeof(*s));
             }
         }
+        /* 0.16.16: return the texture's guest memory (all mip levels) to the
+         * guest heap so later menu textures can be allocated. */
+        for (uint32_t l = 0u; l < t->levels && l < D3D9_MAX_LEVELS; l++) {
+            if (t->level_data[l]) {
+                tmnf_win32_heap_free(t->level_data[l]);
+                t->level_data[l] = 0u;
+            }
+        }
         if (t->rgba) free(t->rgba);
         memset(t, 0, sizeof(*t));
     }
@@ -983,12 +1002,18 @@ static void d3d9_sweep_retired_objects(void) {
         if (!b->used || !b->retired || b->refs > 0) continue;
         int bound = 0;
         for (int s = 0; s < 16; s++) if (g_d3d9_dev.stream_vb[s] == b->obj) { bound = 1; break; }
-        if (!bound) memset(b, 0, sizeof(*b));
+        if (!bound) {
+            if (b->data_ptr) tmnf_win32_heap_free(b->data_ptr);
+            memset(b, 0, sizeof(*b));
+        }
     }
     for (int i = 0; i < D3D9_MAX_IB; i++) {
         D3D9Buffer *b = &g_d3d9_ib[i];
         if (!b->used || !b->retired || b->refs > 0) continue;
-        if (g_d3d9_dev.ib_obj != b->obj) memset(b, 0, sizeof(*b));
+        if (g_d3d9_dev.ib_obj != b->obj) {
+            if (b->data_ptr) tmnf_win32_heap_free(b->data_ptr);
+            memset(b, 0, sizeof(*b));
+        }
     }
 }
 
@@ -1785,6 +1810,7 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
             if (refs == 0u && !s->container_obj && !s->is_backbuffer && !s->is_depth &&
                 s->obj != g_d3d9_dev.backbuffer_obj && s->obj != g_d3d9_dev.depth_obj &&
                 s->obj != g_d3d9_dev.render_target_obj) {
+                if (s->data_ptr) tmnf_win32_heap_free(s->data_ptr);
                 if (s->rgba) free(s->rgba);
                 memset(s, 0, sizeof(*s));
             }
@@ -2889,6 +2915,8 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
     memset(fd, 0, sizeof(*fd));
     fd->first_vertex = first_vertex;
     fd->vertex_count = vertex_count;
+    fd->vs_obj = ctx->vs_obj;
+    fd->ps_obj = ctx->ps_obj;
     fd->tex_obj = ctx->tex_obj;
     fd->sampler_state = ctx->sampler_state;
     memcpy(fd->texture_factor, ctx->tex_factor, sizeof(fd->texture_factor));
@@ -2935,6 +2963,99 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
             fd->shader_has_ps_consts = 1;
             fd->shader_ps_const_offset = coff;
             fd->shader_ps_const_count = cc;
+        }
+    }
+}
+
+/* 0.16.16: a D3D9 Clear after draws were already collected in this frame.
+ * D3D9 clears the render target, not the draw list: the marker splits the
+ * Metal frame into passes so earlier draws stay and the clear applies to what
+ * follows (the game clears depth between the 3D planet scene and the 2D UI). */
+static void d3d9_append_clear_marker(uint32_t flags, uint32_t color, float z) {
+    if (flags == 0u || !d3d9_frame_reserve_draws(1u)) return;
+    D3D9FrameDraw *fd = &g_d3d9_frame_draws[g_d3d9_frame_draw_count++];
+    memset(fd, 0, sizeof(*fd));
+    fd->is_clear = 1u;
+    fd->clear_flags = flags;
+    fd->clear_color = color;
+    fd->clear_z = z;
+}
+
+/* 0.16.16: once per run, when the steady menu frame has been collected, log a
+ * compact table of every draw: vs/ps, vertex count, blend/depth state, the
+ * texture of stages 0..2 with name/size/format/combine, and the vertex shader
+ * sampler texture (stage 256..260 fallback). This shows which draw paints the
+ * background and which texture it samples. */
+static void d3d9_log_menu_frame_table(void) {
+    if (g_d3d9_menu_table_logged || g_d3d9_frame_draw_count < 30u) return;
+    g_d3d9_menu_table_logged = 1;
+    log_line("D3D9 menu frame table: draws=%u heap_free=0x%08X\n",
+             g_d3d9_frame_draw_count, tmnf_win32_heap_available());
+    uint32_t n = g_d3d9_frame_draw_count;
+    if (n > 80u) n = 80u;
+    uint32_t probe_shader_quads = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        D3D9FrameDraw *fd = &g_d3d9_frame_draws[i];
+        if (fd->is_clear) {
+            log_line("  #%u CLEAR flags=0x%X color=0x%08X z=%.3f\n",
+                     i, fd->clear_flags, fd->clear_color, fd->clear_z);
+            continue;
+        }
+        char line[480];
+        int m = snprintf(line, sizeof(line),
+                         "  #%u %s vs=0x%08X ps=0x%08X v=%u bl=0x%X z=%u/%u/%u cm=0x%X p=%u",
+                         i, fd->use_shader ? "S" : "F", fd->vs_obj, fd->ps_obj,
+                         fd->use_shader ? fd->shader_vertex_count : fd->vertex_count,
+                         fd->blend_state, fd->depth_test, fd->depth_write, fd->depth_func,
+                         fd->color_write_mask, fd->fixed_pixel.alpha_test);
+        for (uint32_t k = 0u; k < 3u && m > 0 && (size_t)m < sizeof(line) - 100u; k++) {
+            D3D9Texture *t = d3d9_tex_from_obj(fd->stage_tex_obj[k]);
+            const char *nm = t && t->name[0] ? t->name : "-";
+            if (k < fd->fixed_pixel.stage_count) {
+                const TmnfMetalFixedStage *st = &fd->fixed_pixel.stages[k];
+                m += snprintf(line + m, sizeof(line) - (size_t)m,
+                              " s%u=0x%08X\"%.16s\"%ux%u/%u op%u/%u",
+                              k, fd->stage_tex_obj[k], nm, t ? t->width : 0u,
+                              t ? t->height : 0u, t ? t->format : 0u,
+                              st->color_op, st->alpha_op);
+            } else {
+                m += snprintf(line + m, sizeof(line) - (size_t)m,
+                              " s%u=0x%08X\"%.16s\"%ux%u/%u off",
+                              k, fd->stage_tex_obj[k], nm, t ? t->width : 0u,
+                              t ? t->height : 0u, t ? t->format : 0u);
+            }
+        }
+        if (fd->use_shader && m > 0 && (size_t)m < sizeof(line) - 60u) {
+            D3D9Texture *vt = d3d9_tex_from_obj(fd->vs_tex_obj[0]);
+            snprintf(line + m, sizeof(line) - (size_t)m,
+                     " vt=0x%08X\"%.16s\"%ux%u/%u",
+                     fd->vs_tex_obj[0], vt && vt->name[0] ? vt->name : "-",
+                     vt ? vt->width : 0u, vt ? vt->height : 0u, vt ? vt->format : 0u);
+        }
+        log_line("%s\n", line);
+        /* 0.16.16: for small shader quads (background/sprite/UI draws) log the
+         * first vertex inputs and the first 8 vertex shader constants so the
+         * texture coordinate math can be checked against the shader source. */
+        if (fd->use_shader && fd->shader_vertex_count <= 6u && fd->shader_input_count <= 4u &&
+            fd->shader_has_vs_consts && probe_shader_quads < 4u) {
+            probe_shader_quads++;
+            char pline[460];
+            int pn = snprintf(pline, sizeof(pline), "    probe #%u inputs=%u", i, fd->shader_input_count);
+            if (fd->shader_first_float + fd->shader_input_count * 4u <= g_d3d9_frame_shader_float_count) {
+                for (uint32_t k = 0u; k < fd->shader_input_count && pn > 0 && (size_t)pn < sizeof(pline) - 90u; k++) {
+                    const float *v = &g_d3d9_frame_shader_verts[fd->shader_first_float + k * 4u];
+                    pn += snprintf(pline + pn, sizeof(pline) - (size_t)pn, " v%u=(%.3g,%.3g,%.3g,%.3g)",
+                                   fd->shader_input_regs[k], v[0], v[1], v[2], v[3]);
+                }
+            }
+            for (uint32_t k = 0u; k < 8u && pn > 0 && (size_t)pn < sizeof(pline) - 70u; k++) {
+                if (k >= fd->shader_vs_const_count) break;
+                if (fd->shader_vs_const_offset + k * 4u + 4u > g_d3d9_frame_const_float_count) break;
+                const float *c = &g_d3d9_frame_consts[fd->shader_vs_const_offset + k * 4u];
+                pn += snprintf(pline + pn, sizeof(pline) - (size_t)pn, " c%u=(%.3g,%.3g,%.3g,%.3g)",
+                               k, c[0], c[1], c[2], c[3]);
+            }
+            log_line("%s\n", pline);
         }
     }
 }
@@ -3306,6 +3427,7 @@ static void d3d9_fill_shader_texture(TmnfMetalShaderTexture *out, uint32_t tex_o
 static int d3d9_present_device(void) {
     D3D9DeviceState *d = &g_d3d9_dev;
     d3d9_pace_present();
+    d3d9_log_menu_frame_table();
     uint32_t dc = g_d3d9_frame_draw_count;
     if (g_d3d9_metal_draw_cap < dc) {
         TmnfMetalDrawCall *np = (TmnfMetalDrawCall *)realloc(g_d3d9_metal_draws, (size_t)(dc ? dc : 1u) * sizeof(TmnfMetalDrawCall));
@@ -3342,6 +3464,13 @@ static int d3d9_present_device(void) {
         mc->alpha_ref = fd->fixed_pixel.alpha_ref;
         mc->alpha_test = fd->fixed_pixel.alpha_test;
         mc->alpha_func = fd->fixed_pixel.alpha_func;
+        if (fd->is_clear) {
+            mc->is_clear = 1u;
+            mc->clear_flags = fd->clear_flags;
+            mc->clear_color = fd->clear_color;
+            mc->clear_z = fd->clear_z;
+            continue;
+        }
         if (fd->use_shader) {
             if (!fd->shader_vs_msl || fd->shader_input_count == 0u || fd->shader_vertex_count < 3u) continue;
             uint32_t fv = fd->shader_input_count * 4u;
@@ -3588,14 +3717,21 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 if (recent && recent[0]) tmnf_d3d9_set_texture_name(obj, recent);
             }
             if (out) gw32(out, obj);
-            if (obj && g_d3d9_textures_created <= 8u) {
-                log_line("D3D9 CreateTexture(%ux%u fmt=%u levels=%u) -> 0x%08X\n",
-                         w, h, fmt, lvls, obj);
-            } else if (!obj) {
+            if (obj) {
+                static int tex_create_logs = 0;
+                if (tex_create_logs < 64) {
+                    tex_create_logs++;
+                    D3D9Texture *nt = d3d9_tex_from_obj(obj);
+                    log_line("D3D9 CreateTexture(%ux%u fmt=%u levels=%u) -> 0x%08X \"%s\"%s heap_free=0x%08X\n",
+                             w, h, fmt, lvls, obj, nt && nt->name[0] ? nt->name : "-",
+                             (nt && !nt->data_ptr) ? " NO-DATA" : "",
+                             tmnf_win32_heap_available());
+                }
+            } else {
                 static int tex_fail_logs = 0;
-                if (++tex_fail_logs <= 8) {
-                    log_line("D3D9 CreateTexture(%ux%u fmt=%u) FAILED: pool full (%u/%u slots, created=%u)\n",
-                             w, h, fmt, D3D9_MAX_TEX, D3D9_MAX_TEX, g_d3d9_textures_created);
+                if (++tex_fail_logs <= 16) {
+                    log_line("D3D9 CreateTexture(%ux%u fmt=%u) FAILED: pool full (%u slots, created=%u) heap_free=0x%08X\n",
+                             w, h, fmt, D3D9_MAX_TEX, g_d3d9_textures_created, tmnf_win32_heap_available());
                 }
             }
             com_ret(c, 8u, obj ? 0u : 0x8007000Eu);
@@ -3752,9 +3888,19 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
         case 42u: d->in_scene = 0; com_ret(c, 0u, 0u); return 1;
         case 43u: {
             uint32_t flags = com_arg(c, 2);
-            if (flags & 1u) {
-                d->clear_color = com_arg(c, 3);
-                d3d9_clear_frame();
+            uint32_t color = com_arg(c, 3);
+            float z = grf32(c->gpr[REG_ESP] + 8u + 4u * 4u);
+            if (g_d3d9_clear_logs < 24) {
+                g_d3d9_clear_logs++;
+                log_line("D3D9 Clear(flags=0x%X color=0x%08X z=%.3f) draws_so_far=%u\n",
+                         flags, color, z, g_d3d9_frame_draw_count);
+            }
+            if (g_d3d9_frame_draw_count == 0u) {
+                /* Start-of-frame clear: becomes the Metal pass clear. */
+                if (flags & 1u) d->clear_color = color;
+            } else if (flags != 0u) {
+                /* Mid-frame clear: keep earlier draws and split the Metal frame. */
+                d3d9_append_clear_marker(flags, color, z);
             }
             com_ret(c, 6u, 0u);
             return 1;
@@ -3916,12 +4062,13 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t old = 0u;
             if (st < 16u) { old = d->textures[st]; d->textures[st] = val; }
             else if (st >= 256u && st <= 260u) { old = d->vs_textures[st - 256u]; d->vs_textures[st - 256u] = val; }
-            if (old != val && st < 8u && g_d3d9_tex_set_logs < 64) {
+            if (old != val && (st < 8u || (st >= 256u && st <= 260u)) && g_d3d9_tex_set_logs < 96) {
                 g_d3d9_tex_set_logs++;
                 D3D9Texture *nt = d3d9_tex_from_obj(val);
                 D3D9Texture *ot = d3d9_tex_from_obj(old);
-                log_line("D3D9 SetTexture stage=%u tex=0x%08X \"%s\"%s (was 0x%08X \"%s\")\n",
+                log_line("D3D9 SetTexture stage=%u tex=0x%08X \"%s\" %ux%u%s (was 0x%08X \"%s\")\n",
                          st, val, nt && nt->name[0] ? nt->name : "-",
+                         nt ? nt->width : 0u, nt ? nt->height : 0u,
                          (val && !nt) ? " missing" : "",
                          old, ot && ot->name[0] ? ot->name : "-");
             }
@@ -6598,6 +6745,121 @@ done:
                  pass ? "PASS" : "FAIL", setup_ok, stream_ok, normal_ok, reflection_ok,
                  p_normal[0], p_normal[1], p_normal[2], p_normal[3],
                  p_refl[0], p_refl[1], p_refl[2], p_refl[3], stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+
+
+/* 0.16.16: a D3D9 Clear in the middle of a frame must clear the render target,
+ * not the collected draw list. Draws a red full-screen triangle with depth
+ * write on, clears depth mid-frame, then draws a blue triangle at z=0.5 in the
+ * upper right. The red draw must stay (center pixel red) and the blue draw must
+ * pass the cleared depth test (upper-right pixel blue). */
+int tmnf_d3d9_midframe_clear_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 midframe clear self-test FAIL: no guest memory");
+        return 0;
+    }
+    int pass = 0, setup_ok = 0, kept_ok = 0, depth_ok = 0;
+    uint8_t p_center[4] = {0,0,0,0}, p_corner[4] = {0,0,0,0};
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[8];
+    uint32_t outDev = 0x00310000u, pp = 0x00311000u;
+    gzero(0x00310000u, 0x400u);
+    gw32(pp + 0u, 64u);
+    gw32(pp + 4u, 64u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    stage = "States";
+    memset(a, 0, sizeof(a)); a[0] = 89u; a[1] = 0x042u; (void)d3d9_st_call(dev, 57u, a, 2); /* SetFVF XYZ|DIFFUSE */
+    memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);   /* CULLNONE */
+    memset(a, 0, sizeof(a)); a[0] = 7u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);    /* ZENABLE */
+    memset(a, 0, sizeof(a)); a[0] = 14u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);   /* ZWRITE */
+    memset(a, 0, sizeof(a)); a[0] = 23u; a[1] = 4u; (void)d3d9_st_call(dev, 57u, a, 2);   /* ZFUNC LESSEQUAL */
+    memset(a, 0, sizeof(a)); a[0] = 27u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);   /* blend off */
+    memset(a, 0, sizeof(a)); a[0] = 168u; a[1] = 0xFu; (void)d3d9_st_call(dev, 57u, a, 2); /* color write */
+
+    uint32_t vbuf = 0x00321000u;
+    static const float red_full[3][4] = {
+        { -1.0f, -1.0f, 0.0f, 0.0f }, { 3.0f, -1.0f, 0.0f, 0.0f }, { -1.0f, 3.0f, 0.0f, 0.0f },
+    };
+    static const float blue_tri[3][4] = {
+        { 0.2f, 0.2f, 0.5f, 0.0f }, { 0.9f, 0.2f, 0.5f, 0.0f }, { 0.55f, 0.9f, 0.5f, 0.0f },
+    };
+    for (int v = 0; v < 3; v++) {
+        gwf32(vbuf + (uint32_t)v * 16u + 0u, red_full[v][0]);
+        gwf32(vbuf + (uint32_t)v * 16u + 4u, red_full[v][1]);
+        gwf32(vbuf + (uint32_t)v * 16u + 8u, red_full[v][2]);
+        gw32(vbuf + (uint32_t)v * 16u + 12u, 0xFFFF0000u);
+    }
+    uint32_t vbuf2 = 0x00321100u;
+    for (int v = 0; v < 3; v++) {
+        gwf32(vbuf2 + (uint32_t)v * 16u + 0u, blue_tri[v][0]);
+        gwf32(vbuf2 + (uint32_t)v * 16u + 4u, blue_tri[v][1]);
+        gwf32(vbuf2 + (uint32_t)v * 16u + 8u, blue_tri[v][2]);
+        gw32(vbuf2 + (uint32_t)v * 16u + 12u, 0xFF0000FFu);
+    }
+    stage = "FrameStartClear";
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 0u; a[2] = 3u; a[3] = 0xFF000000u; a[4] = 0x3F800000u; a[5] = 0u;
+    (void)d3d9_st_call(dev, 43u, a, 6);
+    (void)d3d9_st_call(dev, 41u, NULL, 0);
+    stage = "DrawRed";
+    memset(a, 0, sizeof(a));
+    a[0] = 4u; a[1] = 1u; a[2] = vbuf; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    stage = "MidFrameDepthClear";
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 0u; a[2] = 2u; a[3] = 0xFF000000u; a[4] = 0x3F800000u; a[5] = 0u;
+    (void)d3d9_st_call(dev, 43u, a, 6);
+    stage = "DrawBlue";
+    memset(a, 0, sizeof(a));
+    a[0] = 4u; a[1] = 1u; a[2] = vbuf2; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    (void)d3d9_st_call(dev, 42u, NULL, 0);
+    setup_ok = 1;
+    stage = "Present";
+    if (!d3d9_present_capture_center(dev, p_center)) goto done;
+    kept_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 255, 0, 0, 255) ? 1 : 0;
+    {
+        const uint8_t *p = d3d9_pixel_ptr(g_d3d9_capture, g_d3d9_capture_w, 49u, 22u);
+        if (p) memcpy(p_corner, p, 4u);
+    }
+    depth_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 49u, 22u, 0, 0, 255, 255) ? 1 : 0;
+    pass = (setup_ok && kept_ok && depth_ok) ? 1 : 0;
+done:
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 midframe clear self-test %s: setup_ok=%d kept_ok=%d depth_ok=%d "
+                 "center=(%u,%u,%u,%u) corner=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, kept_ok, depth_ok,
+                 p_center[0], p_center[1], p_center[2], p_center[3],
+                 p_corner[0], p_corner[1], p_corner[2], p_corner[3], stage);
     }
     d3d9_reset_state();
     if (temp) {

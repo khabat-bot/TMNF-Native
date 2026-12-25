@@ -102,6 +102,13 @@ typedef struct TmnfMetalDrawCall {
     float alpha_ref;
     uint32_t alpha_test;
     uint32_t alpha_func;
+    /* 0.16.16: mid-frame D3D9 Clear marker (0 = a normal draw). A marker ends
+     * the current pass and starts the next one on the same targets, clearing
+     * the colour (flags & 1) and/or depth (flags & 2). */
+    uint32_t is_clear;
+    uint32_t clear_flags;
+    uint32_t clear_color;
+    float clear_z;
 } TmnfMetalDrawCall;
 
 typedef struct TmnfMetalScene {

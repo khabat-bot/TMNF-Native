@@ -103,6 +103,18 @@ static uint32_t g_tls[64];
 static uint8_t g_fls_used[1024];
 static uint32_t g_fls[1024];
 static uint32_t g_heap_next = WIN32_HEAP_START;
+/* 0.16.16: the guest heap is a bump arena, but the game frees its own
+ * allocations (HeapFree/LocalFree/GlobalFree/VirtualFree), unmaps file views and
+ * releases D3D9 resources constantly. Reuse freed blocks so the 144 MB heap
+ * window (0x06000000..0x0F000000) does not run out during startup; when it ran
+ * out, later menu textures (background, fonts) failed to load and the old
+ * texture stayed on screen. */
+#define WIN32_HEAP_MAGIC 0x48454150u
+#define WIN32_HEAP_FREELIST_MAX 4096
+typedef struct { uint32_t addr; uint32_t total; } WinHeapFreeBlock;
+static WinHeapFreeBlock g_heap_free[WIN32_HEAP_FREELIST_MAX];
+static int g_heap_free_count = 0;
+static int g_heap_fail_logs = 0;
 static FILE *g_files[WIN32_MAX_FILES];
 static int g_file_readonly[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
@@ -453,20 +465,89 @@ static int win_global_memory_status_ex(CpuState *c) {
     return win_ret(c, 1u, 1u);
 }
 
+static void heap_freelist_reset(void) {
+    g_heap_free_count = 0;
+}
+
 static uint32_t heap_alloc_size(uint32_t size, int zero) {
     if (size == 0u) size = 16u;
     uint32_t total = (size + 15u) & ~15u;
     if (total < size) return 0u;
     uint32_t limit = heap_end();
-    if (g_heap_next >= limit) return 0u;
-    uint32_t hdr = (g_heap_next + 15u) & ~15u;
-    if (hdr >= limit || limit - hdr < 16u + total) return 0u;
-    g_heap_next = hdr + 16u + total;
+    uint32_t block_total = 16u + total;
+    int best = -1;
+    for (int i = 0; i < g_heap_free_count; i++) {
+        if (g_heap_free[i].total < block_total) continue;
+        if (best < 0 || g_heap_free[i].total < g_heap_free[best].total) best = i;
+    }
+    uint32_t hdr;
+    if (best >= 0) {
+        uint32_t base = g_heap_free[best].addr;
+        uint32_t avail = g_heap_free[best].total;
+        if (avail - block_total >= 32u) {
+            g_heap_free[best].addr = base + block_total;
+            g_heap_free[best].total = avail - block_total;
+        } else {
+            block_total = avail;
+            g_heap_free[best] = g_heap_free[--g_heap_free_count];
+        }
+        hdr = base;
+    } else {
+        if (g_heap_next >= limit) {
+            if (g_heap_fail_logs < 8) {
+                g_heap_fail_logs++;
+                log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d\n",
+                           size, g_heap_next, limit, g_heap_free_count);
+            }
+            return 0u;
+        }
+        hdr = (g_heap_next + 15u) & ~15u;
+        if (hdr >= limit || limit - hdr < block_total) {
+            if (g_heap_fail_logs < 8) {
+                g_heap_fail_logs++;
+                log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d\n",
+                           size, g_heap_next, limit, g_heap_free_count);
+            }
+            return 0u;
+        }
+        g_heap_next = hdr + block_total;
+    }
     gw32(hdr, size);
+    gw32(hdr + 4u, WIN32_HEAP_MAGIC);
+    gw32(hdr + 8u, block_total);
     uint32_t ptr = hdr + 16u;
     if (zero) gzero(ptr, total);
     return ptr;
 }
+
+/* Returns a heap block to the free list. Fast and safe against double frees,
+ * foreign pointers and pointers into memory that was swapped out: the header
+ * magic must match a block inside the current heap window. */
+static void heap_free_block(uint32_t ptr) {
+    if (!ptr) return;
+    uint32_t limit = heap_end();
+    if (ptr < WIN32_HEAP_START + 16u || ptr >= limit) return;
+    uint32_t hdr = ptr - 16u;
+    if ((hdr & 15u) != 0u) return;
+    if (gr32(hdr + 4u) != WIN32_HEAP_MAGIC) return;
+    uint32_t block_total = gr32(hdr + 8u);
+    if (block_total < 32u || hdr + block_total > limit) return;
+    gw32(hdr + 4u, 0u);
+    if (g_heap_free_count < WIN32_HEAP_FREELIST_MAX) {
+        g_heap_free[g_heap_free_count].addr = hdr;
+        g_heap_free[g_heap_free_count].total = block_total;
+        g_heap_free_count++;
+    }
+}
+
+/* Guest heap space left in the bump window plus free-list reuse, for logs. */
+uint32_t tmnf_win32_heap_available(void) {
+    uint32_t limit = heap_end();
+    uint32_t avail = limit > g_heap_next ? limit - g_heap_next : 0u;
+    for (int i = 0; i < g_heap_free_count; i++) avail += g_heap_free[i].total;
+    return avail;
+}
+
 /* A self-test that swaps in its own guest memory must also rewind this heap
  * cursor: the game's startup run leaves g_heap_next wherever it spent the
  * heap, and the 128 MB D3D9 self-test memory only has 16 MB of heap window. */
@@ -477,10 +558,13 @@ void tmnf_win32_heap_rewind(uint32_t mark) {
     uint32_t limit = heap_end();
     if (mark < WIN32_HEAP_START || mark >= limit) mark = WIN32_HEAP_START;
     g_heap_next = mark;
+    heap_freelist_reset();
 }
 static uint32_t heap_size_of(uint32_t ptr) {
     if (ptr < WIN32_HEAP_START + 16u || ptr >= heap_end()) return 0u;
-    return gr32(ptr - 16u);
+    uint32_t hdr = ptr - 16u;
+    if ((hdr & 15u) != 0u || gr32(hdr + 4u) != WIN32_HEAP_MAGIC) return 0u;
+    return gr32(hdr);
 }
 static int win_heap_alloc(CpuState *c) {
     uint32_t flags = arg(c, 1), size = arg(c, 2);
@@ -496,27 +580,40 @@ static int win_heap_realloc(CpuState *c) {
     if (gw_valid(ptr, copy) && gw_valid(np, copy) && copy > 0u) {
         memmove(g_tmnf_guest_base + np, g_tmnf_guest_base + ptr, copy);
     }
+    heap_free_block(ptr);
     return win_ret(c, 4u, np);
 }
-static int win_heap_free(CpuState *c) { (void)arg(c, 2); return win_ret(c, 3u, 1u); }
+static int win_heap_free(CpuState *c) {
+    heap_free_block(arg(c, 2));
+    return win_ret(c, 3u, 1u);
+}
 static int win_heap_size(CpuState *c) { return win_ret(c, 3u, heap_size_of(arg(c, 2))); }
 static int win_virtual_alloc(CpuState *c) {
     uint32_t addr = arg(c, 0), size = arg(c, 1);
     if (addr && gw_valid(addr, size)) { gzero(addr, size); return win_ret(c, 4u, addr); }
     return win_ret(c, 4u, heap_alloc_size(size, 1));
 }
-static int win_virtual_free(CpuState *c) { return win_ret(c, 3u, 1u); }
+static int win_virtual_free(CpuState *c) {
+    heap_free_block(arg(c, 0));
+    return win_ret(c, 3u, 1u);
+}
 static int win_global_alloc(CpuState *c) {
     uint32_t flags = arg(c, 0), size = arg(c, 1);
     return win_ret(c, 2u, heap_alloc_size(size, (flags & 0x40u) != 0u));
 }
 static int win_global_lock(CpuState *c) { return win_ret(c, 1u, arg(c, 0)); }
-static int win_global_free(CpuState *c) { return win_ret(c, 1u, 0u); }
+static int win_global_free(CpuState *c) {
+    heap_free_block(arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
 static int win_local_alloc(CpuState *c) {
     uint32_t flags = arg(c, 0), size = arg(c, 1);
     return win_ret(c, 2u, heap_alloc_size(size, (flags & 0x40u) != 0u));
 }
-static int win_local_free(CpuState *c) { return win_ret(c, 1u, 0u); }
+static int win_local_free(CpuState *c) {
+    heap_free_block(arg(c, 0));
+    return win_ret(c, 1u, 0u);
+}
 static int win_isbad(CpuState *c) {
     uint32_t p = arg(c, 0);
     return win_ret(c, 2u, (!gw_valid(p, 1u) || p < 0x1000u) ? 1u : 0u);
@@ -1464,6 +1561,15 @@ static int win_set_end_of_file(CpuState *c) {
 static int win_close_handle(CpuState *c) {
     uint32_t h = arg(c, 0);
     if (h < 0x100u) return win_ret(c, 1u, 1u);
+    if (h >= 0x600u && h < 0x600u + (uint32_t)WIN32_MAX_MAPPINGS) {
+        WinMapping *m = &g_mappings[h - 0x600u];
+        if (m->data) {
+            free(m->data);
+            m->data = NULL;
+            m->size = 0u;
+            return win_ret(c, 1u, 1u);
+        }
+    }
     FILE *fp = file_for_handle(h);
     if (fp) {
         uint32_t i = h - 0x100u;
@@ -1697,7 +1803,15 @@ static int win_d3dx_compile_shader(CpuState *c) {
         uint32_t n = 0u;
         for (; n < cap; n++) src[n] = (char)gr8(src_ptr + n);
         src[n] = '\0';
-        log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes):\n%s\n", src_len, src);
+        /* 0.16.16: cap the printed source so the exported log stays small
+         * enough to read; the start of the shader holds the constant
+         * declarations and entry point. */
+        if (n > 4096u) {
+            src[4096] = '\0';
+            log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes, first 4096):\n%s\n", src_len, src);
+        } else {
+            log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes):\n%s\n", src_len, src);
+        }
         free(src);
     } else {
         log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes): (out of memory)\n", src_len);
@@ -2497,6 +2611,10 @@ static int win_map_view_of_file(CpuState *c) {
     return win_ret(c, 5u, ptr);
 }
 
+static int win_unmap_view_of_file(CpuState *c) {
+    heap_free_block(arg(c, 0));
+    return win_ret(c, 1u, 1u);
+}
 static int win_get_file_size_ex(CpuState *c) {
     FILE *fp = file_for_handle(arg(c, 0));
     uint32_t p = arg(c, 1);
@@ -4852,7 +4970,7 @@ static const Win32Def g_defs[] = {
     K_FN("CreateFileMappingW", 6, win_create_file_mapping),
     K_FN("CreateFileMappingA", 6, win_create_file_mapping),
     K_FN("MapViewOfFile", 5, win_map_view_of_file),
-    K_SIMPLE("UnmapViewOfFile", 1, 1u),
+    K_FN("UnmapViewOfFile", 1, win_unmap_view_of_file),
     K_FN("GetFileSizeEx", 2, win_get_file_size_ex),
     K_FN("SetFilePointerEx", 5, win_set_file_pointer_ex),
     K_FN("GetFileInformationByHandle", 2, win_get_file_information_by_handle),
@@ -6621,6 +6739,8 @@ void tmnf_win32_reset(const char *game_root) {
     memset(g_fls_used, 0, sizeof(g_fls_used));
     memset(g_fls, 0, sizeof(g_fls));
     g_heap_next = WIN32_HEAP_START;
+    heap_freelist_reset();
+    g_heap_fail_logs = 0;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
         g_file_readonly[i] = 0;
@@ -6778,7 +6898,7 @@ uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero) {
 }
 
 void tmnf_win32_heap_free(uint32_t ptr) {
-    (void)ptr;
+    heap_free_block(ptr);
 }
 
 static void remember_call(const char *line) {
@@ -10973,5 +11093,62 @@ int tmnf_win32_d3dx_hlsl_matrix_self_test(char *log, size_t log_cap) {
     }
     tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+
+
+/* 0.16.16: the guest heap reuses freed blocks (HeapFree/LocalFree/GlobalFree/
+ * VirtualFree/UnmapViewOfFile and D3D9 texture retirement) instead of only
+ * bumping a cursor. Checks reuse, preserved bytes, double-free safety, block
+ * size reporting and that availability grows after frees. */
+int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t mem_size = 128u * 1024u * 1024u;
+    uint8_t *mem = (uint8_t *)calloc(1u, mem_size);
+    if (!mem) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 heap self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = mem;
+    g_tmnf_guest_size = mem_size;
+    tmnf_win32_reset(NULL);
+    tmnf_win32_heap_rewind(0u);
+    int reuse_ok = 0, content_ok = 0, double_free_ok = 0, size_ok = 0, avail_ok = 0;
+    uint32_t a = tmnf_win32_heap_alloc(64u, 1);
+    uint32_t b = tmnf_win32_heap_alloc(256u, 1);
+    if (a && b && a != b) {
+        gw32(a, 0xA5A5A5A5u);
+        uint32_t before = tmnf_win32_heap_available();
+        tmnf_win32_heap_free(a);
+        tmnf_win32_heap_free(a); /* double free must be ignored */
+        uint32_t c = tmnf_win32_heap_alloc(64u, 0);
+        reuse_ok = (c == a) ? 1 : 0;
+        content_ok = (c == a && gr32(c) == 0xA5A5A5A5u) ? 1 : 0;
+        double_free_ok = (c == a) ? 1 : 0;
+        size_ok = (c == a && heap_size_of(c) == 64u) ? 1 : 0;
+        tmnf_win32_heap_free(b);
+        uint32_t after = tmnf_win32_heap_available();
+        uint32_t d = tmnf_win32_heap_alloc(256u, 1);
+        avail_ok = (d == b && after > before) ? 1 : 0;
+        if (d) tmnf_win32_heap_free(d);
+        tmnf_win32_heap_free(c);
+        tmnf_win32_heap_free(0x00001234u); /* foreign pointer must be ignored */
+    }
+    int pass = (reuse_ok && content_ok && double_free_ok && size_ok && avail_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Win32 heap self-test %s: reuse_ok=%d content_ok=%d double_free_ok=%d "
+                 "size_ok=%d avail_ok=%d",
+                 pass ? "PASS" : "FAIL", reuse_ok, content_ok, double_free_ok, size_ok, avail_ok);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    tmnf_win32_heap_rewind(saved_heap);
+    free(mem);
     return pass;
 }

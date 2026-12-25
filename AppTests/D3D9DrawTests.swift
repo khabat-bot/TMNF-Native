@@ -324,4 +324,33 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("normal=(255,255,255,255)"), log)
         XCTAssertTrue(log.contains("refl=(255,0,0,255)"), log)
     }
+
+    func testMidFrameClearSplitsPassAndKeepsDraws() {
+        // 0.16.16: a Clear in the middle of a frame clears the render target
+        // without discarding draws already collected. The earlier red draw must
+        // stay at the center and the later blue draw must pass the cleared
+        // depth test in the upper right.
+        var capBuf = [CChar](repeating: 0, count: 65536)
+        var ok: Int32 = 0
+        var runLog = ""
+        var captured = ""
+        capBuf.withUnsafeMutableBufferPointer { logPtr in
+            tmnf_win32_set_log(logPtr.baseAddress, logPtr.count)
+            var buf = [CChar](repeating: 0, count: 2048)
+            ok = buf.withUnsafeMutableBufferPointer { ptr in
+                tmnf_d3d9_midframe_clear_self_test(ptr.baseAddress, ptr.count)
+            }
+            runLog = String(cString: buf)
+            captured = String(cString: logPtr.baseAddress!)
+            tmnf_win32_set_log(nil, 0)
+        }
+        XCTAssertEqual(ok, 1, runLog)
+        XCTAssertTrue(runLog.contains("D3D9 midframe clear self-test PASS"), runLog)
+        XCTAssertTrue(runLog.contains("setup_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("kept_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("depth_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("center=(255,0,0,255)"), runLog)
+        XCTAssertTrue(runLog.contains("corner=(0,0,255,255)"), runLog)
+        XCTAssertTrue(captured.contains("D3D9 Clear(flags=0x2"), captured)
+    }
 }

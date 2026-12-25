@@ -6111,7 +6111,11 @@ static uint32_t d3dx_create_texture_from_rgba(uint32_t device, const uint8_t *rg
     memset(args, 0, sizeof(args));
     args[0] = 0u; args[1] = locked_ptr;
     hr = d3dx_d3d9_call(tex, 19u, args, 4);
-    if (hr != 0u) { free(scaled); return hr; }
+    if (hr != 0u) {
+        if (log && log_cap) d3dx_log_append(log, log_cap, " LockRect(level 0) failed hr=0x%08X", hr);
+        free(scaled);
+        return hr;
+    }
     uint32_t pitch = d3dx_gr32(locked_ptr + 0u);
     uint32_t bits = d3dx_gr32(locked_ptr + 4u);
     int ok = bits && pitch >= tw * 4u && d3dx_guest_ok(bits, pitch * th);
