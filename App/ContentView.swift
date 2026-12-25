@@ -228,6 +228,7 @@ struct ContentView: View {
     private func runStartupIfNeeded() {
         guard !didRun else { return }
         didRun = true
+        PersistentLogFile.reset()
         let result = StartupRunner.runAtLaunch()
         startup = result
         var lines = ["[launch] \(version)"]
@@ -236,6 +237,7 @@ struct ContentView: View {
         renderTest = render
         lines.append(contentsOf: render.logLines.map { "[metal] \($0)" })
         logLines = lines
+        for line in lines { PersistentLogFile.append(line) }
     }
 
     @MainActor
@@ -340,6 +342,7 @@ struct ContentView: View {
 
     private func appendLog(_ line: String) {
         logLines.append(line)
+        PersistentLogFile.append(line)
     }
 
     private func exportLog() {

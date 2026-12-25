@@ -4,6 +4,7 @@
 #include "x86_sse.h"
 #include "x86_hle.h"
 #include "x86_jit_rt.h"
+#include "x86_jit_arm64.h"
 
 static int g_recomp_enabled = 1;
 static void *g_jit_hook_context = NULL;
@@ -16,13 +17,19 @@ void x86_set_jit_hook(void *context, TmnfJitExecuteFn execute, TmnfJitClearFn cl
     g_jit_hook_clear = clear;
 }
 
-int x86_jit_execute_hook(CpuState *c, uint64_t stop_insn, int depth, uint16_t threshold) {
+int x86_jit_execute_hook(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth, uint16_t threshold) {
     if (!g_jit_hook_execute || !c) return 0;
-    return g_jit_hook_execute(g_jit_hook_context, c, stop_insn, depth, threshold);
+    return g_jit_hook_execute(g_jit_hook_context, c, stop_eip, stop_insn, depth, threshold);
 }
 
 void x86_jit_clear_hook(void) {
     if (g_jit_hook_clear) g_jit_hook_clear(g_jit_hook_context);
+}
+
+void x86_get_jit_hook(void **context, TmnfJitExecuteFn *execute, TmnfJitClearFn *clear) {
+    if (context) *context = g_jit_hook_context;
+    if (execute) *execute = g_jit_hook_execute;
+    if (clear) *clear = g_jit_hook_clear;
 }
 
 void x86_set_recomp(int enabled) {
@@ -34,8 +41,12 @@ static inline void try_recomp_t(CpuState *c, uint32_t stop_eip, uint64_t stop_in
     while (c->eip != stop_eip &&
            c->stop_reason == STOP_LIMIT && c->insn_count < stop_insn) {
         uint32_t before = c->eip;
-        if (!jit_try_exec_d(c, stop_insn, depth, thresh)) break;
+        uint64_t insns_before = c->insn_count;
+        if (!jit_try_exec_d(c, stop_eip, stop_insn, depth, thresh)) break;
         if (c->eip == before) break;
+        /* A block that did not advance the instruction count would loop
+         * here forever; hand the work back to the interpreter. */
+        if (c->insn_count <= insns_before) break;
     }
 }
 
@@ -359,6 +370,7 @@ void x86_init(uint32_t mem_limit) {
     c->mem_limit = mem_limit;
     hle_slab_reset();
     x86_jit_clear();
+    x86_jit_arm64_install_default();
     (void)g_jit_anchor;
 }
 
@@ -407,6 +419,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             c->stop_reason = STOP_FAULT;
             c->fault_kind = FAULT_FETCH;
             c->fault_addr = start_eip;
+            x86_jit_arm64_trace_bad_fetch(start_eip, c->last_eip);
             return STOP_FAULT;
         }
 

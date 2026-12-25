@@ -12,8 +12,8 @@
 
 static int g_jit_anchor = 0;
 
-static inline int jit_try_exec_d(CpuState *c, uint64_t stop_insn, int depth, uint16_t thresh) {
-    return x86_jit_execute_hook(c, stop_insn, depth, thresh);
+static inline int jit_try_exec_d(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth, uint16_t thresh) {
+    return x86_jit_execute_hook(c, stop_eip, stop_insn, depth, thresh);
 }
 
 static inline void x86_jit_clear(void) {

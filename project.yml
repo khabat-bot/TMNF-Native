@@ -18,6 +18,7 @@ targets:
       - path: App
         excludes:
           - "Audio/README.md"
+          - "Core/README.md"
           - "Input/README.md"
           - "Screen/README.md"
           - "Steam/README.md"

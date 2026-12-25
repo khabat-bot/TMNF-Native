@@ -13,6 +13,10 @@ struct GameDiagnosticsSheet: View {
                 TMNFSectionHeader(title: "App")
                 TMNFInfoRow(title: "Version", value: model.versionLine)
                 TMNFInfoRow(title: "Status", value: model.phase == .idle ? "Idle" : model.statusLine)
+                TMNFInfoRow(title: "JIT", value: JitDiagnostics.currentStateText)
+                    .accessibilityIdentifier("diagnostics.jit")
+                Toggle("Use JIT (next start)", isOn: $model.jitEnabled)
+                    .accessibilityIdentifier("diagnostics.jitToggle")
                 TMNFInfoRow(title: "Top bar", value: chrome.topBarVisible ? "Shown" : "Hidden")
                 TMNFInfoRow(title: "Controls", value: "\(model.inputModel.specs.count) buttons")
             }
