@@ -17,6 +17,10 @@ int tmnf_d3d9_menu_shader_self_test(char *log, size_t log_cap);
 int tmnf_d3d9_fixed_pixel_self_test(char *log, size_t log_cap);
 /* 0.16.9: texture pool size and release reclamation. */
 int tmnf_d3d9_texture_pool_self_test(char *log, size_t log_cap);
+/* 0.16.10: pixel stage parity (format 32, texcoord1, fog, alpha test) and
+ * shader bytecode translation rules. */
+int tmnf_d3d9_pixel_shader_self_test(char *log, size_t log_cap);
+int tmnf_d3d9_shader_translation_self_test(char *log, size_t log_cap);
 void tmnf_d3d9_log_missing_summary(void);
 /* FPS cap for D3D9 Present pacing: 0 = uncapped. Set from tmnf.display.fpsCap. */
 void tmnf_d3d9_set_fps_cap(uint32_t fps);

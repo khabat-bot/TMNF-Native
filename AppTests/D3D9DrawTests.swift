@@ -167,6 +167,44 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("linear_ok=1"), log)
         XCTAssertTrue(log.contains("alpha_ok=1"), log)
         XCTAssertTrue(log.contains("stage0_ok=1"), log)
+        XCTAssertTrue(log.contains("fog_ok=1"), log)
+    }
+
+    func testPixelShaderStageSamplesTexcoordSetOneFogAndAlphaTest() {
+        // 0.16.10: translated pixel shader draws decode format 32 in RGBA byte
+        // order, map texcoord set 1, apply D3D9 fog and inject the alpha test.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_pixel_shader_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 pixel shader self-test PASS"), log)
+        XCTAssertTrue(log.contains("setup_ok=1"), log)
+        XCTAssertTrue(log.contains("uv1_ok=1"), log)
+        XCTAssertTrue(log.contains("fog_ok=1"), log)
+        XCTAssertTrue(log.contains("discard_ok=1"), log)
+        XCTAssertTrue(log.contains("alpha_pass_ok=1"), log)
+    }
+
+    func testShaderTranslationMapsPixelStageRules() {
+        // 0.16.10: the SM2 translator maps texcoord sets, colour/fog outputs,
+        // sampler declarations, fog uniform and alpha test injection.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_shader_translation_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 shader translation self-test PASS"), log)
+        XCTAssertTrue(log.contains("ps_ok=1"), log)
+        XCTAssertTrue(log.contains("vs_ok=1"), log)
+        XCTAssertTrue(log.contains("sampler_ok=1"), log)
+        XCTAssertTrue(log.contains("fog_uniform_ok=1"), log)
+        XCTAssertTrue(log.contains("alpha_test_ok=1"), log)
+        XCTAssertTrue(log.contains("uv1_ok=1"), log)
+        XCTAssertTrue(log.contains("ops_ok=1"), log)
+        XCTAssertTrue(log.contains("input_mask_ok=1"), log)
     }
 
     func testTexturePoolReclaimsReleasedTextures() {

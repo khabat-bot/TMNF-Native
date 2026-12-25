@@ -6,7 +6,9 @@
 
 /* 0.16.7: shader analysis shared by the Metal translator and the D3D9
  * vertex-shader pipeline (which must map vertex declaration elements to the
- * shader's input registers and bind its sampler textures). */
+ * shader's input registers and bind its sampler textures).
+ * 0.16.10: also records pixel-shader input declarations and vertex-shader
+ * output declarations so the Metal translator can map every register. */
 typedef struct TmnfShaderInfo {
     int is_pixel;
     int version_major;
@@ -16,6 +18,12 @@ typedef struct TmnfShaderInfo {
     uint8_t dcl_usage[16];
     uint8_t dcl_usage_index[16];
     uint8_t dcl_valid[16];
+    uint8_t ps_dcl_usage[16];
+    uint8_t ps_dcl_usage_index[16];
+    uint8_t ps_dcl_valid[16];
+    uint8_t vs_out_usage[16];
+    uint8_t vs_out_usage_index[16];
+    uint8_t vs_out_valid[16];
 } TmnfShaderInfo;
 
 int tmnf_shader_analyze(const uint32_t *tokens, uint32_t count, int is_pixel,

@@ -9,6 +9,7 @@ typedef struct TmnfMetalVertex {
     float uv[2];
     float pad[2];
     float color[4];
+    float color1[4];
 } TmnfMetalVertex;
 
 /* 0.16.7: a compiled D3D9 vertex/pixel shader draw. The vertex shader is
@@ -20,6 +21,11 @@ typedef struct TmnfMetalShaderTexture {
     uint32_t width;
     uint32_t height;
     uint32_t sampler_state;
+    /* 0.16.10: bumped by D3D9 when the source pixels change, so the renderer
+     * can cache GPU textures and mip chains between draws. */
+    uint32_t revision;
+    /* Number of texture levels D3D9 created; >1 enables generated mipmaps. */
+    uint32_t mip_levels;
 } TmnfMetalShaderTexture;
 
 /* 0.16.8: fixed-function pixel stage texture stage state (one stage). The
@@ -45,6 +51,8 @@ typedef struct TmnfMetalFixedPixel {
     uint32_t alpha_test;
     uint32_t alpha_func;
     TmnfMetalFixedStage stages[TMNF_FIXED_MAX_STAGES];
+    /* 0.16.10: rgb = D3DRS_FOGCOLOR, a > 0.5 when D3DRS_FOGENABLE is on. */
+    float fog_color[4];
 } TmnfMetalFixedPixel;
 
 typedef struct TmnfMetalShaderPipeline {
@@ -76,6 +84,22 @@ typedef struct TmnfMetalDrawCall {
     /* Non-NULL when the draw uses a D3D9 shader pipeline instead of the
      * fixed-function vertex path. */
     const TmnfMetalShaderPipeline *shader;
+    /* 0.16.10: D3D9 render state parity (depth, cull, scissor, write mask,
+     * blend equation/factor, fog and alpha test for translated pixel shaders). */
+    uint32_t blend_op_rgb;
+    uint32_t blend_op_alpha;
+    uint32_t blend_factor;
+    uint32_t depth_test;
+    uint32_t depth_write;
+    uint32_t depth_func;
+    uint32_t cull_mode;
+    uint32_t scissor_enable;
+    float scissor[4];
+    uint32_t color_write_mask;
+    float fog_color[4];
+    float alpha_ref;
+    uint32_t alpha_test;
+    uint32_t alpha_func;
 } TmnfMetalDrawCall;
 
 typedef struct TmnfMetalScene {
@@ -96,8 +120,12 @@ typedef struct TmnfMetalScene {
 #define TMNF_SAMPLER_ADDRV(s)    ((uint32_t)(((s) >> 4) & 0xFu))
 #define TMNF_SAMPLER_MAG(s)      ((uint32_t)(((s) >> 8) & 0xFu))
 #define TMNF_SAMPLER_MIN(s)      ((uint32_t)(((s) >> 12) & 0xFu))
+#define TMNF_SAMPLER_MIP(s)      ((uint32_t)(((s) >> 16) & 0xFu))
+#define TMNF_SAMPLER_PACK_MIP(u, v, mag, min, mip) \
+    ((uint32_t)(((u) & 0xFu) | (((v) & 0xFu) << 4) | (((mag) & 0xFu) << 8) | \
+                (((min) & 0xFu) << 12) | (((mip) & 0xFu) << 16)))
 #define TMNF_SAMPLER_PACK(u, v, mag, min) \
-    ((uint32_t)(((u) & 0xFu) | (((v) & 0xFu) << 4) | (((mag) & 0xFu) << 8) | (((min) & 0xFu) << 12)))
+    TMNF_SAMPLER_PACK_MIP((u), (v), (mag), (min), 2u)
 
 typedef struct TmnfRenderTestResult {
     int passed;
