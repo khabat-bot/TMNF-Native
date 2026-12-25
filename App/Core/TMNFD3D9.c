@@ -1614,6 +1614,9 @@ typedef struct {
     int has_color;
     int color_offset;
     int color_is_float;
+    int has_color1;
+    int color1_offset;
+    int color1_is_float;
     int has_tex;
     int tex_offset;
     int tex_floats;
@@ -1667,6 +1670,10 @@ static int d3d9_vertex_layout(const D3D9DeviceState *d, D3D9VertexLayout *o, uin
                     o->has_color = 1;
                     o->color_offset = (int)e->offset;
                     o->color_is_float = (e->type == 3u);
+                } else if (e->usage == 10u && e->usage_index == 1u && !o->has_color1) {
+                    o->has_color1 = 1;
+                    o->color1_offset = (int)e->offset;
+                    o->color1_is_float = (e->type == 3u);
                 } else if (e->usage == 5u && e->usage_index == 0u && !o->has_tex) {
                     o->has_tex = 1;
                     o->tex_offset = (int)e->offset;
@@ -1701,7 +1708,11 @@ static int d3d9_vertex_layout(const D3D9DeviceState *d, D3D9VertexLayout *o, uin
         o->color_offset = cursor;
         cursor += 4;
     }
-    if (fvf & 0x080u) cursor += 4;  /* SPECULAR */
+    if (fvf & 0x080u) {
+        o->has_color1 = 1;
+        o->color1_offset = cursor;
+        cursor += 4;  /* SPECULAR */
+    }
     uint32_t texcount = (fvf >> 8) & 0xFu;
     if (texcount > 0u) {
         uint32_t tfmt = (fvf >> 16) & 3u;
@@ -2109,6 +2120,18 @@ static int d3d9_fetch_vertex(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
     out->color[0] = r; out->color[1] = g; out->color[2] = b; out->color[3] = a;
     out->color1[0] = 0.0f; out->color1[1] = 0.0f;
     out->color1[2] = 0.0f; out->color1[3] = 0.0f;
+    if (ctx->lay.has_color1) {
+        uint32_t ca1 = addr + (uint32_t)ctx->lay.color1_offset;
+        if (ctx->lay.color1_is_float) {
+            for (int k = 0; k < 4; k++) out->color1[k] = grf32(ca1 + (uint32_t)k * 4u);
+        } else {
+            uint32_t dc = gr32(ca1);
+            out->color1[0] = (float)((dc >> 16) & 0xFFu) / 255.0f;
+            out->color1[1] = (float)((dc >> 8) & 0xFFu) / 255.0f;
+            out->color1[2] = (float)(dc & 0xFFu) / 255.0f;
+            out->color1[3] = (float)((dc >> 24) & 0xFFu) / 255.0f;
+        }
+    }
     float u = 0.0f, vv = 0.0f;
     if (ctx->lay.has_tex) {
         uint32_t ta = addr + (uint32_t)ctx->lay.tex_offset;

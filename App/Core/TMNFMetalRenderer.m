@@ -699,7 +699,11 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
         if (tw > 1u) tw >>= 1;
         if (th > 1u) th >>= 1;
     }
-    if (total > 0u && total <= 64ULL * 1024ULL * 1024ULL) {
+    if (total > 96ULL * 1024ULL * 1024ULL) {
+        levels = 1u;
+        total = (uint64_t)st->width * (uint64_t)st->height * 4u;
+    }
+    if (total > 0u) {
         NSString *key = [NSString stringWithFormat:@"%p|%u|%u|%u|%u",
                          (const void *)st->rgba, st->width, st->height, st->revision, levels];
         id<MTLTexture> cached = g_scene_texture_cache[key];
