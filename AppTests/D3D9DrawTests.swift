@@ -284,4 +284,25 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(captured.contains("D3D9 draw #0:"), captured)
         XCTAssertTrue(captured.contains("stages=3"), captured)
     }
+
+    func testTextureMipLevelsKeepSeparateStorageAndLevelZeroSampling() {
+        // 0.16.14: each mip level has its own buffer and pitch. Writing the
+        // smaller levels must not overwrite level 0, and the draw samples red
+        // level 0 even though levels 1 and 2 were filled green and blue.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_texture_levels_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 texture levels self-test PASS"), log)
+        XCTAssertTrue(log.contains("setup_ok=1"), log)
+        XCTAssertTrue(log.contains("count_ok=1"), log)
+        XCTAssertTrue(log.contains("ptrs_ok=1"), log)
+        XCTAssertTrue(log.contains("pitches_ok=1"), log)
+        XCTAssertTrue(log.contains("desc_ok=1"), log)
+        XCTAssertTrue(log.contains("surface_ok=1"), log)
+        XCTAssertTrue(log.contains("pixel_ok=1"), log)
+        XCTAssertTrue(log.contains("center=(255,0,0,255)"), log)
+    }
 }

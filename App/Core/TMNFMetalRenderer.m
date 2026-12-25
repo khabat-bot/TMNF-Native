@@ -683,6 +683,7 @@ static uint32_t scene_texture_level_count(const TmnfMetalShaderTexture *st) {
     uint32_t levels = 1u;
     uint32_t m = maxdim;
     while (m > 1u) { m >>= 1; levels++; }
+    if (st->mip_levels > 0u && levels > st->mip_levels) levels = st->mip_levels;
     return levels;
 }
 

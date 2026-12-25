@@ -10773,3 +10773,115 @@ int tmnf_win32_d3dx_hlsl_vs_self_test(char *log, size_t log_cap) {
     t_d3dx_guest_end(temp, saved_base, saved_size);
     return pass;
 }
+
+/* 0.16.14: HLSL vs_1_1 support and the reflect / GetFogInvIntens helpers used
+ * by the game's generated menu/track shaders compile through D3DXCompileShader
+ * and translate to Metal. */
+int tmnf_win32_d3dx_hlsl_extra_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX hlsl extra self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    static char wlog[65536];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+    uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
+    static const char vs_src[] =
+        "struct VS_INPUT {\n"
+        "    float2 Position : POSITION;\n"
+        "};\n"
+        "struct VS_OUTPUT {\n"
+        "    float4 Position : POSITION;\n"
+        "    float2 TexCoord : TEXCOORD0;\n"
+        "};\n"
+        "vs_1_1 VS_OUTPUT vsMain(VS_INPUT Input) {\n"
+        "    VS_OUTPUT Out = (VS_OUTPUT)0;\n"
+        "    Out.Position = float4(Input.Position.xy, 0, 1);\n"
+        "    Out.TexCoord = Input.Position.xy * 0.5 + 0.5;\n"
+        "    return Out;\n"
+        "}\n";
+    static const char ps_src[] =
+        "struct PS_INPUT {\n"
+        "    float4 Color0 : COLOR0;\n"
+        "    float4 Tc : TEXCOORD0;\n"
+        "};\n"
+        "struct PS_OUTPUT { float4 Color : COLOR0; };\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT v) {\n"
+        "    PS_OUTPUT o = (PS_OUTPUT)0;\n"
+        "    float3 r = reflect(v.Tc.xyz, float3(0, 0, 1));\n"
+        "    float f = GetFogInvIntens(v.Color0.a);\n"
+        "    o.Color = float4(r * f, 1);\n"
+        "    return o;\n"
+        "}\n";
+    uint32_t src_ptr = 0x00370000u;
+    uint32_t fn_main = 0x00372000u, prof = 0x00372020u;
+    uint32_t pp_sh = 0x00373000u, pp_err = 0x00373004u;
+    CpuState c;
+    uint32_t a[16];
+    int vs_ok = 0, ps_ok = 0, esp_ok = 1, xlate_ok = 1;
+    uint32_t vs_ver = 0u, ps_ver = 0u;
+    static char msl[65536];
+    char slog[512];
+    for (int which = 0; which < 2; which++) {
+        const char *src = which == 0 ? vs_src : ps_src;
+        const char *pf = which == 0 ? "vs_1_1" : "ps_2_0";
+        const char *fn = which == 0 ? "vsMain" : "psMain";
+        t_d3dx_puts(src_ptr, src);
+        t_d3dx_puts(fn_main, fn);
+        t_d3dx_puts(prof, pf);
+        memset(a, 0, sizeof(a));
+        gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+        a[0] = src_ptr; a[1] = (uint32_t)strlen(src);
+        a[4] = fn_main; a[5] = prof; a[7] = pp_sh; a[8] = pp_err;
+        uint32_t hr = win_self_call(&c, th_compile, a, 10);
+        if (!t_d3dx_esp(&c, 10u)) esp_ok = 0;
+        uint32_t sh_obj = gr32(pp_sh), err_obj = gr32(pp_err);
+        uint32_t data_ptr = 0u, data_size = 0u;
+        int ok = 0;
+        if (hr == 0u && sh_obj != 0u && sh_obj != 0xDEADBEEFu && err_obj == 0u &&
+            t_d3dx_buffer_abi(sh_obj, &data_ptr, &data_size) && data_ptr != 0u && data_size >= 8u) {
+            uint32_t first = gr32(data_ptr);
+            uint32_t ntok = data_size / 4u;
+            if (ntok > 4096u) ntok = 4096u;
+            static uint32_t host_tokens[4096];
+            for (uint32_t i = 0u; i < ntok; i++) host_tokens[i] = gr32(data_ptr + i * 4u);
+            msl[0] = '\0';
+            slog[0] = '\0';
+            int tr = tmnf_translate_dx9_shader(host_tokens, ntok, which == 1,
+                                               msl, sizeof(msl), slog, sizeof(slog));
+            if (!tr) xlate_ok = 0;
+            if (which == 0) {
+                vs_ver = first;
+                ok = (first == 0xFFFE0101u && tr && strstr(msl, "tmnf_vertex") != NULL) ? 1 : 0;
+            } else {
+                ps_ver = first;
+                ok = (first == 0xFFFF0200u && tr && strstr(msl, "tmnf_fragment") != NULL) ? 1 : 0;
+            }
+        } else {
+            xlate_ok = 0;
+        }
+        if (err_obj != 0u) xlate_ok = 0;
+        if (which == 0) vs_ok = ok;
+        else ps_ok = ok;
+    }
+    int log_ok = (strstr(wlog, "profile=\"vs_1_1\"") != NULL &&
+                  strstr(wlog, "profile=\"ps_2_0\"") != NULL &&
+                  strstr(wlog, "version=0xFFFE0101") != NULL &&
+                  strstr(wlog, "unsupported HLSL function") == NULL) ? 1 : 0;
+    int pass = (vs_ok && ps_ok && esp_ok && xlate_ok && log_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX hlsl extra self-test %s: vs_ok=%d ps_ok=%d esp_ok=%d xlate_ok=%d log_ok=%d "
+                 "vs_version=0x%08X ps_version=0x%08X",
+                 pass ? "PASS" : "FAIL", vs_ok, ps_ok, esp_ok, xlate_ok, log_ok,
+                 vs_ver, ps_ver);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}

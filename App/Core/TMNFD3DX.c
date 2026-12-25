@@ -2354,6 +2354,33 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
         out->neg = 0;
         return 1;
     }
+    if (strcasecmp(name, "reflect") == 0 && n == 2) {
+        HVal d, t, two, res;
+        if (!h_emit_dot(h, &args[1], &args[0], &d)) return 0;
+        int c2 = h_const_scalar(h, 2.0f);
+        if (c2 < 0) return 0;
+        memset(&two, 0, sizeof(two));
+        snprintf(two.base, sizeof(two.base), "c%d", c2);
+        strcpy(two.swz, "xxxx");
+        two.width = 1;
+        if (!h_emit_bin(h, '*', &args[1], &d, &t)) return 0;
+        if (!h_emit_bin(h, '*', &t, &two, &t)) return 0;
+        if (!h_emit_bin(h, '-', &args[0], &t, &res)) return 0;
+        *out = res;
+        return 1;
+    }
+    if (strcasecmp(name, "GetFogInvIntens") == 0 && n >= 1) {
+        int c1 = h_const_scalar(h, 1.0f);
+        if (c1 < 0) return 0;
+        HVal one, res;
+        memset(&one, 0, sizeof(one));
+        snprintf(one.base, sizeof(one.base), "c%d", c1);
+        strcpy(one.swz, "xxxx");
+        one.width = 1;
+        if (!h_emit_bin(h, '-', &one, &args[0], &res)) return 0;
+        *out = res;
+        return 1;
+    }
     if (strcasecmp(name, "GbxSampler") == 0 && n >= 1) {
         *out = args[0];
         return 1;
@@ -3621,8 +3648,8 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
         return 0;
     }
     int major = atoi(prof + 3);
-    if (major != 2) {
-        if (log && log_cap) snprintf(log, log_cap, "hlsl error: only ps_2_0/vs_2_0 HLSL is supported (profile %s)", prof);
+    if (major != 2 && !(major == 1 && !is_pixel)) {
+        if (log && log_cap) snprintf(log, log_cap, "hlsl error: only ps_2_0/vs_2_0/vs_1_1 HLSL is supported (profile %s)", prof);
         return 0;
     }
     HlslCtx h;
@@ -3747,8 +3774,10 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
             free(h.toks);
             return 0;
         }
-        const char *verline = (prof[2] == '.') ? (is_pixel ? "ps.2.0" : "vs.2.0")
-                                              : (is_pixel ? "ps_2_0" : "vs_2_0");
+        const char *verline;
+        if (is_pixel) verline = (prof[2] == '.') ? "ps.2.0" : "ps_2_0";
+        else if (major == 1) verline = (prof[2] == '.') ? "vs.1.1" : "vs_1_1";
+        else verline = (prof[2] == '.') ? "vs.2.0" : "vs_2_0";
         int asm_len = snprintf(asm_text, asm_cap, "%s\n%s%s%s",
                                verline,
                                h.dcls, h.defs, h.ins);
@@ -3770,7 +3799,8 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
         }
         uint8_t *ctab = NULL;
         uint32_t ctab_len = 0u;
-        if (!hlsl_build_ctab(&h, is_pixel ? "ps_2_0" : "vs_2_0", tokens[0], &ctab, &ctab_len) ||
+        const char *ctab_target = is_pixel ? "ps_2_0" : (major == 1 ? "vs_1_1" : "vs_2_0");
+        if (!hlsl_build_ctab(&h, ctab_target, tokens[0], &ctab, &ctab_len) ||
             !hlsl_insert_ctab(tokens, token_cap, out_count, ctab, ctab_len)) {
             free(ctab);
             if (log && log_cap) snprintf(log, log_cap, "hlsl error: constant table too large");

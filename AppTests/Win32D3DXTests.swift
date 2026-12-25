@@ -401,4 +401,23 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("log_ok=1"), log)
         XCTAssertTrue(log.contains("version=0xFFFE0200"), log)
     }
+
+    func testD3DXCompileShaderVs11ReflectAndFogHelper() {
+        // 0.16.14: the generated vs_1_1 shader compiles to vs_1_1 bytecode and
+        // HLSL sources calling reflect / GetFogInvIntens compile and translate.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_hlsl_extra_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX hlsl extra self-test PASS"), log)
+        XCTAssertTrue(log.contains("vs_ok=1"), log)
+        XCTAssertTrue(log.contains("ps_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+        XCTAssertTrue(log.contains("xlate_ok=1"), log)
+        XCTAssertTrue(log.contains("log_ok=1"), log)
+        XCTAssertTrue(log.contains("vs_version=0xFFFE0101"), log)
+        XCTAssertTrue(log.contains("ps_version=0xFFFF0200"), log)
+    }
 }

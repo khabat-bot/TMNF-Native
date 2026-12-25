@@ -212,6 +212,7 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
  * ------------------------------------------------------------------------ */
 
 #define D3D9_MAX_TEX     512
+#define D3D9_MAX_LEVELS  16
 #define D3D9_MAX_VB      128
 #define D3D9_MAX_IB      64
 #define D3D9_MAX_SURF    512
@@ -246,8 +247,15 @@ typedef struct {
     uint32_t levels, usage, pool;
     uint32_t data_ptr;
     uint32_t pitch, byte_size;
+    /* 0.16.14: each mip level has its own guest buffer, pitch and size, as in
+     * D3D9. LockRect(level) used to hand back the level-0 pointer for every
+     * level, so the game's DDS loader overwrote the top of every mipmapped
+     * menu texture with its smaller mip levels. */
+    uint32_t level_data[D3D9_MAX_LEVELS];
+    uint32_t level_pitch[D3D9_MAX_LEVELS];
+    uint32_t level_size[D3D9_MAX_LEVELS];
     int dirty;
-    uint32_t surface_obj;
+    uint32_t surface_objs[D3D9_MAX_LEVELS];
     uint8_t *rgba;
     uint32_t rgba_w, rgba_h;
     /* 0.16.10: bumped on every decode so the Metal texture cache refreshes. */
@@ -274,6 +282,7 @@ typedef struct {
     int refs;
     uint32_t obj;
     uint32_t container_obj;
+    uint32_t level;
     uint32_t width, height, format, usage, pool;
     uint32_t data_ptr;
     uint32_t pitch, byte_size;
@@ -813,6 +822,40 @@ void tmnf_d3d9_log_missing_summary(void) {
     }
 }
 
+static void d3d9_texture_level_dims(const D3D9Texture *t, uint32_t level,
+                                    uint32_t *w, uint32_t *h) {
+    uint32_t lw = t->width, lh = t->height;
+    for (uint32_t i = 0u; i < level; i++) {
+        lw = lw > 1u ? (lw >> 1) : 1u;
+        lh = lh > 1u ? (lh >> 1) : 1u;
+    }
+    if (w) *w = lw ? lw : 1u;
+    if (h) *h = lh ? lh : 1u;
+}
+
+/* 0.16.14: returns the guest buffer of a texture mip level, allocating that
+ * level's own storage on first use. Each level has its own pitch and size. */
+static uint32_t d3d9_texture_ensure_level(D3D9Texture *t, uint32_t level) {
+    if (!t || !t->used || level >= t->levels || level >= D3D9_MAX_LEVELS) return 0u;
+    if (t->level_data[level]) return t->level_data[level];
+    uint32_t lw = 1u, lh = 1u;
+    d3d9_texture_level_dims(t, level, &lw, &lh);
+    uint32_t pitch = d3d9_surface_row_pitch(lw, t->format);
+    uint32_t size = d3d9_surface_byte_size(lw, lh, t->format);
+    if (size < 16u) size = 16u;
+    uint32_t ptr = (level == 0u && t->data_ptr) ? t->data_ptr : d3d9_guest_alloc(size);
+    if (!ptr) return 0u;
+    t->level_data[level] = ptr;
+    t->level_pitch[level] = pitch;
+    t->level_size[level] = size;
+    if (level == 0u) {
+        t->data_ptr = ptr;
+        t->pitch = pitch;
+        t->byte_size = size;
+    }
+    return ptr;
+}
+
 static uint32_t d3d9_create_texture_resource(uint32_t w, uint32_t h, uint32_t req_levels,
                                              uint32_t usage, uint32_t fmt, uint32_t pool) {
     int slot = -1;
@@ -846,6 +889,9 @@ static uint32_t d3d9_create_texture_resource(uint32_t w, uint32_t h, uint32_t re
     t->pitch = d3d9_surface_row_pitch(w, fmt);
     t->byte_size = d3d9_surface_byte_size(w, h, fmt);
     t->data_ptr = d3d9_guest_alloc(t->byte_size);
+    t->level_data[0] = t->data_ptr;
+    t->level_pitch[0] = t->pitch;
+    t->level_size[0] = t->byte_size;
     t->dirty = 1;
     t->obj = D3D9_TEX_BASE + (uint32_t)slot * D3D9_RES_STRIDE;
     d3d9_init_res_obj(t->obj, D3D9_TYPE_TEX, (uint32_t)slot);
@@ -855,7 +901,8 @@ static uint32_t d3d9_create_texture_resource(uint32_t w, uint32_t h, uint32_t re
 
 static uint32_t d3d9_create_surface_resource(uint32_t w, uint32_t h, uint32_t fmt,
                                               uint32_t usage, uint32_t pool,
-                                              uint32_t container_obj, uint32_t shared_data,
+                                              uint32_t container_obj, uint32_t level,
+                                              uint32_t shared_data,
                                               int is_depth, int is_backbuffer) {
     int slot = -1;
     for (int i = 0; i < D3D9_MAX_SURF; i++) {
@@ -876,6 +923,7 @@ static uint32_t d3d9_create_surface_resource(uint32_t w, uint32_t h, uint32_t fm
     s->used = 1;
     s->refs = 1;
     s->container_obj = container_obj;
+    s->level = level;
     s->width = w;
     s->height = h;
     s->format = fmt;
@@ -1464,7 +1512,7 @@ int tmnf_d3d9_set_surface_rgba(uint32_t surf_obj, const uint8_t *rgba,
     s->rgba_h = height;
     s->rgba_override = 1;
     s->dirty = 0;
-    if (s->container_obj) {
+    if (s->container_obj && s->level == 0u) {
         D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
         if (t && t->used && t->width > 0u && t->height > 0u) {
             size_t tbytes = (size_t)t->width * t->height * 4u;
@@ -1507,7 +1555,7 @@ int tmnf_d3d9_surface_rgba_override(uint32_t surf_obj, const uint8_t **rgba,
         *height = s->rgba_h;
         return 1;
     }
-    if (s->container_obj) {
+    if (s->container_obj && s->level == 0u) {
         D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
         if (t && t->rgba_override && t->rgba) {
             *rgba = t->rgba;
@@ -1586,53 +1634,85 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
             case 15u: com_ret(c, 0u, 2u); return 1;
             case 16u: com_ret(c, 0u, 0u); return 1;
             case 17u: {
+                uint32_t level = com_arg(c, 0);
                 uint32_t p = com_arg(c, 1);
+                if (level >= t->levels || level >= D3D9_MAX_LEVELS) {
+                    com_ret(c, 2u, 0x8876086Cu);
+                    return 1;
+                }
+                uint32_t lw = 1u, lh = 1u;
+                d3d9_texture_level_dims(t, level, &lw, &lh);
                 if (p && guest_ok(p, 32u)) {
                     gzero(p, 32u);
                     gw32(p + 0u, t->format);
                     gw32(p + 4u, 3u);
                     gw32(p + 8u, t->usage);
                     gw32(p + 12u, t->pool);
-                    gw32(p + 24u, t->width);
-                    gw32(p + 28u, t->height);
+                    gw32(p + 24u, lw);
+                    gw32(p + 28u, lh);
                 }
                 com_ret(c, 2u, 0u);
                 return 1;
             }
             case 18u: {
+                uint32_t level = com_arg(c, 0);
                 uint32_t out = com_arg(c, 1);
-                if (!t->surface_obj) {
-                    t->surface_obj = d3d9_create_surface_resource(t->width, t->height, t->format,
-                                                                  t->usage, t->pool, t->obj,
-                                                                  t->data_ptr, 0, 0);
+                if (level >= t->levels || level >= D3D9_MAX_LEVELS) {
+                    if (out) gw32(out, 0u);
+                    com_ret(c, 2u, 0x8876086Cu);
+                    return 1;
                 }
-                if (out) gw32(out, t->surface_obj);
-                com_ret(c, 2u, t->surface_obj ? 0u : 0x8007000Eu);
+                if (!t->surface_objs[level]) {
+                    uint32_t data = d3d9_texture_ensure_level(t, level);
+                    uint32_t lw = 1u, lh = 1u;
+                    d3d9_texture_level_dims(t, level, &lw, &lh);
+                    t->surface_objs[level] = data
+                        ? d3d9_create_surface_resource(lw, lh, t->format, t->usage, t->pool,
+                                                       t->obj, level, data, 0, 0)
+                        : 0u;
+                }
+                if (out) gw32(out, t->surface_objs[level]);
+                com_ret(c, 2u, t->surface_objs[level] ? 0u : 0x8007000Eu);
                 return 1;
             }
             case 19u: {
+                uint32_t level = com_arg(c, 0);
                 uint32_t locked = com_arg(c, 1);
-                t->rgba_override = 0;
-                if (t->surface_obj) {
-                    D3D9Surface *ss = d3d9_surf_from_obj(t->surface_obj);
-                    if (ss) ss->rgba_override = 0;
+                if (level >= t->levels || level >= D3D9_MAX_LEVELS) {
+                    com_ret(c, 4u, 0x8876086Cu);
+                    return 1;
+                }
+                uint32_t data = d3d9_texture_ensure_level(t, level);
+                uint32_t pitch = t->level_pitch[level];
+                if (level == 0u) {
+                    t->rgba_override = 0;
+                    for (uint32_t l = 0u; l < t->levels && l < D3D9_MAX_LEVELS; l++) {
+                        if (!t->surface_objs[l]) continue;
+                        D3D9Surface *ss = d3d9_surf_from_obj(t->surface_objs[l]);
+                        if (ss) ss->rgba_override = 0;
+                    }
                 }
                 if (locked && guest_ok(locked, 8u)) {
-                    gw32(locked + 0u, t->pitch);
-                    gw32(locked + 4u, t->data_ptr);
+                    gw32(locked + 0u, pitch);
+                    gw32(locked + 4u, data);
                 }
-                com_ret(c, 4u, 0u);
+                com_ret(c, 4u, data ? 0u : 0x8007000Eu);
                 return 1;
             }
-            case 20u:
+            case 20u: {
+                uint32_t level = com_arg(c, 0);
                 t->dirty = 1;
-                t->rgba_override = 0;
-                if (t->surface_obj) {
-                    D3D9Surface *ss = d3d9_surf_from_obj(t->surface_obj);
-                    if (ss) ss->rgba_override = 0;
+                if (level == 0u) {
+                    t->rgba_override = 0;
+                    for (uint32_t l = 0u; l < t->levels && l < D3D9_MAX_LEVELS; l++) {
+                        if (!t->surface_objs[l]) continue;
+                        D3D9Surface *ss = d3d9_surf_from_obj(t->surface_objs[l]);
+                        if (ss) ss->rgba_override = 0;
+                    }
                 }
                 com_ret(c, 1u, 0u);
                 return 1;
+            }
             case 21u: com_ret(c, 1u, 0u); return 1;
             default: break;
         }
@@ -1735,14 +1815,22 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 s->rgba_override = 0;
                 if (s->container_obj) {
                     D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
-                    if (t) t->rgba_override = 0;
+                    if (t) {
+                        uint32_t data = d3d9_texture_ensure_level(t, s->level);
+                        if (data) {
+                            s->data_ptr = data;
+                            s->pitch = t->level_pitch[s->level];
+                            s->byte_size = t->level_size[s->level];
+                        }
+                        if (s->level == 0u) t->rgba_override = 0;
+                    }
                 }
                 if (!s->data_ptr) s->data_ptr = d3d9_guest_alloc(s->byte_size);
                 if (locked && guest_ok(locked, 8u)) {
                     gw32(locked + 0u, s->pitch);
                     gw32(locked + 4u, s->data_ptr);
                 }
-                com_ret(c, 3u, 0u);
+                com_ret(c, 3u, s->data_ptr ? 0u : 0x8007000Eu);
                 return 1;
             }
             case 14u:
@@ -1751,7 +1839,7 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 if (s->container_obj) {
                     d3d9_mark_texture_dirty(s->container_obj);
                     D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
-                    if (t) t->rgba_override = 0;
+                    if (t && s->level == 0u) t->rgba_override = 0;
                 }
                 com_ret(c, 0u, 0u);
                 return 1;
@@ -1854,8 +1942,8 @@ static void d3d9_create_device_impl(CpuState *c) {
     d->scissor[0] = 0; d->scissor[1] = 0;
     d->scissor[2] = (int32_t)w; d->scissor[3] = (int32_t)h;
     d->scissor_set = 1;
-    d->backbuffer_obj = d3d9_create_surface_resource(w, h, 21u, 1u, 0u, 0u, 0u, 0, 1);
-    d->depth_obj = d3d9_create_surface_resource(w, h, 75u, 2u, 0u, 0u, 0u, 1, 0);
+    d->backbuffer_obj = d3d9_create_surface_resource(w, h, 21u, 1u, 0u, 0u, 0u, 0u, 0, 1);
+    d->depth_obj = d3d9_create_surface_resource(w, h, 75u, 2u, 0u, 0u, 0u, 0u, 1, 0);
     d->render_target_obj = d->backbuffer_obj;
     if (out) gw32(out, D3D9_DEV_OBJ);
     log_line("D3D9 CreateDevice(%ux%u) -> IDirect3DDevice9 0x%08X\n", w, h, D3D9_DEV_OBJ);
@@ -3376,7 +3464,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
         case 28u: {
             uint32_t w = com_arg(c, 0), h = com_arg(c, 1), fmt = com_arg(c, 2);
             uint32_t out = com_arg(c, 6);
-            uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 1u, 0u, 0u, 0u, 0, 0);
+            uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 1u, 0u, 0u, 0u, 0u, 0, 0);
             if (out) gw32(out, obj);
             log_line("D3D9 CreateRenderTarget(%ux%u fmt=%u) -> 0x%08X\n", w, h, fmt, obj);
             com_ret(c, 8u, obj ? 0u : 0x8007000Eu);
@@ -3385,7 +3473,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
         case 29u: {
             uint32_t w = com_arg(c, 0), h = com_arg(c, 1), fmt = com_arg(c, 2);
             uint32_t out = com_arg(c, 6);
-            uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 2u, 0u, 0u, 0u, 1, 0);
+            uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 2u, 0u, 0u, 0u, 0u, 1, 0);
             if (out) gw32(out, obj);
             log_line("D3D9 CreateDepthStencilSurface(%ux%u fmt=%u) -> 0x%08X\n", w, h, fmt, obj);
             com_ret(c, 8u, obj ? 0u : 0x8007000Eu);
@@ -3428,7 +3516,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
         case 36u: {
             uint32_t w = com_arg(c, 0), h = com_arg(c, 1), fmt = com_arg(c, 2);
             uint32_t pool = com_arg(c, 3), out = com_arg(c, 4);
-            uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 0u, pool, 0u, 0u, 0, 0);
+            uint32_t obj = d3d9_create_surface_resource(w, h, fmt, 0u, pool, 0u, 0u, 0u, 0, 0);
             if (out) gw32(out, obj);
             com_ret(c, 6u, obj ? 0u : 0x8007000Eu);
             return 1;
@@ -5896,6 +5984,203 @@ done:
                  p_fog[0], p_fog[1], p_fog[2], p_fog[3],
                  p_discard[0], p_discard[1], p_discard[2], p_discard[3],
                  p_pass[0], p_pass[1], p_pass[2], p_pass[3], stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.16.14: every texture mip level has its own guest storage and pitch.
+ * Writes level 0 red, level 1 green and level 2 blue into an 8x8 texture and
+ * checks that the smaller levels do not overwrite level 0: LockRect returns
+ * distinct pointers and per-level pitch, GetLevelDesc/GetSurfaceLevel report
+ * the level size, and a draw sampling the texture reads the red level 0. */
+int tmnf_d3d9_texture_levels_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 texture levels self-test FAIL: no guest memory");
+        return 0;
+    }
+    int setup_ok = 0, count_ok = 0, ptrs_ok = 0, pitches_ok = 0;
+    int desc_ok = 0, surface_ok = 0, pixel_ok = 0, pass = 0;
+    uint8_t p_center[4] = {0,0,0,0};
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[16];
+    uint32_t outDev = 0x00310000u, pp = 0x00311000u;
+    uint32_t outTex = 0x00310050u, lockedRect = 0x00310060u;
+    uint32_t outVDecl = 0x00310010u, outShader = 0x00310020u;
+    uint32_t desc = 0x00310080u, ppSurf = 0x00310090u;
+    gzero(0x00310000u, 0x800u);
+    gw32(pp + 0u, 64u);
+    gw32(pp + 4u, 64u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    stage = "CreateTexture";
+    memset(a, 0, sizeof(a));
+    a[0] = 8u; a[1] = 8u; a[2] = 3u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
+    (void)d3d9_st_call(dev, 23u, a, 8);
+    uint32_t tex = gr32(outTex);
+    if (!tex) goto done;
+
+    count_ok = (d3d9_tex_from_obj(tex) && d3d9_tex_from_obj(tex)->levels == 3u) ? 1 : 0;
+
+    stage = "LockLevels";
+    uint32_t ptrs[3] = { 0u, 0u, 0u };
+    uint32_t pitches[3] = { 0u, 0u, 0u };
+    static const uint32_t fills[3] = { 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu };
+    for (uint32_t lvl = 0u; lvl < 3u; lvl++) {
+        memset(a, 0, sizeof(a));
+        a[0] = lvl; a[1] = lockedRect; a[2] = 0u; a[3] = 0u;
+        uint32_t hr = d3d9_st_call(tex, 19u, a, 4);
+        uint32_t ptr = gr32(lockedRect + 4u);
+        uint32_t pitch = gr32(lockedRect + 0u);
+        ptrs[lvl] = ptr;
+        pitches[lvl] = pitch;
+        if (hr != 0u || !ptr) goto done;
+        uint32_t lw = 8u >> lvl, lh = 8u >> lvl;
+        for (uint32_t y = 0u; y < lh; y++)
+            for (uint32_t x = 0u; x < lw; x++)
+                gw32(ptr + y * pitch + x * 4u, fills[lvl]);
+        memset(a, 0, sizeof(a)); a[0] = lvl;
+        (void)d3d9_st_call(tex, 20u, a, 1);
+    }
+    ptrs_ok = (ptrs[0] && ptrs[1] && ptrs[2] &&
+               ptrs[0] != ptrs[1] && ptrs[1] != ptrs[2] && ptrs[0] != ptrs[2]) ? 1 : 0;
+    pitches_ok = (pitches[0] == 32u && pitches[1] == 16u && pitches[2] == 8u) ? 1 : 0;
+
+    stage = "LevelDesc";
+    gzero(desc, 32u);
+    memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = desc;
+    (void)d3d9_st_call(tex, 17u, a, 2);
+    desc_ok = (gr32(desc + 24u) == 4u && gr32(desc + 28u) == 4u) ? 1 : 0;
+
+    stage = "SurfaceLevel";
+    gw32(ppSurf, 0u);
+    memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = ppSurf;
+    (void)d3d9_st_call(tex, 18u, a, 2);
+    uint32_t surf = gr32(ppSurf);
+    if (surf) {
+        gzero(desc, 32u);
+        memset(a, 0, sizeof(a)); a[0] = desc;
+        (void)d3d9_st_call(surf, 12u, a, 1);
+        surface_ok = (gr32(desc + 24u) == 4u && gr32(desc + 28u) == 4u) ? 1 : 0;
+        memset(a, 0, sizeof(a));
+        (void)d3d9_st_call(surf, 2u, a, 0);
+    }
+
+    stage = "VertexDeclaration";
+    uint32_t pe = 0x00320000u;
+    gzero(pe, 24u);
+    gw8(pe + 2u, 0u); gw8(pe + 4u, 1u); gw8(pe + 5u, 0u); gw8(pe + 6u, 0u); gw8(pe + 7u, 0u);
+    gw8(pe + 10u, 8u); gw8(pe + 12u, 1u); gw8(pe + 13u, 0u); gw8(pe + 14u, 5u); gw8(pe + 15u, 0u);
+    gw8(pe + 16u, 0xFFu); gw8(pe + 20u, 17u);
+    memset(a, 0, sizeof(a)); a[0] = pe; a[1] = outVDecl;
+    (void)d3d9_st_call(dev, 86u, a, 2);
+    uint32_t vdecl = gr32(outVDecl);
+    if (!vdecl) goto done;
+    memset(a, 0, sizeof(a)); a[0] = vdecl;
+    (void)d3d9_st_call(dev, 87u, a, 1);
+
+    stage = "Shader";
+    static uint32_t host_tokens[8192];
+    uint32_t ntok = 0u;
+    char elog[256];
+    elog[0] = '\0';
+    static const char vs_asm[] =
+        "vs_2_0\n"
+        "dcl_position v0\n"
+        "dcl_texcoord0 v1\n"
+        "mov oPos, v0\n"
+        "mov oT0, v1\n";
+    if (!tmnf_d3dx_assemble_shader(vs_asm, (uint32_t)strlen(vs_asm),
+                                   host_tokens, 8192u, &ntok, elog, sizeof(elog)) ||
+        ntok == 0u)
+        goto done;
+    uint32_t tok_ptr = 0x00322000u;
+    if (!guest_ok(tok_ptr, ntok * 4u)) goto done;
+    for (uint32_t i = 0u; i < ntok; i++) gw32(tok_ptr + i * 4u, host_tokens[i]);
+    gw32(outShader, 0u);
+    memset(a, 0, sizeof(a)); a[0] = tok_ptr; a[1] = outShader;
+    (void)d3d9_st_call(dev, 91u, a, 2);
+    uint32_t vs_obj = gr32(outShader);
+    if (!vs_obj) goto done;
+    memset(a, 0, sizeof(a)); a[0] = vs_obj;
+    (void)d3d9_st_call(dev, 92u, a, 1);
+    setup_ok = 1;
+
+    stage = "TextureState";
+    for (uint32_t st = 0u; st < 2u; st++) {
+        static const struct { uint32_t type, value; } kSamp[] = {
+            { 1u, 3u }, { 2u, 3u }, { 5u, 1u }, { 6u, 1u },
+        };
+        for (size_t i = 0u; i < sizeof(kSamp) / sizeof(kSamp[0]); i++) {
+            memset(a, 0, sizeof(a));
+            a[0] = st; a[1] = kSamp[i].type; a[2] = kSamp[i].value;
+            (void)d3d9_st_call(dev, 69u, a, 3);
+        }
+    }
+    static const struct { uint32_t st, type, value; } kTss[] = {
+        { 0u, 1u, 2u }, { 0u, 2u, 2u }, { 0u, 3u, 1u }, { 0u, 4u, 2u },
+        { 0u, 5u, 2u }, { 0u, 6u, 1u }, { 1u, 1u, 1u }, { 1u, 4u, 1u },
+    };
+    for (size_t i = 0u; i < sizeof(kTss) / sizeof(kTss[0]); i++) {
+        memset(a, 0, sizeof(a));
+        a[0] = kTss[i].st; a[1] = kTss[i].type; a[2] = kTss[i].value;
+        (void)d3d9_st_call(dev, 67u, a, 3);
+    }
+
+    stage = "Geometry";
+    uint32_t vbuf = 0x00321000u;
+    static const float verts[3][4] = {
+        { -0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.0f,  0.5f, 0.25f, 0.25f },
+    };
+    for (int v = 0; v < 3; v++)
+        for (int k = 0; k < 4; k++) gwf32(vbuf + (uint32_t)(v * 4 + k) * 4u, verts[v][k]);
+    uint32_t vp = 0x00310200u;
+    gzero(vp, 24u);
+    gw32(vp + 0u, 0u); gw32(vp + 4u, 0u);
+    gw32(vp + 8u, 64u); gw32(vp + 12u, 64u);
+    gwf32(vp + 16u, 0.0f); gwf32(vp + 20u, 1.0f);
+    memset(a, 0, sizeof(a)); a[0] = vp; (void)d3d9_st_call(dev, 47u, a, 1);
+    memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);
+
+    stage = "Draw";
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex; (void)d3d9_st_call(dev, 65u, a, 2);
+    d3d9_draw_up_colour(dev, vbuf, 16u, 0xFF000000u);
+    if (!d3d9_present_capture_center(dev, p_center)) goto done;
+    pixel_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 255, 0, 0, 255) ? 1 : 0;
+    pass = (setup_ok && count_ok && ptrs_ok && pitches_ok && desc_ok && surface_ok && pixel_ok) ? 1 : 0;
+done:
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 texture levels self-test %s: setup_ok=%d count_ok=%d ptrs_ok=%d "
+                 "pitches_ok=%d desc_ok=%d surface_ok=%d pixel_ok=%d center=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, count_ok, ptrs_ok, pitches_ok,
+                 desc_ok, surface_ok, pixel_ok,
+                 p_center[0], p_center[1], p_center[2], p_center[3], stage);
     }
     d3d9_reset_state();
     if (temp) {
