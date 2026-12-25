@@ -174,8 +174,32 @@ static void jit_os_write_end(void) {}
 #else
 #define X86_JIT_APPLE_WRITE_PROTECT 0
 #endif
+/* True iPhone/iPad device (not the simulator): TXM/SPTM needs the StikJIT
+ * "universal" iOS 26 protocol to prepare each executable region. */
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+#define X86_JIT_IOS_TRUE_DEVICE 1
+#else
+#define X86_JIT_IOS_TRUE_DEVICE 0
+#endif
+#if X86_JIT_IOS_TRUE_DEVICE
+__attribute__((noinline, naked))
+static void *x86_jit26_prepare_region(void *address, size_t length) {
+    __asm__ volatile(
+        "mov x16, #1\n"
+        "brk #0xf00d\n"
+        "ret\n"
+    );
+}
+__attribute__((noinline, naked))
+static void x86_jit26_detach(void) {
+    __asm__ volatile(
+        "mov x16, #0\n"
+        "brk #0xf00d\n"
+        "ret\n"
+    );
+}
+#endif
 static int g_os_mapjit = 0;
-static int g_os_rwx = 0;
 
 #if !TARGET_OS_OSX
 /* On iOS a plain mprotect(PROT_READ|PROT_EXEC) can return 0 while the kernel
@@ -201,23 +225,8 @@ static int x86_jit_os_allows_exec(void) { return 1; }
 
 static void *x86_jit_os_alloc(size_t len) {
     g_os_mapjit = 0;
-    g_os_rwx = 0;
     if (!x86_jit_os_allows_exec()) return NULL;
-#if !TARGET_OS_OSX
-    /* iOS: a RWX mapping only succeeds when the debugger/JIT permission is
-     * really granted. mprotect(RX) on a plain page reports success but the
-     * kernel keeps it r--, which froze the app when that page was executed. */
-    {
-        int flags = MAP_PRIVATE | MAP_ANON;
-#if defined(MAP_JIT)
-        flags |= MAP_JIT;
-#endif
-        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
-        if (p == MAP_FAILED) return NULL;
-        g_os_rwx = 1;
-        return p;
-    }
-#endif
+
 #if X86_JIT_APPLE_WRITE_PROTECT && defined(__arm64__) && defined(MAP_JIT)
     if (pthread_jit_write_protect_supported_np()) {
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
@@ -237,7 +246,6 @@ static int x86_jit_os_rx(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(1); return 0; }
 #endif
-    if (g_os_rwx) { (void)p; (void)len; return 0; }
     if (mprotect(p, len, PROT_READ | PROT_EXEC) != 0) return -1;
     if (!x86_jit_os_allows_exec()) return -1;
     return 0;
@@ -246,7 +254,6 @@ static int x86_jit_os_rw(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(0); return 0; }
 #endif
-    if (g_os_rwx) { (void)p; (void)len; return 0; }
     return mprotect(p, len, PROT_READ | PROT_WRITE) == 0 ? 0 : -1;
 }
 static void x86_jit_os_flush(void *p, size_t len) { sys_icache_invalidate(p, len); }
@@ -436,7 +443,7 @@ static int jit_init(void) {
     if (J.inited) return J.available;
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 4, 0); /* 4 = x18-free + RWX iOS JIT */
+    jit_trace("init build", 5, 0); /* 5 = StikJIT iOS 26 prepare protocol */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
@@ -450,6 +457,21 @@ static int jit_init(void) {
     }
     jit_trace("init chunks", (uint32_t)J.nchunks, (uint32_t)JIT_CHUNK_SIZE);
     if (J.nchunks == 0) { J.available = 0; jit_trace("init no chunks", 0, 0); return 0; }
+#if X86_JIT_IOS_TRUE_DEVICE
+    /* iOS 26 TXM/SPTM: every executable region must be prepared over the
+     * debug connection (StikJIT universal script), then the script detaches. */
+    for (int i = 0; i < J.nchunks; i++) {
+        if (x86_jit_os_rx(J.chunks[i], JIT_CHUNK_SIZE) != 0 ||
+            x86_jit26_prepare_region(J.chunks[i], JIT_CHUNK_SIZE) == NULL ||
+            x86_jit_os_rw(J.chunks[i], JIT_CHUNK_SIZE) != 0) {
+            J.available = 0;
+            jit_trace("init prepare failed", (uint32_t)i, 0);
+            return 0;
+        }
+    }
+    x86_jit26_detach();
+    jit_trace("init prepared", (uint32_t)J.nchunks, 0);
+#endif
     if (x86_jit_os_rx(J.chunks[0], JIT_CHUNK_SIZE) != 0) {
         J.available = 0;
         jit_trace("init rx failed", 0, 0);
