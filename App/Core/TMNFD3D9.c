@@ -187,6 +187,11 @@ static void d3d9_fill_caps(uint32_t p) {
     gw32(p + 88u, 4096u);
     gw32(p + 92u, 4096u);
     gw32(p + 108u, 16u);
+    // Report the fixed pixel combiner's actual limits. Zero forces the guest
+    // to split even a diffuse * texture material across separate draws.
+    gw32(p + 144u, 0x0000BFFFu); // D3DTOP 1..14 and BLENDCURRENTALPHA (16)
+    gw32(p + 148u, TMNF_FIXED_MAX_STAGES); // MaxTextureBlendStages
+    gw32(p + 152u, TMNF_FIXED_MAX_STAGES); // MaxSimultaneousTextures
     gw32(p + 196u, 0xFFFE0200u); // VS 2.0
     gw32(p + 200u, 256u);
     gw32(p + 204u, 0xFFFF0200u); // PS 2.0
@@ -460,6 +465,7 @@ static uint32_t g_d3d9_shader_draw_vertices_total = 0;
 static uint32_t g_d3d9_textures_created = 0;
 static uint32_t g_d3d9_rgba_revision_seq = 0;
 static int g_d3d9_material_logged = 0;
+static uint32_t g_d3d9_probe_logs[3];
 static int g_d3d9_shader_draw_logs = 0;
 static int g_d3d9_shader_draw_warned = 0;
 static int g_d3d9_draw_state_logs = 0;
@@ -759,6 +765,7 @@ static void d3d9_free_resources(void) {
     g_d3d9_shader_draw_logs = 0;
     g_d3d9_shader_draw_warned = 0;
     g_d3d9_material_logged = 0;
+    memset(g_d3d9_probe_logs, 0, sizeof(g_d3d9_probe_logs));
     g_d3d9_draw_state_logs = 0;
     g_d3d9_tex_set_logs = 0;
     g_d3d9_gettex_calls = 0u;
@@ -5188,18 +5195,18 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
         }
         case 10u: {
             uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1), fmt = com_arg(c, 2);
-            log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, type=%u, format=%u) -> ok\n", adapter, devtype, fmt);
+            if (!g_d3d9_probe_logs[0]++) log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, type=%u, format=%u) -> ok\n", adapter, devtype, fmt);
             com_ret(c, 6u, 0u);
             return 1;
         }
         case 11u: {
             uint32_t q = com_arg(c, 5);
             if (q) gw32(q, 1u);
-            log_line("D3D9 IDirect3D9::CheckDeviceMultiSampleType -> ok (quality levels 1)\n");
+            if (!g_d3d9_probe_logs[1]++) log_line("D3D9 IDirect3D9::CheckDeviceMultiSampleType -> ok (quality levels 1)\n");
             com_ret(c, 6u, 0u);
             return 1;
         }
-        case 12u: log_line("D3D9 IDirect3D9::CheckDepthStencilMatch -> ok\n"); com_ret(c, 5u, 0u); return 1;
+        case 12u: if (!g_d3d9_probe_logs[2]++) log_line("D3D9 IDirect3D9::CheckDepthStencilMatch -> ok\n"); com_ret(c, 5u, 0u); return 1;
         case 13u: log_line("D3D9 IDirect3D9::CheckDeviceFormatConversion -> ok\n"); com_ret(c, 4u, 0u); return 1;
         case 14u: {
             uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1), p = com_arg(c, 2);
@@ -6832,10 +6839,16 @@ int tmnf_d3d9_multistage_self_test(char *log, size_t log_cap) {
     if (dev != D3D9_DEV_OBJ) goto done;
 
     stage = "Caps";
+    memset(a, 0, sizeof(a)); a[1] = 1u; a[2] = caps;
+    (void)d3d9_st_call(D3D9_OBJ, 14u, a, 3);
+    caps_ok = gr32(caps + 144u) == 0xBFFFu && gr32(caps + 148u) == 4u &&
+              gr32(caps + 152u) == 4u;
+    gzero(caps, 304u);
     memset(a, 0, sizeof(a)); a[0] = caps;
     (void)d3d9_st_call(dev, 7u, a, 1);
-    caps_ok = (gr32(caps + 0u) == 1u && gr32(caps + 196u) == 0xFFFE0200u &&
-               gr32(caps + 204u) == 0xFFFF0200u) ? 1 : 0;
+    caps_ok = caps_ok && gr32(caps) == 1u && gr32(caps + 196u) == 0xFFFE0200u &&
+              gr32(caps + 204u) == 0xFFFF0200u && gr32(caps + 144u) == 0xBFFFu &&
+              gr32(caps + 148u) == 4u && gr32(caps + 152u) == 4u;
 
     uint32_t tex[3] = { 0u, 0u, 0u };
     uint32_t fill[3] = { 0xFFFFFFFFu, 0xFF808080u, 0xFF808080u };

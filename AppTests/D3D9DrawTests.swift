@@ -298,7 +298,7 @@ final class D3D9DrawTests: XCTestCase {
     }
 
     func testCapsAndAllBoundTextureStagesAreApplied() {
-        // 0.16.12: the device caps report real multi-texture / shader limits,
+        // Both adapter and device must report the Metal combiner limits,
         // and the fixed pixel stage applies all bound texture stages even when
         // only stage 0 has explicit TSS. Also checks the TSS and per-draw logs.
         var capBuf = [CChar](repeating: 0, count: 65536)
