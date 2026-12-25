@@ -187,7 +187,8 @@ final class GameInputBridge: GameInputDelegate {
         if let ch = Self.char(for: key) {
             sink.sendWin32Char(ch)
         }
-        note("key down \(key.name) dik=\(String(format: "0x%02X", dik)) vk=\(String(format: "0x%02X", key.virtualKey))")
+        note("key down \(key.name) dik=\(String(format: "0x%02X", dik))")
+        note("key \(key.name) vk=0x\(String(key.virtualKey, radix: 16, uppercase: true))")
     }
 
     func inputKeyUp(_ key: TmnfKey) {
@@ -195,7 +196,7 @@ final class GameInputBridge: GameInputDelegate {
         let dik = Self.dik(for: key)
         sink.setKey(dik: dik, down: false)
         sink.setWin32Key(vk: key.virtualKey, dik: dik, extended: key.extended, down: false)
-        note("key up \(key.name) dik=\(String(format: "0x%02X", dik)) vk=\(String(format: "0x%02X", key.virtualKey))")
+        note("key up \(key.name) dik=\(String(format: "0x%02X", dik))")
     }
 
     /// Printable text: each character becomes a short key press and a Win32

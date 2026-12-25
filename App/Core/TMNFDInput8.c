@@ -429,25 +429,25 @@ static void dinput_dev_method(CpuState *c, uint32_t this_ptr, uint32_t slot) {
             DiEvent *queue = is_mouse ? g_mouse_queue : g_kb_queue;
             int *head = is_mouse ? &g_mouse_head : &g_kb_head;
             int *count = is_mouse ? &g_mouse_count : &g_kb_count;
-            uint32_t n = 0u;
+            uint32_t avail = (uint32_t)*count;
+            uint32_t n = req < avail ? req : avail;
             uint32_t first_ofs = 0u, first_data = 0u;
-            while (n < req && *count > 0) {
-                int idx = (*head + (int)n) % DINPUT_QUEUE_MAX;
+            for (uint32_t i = 0u; i < n; i++) {
+                int idx = (*head + (int)i) % DINPUT_QUEUE_MAX;
                 DiEvent *e = &queue[idx];
-                if (n == 0u) { first_ofs = e->ofs; first_data = e->data; }
-                if (outPtr && guest_ok(outPtr + n * cbObj, 16u)) {
-                    uint32_t b = outPtr + n * cbObj;
+                if (i == 0u) { first_ofs = e->ofs; first_data = e->data; }
+                if (outPtr && guest_ok(outPtr + i * cbObj, 16u)) {
+                    uint32_t b = outPtr + i * cbObj;
                     gw32(b + 0u, e->ofs);
                     gw32(b + 4u, e->data);
                     gw32(b + 8u, e->ts);
                     gw32(b + 12u, e->seq);
                     if (cbObj >= 20u) gw32(b + 16u, 0u);
                 }
-                n++;
-                if (!(flags & 1u)) {
-                    *head = (*head + 1) % DINPUT_QUEUE_MAX;
-                    (*count)--;
-                }
+            }
+            if (!(flags & 1u) && n > 0u) {
+                *head = (*head + (int)n) % DINPUT_QUEUE_MAX;
+                *count -= (int)n;
             }
             if (cntPtr) gw32(cntPtr, n);
             if (n > 0u && g_di_data_logs < 24) {
