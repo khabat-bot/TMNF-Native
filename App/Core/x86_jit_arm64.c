@@ -169,8 +169,9 @@ static void jit_os_write_end(void) {}
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
 /* pthread_jit_write_protect_np is macOS only (not available on iOS or the
- * simulator). On iOS the JIT pages are mapped read-write and switched with
- * mprotect, which succeeds when StikDebug has enabled JIT for the app. */
+ * simulator). On the iOS simulator the JIT pages are a plain RW mmap switched
+ * with mprotect, which the simulator allows without a debugger; on a device
+ * StikDebug prepares the executable regions for us. */
 #if TARGET_OS_OSX
 #define X86_JIT_APPLE_WRITE_PROTECT 1
 #else
@@ -245,10 +246,10 @@ static void x86_jit26_detach(void) {
 static int g_os_mapjit = 0;
 static int g_ios_prepared = 0; /* regions prepared via the StikJIT script */
 
-#if !TARGET_OS_OSX
-/* On iOS a plain mprotect(PROT_READ|PROT_EXEC) can return 0 while the kernel
- * keeps the page r-- (no JIT permission); executing it then kills the app.
- * iOS only allows executable mappings while a debugger is attached (the
+#if X86_JIT_IOS_TRUE_DEVICE
+/* On a device a plain mprotect(PROT_READ|PROT_EXEC) can return 0 while the
+ * kernel keeps the page r-- (no JIT permission); executing it then kills the
+ * app. iOS only allows executable mappings while a debugger is attached (the
  * StikDebug JIT flow): check CS_DEBUGGED in the code signing status. Without
  * it the JIT stays off and the interpreter runs. */
 #ifndef CS_OPS_STATUS
@@ -264,6 +265,8 @@ static int x86_jit_os_allows_exec(void) {
     return (flags & (uint32_t)CS_DEBUGGED) != 0;
 }
 #else
+/* macOS and the iOS simulator run under the Mac's own memory rules: an
+ * executable page needs no debugger, and mprotect switches RW/RX directly. */
 static int x86_jit_os_allows_exec(void) { return 1; }
 #endif
 
@@ -277,12 +280,15 @@ static void *x86_jit_os_alloc(size_t len) {
         if (p != MAP_FAILED) { g_os_mapjit = 1; return p; }
     }
 #endif
-#if defined(MAP_JIT)
+#if defined(MAP_JIT) && TARGET_OS_OSX
     {
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
         if (p != MAP_FAILED) return p;
     }
 #endif
+    /* macOS fallback and the iOS simulator: a writable mapping that is
+     * switched with mprotect. MAP_JIT is left out here because on Apple
+     * Silicon its pages follow the pthread JIT write-protect state. */
     void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }

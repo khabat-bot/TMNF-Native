@@ -10,6 +10,13 @@ final class JitArm64Tests: XCTestCase {
         let base = mem.assumingMemoryBound(to: UInt8.self)
         XCTAssertTrue(tmnf_core_init(base, UInt32(memSize)) != 0)
 
+#if targetEnvironment(simulator) && arch(arm64)
+        // The simulator runs on the Mac's arm64 memory rules (no debugger is
+        // needed for executable pages), so the JIT must be on here and this
+        // test must really exercise it in the CI simulator self-test.
+        XCTAssertNotEqual(x86_jit_arm64_available(), 0, "the arm64 simulator must run the JIT")
+#endif
+
         guard x86_jit_arm64_available() != 0 else {
             // Not arm64, or executable memory is not available (for example an
             // iOS build without a JIT entitlement). The interpreter runs unchanged.
