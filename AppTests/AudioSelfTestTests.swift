@@ -12,6 +12,17 @@ final class AudioSelfTestTests: XCTestCase {
         XCTAssertTrue(result.summary.contains("PASS"), result.summary)
         XCTAssertTrue(result.summary.contains("buffer="), result.summary)
         XCTAssertFalse(result.logLines.isEmpty, "audio log is empty")
+        // 0.16.8: ALC integer queries the game makes at startup must not raise
+        // ALC_INVALID_ENUM (0xA003), and the session must be set to Playback so
+        // the menu sound is audible with the ring/silent switch on.
+        XCTAssertTrue(result.alcOk, result.logLines.joined(separator: "\n"))
+        XCTAssertTrue(result.outputSetup, result.summary + "\n" + result.logLines.joined(separator: "\n"))
+        XCTAssertTrue(result.logLines.contains(where: { $0.contains("output setup:") && $0.contains("category=playback") }),
+                      result.logLines.joined(separator: "\n"))
+        XCTAssertFalse(result.logLines.contains(where: { $0.contains("ALC error") }),
+                       result.logLines.joined(separator: "\n"))
+        XCTAssertTrue(result.summary.contains("alc=ok"), result.summary)
+        XCTAssertTrue(result.summary.contains("output=playback"), result.summary)
         // 0.16.7: when AVAudioEngine is running the play must be accepted by
         // the backend (not fall back to silent mode because the player was
         // disconnected from a stopped engine).
@@ -22,6 +33,12 @@ final class AudioSelfTestTests: XCTestCase {
                            result.logLines.joined(separator: "\n"))
             XCTAssertFalse(result.logLines.contains(where: { $0.contains("play failed") }),
                            result.logLines.joined(separator: "\n"))
+            XCTAssertTrue(result.outputRunning, result.summary)
+            XCTAssertGreaterThan(result.outputRate, 0, result.summary)
+            XCTAssertGreaterThan(result.outputChannels, 0, result.summary)
+            XCTAssertTrue(result.logLines.contains(where: {
+                $0.contains("AVAudioEngine running:") && $0.contains("session=playback")
+            }), result.logLines.joined(separator: "\n"))
         }
         print(result.summary)
     }

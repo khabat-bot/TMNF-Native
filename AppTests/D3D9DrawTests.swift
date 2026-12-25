@@ -149,4 +149,22 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(captured.contains("Metal vertex shader pipeline"), captured)
         XCTAssertFalse(captured.contains("ShaderPipeline::slot_0"), captured)
     }
+
+    func testFixedPixelStageBindsTexturesSamplersAndAlphaTest() {
+        // 0.16.8: the fixed-function pixel stage evaluates D3D9 texture stage
+        // states over multiple stages, binds each stage's texture and sampler
+        // state, and discards fragments failing the alpha test.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_fixed_pixel_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 fixed pixel self-test PASS"), log)
+        XCTAssertTrue(log.contains("setup_ok=1"), log)
+        XCTAssertTrue(log.contains("tss_ok=1"), log)
+        XCTAssertTrue(log.contains("point_ok=1"), log)
+        XCTAssertTrue(log.contains("linear_ok=1"), log)
+        XCTAssertTrue(log.contains("alpha_ok=1"), log)
+    }
 }

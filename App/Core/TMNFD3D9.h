@@ -13,6 +13,8 @@ int tmnf_d3d9_device_dispatch_self_test(char *log, size_t log_cap);
  * vs_2_0 shader renders through Metal. */
 int tmnf_d3d9_shader_self_test(char *log, size_t log_cap);
 int tmnf_d3d9_menu_shader_self_test(char *log, size_t log_cap);
+/* 0.16.8: fixed-function pixel stage texture stage state, sampler and alpha test. */
+int tmnf_d3d9_fixed_pixel_self_test(char *log, size_t log_cap);
 void tmnf_d3d9_log_missing_summary(void);
 /* FPS cap for D3D9 Present pacing: 0 = uncapped. Set from tmnf.display.fpsCap. */
 void tmnf_d3d9_set_fps_cap(uint32_t fps);

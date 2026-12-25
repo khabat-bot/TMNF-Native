@@ -22,6 +22,31 @@ typedef struct TmnfMetalShaderTexture {
     uint32_t sampler_state;
 } TmnfMetalShaderTexture;
 
+/* 0.16.8: fixed-function pixel stage texture stage state (one stage). The
+ * fields mirror D3DTSS_* values so the Metal fragment shader can evaluate the
+ * D3D9 combiners without compiling a separate pipeline per state change. */
+#define TMNF_FIXED_MAX_STAGES 4
+
+typedef struct TmnfMetalFixedStage {
+    uint32_t has_texture;
+    uint32_t color_op;
+    uint32_t color_arg1;
+    uint32_t color_arg2;
+    uint32_t alpha_op;
+    uint32_t alpha_arg1;
+    uint32_t alpha_arg2;
+    uint32_t tci;
+} TmnfMetalFixedStage;
+
+typedef struct TmnfMetalFixedPixel {
+    float texture_factor[4];
+    float alpha_ref;
+    uint32_t stage_count;
+    uint32_t alpha_test;
+    uint32_t alpha_func;
+    TmnfMetalFixedStage stages[TMNF_FIXED_MAX_STAGES];
+} TmnfMetalFixedPixel;
+
 typedef struct TmnfMetalShaderPipeline {
     const char *vertex_msl;
     const char *fragment_msl; /* NULL = fixed-function pixel stage */
@@ -37,16 +62,14 @@ typedef struct TmnfMetalShaderPipeline {
     uint32_t fragment_sampler_mask;
     TmnfMetalShaderTexture vertex_textures[4];
     TmnfMetalShaderTexture fragment_textures[16];
+    TmnfMetalFixedPixel fixed_pixel;
 } TmnfMetalShaderPipeline;
 
 typedef struct TmnfMetalDrawCall {
     const TmnfMetalVertex *vertices;
     uint32_t vertex_count;
-    const uint8_t *texture_rgba;
-    uint32_t texture_width;
-    uint32_t texture_height;
-    uint32_t has_texture;
-    uint32_t sampler_state;
+    TmnfMetalShaderTexture fixed_textures[TMNF_FIXED_MAX_STAGES];
+    TmnfMetalFixedPixel fixed_pixel;
     float texture_factor[4];
     uint32_t blend_state;
     float viewport[4];

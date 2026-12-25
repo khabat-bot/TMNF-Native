@@ -230,6 +230,64 @@ final class D3DXRealTests: XCTestCase {
         }
     }
 
+    func testTgaDecodeInfoAndPixels() {
+        // 2x2 32-bit uncompressed TGA, bottom-left origin (descriptor 0x08).
+        var tga = [UInt8](repeating: 0, count: 18 + 16)
+        tga[2] = 2 // true-color
+        tga[7] = 0
+        tga[12] = 2; tga[14] = 2
+        tga[16] = 32; tga[17] = 0x08
+        // File order: bottom row (blue, red), top row (green, white).
+        let bgra: [(UInt8, UInt8, UInt8, UInt8)] = [
+            (255, 0, 0, 255), (0, 0, 255, 128),
+            (0, 255, 0, 255), (255, 255, 255, 255),
+        ]
+        for (i, p) in bgra.enumerated() {
+            let o = 18 + i * 4
+            tga[o] = p.0; tga[o + 1] = p.1; tga[o + 2] = p.2; tga[o + 3] = p.3
+        }
+        var info = TmnfD3dxImageInfo(width: 0, height: 0, depth: 0, mip_levels: 0,
+                                     format: 0, resource_type: 0, file_format: 0)
+        let ok = tga.withUnsafeBytes { bp in
+            tmnf_d3dx_get_image_info(bp.baseAddress, UInt32(tga.count), &info)
+        }
+        XCTAssertEqual(ok, 1)
+        XCTAssertEqual(info.width, 2); XCTAssertEqual(info.height, 2)
+        XCTAssertEqual(info.file_format, 6)
+        var dec: UnsafeMutablePointer<UInt8>? = nil
+        var w: UInt32 = 0, h: UInt32 = 0
+        XCTAssertEqual(tga.withUnsafeBytes { bp in
+            tmnf_d3dx_decode_image(bp.baseAddress, UInt32(tga.count), &dec, &w, &h)
+        }, 1)
+        XCTAssertEqual(w, 2); XCTAssertEqual(h, 2)
+        if let dp = dec {
+            // Top-left is green, top-right white, bottom-left blue, bottom-right red.
+            XCTAssertEqual(dp[0], 0); XCTAssertEqual(dp[1], 255); XCTAssertEqual(dp[2], 0); XCTAssertEqual(dp[3], 255)
+            XCTAssertEqual(dp[4], 255); XCTAssertEqual(dp[5], 255); XCTAssertEqual(dp[6], 255); XCTAssertEqual(dp[7], 255)
+            XCTAssertEqual(dp[8], 0); XCTAssertEqual(dp[9], 0); XCTAssertEqual(dp[10], 255); XCTAssertEqual(dp[11], 255)
+            XCTAssertEqual(dp[12], 255); XCTAssertEqual(dp[13], 0); XCTAssertEqual(dp[14], 0); XCTAssertEqual(dp[15], 128)
+            free(dp)
+        }
+
+        // 2x2 RLE TGA (image_type 10), top-left origin: one run of 2 white, then 2 raw (red, green).
+        var rle: [UInt8] = [0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 24, 0x20]
+        rle += [0x81, 255, 255, 255]
+        rle += [0x01, 0, 0, 255, 0, 255, 0]
+        var rdec: UnsafeMutablePointer<UInt8>? = nil
+        var rw: UInt32 = 0, rh: UInt32 = 0
+        XCTAssertEqual(rle.withUnsafeBytes { bp in
+            tmnf_d3dx_decode_image(bp.baseAddress, UInt32(rle.count), &rdec, &rw, &rh)
+        }, 1)
+        XCTAssertEqual(rw, 2); XCTAssertEqual(rh, 2)
+        if let dp = rdec {
+            XCTAssertEqual(dp[0], 255); XCTAssertEqual(dp[1], 255); XCTAssertEqual(dp[2], 255)
+            XCTAssertEqual(dp[4], 255); XCTAssertEqual(dp[5], 255); XCTAssertEqual(dp[6], 255)
+            XCTAssertEqual(dp[8], 255); XCTAssertEqual(dp[9], 0); XCTAssertEqual(dp[10], 0)
+            XCTAssertEqual(dp[12], 0); XCTAssertEqual(dp[13], 255); XCTAssertEqual(dp[14], 0)
+            free(dp)
+        }
+    }
+
     func testImageEncodeRoundTrips() {
         let rgba: [UInt8] = [255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255]
         for fmt: (UInt32, UInt32) in [(0, 0), (2, 2), (3, 3)] {

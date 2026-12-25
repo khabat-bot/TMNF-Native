@@ -193,6 +193,7 @@ typedef struct {
 } Win32Ws2Socket;
 static Win32Ws2Socket g_ws2_sockets[WIN32_WS2_MAX_SOCKETS];
 static uint32_t g_ws2_hostent_ptr = 0u;
+static double g_ws2_accept_log_ms = -1.0e9;
 static Win32Ws2Socket *ws2_find_socket(uint32_t h) {
     for (int i = 0; i < WIN32_WS2_MAX_SOCKETS; i++) {
         if (g_ws2_sockets[i].used && g_ws2_sockets[i].handle == h) return &g_ws2_sockets[i];
@@ -3973,8 +3974,16 @@ static int win_wsa_accept(CpuState *c) {
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; }
     else if (!s->listening) { g_wsa_last_error = WS2_WSAEINVAL; }
     else { g_wsa_last_error = WS2_WSAEWOULDBLOCK; }
-    log_append("WS2_32 accept(s=0x%X) -> INVALID_SOCKET (err=%u, nargs=3)\n",
-               arg(c, 0), g_wsa_last_error);
+    int log_it = 1;
+    if (g_wsa_last_error == WS2_WSAEWOULDBLOCK) {
+        double now = now_ms();
+        if (now - g_ws2_accept_log_ms >= 5000.0) g_ws2_accept_log_ms = now;
+        else log_it = 0;
+    }
+    if (log_it) {
+        log_append("WS2_32 accept(s=0x%X) -> INVALID_SOCKET (err=%u, nargs=3)\n",
+                   arg(c, 0), g_wsa_last_error);
+    }
     return win_ret(c, 3u, WS2_INVALID_SOCKET);
 }
 static int win_wsa_bind(CpuState *c) {
@@ -6632,6 +6641,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_wsa_ntoa_ptr = 0u;
     memset(g_ws2_sockets, 0, sizeof(g_ws2_sockets));
     g_ws2_hostent_ptr = 0u;
+    g_ws2_accept_log_ms = -1.0e9;
     g_gdi_bits_ptr = 0u;
     g_gdi_bits_size = 0u;
     g_missing_total = 0;
@@ -7890,6 +7900,8 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     uint32_t th_cleanup = tmnf_win32_register_import("WS2_32.dll", "#116");
     uint32_t th_socket = tmnf_win32_register_import("WS2_32.dll", "#23");
     uint32_t th_bind = tmnf_win32_register_import("WS2_32.dll", "#2");
+    uint32_t th_listen = tmnf_win32_register_import("WS2_32.dll", "#13");
+    uint32_t th_accept = tmnf_win32_register_import("WS2_32.dll", "#1");
     uint32_t th_close = tmnf_win32_register_import("WS2_32.dll", "#3");
     uint32_t th_gethost = tmnf_win32_register_import("WS2_32.dll", "#52");
     uint32_t th_hostname = tmnf_win32_register_import("WS2_32.dll", "#57");
@@ -7928,6 +7940,14 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     gw8(sa + 4u, 127u); gw8(sa + 7u, 1u);
     args[0] = sock; args[1] = sa; args[2] = 16u;
     uint32_t bind_ret = win_self_call(&c, th_bind, args, 3);
+    args[0] = sock; args[1] = 4u;
+    uint32_t listen_ret = win_self_call(&c, th_listen, args, 2);
+    uint32_t accept_ret = 0u, accept_err = 0u;
+    for (int i = 0; i < 64; i++) {
+        args[0] = sock; args[1] = 0u; args[2] = 0u;
+        accept_ret = win_self_call(&c, th_accept, args, 3);
+        accept_err = win_self_call(&c, th_last_error, NULL, 0);
+    }
     uint32_t phost = 0x00090300u;
     memset(temp + phost, 0xAA, 64u);
     args[0] = phost; args[1] = 64u;
@@ -7968,6 +7988,7 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
                 cleanup_again == 0xFFFFFFFFu &&
                 sock != 0u && sock != 0xFFFFFFFFu && last_err == 0u &&
                 bind_ret == 0u && close_ret == 0u &&
+                listen_ret == 0u && accept_ret == 0xFFFFFFFFu && accept_err == 10035u &&
                 host_ret != 0u && hostent_ok && hostname_ok &&
                 htons_ret == 0x3412u &&
                 htonl_ret == 0x78563412u) ? 1 : 0;
@@ -7976,11 +7997,11 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
                  "WS2 self-test %s: WSAStartup=%u v=%04X/%04X desc=\"%s\" status=\"%s\" "
                  "maxSockets=%u maxUdp=%u vendor=%u cleared=%d WSACleanup=%u again=0x%08X "
                  "esp_ok=%d socket=0x%08X lastError=%u bind=%u close=%u gethostbyname=0x%08X "
-                 "hostent_ok=%d hostname_ok=%d htons=0x%04X htonl=0x%08X",
+                 "hostent_ok=%d hostname_ok=%d htons=0x%04X htonl=0x%08X listen=%u accept=0x%08X accept_err=%u",
                  pass ? "PASS" : "FAIL", startup_ret, wVersion, wHigh, desc, status,
                  maxSockets, maxUdp, vendor, cleared, cleanup_ret, cleanup_again,
                  esp_ok, sock, last_err, bind_ret, close_ret, host_ret, hostent_ok,
-                 hostname_ok, htons_ret, htonl_ret);
+                 hostname_ok, htons_ret, htonl_ret, listen_ret, accept_ret, accept_err);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;

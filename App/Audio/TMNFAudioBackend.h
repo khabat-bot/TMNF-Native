@@ -22,6 +22,10 @@ typedef struct TmnfAudioClip {
 
 int tmnf_audio_backend_start(void);
 int tmnf_audio_backend_is_running(void);
+/* 0.16.8: output session/format check for the audio self-test. Returns 1 when
+ * the session category is Playback. */
+int tmnf_audio_backend_output_setup(int *running, char *category, size_t cap,
+                                    double *rate, unsigned *channels);
 void tmnf_audio_backend_shutdown(void);
 
 void tmnf_audio_backend_destroy_source(uint32_t source_id);

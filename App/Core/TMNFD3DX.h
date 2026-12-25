@@ -53,8 +53,9 @@ void tmnf_d3dx_plane_transform(const float plane[4], const float matrix[16], flo
 
 /* Image header parsing and decoding. Supported files: BMP (8/24/32-bit),
  * PNG (8-bit color types 0/2/3/4/6), baseline JPEG, DDS (DXT1/3/5 and
- * uncompressed). Decode writes tightly packed RGBA8 pixels. Returns 1 on
- * success. The caller frees *rgba. */
+ * uncompressed), TGA (true-color, grayscale, colormapped; raw and RLE).
+ * Decode writes tightly packed RGBA8 pixels. Returns 1 on success. The caller
+ * frees *rgba. */
 int tmnf_d3dx_get_image_info(const void *data, uint32_t size, TmnfD3dxImageInfo *info);
 int tmnf_d3dx_decode_image(const void *data, uint32_t size, uint8_t **rgba,
                            uint32_t *width, uint32_t *height);

@@ -66,7 +66,46 @@ const TmnfAudioSelfTestResult *tmnf_audio_self_test_run(void) {
     }
 
     int engine = tmnf_audio_engine_running();
-    int passed = (current && bufferOk && sourceOk && playingOk) ? 1 : 0;
+
+    /* 0.16.8: query every standard ALC integer attribute the game asks for
+     * at startup; ALC_INVALID_ENUM here was logged as ALC error 0xA003. */
+    int alc_ok = 1;
+    if (device) {
+        (void)alcGetError(device);
+        static const ALCenum kAlcParams[] = {
+            ALC_MAJOR_VERSION, ALC_MINOR_VERSION, ALC_FREQUENCY, ALC_REFRESH,
+            ALC_SYNC, ALC_MONO_SOURCES, ALC_STEREO_SOURCES, ALC_CAPTURE_SAMPLES,
+        };
+        for (size_t i = 0u; i < sizeof(kAlcParams) / sizeof(kAlcParams[0]); i++) {
+            ALCint v = -1;
+            alcGetIntegerv(device, kAlcParams[i], 1, &v);
+            if (alcGetError(device) != ALC_NO_ERROR) alc_ok = 0;
+        }
+        ALCint attrs_size = 0;
+        ALCint attrs[8];
+        for (int i = 0; i < 8; i++) attrs[i] = 0;
+        alcGetIntegerv(device, ALC_ATTRIBUTES_SIZE, 1, &attrs_size);
+        if (alcGetError(device) != ALC_NO_ERROR) alc_ok = 0;
+        ALCsizei asz = (attrs_size > 0 && attrs_size <= 8) ? attrs_size : 7;
+        alcGetIntegerv(device, ALC_ALL_ATTRIBUTES, asz, attrs);
+        if (alcGetError(device) != ALC_NO_ERROR) alc_ok = 0;
+    } else {
+        alc_ok = 0;
+    }
+
+    int output_running = 0;
+    char output_category[32];
+    output_category[0] = '\0';
+    double output_rate = 0.0;
+    unsigned output_channels = 0u;
+    int output_setup = tmnf_audio_backend_output_setup(&output_running, output_category,
+                                                       sizeof(output_category),
+                                                       &output_rate, &output_channels);
+    tmnf_audio_logf("[audio] output setup: category=%s engine=%s rate=%.0f channels=%u alc_ok=%d\n",
+                    output_category[0] ? output_category : "unknown",
+                    output_running ? "running" : "silent", output_rate, output_channels, alc_ok);
+
+    int passed = (current && bufferOk && sourceOk && playingOk && alc_ok) ? 1 : 0;
     free(pcm);
 
     g_self_test.passed = passed;
@@ -77,11 +116,17 @@ const TmnfAudioSelfTestResult *tmnf_audio_self_test_run(void) {
     g_self_test.format = AL_FORMAT_MONO16;
     g_self_test.duration_seconds = (double)samples / (double)rate;
     g_self_test.engine_running = engine;
+    g_self_test.output_setup = output_setup;
+    g_self_test.output_running = output_running;
+    g_self_test.output_rate = output_rate;
+    g_self_test.output_channels = output_channels;
+    g_self_test.alc_ok = alc_ok;
     snprintf(g_self_test.summary, sizeof(g_self_test.summary),
-             "Audio %s: buffer=%u samples=%u format=%s rate=%u duration=%.3fs engine=%s",
+             "Audio %s: buffer=%u samples=%u format=%s rate=%u duration=%.3fs engine=%s alc=%s output=%s",
              passed ? "PASS" : "FAIL", (unsigned)buffer, (unsigned)samples,
              tmnf_audio_format_name(AL_FORMAT_MONO16), (unsigned)rate,
-             (double)samples / (double)rate, engine ? "running" : "silent");
+             (double)samples / (double)rate, engine ? "running" : "silent",
+             alc_ok ? "ok" : "error", output_setup ? "playback" : "other");
     tmnf_audio_logf("[audio] self test %s\n", g_self_test.summary);
 
     /* Clean up so the app starts with a clean audio state. */

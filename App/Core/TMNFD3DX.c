@@ -4393,6 +4393,98 @@ static int d3dx_dds_info(const uint8_t *d, uint32_t n, TmnfD3dxImageInfo *info) 
     return 1;
 }
 
+/* 0.16.8: TGA (Truevision) support. The game's menu background is
+ * BackgroundLocalDayTime.tga; without a TGA decoder D3DXCreateTextureFromFileExA
+ * returned D3DXERR_INVALIDDATA and the background quad kept a stale texture. */
+typedef struct {
+    uint32_t id_len;
+    uint32_t cmap_type;
+    uint32_t image_type;
+    uint32_t cmap_first;
+    uint32_t cmap_len;
+    uint32_t cmap_entry_bits;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_bits;
+    uint32_t descriptor;
+    uint32_t cmap_off;
+    uint32_t data_off;
+    int is_rle;
+    int is_gray;
+    int is_cmap;
+} D3dxTgaHeader;
+
+static int d3dx_tga_parse(const uint8_t *d, uint32_t n, D3dxTgaHeader *h) {
+    if (!d || n < 18u || !h) return 0;
+    memset(h, 0, sizeof(*h));
+    h->id_len = d[0];
+    h->cmap_type = d[1];
+    h->image_type = d[2];
+    h->cmap_first = d3dx_rd16le(d + 3u);
+    h->cmap_len = d3dx_rd16le(d + 5u);
+    h->cmap_entry_bits = d[7];
+    h->width = d3dx_rd16le(d + 12u);
+    h->height = d3dx_rd16le(d + 14u);
+    h->pixel_bits = d[16];
+    h->descriptor = d[17];
+    if (h->cmap_type > 1u) return 0;
+    if (h->image_type != 1u && h->image_type != 2u && h->image_type != 3u &&
+        h->image_type != 9u && h->image_type != 10u && h->image_type != 11u) return 0;
+    h->is_cmap = (h->image_type == 1u || h->image_type == 9u);
+    h->is_gray = (h->image_type == 3u || h->image_type == 11u);
+    h->is_rle = (h->image_type >= 9u);
+    if (h->width == 0u || h->height == 0u || h->width > 8192u || h->height > 8192u) return 0;
+    if ((uint64_t)h->width * (uint64_t)h->height > 64ULL * 1024ULL * 1024ULL) return 0;
+    if (h->pixel_bits != 8u && h->pixel_bits != 15u && h->pixel_bits != 16u &&
+        h->pixel_bits != 24u && h->pixel_bits != 32u) return 0;
+    if (h->is_gray) {
+        if (h->pixel_bits != 8u || h->cmap_type != 0u) return 0;
+    } else if (!h->is_cmap && h->pixel_bits == 8u) {
+        return 0;
+    }
+    if (h->is_cmap) {
+        if (h->cmap_type != 1u || h->cmap_len == 0u) return 0;
+        if (h->pixel_bits != 8u && h->pixel_bits != 16u) return 0;
+        if (h->cmap_entry_bits != 15u && h->cmap_entry_bits != 16u &&
+            h->cmap_entry_bits != 24u && h->cmap_entry_bits != 32u) return 0;
+    }
+    uint64_t cmap_bytes = 0u;
+    if (h->cmap_type == 1u && h->cmap_len > 0u) {
+        if (h->cmap_entry_bits != 15u && h->cmap_entry_bits != 16u &&
+            h->cmap_entry_bits != 24u && h->cmap_entry_bits != 32u) return 0;
+        cmap_bytes = (uint64_t)h->cmap_len * ((h->cmap_entry_bits + 7u) / 8u);
+    }
+    uint64_t cmap_off = 18u + (uint64_t)h->id_len;
+    uint64_t data_off = cmap_off + cmap_bytes;
+    if (data_off > (uint64_t)n) return 0;
+    h->cmap_off = (uint32_t)cmap_off;
+    h->data_off = (uint32_t)data_off;
+    uint32_t bpp = (h->pixel_bits + 7u) / 8u;
+    if (h->is_rle) {
+        if (data_off >= (uint64_t)n) return 0;
+    } else {
+        uint64_t need = data_off + (uint64_t)h->width * (uint64_t)h->height * bpp;
+        if (need > (uint64_t)n) return 0;
+    }
+    return 1;
+}
+
+static int d3dx_tga_info(const uint8_t *d, uint32_t n, TmnfD3dxImageInfo *info) {
+    D3dxTgaHeader h;
+    if (!d3dx_tga_parse(d, n, &h)) return 0;
+    int has_alpha = (h.pixel_bits == 32u && (h.descriptor & 0x0Fu) != 0u) ||
+                    (h.pixel_bits == 16u && (h.descriptor & 0x01u) != 0u) ||
+                    (h.is_cmap && h.cmap_entry_bits == 32u && (h.descriptor & 0x0Fu) != 0u);
+    info->width = h.width;
+    info->height = h.height;
+    info->depth = 1u;
+    info->mip_levels = 1u;
+    info->format = has_alpha ? D3DX_FMT_A8R8G8B8 : D3DX_FMT_X8R8G8B8;
+    info->resource_type = 3u;
+    info->file_format = 6u; /* D3DXIMAGE_FILEFORMAT_TGA */
+    return 1;
+}
+
 int tmnf_d3dx_get_image_info(const void *data, uint32_t size, TmnfD3dxImageInfo *info) {
     if (!data || size < 4u || !info) return 0;
     const uint8_t *d = (const uint8_t *)data;
@@ -4401,6 +4493,7 @@ int tmnf_d3dx_get_image_info(const void *data, uint32_t size, TmnfD3dxImageInfo 
     if (d3dx_bmp_info(d, size, info)) return 1;
     if (d3dx_jpg_info(d, size, info)) return 1;
     if (d3dx_dds_info(d, size, info)) return 1;
+    if (d3dx_tga_info(d, size, info)) return 1;
     return 0;
 }
 
@@ -5127,6 +5220,104 @@ static int d3dx_decode_dds(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
     return 1;
 }
 
+static void d3dx_tga_color_to_rgba(const uint8_t *p, uint32_t bits, uint32_t alpha_bits,
+                                   uint8_t out[4]) {
+    if (bits == 32u) {
+        out[0] = p[2]; out[1] = p[1]; out[2] = p[0];
+        out[3] = alpha_bits ? p[3] : 255u;
+    } else if (bits == 24u) {
+        out[0] = p[2]; out[1] = p[1]; out[2] = p[0]; out[3] = 255u;
+    } else if (bits == 16u || bits == 15u) {
+        uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+        uint32_t b = v & 0x1Fu, g = (v >> 5) & 0x1Fu, r = (v >> 10) & 0x1Fu;
+        out[0] = (uint8_t)((r * 255u) / 31u);
+        out[1] = (uint8_t)((g * 255u) / 31u);
+        out[2] = (uint8_t)((b * 255u) / 31u);
+        out[3] = (bits == 16u && alpha_bits == 1u) ? (((v >> 15) & 1u) ? 255u : 0u) : 255u;
+    } else {
+        out[0] = p[0]; out[1] = p[0]; out[2] = p[0]; out[3] = 255u;
+    }
+}
+
+static int d3dx_tga_decode_one(const uint8_t *p, const D3dxTgaHeader *h,
+                               const uint8_t *pal, uint32_t pal_entry_bytes,
+                               uint8_t out[4]) {
+    uint32_t alpha_bits = h->descriptor & 0x0Fu;
+    if (h->is_cmap) {
+        uint32_t idx = (h->pixel_bits == 16u) ? (uint32_t)d3dx_rd16le(p) : p[0];
+        if (idx < h->cmap_first || idx - h->cmap_first >= h->cmap_len) return 0;
+        const uint8_t *pe = pal + (size_t)(idx - h->cmap_first) * pal_entry_bytes;
+        uint32_t pe_alpha = (h->cmap_entry_bits == 32u && alpha_bits != 0u) ? 8u : 0u;
+        d3dx_tga_color_to_rgba(pe, h->cmap_entry_bits, pe_alpha, out);
+    } else if (h->is_gray) {
+        d3dx_tga_color_to_rgba(p, 8u, 0u, out);
+    } else {
+        d3dx_tga_color_to_rgba(p, h->pixel_bits, alpha_bits, out);
+    }
+    return 1;
+}
+
+static void d3dx_tga_store(uint8_t *out, const D3dxTgaHeader *h, uint32_t pos,
+                           const uint8_t rgba[4]) {
+    uint32_t x = pos % h->width;
+    uint32_t y = pos / h->width;
+    uint32_t dx = (h->descriptor & 0x10u) ? (h->width - 1u - x) : x;
+    uint32_t dy = (h->descriptor & 0x20u) ? y : (h->height - 1u - y);
+    memcpy(out + ((size_t)dy * h->width + dx) * 4u, rgba, 4u);
+}
+
+static int d3dx_decode_tga(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
+                           uint32_t *w_out, uint32_t *h_out) {
+    D3dxTgaHeader h;
+    if (!d3dx_tga_parse(d, n, &h)) return 0;
+    uint32_t bpp = (h.pixel_bits + 7u) / 8u;
+    uint32_t pal_entry_bytes = (h.cmap_entry_bits + 7u) / 8u;
+    const uint8_t *pal = (h.cmap_type == 1u && h.cmap_len > 0u) ? (d + h.cmap_off) : NULL;
+    uint64_t total = (uint64_t)h.width * (uint64_t)h.height;
+    uint8_t *out = (uint8_t *)malloc((size_t)total * 4u);
+    if (!out) return 0;
+    uint8_t pix[4];
+    if (!h.is_rle) {
+        for (uint64_t i = 0u; i < total; i++) {
+            const uint8_t *p = d + h.data_off + (size_t)i * bpp;
+            if (pal) {
+                if (!d3dx_tga_decode_one(p, &h, pal, pal_entry_bytes, pix)) { free(out); return 0; }
+            } else if (!d3dx_tga_decode_one(p, &h, NULL, pal_entry_bytes, pix)) {
+                free(out); return 0;
+            }
+            d3dx_tga_store(out, &h, (uint32_t)i, pix);
+        }
+    } else {
+        uint32_t off = h.data_off;
+        uint64_t pos = 0u;
+        while (pos < total) {
+            if (off >= n) { free(out); return 0; }
+            uint8_t pkt = d[off++];
+            uint32_t count = (uint32_t)(pkt & 0x7Fu) + 1u;
+            if (pos + count > total) { free(out); return 0; }
+            if (pkt & 0x80u) {
+                if ((uint64_t)off + bpp > (uint64_t)n) { free(out); return 0; }
+                const uint8_t *p = d + off;
+                off += bpp;
+                if (!d3dx_tga_decode_one(p, &h, pal, pal_entry_bytes, pix)) { free(out); return 0; }
+                for (uint32_t k = 0u; k < count; k++) d3dx_tga_store(out, &h, (uint32_t)pos++, pix);
+            } else {
+                if ((uint64_t)off + (uint64_t)count * bpp > (uint64_t)n) { free(out); return 0; }
+                for (uint32_t k = 0u; k < count; k++) {
+                    const uint8_t *p = d + off;
+                    off += bpp;
+                    if (!d3dx_tga_decode_one(p, &h, pal, pal_entry_bytes, pix)) { free(out); return 0; }
+                    d3dx_tga_store(out, &h, (uint32_t)pos++, pix);
+                }
+            }
+        }
+    }
+    *rgba_out = out;
+    *w_out = h.width;
+    *h_out = h.height;
+    return 1;
+}
+
 int tmnf_d3dx_decode_image(const void *data, uint32_t size, uint8_t **rgba,
                            uint32_t *width, uint32_t *height) {
     if (!data || size < 4u || !rgba || !width || !height) return 0;
@@ -5135,6 +5326,7 @@ int tmnf_d3dx_decode_image(const void *data, uint32_t size, uint8_t **rgba,
     if (d3dx_bmp_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_bmp(d, size, rgba, width, height);
     if (d3dx_jpg_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_jpg(d, size, rgba, width, height);
     if (d3dx_dds_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_dds(d, size, rgba, width, height);
+    if (d3dx_tga_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_tga(d, size, rgba, width, height);
     return 0;
 }
 
@@ -6374,6 +6566,7 @@ static uint32_t d3dx_guest_texture_from_mem(const uint32_t *a, uint32_t device,
     uint32_t req_w = a[3], req_h = a[4], levels = a[5];
     uint32_t usage = a[6], format = a[7], pool = a[8];
     uint32_t pp = a[14];
+    if (pp) d3dx_gw32(pp, 0u);
     if (!device || !data_ptr || size < 4u) return D3DX_HR_D3DERR_INVALIDCALL;
     if (!d3dx_guest_ok(data_ptr, size)) return D3DX_HR_D3DXERR_INVALIDDATA;
     uint8_t *rgba = NULL;
@@ -7671,8 +7864,9 @@ uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int na
         strcmp(name, "D3DXCreateTextureFromFileExW") == 0) {
         int wide = (name[strlen(name) - 1u] == 'W');
         uint8_t *data = NULL; uint32_t size = 0u;
-        uint32_t hr = d3dx_guest_load_file(D3DX_ARG(1), wide, &data, &size);
         uint32_t pp = D3DX_ARG(13);
+        if (pp) d3dx_gw32(pp, 0u);
+        uint32_t hr = d3dx_guest_load_file(D3DX_ARG(1), wide, &data, &size);
         if (hr != 0u) {
             if (log && log_cap) d3dx_log_append(log, log_cap, "(file=0x%08X) -> D3DXERR_INVALIDDATA", D3DX_ARG(1));
             return hr;
@@ -7694,8 +7888,9 @@ uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int na
         strcmp(name, "D3DXCreateTextureFromFileW") == 0) {
         int wide = (name[strlen(name) - 1u] == 'W');
         uint8_t *data = NULL; uint32_t size = 0u;
-        uint32_t hr = d3dx_guest_load_file(D3DX_ARG(1), wide, &data, &size);
         uint32_t pp = D3DX_ARG(2);
+        if (pp) d3dx_gw32(pp, 0u);
+        uint32_t hr = d3dx_guest_load_file(D3DX_ARG(1), wide, &data, &size);
         if (hr != 0u) {
             if (log && log_cap) d3dx_log_append(log, log_cap, "(file=0x%08X) -> D3DXERR_INVALIDDATA", D3DX_ARG(1));
             return hr;
