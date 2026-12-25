@@ -3005,6 +3005,18 @@ static void d3d9_log_draw_index(const D3D9DrawCtx *ctx, uint32_t idx, uint32_t v
                  idx, ctx->pos_min[0], ctx->pos_max[0], ctx->pos_min[1], ctx->pos_max[1],
                  ctx->uv_min[0], ctx->uv_max[0], ctx->uv_min[1], ctx->uv_max[1]);
     }
+    {
+        const D3D9VertexLayout *L = &ctx->lay;
+        log_line("D3D9 draw #%u layout: pos=%d/%d/%d nrm=%d/%d/%d col=%d/%d/%d t0=%d/%d/%d t1=%d/%d/%d "
+                 "tci=(0x%X,0x%X,0x%X) ttf=(0x%X,0x%X,0x%X)\n",
+                 idx, L->pos.valid, L->pos.stream, L->pos.type,
+                 L->normal.valid, L->normal.stream, L->normal.type,
+                 L->color.valid, L->color.stream, L->color.type,
+                 L->tex[0].valid, L->tex[0].stream, L->tex[0].type,
+                 L->tex[1].valid, L->tex[1].stream, L->tex[1].type,
+                 ctx->stage_tci_raw[0], ctx->stage_tci_raw[1], ctx->stage_tci_raw[2],
+                 ctx->stage_ttf_raw[0], ctx->stage_ttf_raw[1], ctx->stage_ttf_raw[2]);
+    }
 }
 
 static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
