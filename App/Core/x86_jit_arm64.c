@@ -3872,7 +3872,7 @@ static int fuzz_gen(uint8_t *p, int cap) {
     int n = 0;
     int cnt = 8 + (int)(fz() % 24u);
     for (int i = 0; i < cnt && n + 40 < cap; i++) {
-        uint32_t k = fz() % 32u;
+        uint32_t k = fz() % 43u;
         int a = fzr(), b = fzr();
         uint8_t modrm = (uint8_t)(0xC0 | (b << 3) | a);
         uint32_t imm = fz();
@@ -3914,6 +3914,33 @@ static int fuzz_gen(uint8_t *p, int cap) {
             case 30: p[n++] = (uint8_t)(0x70 + (fz() % 16u)); p[n++] = 0x00; break; /* jcc +0 */
             case 31: p[n++] = 0x0F; p[n++] = (uint8_t)(0x80 + (fz() % 16u));
                      p[n++] = 0; p[n++] = 0; p[n++] = 0; p[n++] = 0; break;      /* jcc rel32 +0 */
+            case 32: p[n++] = alu32[fz() % 6u];
+                     p[n++] = (uint8_t)(0x44 | ((uint32_t)b << 3));
+                     p[n++] = 0x24; p[n++] = disp; break;                        /* alu [esp+disp], r32 */
+            case 33: {
+                static const uint8_t alu32r[6] = { 0x03, 0x0B, 0x23, 0x2B, 0x33, 0x3B };
+                p[n++] = alu32r[fz() % 6u];
+                p[n++] = (uint8_t)(0x44 | ((uint32_t)a << 3));
+                p[n++] = 0x24; p[n++] = disp; break;                        /* alu r32, [esp+disp] */
+            }
+            case 34: p[n++] = 0x83; p[n++] = (uint8_t)(0xC0 | ((fz() % 8u) << 3) | (uint32_t)a);
+                     p[n++] = (uint8_t)fz(); break;                             /* alu r32, imm8 */
+            case 35: p[n++] = 0x81; p[n++] = (uint8_t)(0xC0 | ((fz() % 8u) << 3) | (uint32_t)a);
+                     fz_w32(p, &n, imm); break;                                 /* alu r32, imm32 */
+            case 36: if (fz() & 1u) { p[n++] = 0x6A; p[n++] = (uint8_t)fz(); }
+                     else { p[n++] = 0x68; fz_w32(p, &n, imm); } break;         /* push imm */
+            case 37: p[n++] = 0xC7; p[n++] = 0x44; p[n++] = 0x24; p[n++] = disp;
+                     fz_w32(p, &n, imm); break;                                 /* mov [esp+disp], imm32 */
+            case 38: p[n++] = 0xFF; p[n++] = (uint8_t)(0x44 | ((fz() & 1u) << 3));
+                     p[n++] = 0x24; p[n++] = disp; break;                       /* inc/dec [esp+disp] */
+            case 39: p[n++] = 0x0F; p[n++] = 0xB6; p[n++] = (uint8_t)(0x44 | ((uint32_t)a << 3));
+                     p[n++] = 0x24; p[n++] = disp; break;                       /* movzx r32, byte [esp+disp] */
+            case 40: p[n++] = 0x88; p[n++] = (uint8_t)(0x44 | ((uint32_t)a << 3));
+                     p[n++] = 0x24; p[n++] = disp; break;                       /* mov [esp+disp], r8 */
+            case 41: p[n++] = 0x0F; p[n++] = (uint8_t)(0x40 + (fz() % 16u));
+                     p[n++] = (uint8_t)(0x44 | ((uint32_t)a << 3)); p[n++] = 0x24; p[n++] = disp; break;
+            case 42: p[n++] = 0xC7; p[n++] = (uint8_t)(0xC0 | (uint32_t)a);
+                     fz_w32(p, &n, imm); break;                                 /* mov r32, imm32 */
         }
     }
     p[n++] = 0xF4;
