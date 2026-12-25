@@ -1443,6 +1443,18 @@ static int win_post_quit(CpuState *c) {
     log_append("[diag] PostQuitMessage from eip=0x%08X esp=0x%08X stack=%08X %08X %08X %08X %08X %08X %08X %08X\n",
                caller, esp, gr32(esp), gr32(esp + 4u), gr32(esp + 8u), gr32(esp + 12u),
                gr32(esp + 16u), gr32(esp + 20u), gr32(esp + 24u), gr32(esp + 28u));
+    if (g_tmnf_guest_base && caller >= 16u && (uint64_t)caller + 8u < (uint64_t)g_tmnf_guest_size) {
+        char b[80];
+        int o = 0;
+        static const char hx[] = "0123456789ABCDEF";
+        for (int i = -16; i < 8; i++) {
+            uint8_t v = g_tmnf_guest_base[caller + (uint32_t)i];
+            b[o++] = hx[v >> 4]; b[o++] = hx[v & 15]; b[o++] = ' ';
+        }
+        b[o] = '\0';
+        log_append("[diag] caller code -16..+8: %s\n", b);
+    }
+    tmnf_win32_log_summary();
     g_quit_posted = 1;
     g_quit_delivered = 0;
     return win_ret(c, 1u, 0u);
