@@ -211,10 +211,10 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
  * Device state, vertex/index buffers, textures, transforms, draw collection.
  * ------------------------------------------------------------------------ */
 
-#define D3D9_MAX_TEX     256
+#define D3D9_MAX_TEX     512
 #define D3D9_MAX_VB      128
 #define D3D9_MAX_IB      64
-#define D3D9_MAX_SURF    128
+#define D3D9_MAX_SURF    512
 #define D3D9_MAX_VDECL   64
 #define D3D9_MAX_VS      64
 #define D3D9_MAX_PS      64
@@ -252,6 +252,10 @@ typedef struct {
     uint32_t rgba_w, rgba_h;
     /* 0.16.10: bumped on every decode so the Metal texture cache refreshes. */
     uint32_t rgba_revision;
+    /* 0.16.11: D3DX loaded this texture into an RGBA override; texture_ensure_rgba
+     * returns that buffer instead of decoding the raw (possibly compressed) data. */
+    int rgba_override;
+    char name[64];
 } D3D9Texture;
 
 typedef struct {
@@ -276,6 +280,12 @@ typedef struct {
     int dirty;
     int is_backbuffer;
     int is_depth;
+    /* 0.16.11: RGBA override stored by D3DXLoadSurface* (also copied to the
+     * owning texture), plus the name of the file last loaded into it. */
+    uint8_t *rgba;
+    uint32_t rgba_w, rgba_h;
+    int rgba_override;
+    char name[64];
 } D3D9Surface;
 
 typedef struct {
@@ -429,6 +439,14 @@ static uint32_t g_d3d9_rgba_revision_seq = 0;
 static int g_d3d9_material_logged = 0;
 static int g_d3d9_shader_draw_logs = 0;
 static int g_d3d9_shader_draw_warned = 0;
+static int g_d3d9_draw_state_logs = 0;
+static int g_d3d9_tex_set_logs = 0;
+static int g_d3d9_surface_load_logs = 0;
+static int g_d3d9_last_ds_valid = 0;
+static uint32_t g_d3d9_last_ds_vs = 0u, g_d3d9_last_ds_ps = 0u;
+static uint32_t g_d3d9_last_ds_tex = 0u, g_d3d9_last_ds_fmt = 0u;
+static uint32_t g_d3d9_last_ds_stages = 0u, g_d3d9_last_ds_cop = 0u;
+static uint32_t g_d3d9_last_ds_rev = 0u;
 
 static char g_d3d9_missing_names[D3D9_MAX_MISSING_NAMES][64];
 static uint32_t g_d3d9_missing_counts[D3D9_MAX_MISSING_NAMES];
@@ -486,21 +504,27 @@ static uint32_t bytes_per_pixel_fmt(uint32_t fmt) {
     }
 }
 
-static uint32_t surface_byte_size(uint32_t w, uint32_t h, uint32_t fmt) {
+static uint32_t d3d9_surface_byte_size(uint32_t w, uint32_t h, uint32_t fmt) {
     if (w == 0u) w = 1u;
     if (h == 0u) h = 1u;
     if (fmt == 0x31545844u) return ((w + 3u) >> 2) * ((h + 3u) >> 2) * 8u;
-    if (fmt == 0x33545844u || fmt == 0x35545844u || fmt == 0x32495441u) return ((w + 3u) >> 2) * ((h + 3u) >> 2) * 16u;
+    if (fmt == 0x33545844u || fmt == 0x35545844u || fmt == 0x32495441u ||
+        fmt == 0x32545844u || fmt == 0x34545844u) {
+        return ((w + 3u) >> 2) * ((h + 3u) >> 2) * 16u;
+    }
     uint64_t sz = (uint64_t)w * (uint64_t)h * bytes_per_pixel_fmt(fmt);
     if (sz > 96ULL * 1024ULL * 1024ULL) sz = 96ULL * 1024ULL * 1024ULL;
     if (sz < 16ULL) sz = 16ULL;
     return (uint32_t)sz;
 }
 
-static uint32_t surface_row_pitch(uint32_t w, uint32_t fmt) {
+static uint32_t d3d9_surface_row_pitch(uint32_t w, uint32_t fmt) {
     if (w == 0u) w = 1u;
     if (fmt == 0x31545844u) return ((w + 3u) >> 2) * 8u;
-    if (fmt == 0x33545844u || fmt == 0x35545844u || fmt == 0x32495441u) return ((w + 3u) >> 2) * 16u;
+    if (fmt == 0x33545844u || fmt == 0x35545844u || fmt == 0x32495441u ||
+        fmt == 0x32545844u || fmt == 0x34545844u) {
+        return ((w + 3u) >> 2) * 16u;
+    }
     return w * bytes_per_pixel_fmt(fmt);
 }
 
@@ -638,6 +662,9 @@ static void d3d9_free_resources(void) {
     for (int i = 0; i < D3D9_MAX_TEX; i++) {
         if (g_d3d9_tex[i].rgba) { free(g_d3d9_tex[i].rgba); g_d3d9_tex[i].rgba = NULL; }
     }
+    for (int i = 0; i < D3D9_MAX_SURF; i++) {
+        if (g_d3d9_surf[i].rgba) { free(g_d3d9_surf[i].rgba); g_d3d9_surf[i].rgba = NULL; }
+    }
     for (int i = 0; i < D3D9_MAX_VS; i++) {
         if (g_d3d9_vs[i].msl) { free(g_d3d9_vs[i].msl); g_d3d9_vs[i].msl = NULL; }
     }
@@ -667,6 +694,17 @@ static void d3d9_free_resources(void) {
     g_d3d9_shader_draw_logs = 0;
     g_d3d9_shader_draw_warned = 0;
     g_d3d9_material_logged = 0;
+    g_d3d9_draw_state_logs = 0;
+    g_d3d9_tex_set_logs = 0;
+    g_d3d9_surface_load_logs = 0;
+    g_d3d9_last_ds_valid = 0;
+    g_d3d9_last_ds_vs = 0u;
+    g_d3d9_last_ds_ps = 0u;
+    g_d3d9_last_ds_tex = 0u;
+    g_d3d9_last_ds_fmt = 0u;
+    g_d3d9_last_ds_stages = 0u;
+    g_d3d9_last_ds_cop = 0u;
+    g_d3d9_last_ds_rev = 0u;
 }
 
 static void d3d9_reset_state(void) {
@@ -799,8 +837,8 @@ static uint32_t d3d9_create_texture_resource(uint32_t w, uint32_t h, uint32_t re
     t->levels = levels;
     t->usage = usage;
     t->pool = pool;
-    t->pitch = surface_row_pitch(w, fmt);
-    t->byte_size = surface_byte_size(w, h, fmt);
+    t->pitch = d3d9_surface_row_pitch(w, fmt);
+    t->byte_size = d3d9_surface_byte_size(w, h, fmt);
     t->data_ptr = d3d9_guest_alloc(t->byte_size);
     t->dirty = 1;
     t->obj = D3D9_TEX_BASE + (uint32_t)slot * D3D9_RES_STRIDE;
@@ -817,7 +855,14 @@ static uint32_t d3d9_create_surface_resource(uint32_t w, uint32_t h, uint32_t fm
     for (int i = 0; i < D3D9_MAX_SURF; i++) {
         if (!g_d3d9_surf[i].used) { slot = i; break; }
     }
-    if (slot < 0) return 0u;
+    if (slot < 0) {
+        static int surf_fail_logs = 0;
+        if (++surf_fail_logs <= 4) {
+            log_line("D3D9 surface pool full (%u slots) for %ux%u fmt=%u\n",
+                     (unsigned)D3D9_MAX_SURF, w, h, fmt);
+        }
+        return 0u;
+    }
     if (w == 0u) w = 1u;
     if (h == 0u) h = 1u;
     D3D9Surface *s = &g_d3d9_surf[slot];
@@ -832,8 +877,8 @@ static uint32_t d3d9_create_surface_resource(uint32_t w, uint32_t h, uint32_t fm
     s->pool = pool;
     s->is_depth = is_depth;
     s->is_backbuffer = is_backbuffer;
-    s->pitch = surface_row_pitch(w, fmt);
-    s->byte_size = is_depth ? (w * h * 4u) : surface_byte_size(w, h, fmt);
+    s->pitch = d3d9_surface_row_pitch(w, fmt);
+    s->byte_size = is_depth ? (w * h * 4u) : d3d9_surface_byte_size(w, h, fmt);
     if (shared_data) {
         s->data_ptr = shared_data;
     } else {
@@ -866,6 +911,13 @@ static void d3d9_sweep_retired_objects(void) {
         D3D9Texture *t = &g_d3d9_tex[i];
         if (!t->used || !t->retired || t->refs > 0) continue;
         if (d3d9_texture_is_bound(t->obj)) continue;
+        for (int k = 0; k < D3D9_MAX_SURF; k++) {
+            D3D9Surface *s = &g_d3d9_surf[k];
+            if (s->used && s->container_obj == t->obj) {
+                if (s->rgba) free(s->rgba);
+                memset(s, 0, sizeof(*s));
+            }
+        }
         if (t->rgba) free(t->rgba);
         memset(t, 0, sizeof(*t));
     }
@@ -1058,6 +1110,11 @@ static uint8_t *texture_ensure_rgba(D3D9Texture *t) {
         t->dirty = 1;
     }
     if (!t->dirty) return t->rgba;
+    if (t->rgba_override) {
+        t->dirty = 0;
+        if (t->rgba_revision == 0u) t->rgba_revision = ++g_d3d9_rgba_revision_seq;
+        return t->rgba;
+    }
     if (!t->data_ptr || !guest_ok(t->data_ptr, t->byte_size)) {
         memset(t->rgba, 255, need);
         t->dirty = 0;
@@ -1068,8 +1125,10 @@ static uint8_t *texture_ensure_rgba(D3D9Texture *t) {
     uint32_t fmt = t->format;
     uint32_t w = t->width, h = t->height;
     uint8_t *rgba = t->rgba;
-    if (fmt == 0x31545844u || fmt == 0x33545844u || fmt == 0x35545844u) {
-        int mode = (fmt == 0x31545844u) ? 1 : ((fmt == 0x33545844u) ? 2 : 3);
+    if (fmt == 0x31545844u || fmt == 0x33545844u || fmt == 0x35545844u ||
+        fmt == 0x32545844u || fmt == 0x34545844u) {
+        int mode = (fmt == 0x31545844u) ? 1 :
+                   ((fmt == 0x33545844u || fmt == 0x32545844u) ? 2 : 3);
         decode_dxt(src, t->pitch, w, h, mode, rgba);
     } else if (fmt == 0x32495441u) {
         decode_ati2(src, t->pitch, w, h, rgba);
@@ -1295,6 +1354,165 @@ static uint8_t *texture_ensure_rgba(D3D9Texture *t) {
     return t->rgba;
 }
 
+/* ---- 0.16.11: D3DX RGBA overrides and texture names ---------------------- */
+
+static void d3d9_copy_name(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0u) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1u;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void tmnf_d3d9_set_texture_name(uint32_t tex_obj, const char *name) {
+    D3D9Texture *t = d3d9_tex_from_obj(tex_obj);
+    if (t) d3d9_copy_name(t->name, sizeof(t->name), name);
+}
+
+void tmnf_d3d9_set_surface_name(uint32_t surf_obj, const char *name) {
+    D3D9Surface *s = d3d9_surf_from_obj(surf_obj);
+    if (!s) return;
+    d3d9_copy_name(s->name, sizeof(s->name), name);
+    if (s->container_obj) {
+        D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
+        if (t) d3d9_copy_name(t->name, sizeof(t->name), name);
+    }
+}
+
+static void d3d9_scale_rgba_copy(const uint8_t *src, uint32_t sw, uint32_t sh,
+                                 uint8_t *dst, uint32_t dw, uint32_t dh) {
+    for (uint32_t y = 0u; y < dh; y++) {
+        uint32_t sy = (uint32_t)(((uint64_t)y * sh) / dh);
+        if (sy >= sh) sy = sh - 1u;
+        for (uint32_t x = 0u; x < dw; x++) {
+            uint32_t sx = (uint32_t)(((uint64_t)x * sw) / dw);
+            if (sx >= sw) sx = sw - 1u;
+            memcpy(dst + ((size_t)y * dw + x) * 4u,
+                   src + ((size_t)sy * sw + sx) * 4u, 4u);
+        }
+    }
+}
+
+/* Copies RGBA pixels into the guest surface data for the uncompressed 4-byte
+ * (and a few common) formats the game also reads through LockRect. Compressed
+ * formats keep only the override: writing bytes there corrupted the texture. */
+static void d3d9_surface_write_raw(D3D9Surface *s, const uint8_t *rgba,
+                                   uint32_t w, uint32_t h) {
+    if (!s || !rgba || !s->data_ptr || !guest_ok(s->data_ptr, s->byte_size)) return;
+    uint32_t fmt = s->format;
+    uint32_t bpp = 0u;
+    if (fmt == 20u) bpp = 3u;
+    else if (fmt == 21u || fmt == 22u || fmt == 32u || fmt == 33u) bpp = 4u;
+    else if (fmt == 23u || fmt == 51u) bpp = 2u;
+    else if (fmt == 28u || fmt == 50u) bpp = 1u;
+    else return;
+    if (w != s->width || h != s->height) return;
+    uint32_t pitch = s->pitch;
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x < w; x++) {
+            size_t off = (size_t)y * pitch + (size_t)x * bpp;
+            if (off + bpp > s->byte_size) break;
+            uint8_t *p = guest_base() + s->data_ptr + off;
+            const uint8_t *sp = rgba + ((size_t)y * w + x) * 4u;
+            uint8_t r = sp[0], g = sp[1], b = sp[2], a = sp[3];
+            if (fmt == 20u) {
+                p[0] = b; p[1] = g; p[2] = r;
+            } else if (fmt == 21u) {
+                p[0] = b; p[1] = g; p[2] = r; p[3] = a;
+            } else if (fmt == 22u) {
+                p[0] = b; p[1] = g; p[2] = r; p[3] = 255u;
+            } else if (fmt == 32u) {
+                p[0] = r; p[1] = g; p[2] = b; p[3] = a;
+            } else if (fmt == 33u) {
+                p[0] = r; p[1] = g; p[2] = b; p[3] = 255u;
+            } else if (fmt == 23u) {
+                uint16_t v = (uint16_t)((((uint16_t)r >> 3) << 11) |
+                                        (((uint16_t)g >> 2) << 5) | ((uint16_t)b >> 3));
+                p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+            } else if (fmt == 51u) {
+                p[0] = (uint8_t)((r * 77u + g * 150u + b * 29u) >> 8);
+                p[1] = a;
+            } else if (fmt == 28u) {
+                p[0] = a;
+            } else if (fmt == 50u) {
+                p[0] = (uint8_t)((r * 77u + g * 150u + b * 29u) >> 8);
+            }
+        }
+    }
+}
+
+int tmnf_d3d9_set_surface_rgba(uint32_t surf_obj, const uint8_t *rgba,
+                               uint32_t width, uint32_t height) {
+    if (!guest_base() || !rgba || width == 0u || height == 0u) return 0;
+    if ((uint64_t)width * height > 64ULL * 1024ULL * 1024ULL) return 0;
+    D3D9Surface *s = d3d9_surf_from_obj(surf_obj);
+    if (!s) return 0;
+    size_t bytes = (size_t)width * height * 4u;
+    uint8_t *copy = (uint8_t *)realloc(s->rgba, bytes);
+    if (!copy) return 0;
+    s->rgba = copy;
+    memcpy(s->rgba, rgba, bytes);
+    s->rgba_w = width;
+    s->rgba_h = height;
+    s->rgba_override = 1;
+    s->dirty = 0;
+    if (s->container_obj) {
+        D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
+        if (t && t->used && t->width > 0u && t->height > 0u) {
+            size_t tbytes = (size_t)t->width * t->height * 4u;
+            uint8_t *tbuf = (uint8_t *)realloc(t->rgba, tbytes);
+            if (tbuf) {
+                t->rgba = tbuf;
+                t->rgba_w = t->width;
+                t->rgba_h = t->height;
+                if (width == t->width && height == t->height) {
+                    memcpy(t->rgba, rgba, tbytes);
+                } else {
+                    d3d9_scale_rgba_copy(rgba, width, height, t->rgba, t->width, t->height);
+                }
+                t->dirty = 0;
+                t->rgba_override = 1;
+                t->rgba_revision = ++g_d3d9_rgba_revision_seq;
+            }
+        }
+    }
+    d3d9_surface_write_raw(s, rgba, width, height);
+    if (g_d3d9_surface_load_logs < 32) {
+        g_d3d9_surface_load_logs++;
+        D3D9Texture *t = s->container_obj ? d3d9_tex_from_obj(s->container_obj) : NULL;
+        log_line("D3D9 surface RGBA set: surf=0x%08X tex=0x%08X \"%s\" %ux%u fmt=%u\n",
+                 surf_obj, s->container_obj,
+                 t && t->name[0] ? t->name : (s->name[0] ? s->name : "-"),
+                 width, height, s->format);
+    }
+    return 1;
+}
+
+int tmnf_d3d9_surface_rgba_override(uint32_t surf_obj, const uint8_t **rgba,
+                                    uint32_t *width, uint32_t *height) {
+    if (!rgba || !width || !height) return 0;
+    D3D9Surface *s = d3d9_surf_from_obj(surf_obj);
+    if (!s) return 0;
+    if (s->rgba_override && s->rgba) {
+        *rgba = s->rgba;
+        *width = s->rgba_w;
+        *height = s->rgba_h;
+        return 1;
+    }
+    if (s->container_obj) {
+        D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
+        if (t && t->rgba_override && t->rgba) {
+            *rgba = t->rgba;
+            *width = t->rgba_w;
+            *height = t->rgba_h;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 
 
 static uint8_t gr8g(uint32_t a) {
@@ -1388,6 +1606,11 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
             }
             case 19u: {
                 uint32_t locked = com_arg(c, 1);
+                t->rgba_override = 0;
+                if (t->surface_obj) {
+                    D3D9Surface *ss = d3d9_surf_from_obj(t->surface_obj);
+                    if (ss) ss->rgba_override = 0;
+                }
                 if (locked && guest_ok(locked, 8u)) {
                     gw32(locked + 0u, t->pitch);
                     gw32(locked + 4u, t->data_ptr);
@@ -1397,6 +1620,11 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
             }
             case 20u:
                 t->dirty = 1;
+                t->rgba_override = 0;
+                if (t->surface_obj) {
+                    D3D9Surface *ss = d3d9_surf_from_obj(t->surface_obj);
+                    if (ss) ss->rgba_override = 0;
+                }
                 com_ret(c, 1u, 0u);
                 return 1;
             case 21u: com_ret(c, 1u, 0u); return 1;
@@ -1462,6 +1690,18 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
     if (type == D3D9_TYPE_SURF) {
         D3D9Surface *s = d3d9_surf_from_obj(this_ptr);
         if (!s) return 0;
+        if (slot == 2u) {
+            if (s->refs > 0) s->refs--;
+            uint32_t refs = (uint32_t)s->refs;
+            if (refs == 0u && !s->container_obj && !s->is_backbuffer && !s->is_depth &&
+                s->obj != g_d3d9_dev.backbuffer_obj && s->obj != g_d3d9_dev.depth_obj &&
+                s->obj != g_d3d9_dev.render_target_obj) {
+                if (s->rgba) free(s->rgba);
+                memset(s, 0, sizeof(*s));
+            }
+            com_ret(c, 0u, refs);
+            return 1;
+        }
         if (d3d9_base_resource_slot(c, this_ptr, slot, &s->refs, 1u)) return 1;
         switch (slot) {
             case 11u: {
@@ -1486,6 +1726,11 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
             }
             case 13u: {
                 uint32_t locked = com_arg(c, 0);
+                s->rgba_override = 0;
+                if (s->container_obj) {
+                    D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
+                    if (t) t->rgba_override = 0;
+                }
                 if (!s->data_ptr) s->data_ptr = d3d9_guest_alloc(s->byte_size);
                 if (locked && guest_ok(locked, 8u)) {
                     gw32(locked + 0u, s->pitch);
@@ -1496,7 +1741,12 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
             }
             case 14u:
                 s->dirty = 1;
-                if (s->container_obj) d3d9_mark_texture_dirty(s->container_obj);
+                s->rgba_override = 0;
+                if (s->container_obj) {
+                    d3d9_mark_texture_dirty(s->container_obj);
+                    D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
+                    if (t) t->rgba_override = 0;
+                }
                 com_ret(c, 0u, 0u);
                 return 1;
             case 15u: {
@@ -2024,6 +2274,43 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
     D3D9Shader *ps = d3d9_ps_from_obj(d->ps_obj);
     int vs_ok = (vs && d3d9_shader_ensure_msl(vs, 0)) ? 1 : 0;
     int ps_ok = (ps && d3d9_shader_ensure_msl(ps, 1)) ? 1 : 0;
+    {
+        D3D9Texture *ds_game = d3d9_tex_from_obj(d->textures[0]);
+        D3D9Texture *ds_draw = d3d9_tex_from_obj(ctx->stage_tex_obj[0]);
+        uint32_t ds_cop = ctx->fixed_pixel.stages[0].color_op;
+        uint32_t ds_rev = ds_draw ? ds_draw->rgba_revision : 0u;
+        if (g_d3d9_draw_state_logs < 96 &&
+            (!g_d3d9_last_ds_valid ||
+             d->vs_obj != g_d3d9_last_ds_vs || d->ps_obj != g_d3d9_last_ds_ps ||
+             ctx->tex_obj != g_d3d9_last_ds_tex ||
+             (ds_draw ? ds_draw->format : 0u) != g_d3d9_last_ds_fmt ||
+             ds_rev != g_d3d9_last_ds_rev ||
+             ctx->fixed_pixel.stage_count != g_d3d9_last_ds_stages ||
+             ds_cop != g_d3d9_last_ds_cop)) {
+            g_d3d9_draw_state_logs++;
+            g_d3d9_last_ds_valid = 1;
+            g_d3d9_last_ds_vs = d->vs_obj;
+            g_d3d9_last_ds_ps = d->ps_obj;
+            g_d3d9_last_ds_tex = ctx->tex_obj;
+            g_d3d9_last_ds_fmt = ds_draw ? ds_draw->format : 0u;
+            g_d3d9_last_ds_stages = ctx->fixed_pixel.stage_count;
+            g_d3d9_last_ds_cop = ds_cop;
+            g_d3d9_last_ds_rev = ds_rev;
+            log_line("D3D9 draw state change #%d: vs=0x%08X ps=0x%08X game_set=0x%08X \"%s\" "
+                     "draw_used=0x%08X \"%s\" fmt=%u %ux%u tss0=(cop=%u ca1=0x%X ca2=0x%X aop=%u) "
+                     "stages=%u pixel=%s\n",
+                     g_d3d9_draw_state_logs, d->vs_obj, d->ps_obj,
+                     d->textures[0], ds_game && ds_game->name[0] ? ds_game->name : "-",
+                     ctx->stage_tex_obj[0], ds_draw && ds_draw->name[0] ? ds_draw->name : "-",
+                     ds_draw ? ds_draw->format : 0u, ds_draw ? ds_draw->width : 0u,
+                     ds_draw ? ds_draw->height : 0u,
+                     ctx->fixed_pixel.stages[0].color_op,
+                     ctx->fixed_pixel.stages[0].color_arg1,
+                     ctx->fixed_pixel.stages[0].color_arg2,
+                     ctx->fixed_pixel.stages[0].alpha_op,
+                     ctx->fixed_pixel.stage_count, ps_ok ? "shader" : "fixed-function");
+        }
+    }
     if (vs_ok) {
         ctx->use_shader = 1;
         ctx->vs_shader = vs;
@@ -3046,11 +3333,26 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t src_obj = com_arg(c, 0), dst_obj = com_arg(c, 1);
             D3D9Texture *s = d3d9_tex_from_obj(src_obj);
             D3D9Texture *t = d3d9_tex_from_obj(dst_obj);
-            if (s && t && s != t && s->data_ptr && t->data_ptr) {
-                uint32_t n = s->byte_size < t->byte_size ? s->byte_size : t->byte_size;
-                if (n > 0u && guest_ok(s->data_ptr, n) && guest_ok(t->data_ptr, n)) {
-                    memcpy(guest_base() + t->data_ptr, guest_base() + s->data_ptr, n);
-                    t->dirty = 1;
+            if (s && t && s != t) {
+                if (s->rgba_override && s->rgba && s->rgba_w == t->width && s->rgba_h == t->height) {
+                    size_t tb = (size_t)t->width * t->height * 4u;
+                    uint8_t *buf = (uint8_t *)realloc(t->rgba, tb);
+                    if (buf) {
+                        t->rgba = buf;
+                        t->rgba_w = t->width;
+                        t->rgba_h = t->height;
+                        memcpy(t->rgba, s->rgba, tb);
+                        t->rgba_override = 1;
+                        t->dirty = 0;
+                        t->rgba_revision = ++g_d3d9_rgba_revision_seq;
+                    }
+                } else if (s->data_ptr && t->data_ptr) {
+                    uint32_t n = s->byte_size < t->byte_size ? s->byte_size : t->byte_size;
+                    if (n > 0u && guest_ok(s->data_ptr, n) && guest_ok(t->data_ptr, n)) {
+                        memcpy(guest_base() + t->data_ptr, guest_base() + s->data_ptr, n);
+                        t->dirty = 1;
+                        t->rgba_override = 0;
+                    }
                 }
             }
             com_ret(c, 2u, 0u);
@@ -3251,8 +3553,18 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
         }
         case 65u: {
             uint32_t st = com_arg(c, 0), val = com_arg(c, 1);
-            if (st < 16u) d->textures[st] = val;
-            else if (st >= 256u && st <= 260u) d->vs_textures[st - 256u] = val;
+            uint32_t old = 0u;
+            if (st < 16u) { old = d->textures[st]; d->textures[st] = val; }
+            else if (st >= 256u && st <= 260u) { old = d->vs_textures[st - 256u]; d->vs_textures[st - 256u] = val; }
+            if (old != val && st < 8u && g_d3d9_tex_set_logs < 64) {
+                g_d3d9_tex_set_logs++;
+                D3D9Texture *nt = d3d9_tex_from_obj(val);
+                D3D9Texture *ot = d3d9_tex_from_obj(old);
+                log_line("D3D9 SetTexture stage=%u tex=0x%08X \"%s\"%s (was 0x%08X \"%s\")\n",
+                         st, val, nt && nt->name[0] ? nt->name : "-",
+                         (val && !nt) ? " missing" : "",
+                         old, ot && ot->name[0] ? ot->name : "-");
+            }
             com_ret(c, 2u, 0u);
             return 1;
         }
@@ -4805,6 +5117,220 @@ done:
                  "create2_ok=%d slots=%u batch=200 stage=%s",
                  pass ? "PASS" : "FAIL", create1_ok, release_ok, sweep_ok, create2_ok,
                  (unsigned)D3D9_MAX_TEX, stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.16.11: draw texture binding self-test. Loads the menu background through
+ * D3DXLoadSurfaceFromMemory into a DXT5 texture (the path that used to write
+ * uncompressed pixels into compressed texture data and overflow into the next
+ * allocation), creates the font atlas right after it, and checks that each
+ * fixed-function pixel draw samples the texture bound at stage 0 with that
+ * draw's stage state. Also checks the texture names kept for the draw-state
+ * change log. */
+int tmnf_d3d9_draw_texture_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 draw texture self-test FAIL: no guest memory");
+        return 0;
+    }
+    int setup_ok = 0, bg_ok = 0, font_ok = 0, tss_ok = 0, name_ok = 0, log_ok = 0, pass = 0;
+    uint8_t p_bg[4] = {0,0,0,0}, p_font[4] = {0,0,0,0}, p_tss[4] = {0,0,0,0};
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[16];
+    uint32_t outDev = 0x00310000u, pp = 0x00311000u;
+    uint32_t outTex = 0x00310050u, lockedRect = 0x00310060u;
+    uint32_t outVDecl = 0x00310010u, outShader = 0x00310020u;
+    uint32_t ppSurf = 0x00310080u;
+    gzero(0x00310000u, 0x800u);
+    gw32(pp + 0u, 64u);
+    gw32(pp + 4u, 64u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    /* Background: 4x4 DXT5 texture loaded through D3DXLoadSurfaceFromMemory. */
+    stage = "BackgroundTexture";
+    memset(a, 0, sizeof(a));
+    a[0] = 4u; a[1] = 4u; a[2] = 1u; a[3] = 0u; a[4] = 0x35545844u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
+    (void)d3d9_st_call(dev, 23u, a, 8);
+    uint32_t tex_bg = gr32(outTex);
+    if (!tex_bg) goto done;
+
+    /* Font atlas created right after the 16-byte compressed background
+     * buffer; an overflowing blit would overwrite its pixels. */
+    stage = "FontTexture";
+    memset(a, 0, sizeof(a));
+    a[0] = 16u; a[1] = 16u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
+    (void)d3d9_st_call(dev, 23u, a, 8);
+    uint32_t tex_font = gr32(outTex);
+    if (!tex_font) goto done;
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = lockedRect; a[2] = 0u; a[3] = 0u;
+    (void)d3d9_st_call(tex_font, 19u, a, 4);
+    uint32_t fbits = gr32(lockedRect + 4u);
+    if (!fbits) goto done;
+    for (uint32_t i = 0u; i < 16u * 16u; i++) gw32(fbits + i * 4u, 0xFFFF0000u); /* red BGRA */
+    a[0] = 0u;
+    (void)d3d9_st_call(tex_font, 20u, a, 1);
+
+    stage = "BackgroundLoad";
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = ppSurf;
+    (void)d3d9_st_call(tex_bg, 18u, a, 2);
+    uint32_t surf_bg = gr32(ppSurf);
+    if (!surf_bg) goto done;
+    uint32_t src4x4 = 0x00321000u;
+    for (uint32_t i = 0u; i < 16u; i++) gw32(src4x4 + i * 4u, 0xFF0000FFu); /* blue BGRA */
+    char dlog[256];
+    dlog[0] = '\0';
+    uint32_t loadargs[10];
+    memset(loadargs, 0, sizeof(loadargs));
+    loadargs[0] = surf_bg; loadargs[3] = src4x4; loadargs[4] = 21u; loadargs[5] = 16u;
+    uint32_t hr = tmnf_d3dx_guest_dispatch("D3DXLoadSurfaceFromMemory", loadargs, 10,
+                                            0x00380000u, dlog, sizeof(dlog));
+    if (hr != 0u) goto done;
+    tmnf_d3d9_set_surface_name(surf_bg, "BackgroundLocalDayTime.tga");
+    tmnf_d3d9_set_texture_name(tex_font, "United_00.dds");
+
+    stage = "VertexDeclaration";
+    uint32_t pe = 0x00320000u;
+    gzero(pe, 24u);
+    gw8(pe + 2u, 0u); gw8(pe + 4u, 1u); gw8(pe + 5u, 0u); gw8(pe + 6u, 0u); gw8(pe + 7u, 0u);
+    gw8(pe + 10u, 8u); gw8(pe + 12u, 1u); gw8(pe + 13u, 0u); gw8(pe + 14u, 5u); gw8(pe + 15u, 0u);
+    gw8(pe + 16u, 0xFFu); gw8(pe + 20u, 17u);
+    memset(a, 0, sizeof(a)); a[0] = pe; a[1] = outVDecl;
+    (void)d3d9_st_call(dev, 86u, a, 2);
+    uint32_t vdecl = gr32(outVDecl);
+    if (vdecl) {
+        memset(a, 0, sizeof(a)); a[0] = vdecl;
+        (void)d3d9_st_call(dev, 87u, a, 1);
+    }
+
+    stage = "Shader";
+    static uint32_t host_tokens[8192];
+    uint32_t ntok = 0u;
+    char elog[256];
+    elog[0] = '\0';
+    static const char vs_asm[] =
+        "vs_2_0\n"
+        "dcl_position v0\n"
+        "dcl_texcoord0 v1\n"
+        "mov oPos, v0\n"
+        "mov oT0, v1\n";
+    int compile_ok = tmnf_d3dx_assemble_shader(vs_asm, (uint32_t)strlen(vs_asm),
+                                               host_tokens, 8192u, &ntok, elog, sizeof(elog));
+    uint32_t tok_ptr = 0x00322000u;
+    gw32(outShader, 0u);
+    if (!compile_ok || ntok == 0u || !guest_ok(tok_ptr, ntok * 4u)) goto done;
+    for (uint32_t i = 0u; i < ntok; i++) gw32(tok_ptr + i * 4u, host_tokens[i]);
+    memset(a, 0, sizeof(a)); a[0] = tok_ptr; a[1] = outShader;
+    (void)d3d9_st_call(dev, 91u, a, 2);
+    uint32_t vs_obj = gr32(outShader);
+    if (!vs_obj) goto done;
+    memset(a, 0, sizeof(a)); a[0] = vs_obj;
+    (void)d3d9_st_call(dev, 92u, a, 1);
+    setup_ok = 1;
+
+    stage = "TextureState";
+    for (uint32_t st = 0u; st < 2u; st++) {
+        static const struct { uint32_t type, value; } kSamp[] = {
+            { 1u, 3u }, { 2u, 3u }, { 5u, 1u }, { 6u, 1u },
+        };
+        for (size_t i = 0u; i < sizeof(kSamp) / sizeof(kSamp[0]); i++) {
+            memset(a, 0, sizeof(a));
+            a[0] = st; a[1] = kSamp[i].type; a[2] = kSamp[i].value;
+            (void)d3d9_st_call(dev, 69u, a, 3);
+        }
+    }
+    /* Stage 0 selects its texture; stage 1 disabled. */
+    static const struct { uint32_t st, type, value; } kTss[] = {
+        { 0u, 1u, 2u }, { 0u, 2u, 2u }, { 0u, 3u, 1u }, { 0u, 4u, 2u },
+        { 0u, 5u, 2u }, { 0u, 6u, 1u }, { 1u, 1u, 1u }, { 1u, 4u, 1u },
+    };
+    for (size_t i = 0u; i < sizeof(kTss) / sizeof(kTss[0]); i++) {
+        memset(a, 0, sizeof(a));
+        a[0] = kTss[i].st; a[1] = kTss[i].type; a[2] = kTss[i].value;
+        (void)d3d9_st_call(dev, 67u, a, 3);
+    }
+
+    stage = "Geometry";
+    uint32_t vbuf = 0x00321000u;
+    static const float verts[3][4] = {
+        { -0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.0f,  0.5f, 0.25f, 0.25f },
+    };
+    for (int v = 0; v < 3; v++)
+        for (int k = 0; k < 4; k++) gwf32(vbuf + (uint32_t)(v * 4 + k) * 4u, verts[v][k]);
+    uint32_t vp = 0x00310200u;
+    gzero(vp, 24u);
+    gw32(vp + 0u, 0u); gw32(vp + 4u, 0u);
+    gw32(vp + 8u, 64u); gw32(vp + 12u, 64u);
+    gwf32(vp + 16u, 0.0f); gwf32(vp + 20u, 1.0f);
+    memset(a, 0, sizeof(a)); a[0] = vp; (void)d3d9_st_call(dev, 47u, a, 1);
+    memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);
+
+    stage = "DrawBackground";
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex_bg; (void)d3d9_st_call(dev, 65u, a, 2);
+    d3d9_draw_up_colour(dev, vbuf, 16u, 0xFF000000u);
+    if (!d3d9_present_capture_center(dev, p_bg)) goto done;
+    bg_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 0, 255, 255) ? 1 : 0;
+
+    stage = "DrawFontAtlas";
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex_font; (void)d3d9_st_call(dev, 65u, a, 2);
+    d3d9_draw_up_colour(dev, vbuf, 16u, 0xFF000000u);
+    if (!d3d9_present_capture_center(dev, p_font)) goto done;
+    font_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 255, 0, 0, 255) ? 1 : 0;
+
+    /* Stage state: SELECTARG1 with COLORARG1 = TEXTUREFACTOR (green) must
+     * override the bound background texture. */
+    stage = "DrawTss";
+    memset(a, 0, sizeof(a)); a[0] = 60u; a[1] = 0xFF00FF00u; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 2u; a[2] = 3u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex_bg; (void)d3d9_st_call(dev, 65u, a, 2);
+    d3d9_draw_up_colour(dev, vbuf, 16u, 0xFF000000u);
+    if (!d3d9_present_capture_center(dev, p_tss)) goto done;
+    tss_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 255, 0, 255) ? 1 : 0;
+
+    {
+        D3D9Texture *tbg = d3d9_tex_from_obj(tex_bg);
+        D3D9Texture *tfont = d3d9_tex_from_obj(tex_font);
+        name_ok = (tbg && strcmp(tbg->name, "BackgroundLocalDayTime.tga") == 0 &&
+                   tfont && strcmp(tfont->name, "United_00.dds") == 0) ? 1 : 0;
+        log_ok = (g_d3d9_draw_state_logs > 0) ? 1 : 0;
+    }
+    pass = (setup_ok && bg_ok && font_ok && tss_ok && name_ok && log_ok) ? 1 : 0;
+done:
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 draw texture self-test %s: setup_ok=%d bg_ok=%d font_ok=%d tss_ok=%d "
+                 "name_ok=%d log_ok=%d bg=(%u,%u,%u,%u) font=(%u,%u,%u,%u) tss=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, bg_ok, font_ok, tss_ok, name_ok, log_ok,
+                 p_bg[0], p_bg[1], p_bg[2], p_bg[3],
+                 p_font[0], p_font[1], p_font[2], p_font[3],
+                 p_tss[0], p_tss[1], p_tss[2], p_tss[3], stage);
     }
     d3d9_reset_state();
     if (temp) {

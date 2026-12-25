@@ -21,6 +21,16 @@ int tmnf_d3d9_texture_pool_self_test(char *log, size_t log_cap);
  * shader bytecode translation rules. */
 int tmnf_d3d9_pixel_shader_self_test(char *log, size_t log_cap);
 int tmnf_d3d9_shader_translation_self_test(char *log, size_t log_cap);
+/* 0.16.11: D3DX surface loads store an RGBA override on the surface and its
+ * texture instead of writing uncompressed pixels into compressed texture data;
+ * draw state changes log the texture the game set and the one the draw used. */
+int tmnf_d3d9_set_surface_rgba(uint32_t surf_obj, const uint8_t *rgba,
+                               uint32_t width, uint32_t height);
+int tmnf_d3d9_surface_rgba_override(uint32_t surf_obj, const uint8_t **rgba,
+                                    uint32_t *width, uint32_t *height);
+void tmnf_d3d9_set_texture_name(uint32_t tex_obj, const char *name);
+void tmnf_d3d9_set_surface_name(uint32_t surf_obj, const char *name);
+int tmnf_d3d9_draw_texture_self_test(char *log, size_t log_cap);
 void tmnf_d3d9_log_missing_summary(void);
 /* FPS cap for D3D9 Present pacing: 0 = uncapped. Set from tmnf.display.fpsCap. */
 void tmnf_d3d9_set_fps_cap(uint32_t fps);

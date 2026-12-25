@@ -219,4 +219,40 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("sweep_ok=1"), log)
         XCTAssertTrue(log.contains("create2_ok=1"), log)
     }
+
+    func testDrawUsesGameSetStage0TextureForBackgroundAndFont() {
+        // 0.16.11: the background draw samples the background texture loaded
+        // through D3DX into a DXT5 texture (not the font atlas), the font draw
+        // samples the font atlas, and the fixed-function pixel stage follows
+        // the stage-0 texture state. The draw-state change log names the
+        // texture the game set and the one the draw used.
+        var capBuf = [CChar](repeating: 0, count: 65536)
+        var ok: Int32 = 0
+        var runLog = ""
+        var captured = ""
+        capBuf.withUnsafeMutableBufferPointer { logPtr in
+            tmnf_win32_set_log(logPtr.baseAddress, logPtr.count)
+            var buf = [CChar](repeating: 0, count: 2048)
+            ok = buf.withUnsafeMutableBufferPointer { ptr in
+                tmnf_d3d9_draw_texture_self_test(ptr.baseAddress, ptr.count)
+            }
+            runLog = String(cString: buf)
+            captured = String(cString: logPtr.baseAddress!)
+            tmnf_win32_set_log(nil, 0)
+        }
+        XCTAssertEqual(ok, 1, runLog)
+        XCTAssertTrue(runLog.contains("D3D9 draw texture self-test PASS"), runLog)
+        XCTAssertTrue(runLog.contains("setup_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("bg_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("font_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("tss_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("name_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("log_ok=1"), runLog)
+        XCTAssertTrue(captured.contains("D3D9 draw state change"), captured)
+        XCTAssertTrue(captured.contains("game_set="), captured)
+        XCTAssertTrue(captured.contains("draw_used="), captured)
+        XCTAssertTrue(captured.contains("BackgroundLocalDayTime.tga"), captured)
+        XCTAssertTrue(captured.contains("United_00.dds"), captured)
+        XCTAssertTrue(captured.contains("D3D9 SetTexture stage=0"), captured)
+    }
 }

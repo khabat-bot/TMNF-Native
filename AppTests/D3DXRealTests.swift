@@ -351,4 +351,21 @@ final class D3DXRealTests: XCTestCase {
         XCTAssertTrue(text.contains("fromSurface=1"), text)
         XCTAssertTrue(text.contains("fromFileMemory=1"), text)
     }
+
+    func testSurfaceLoadIntoCompressedTextureFormats() {
+        // 0.16.11: a D3DX surface load into a compressed texture stores an
+        // RGBA override (no raw write overflow into the next texture), honors
+        // the source rect offset and ColorKey, and DXT4 decodes as DXT5.
+        var log = [CChar](repeating: 0, count: 2048)
+        let ok = log.withUnsafeMutableBufferPointer { lp in
+            tmnf_d3dx_self_test_surface_formats(lp.baseAddress, lp.count)
+        }
+        let text = String(cString: log)
+        XCTAssertEqual(ok, 1, text)
+        XCTAssertTrue(text.contains("D3DX surface formats self-test PASS"), text)
+        XCTAssertTrue(text.contains("dxt5_ok=1"), text)
+        XCTAssertTrue(text.contains("guard_ok=1"), text)
+        XCTAssertTrue(text.contains("colorkey_ok=1"), text)
+        XCTAssertTrue(text.contains("dxt4_ok=1"), text)
+    }
 }

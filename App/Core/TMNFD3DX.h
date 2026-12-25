@@ -86,5 +86,8 @@ int tmnf_d3dx_write_file_path(const char *winpath, const uint8_t *data, uint32_t
 int tmnf_d3dx_self_test_guest(char *log, size_t log_cap);
 int tmnf_d3dx_self_test_texture(char *log, size_t log_cap);
 int tmnf_d3dx_self_test_surface(char *log, size_t log_cap);
+/* 0.16.11: D3DX surface loads into compressed textures (RGBA override, source
+ * rect offset, ColorKey, DXT4 decode) without overflowing texture memory. */
+int tmnf_d3dx_self_test_surface_formats(char *log, size_t log_cap);
 
 #endif
