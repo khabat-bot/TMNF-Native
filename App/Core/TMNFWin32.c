@@ -1365,7 +1365,19 @@ static uint32_t fs_file_attributes(const char *winpath) {
 static int win_get_file_attributes_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
     uint32_t attr = fs_file_attributes(name);
-    log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u\n", name, attr, g_last_error);
+    uint32_t caller = gr32(c->gpr[REG_ESP]);
+    log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u caller=0x%08X\n", name, attr, g_last_error, caller);
+    if (g_tmnf_guest_base && caller >= 16u && (uint64_t)caller + 8u < (uint64_t)g_tmnf_guest_size) {
+        char b[160];
+        int o = 0;
+        static const char hx[] = "0123456789ABCDEF";
+        for (int i = -16; i < 24; i++) {
+            uint8_t v = g_tmnf_guest_base[caller + (uint32_t)i];
+            b[o++] = hx[v >> 4]; b[o++] = hx[v & 15]; b[o++] = ' ';
+        }
+        b[o] = '\0';
+        log_append("[diag] GFAttr caller code: %s\n", b);
+    }
     return win_ret(c, 1u, attr);
 }
 static int win_get_file_attributes_a(CpuState *c) {
