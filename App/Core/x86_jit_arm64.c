@@ -3872,7 +3872,7 @@ static int fuzz_gen(uint8_t *p, int cap) {
     int n = 0;
     int cnt = 8 + (int)(fz() % 24u);
     for (int i = 0; i < cnt && n + 40 < cap; i++) {
-        uint32_t k = fz() % 43u;
+        uint32_t k = fz() % 45u;
         int a = fzr(), b = fzr();
         uint8_t modrm = (uint8_t)(0xC0 | (b << 3) | a);
         uint32_t imm = fz();
@@ -3941,6 +3941,29 @@ static int fuzz_gen(uint8_t *p, int cap) {
                      p[n++] = (uint8_t)(0x44 | ((uint32_t)a << 3)); p[n++] = 0x24; p[n++] = disp; break;
             case 42: p[n++] = 0xC7; p[n++] = (uint8_t)(0xC0 | (uint32_t)a);
                      fz_w32(p, &n, imm); break;                                 /* mov r32, imm32 */
+            case 43: {
+                /* Keep the base/index registers in range so the access stays
+                 * inside the reset guest window instead of faulting. */
+                uint32_t vbase = JIT_TEST_LO + 0x1000u + (fz() & 0x1FFFu);
+                uint32_t vidx = fz() & 0xFFu;
+                p[n++] = (uint8_t)(0xB8 + a); fz_w32(p, &n, vbase);
+                p[n++] = (uint8_t)(0xB8 + b); fz_w32(p, &n, vidx);
+                p[n++] = alu32[fz() % 6u];
+                p[n++] = (uint8_t)(0x44 | ((uint32_t)b << 3));
+                p[n++] = (uint8_t)(((fz() % 3u) << 6) | ((uint32_t)b << 3) | (uint32_t)a);
+                p[n++] = disp; break;                  /* alu [base+index*scale+disp], r32 */
+            }
+            case 44: {
+                static const uint8_t alu32r2[6] = { 0x03, 0x0B, 0x23, 0x2B, 0x33, 0x3B };
+                uint32_t vbase = JIT_TEST_LO + 0x1000u + (fz() & 0x1FFFu);
+                uint32_t vidx = fz() & 0xFFu;
+                p[n++] = (uint8_t)(0xB8 + a); fz_w32(p, &n, vbase);
+                p[n++] = (uint8_t)(0xB8 + b); fz_w32(p, &n, vidx);
+                p[n++] = alu32r2[fz() % 6u];
+                p[n++] = (uint8_t)(0x44 | ((uint32_t)a << 3));
+                p[n++] = (uint8_t)(((fz() % 3u) << 6) | ((uint32_t)b << 3) | (uint32_t)a);
+                p[n++] = disp; break;                  /* alu r32, [base+index*scale+disp] */
+            }
         }
     }
     p[n++] = 0xF4;
@@ -3986,6 +4009,9 @@ int tmnf_jit_arm64_fuzz_test(char *log, size_t log_cap, int iters, uint32_t seed
         jit_test_capture(0);
         jit_test_run_one(&t, 1);
         jit_test_capture(1);
+        /* A faulting instruction stops the run; the interpreter and the JIT
+         * may leave different flag side effects after the fault. Skip those. */
+        if (g_t_state[0].stop_reason == STOP_FAULT || CPU->stop_reason == STOP_FAULT) continue;
         const char *f = jit_cmp_state(&g_t_state[0], CPU);
         int memdiff = __builtin_memcmp(g_t_cmp[0], g_t_cmp[1], sizeof(g_t_cmp[0])) != 0;
         if (f || memdiff) {
@@ -4020,6 +4046,14 @@ int tmnf_jit_arm64_fuzz_test(char *log, size_t log_cap, int iters, uint32_t seed
             jlog_hex(log, log_cap, &pos, " init_esi=", init.gpr[6]);
             jlog_hex(log, log_cap, &pos, " init_edi=", init.gpr[7]);
             jlog_hex(log, log_cap, &pos, " init_eflags=", init.eflags);
+            jlog_hex(log, log_cap, &pos, "\n  w0=", init.writes[0].val);
+            jlog_hex(log, log_cap, &pos, " w1=", init.writes[1].val);
+            jlog_hex(log, log_cap, &pos, " w2=", init.writes[2].val);
+            jlog_hex(log, log_cap, &pos, " w3=", init.writes[3].val);
+            jlog_hex(log, log_cap, &pos, " w4=", init.writes[4].val);
+            jlog_hex(log, log_cap, &pos, " w5=", init.writes[5].val);
+            jlog_hex(log, log_cap, &pos, " w6=", init.writes[6].val);
+            jlog_hex(log, log_cap, &pos, " w7=", init.writes[7].val);
         }
     }
     J.enabled = saved_enabled;

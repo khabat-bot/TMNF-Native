@@ -564,6 +564,7 @@ static void startup_log_stop(const CpuState *c, uint64_t start_insn, uint32_t st
         startup_log_fault_module(c->eip, image_base, image_size);
         startup_log_fault_stack(c);
         startup_log_fault_calls();
+        x86_jit_arm64_trace_bad_fetch(c->eip, c->last_eip);
     } else {
         startup_log_append("[game] stop: stop=%u eip=0x%08X instructions=%llu\n",
                            stop, c->eip, (unsigned long long)(c->insn_count - start_insn));
