@@ -1257,6 +1257,8 @@ static void em_alu(Ctx *x, int op, int width) {
         case 3: /* SBB */
             EM(x, enc_ldr32_imm(3, C_REGS, OFF_EFLAGS));
             em_li32(x, 0, 3, 3, 1u);
+            /* ARM SBC/SBCS subtracts 1-C, so SBB needs the inverted carry. */
+            if (op == 3) EM(x, (uint32_t)enc_logical_imm32(2, 3, 3, 1u)); /* eor w3, w3, #1 */
             EM(x, enc_addsub_imm(1, 1, 0, 31, 3, 1, 0)); /* cmp w3, #1 -> C = CF */
             EM(x, enc_adc_reg(op == 3 ? 1 : 0, 1, WR, WA, WB));
             em_finish_alu(x, op == 3 ? 1 : 0, TBL_OFF_CLEAR, shift);
@@ -1815,24 +1817,23 @@ static int translate_one(Ctx *x) {
             if (width == 16) { EM(x, enc_sxth(WA, WA)); }
             EM(x, enc_sxtw_w(4, WA));        /* x4 = sign-extended a */
             em_const64(x, 5, (uint64_t)(imm)); /* x5 = sign-extended imm (64-bit) */
-            EM(x, enc_madd64(6, 4, 5, 31));   /* x6 = a * imm */
-            EM(x, enc_logical_reg(1, 0, 0, WR, 31, WR, 0, 0)); /* mov w6, w6 (low 32) */
+            EM(x, enc_madd64(6, 4, 5, 31));   /* x6 = a * imm (64-bit) */
             if (width == 16) {
-                EM(x, enc_sxth(WR, WR)); /* low 16 -> sign-extended 32 in w6 */
-            }
-            /* w6 low 32 = truncated result; store to reg */
-            if (width == 16) {
-                /* keep truncated 16-bit value for store: compute from x6 low */
-                EM(x, enc_logical_reg(1, 0, 0, 8, 31, WR, 0, 0)); /* save sign-ext */
-                st_r16(x, m.reg, 8);
-                EM(x, enc_sxtw_w(7, 8)); /* x7 = sign-extended 16-bit product */
+                EM(x, enc_sxth(7, WR));       /* w7 = sign-extended low 16 */
+                EM(x, enc_sxtw_w(7, 7));      /* x7 = sign-extended 16-bit product */
             } else {
-                st_gpr(x, m.reg, WR);
-                EM(x, enc_sxtw_w(7, WR)); /* x7 = sign-extended 32-bit product */
+                EM(x, enc_sxtw_w(7, WR));     /* x7 = sign-extended 32-bit product */
             }
-            /* CF|OF = (x6 != x7) */
+            /* CF|OF = (full product != sign-extended truncated product).
+             * Compare x6 before the store truncates w6. */
             EM(x, enc_addsub_reg(1, 1, 1, 31, 6, 7, 0, 0)); /* cmp x6, x7 */
             EM(x, enc_cset(14, COND_NE, 0));
+            if (width == 16) {
+                EM(x, enc_sxth(8, WR));
+                st_r16(x, m.reg, 8);
+            } else {
+                st_gpr(x, m.reg, WR);
+            }
             EM(x, enc_ldr32_imm(13, C_REGS, OFF_EFLAGS));
             em_const32(x, 15, ~(CF_MASK | OF_MASK) & 0xFFFFFFFFu);
             EM(x, enc_logical_reg(0, 0, 0, 13, 13, 15, 0, 0));
@@ -3588,6 +3589,30 @@ static const JitTestInit kInitCallReg = {
     { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 1,
     { { 0x00401000u, 0xF4C34040u } } }; /* inc eax; inc eax; ret; hlt */
 
+/* Fuzz find: shl ecx,cl leaves cl=0, then sar edx,cl (count 0) must keep
+ * the flags (CF stays 0) before the following sbb. */
+static const uint8_t kCodeShiftCl0[] = {
+    0xB9,0x9A,0x60,0x0A,0x01,       /* mov ecx,0x010A609A */
+    0xBA,0x37,0xED,0xFF,0xFF,       /* mov edx,0xFFFFED37 */
+    0xBB,0x07,0x00,0x00,0x00,       /* mov ebx,7 */
+    0xD3,0xF1,                      /* shl ecx,cl */
+    0xD3,0xFA,                      /* sar edx,cl */
+    0x19,0xD9,                      /* sbb ecx,ebx */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitShiftCl0 = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0x202u, 0, 0, 0, {{0,0}} };
+static const uint8_t kCodeSarCl0[] = {
+    0xB9,0x00,0x00,0x00,0x00,       /* mov ecx,0 */
+    0xBA,0x37,0xED,0xFF,0xFF,       /* mov edx,0xFFFFED37 */
+    0xBB,0x07,0x00,0x00,0x00,       /* mov ebx,7 */
+    0xD3,0xFA,                      /* sar edx,cl (count 0) */
+    0x19,0xD9,                      /* sbb ecx,ebx */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitSarCl0 = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0x202u, 0, 0, 0, {{0,0}} };
+
 static const JitTest kTests[] = {
     { "cmpx-mini", kCodeCmpx, sizeof(kCodeCmpx), &kInitCmpx, 32, 1, 0, 0 },
     { "xadd-mini", kCodeXadd, sizeof(kCodeXadd), &kInitXadd, 16, 1, 0, 0 },
@@ -3609,6 +3634,8 @@ static const JitTest kTests[] = {
     { "test-jne", kCodeTestJne, sizeof(kCodeTestJne), &kInitTestJne, 16, 1, 0, 0 },
     { "esp-alias-ret", kCodeEspAliasRet, sizeof(kCodeEspAliasRet), &kInitEspAliasRet, 16, 1, 0, 0 },
     { "call-reg", kCodeCallReg, sizeof(kCodeCallReg), &kInitCallReg, 16, 1, 0, 0 },
+    { "sar-cl-zero", kCodeSarCl0, sizeof(kCodeSarCl0), &kInitSarCl0, 32, 1, 0, 0 },
+    { "shift-cl-zero", kCodeShiftCl0, sizeof(kCodeShiftCl0), &kInitShiftCl0, 32, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
@@ -3823,6 +3850,158 @@ int tmnf_jit_arm64_bench(uint32_t iters, double *out_ips_interp,
     return 1;
 }
 
+/* --------------------------------------------------- differential fuzz --- */
+static uint32_t g_fuzz_seed = 1u;
+static uint32_t fz(void) {
+    g_fuzz_seed = g_fuzz_seed * 1664525u + 1013904223u;
+    return g_fuzz_seed >> 8;
+}
+/* random register 0..7 but never ESP (4) as a store target */
+static int fzr(void) {
+    int r = (int)(fz() % 7u);
+    return r >= 4 ? r + 1 : r;
+}
+static void fz_w32(uint8_t *p, int *n, uint32_t v) {
+    p[(*n)++] = (uint8_t)v; p[(*n)++] = (uint8_t)(v >> 8);
+    p[(*n)++] = (uint8_t)(v >> 16); p[(*n)++] = (uint8_t)(v >> 24);
+}
+
+static int fuzz_gen(uint8_t *p, int cap) {
+    static const uint8_t alu32[6] = { 0x01, 0x09, 0x21, 0x29, 0x31, 0x39 };
+    static const uint8_t alu8[6]  = { 0x00, 0x08, 0x20, 0x28, 0x30, 0x38 };
+    int n = 0;
+    int cnt = 8 + (int)(fz() % 24u);
+    for (int i = 0; i < cnt && n + 40 < cap; i++) {
+        uint32_t k = fz() % 30u;
+        int a = fzr(), b = fzr();
+        uint8_t modrm = (uint8_t)(0xC0 | (b << 3) | a);
+        uint32_t imm = fz();
+        uint8_t disp = (uint8_t)(fz() % 32u);
+        switch (k) {
+            case 0: p[n++] = (uint8_t)(0xB8 + a); fz_w32(p, &n, imm); break;
+            case 1: p[n++] = 0x89; p[n++] = modrm; break;
+            case 2: p[n++] = 0x8B; p[n++] = modrm; break;
+            case 3: p[n++] = alu32[fz() % 6u]; p[n++] = modrm; break;
+            case 4: p[n++] = alu8[fz() % 6u]; p[n++] = modrm; break;
+            case 5: p[n++] = (uint8_t)((fz() & 1u) ? (0x40 + a) : (0x48 + a)); break;
+            case 6: p[n++] = (uint8_t)(0x50 + a); p[n++] = (uint8_t)(0x58 + b); break;
+            case 7: p[n++] = 0x85; p[n++] = modrm; break;
+            case 8: p[n++] = 0xF7; p[n++] = (uint8_t)(0xC0 | a); fz_w32(p, &n, imm); break;
+            case 9: p[n++] = 0xC1; p[n++] = (uint8_t)(0xC0 | ((4u + (fz() % 4u)) << 3) | (uint32_t)a);
+                    p[n++] = (uint8_t)(fz() % 33u); break;
+            case 10: p[n++] = 0xD1; p[n++] = (uint8_t)(0xC0 | ((4u + (fz() % 4u)) << 3) | (uint32_t)a); break;
+            case 11: p[n++] = 0xD3; p[n++] = (uint8_t)(0xC0 | ((4u + (fz() % 4u)) << 3) | (uint32_t)a); break;
+            case 12: p[n++] = 0x0F; p[n++] = 0xB6; p[n++] = modrm; break;
+            case 13: p[n++] = 0x0F; p[n++] = 0xB7; p[n++] = modrm; break;
+            case 14: p[n++] = 0x0F; p[n++] = 0xBE; p[n++] = modrm; break;
+            case 15: p[n++] = 0x0F; p[n++] = 0xBF; p[n++] = modrm; break;
+            case 16: p[n++] = 0x0F; p[n++] = 0xAF; p[n++] = modrm; break;
+            case 17: p[n++] = 0x69; p[n++] = modrm; fz_w32(p, &n, imm); break;
+            case 18: p[n++] = 0x6B; p[n++] = modrm; p[n++] = (uint8_t)fz(); break;
+            case 19: p[n++] = 0x0F; p[n++] = (uint8_t)(0x90 + (fz() % 16u)); p[n++] = modrm; break;
+            case 20: p[n++] = 0x0F; p[n++] = (uint8_t)(0x40 + (fz() % 16u)); p[n++] = modrm; break;
+            case 21: p[n++] = 0x87; p[n++] = modrm; break;
+            case 22: p[n++] = 0x8D; p[n++] = (uint8_t)(0x40 | (a << 3) | 4); p[n++] = 0x24; p[n++] = disp; break;
+            case 23: p[n++] = 0x8D; p[n++] = (uint8_t)(0x44 | (a << 3));
+                     p[n++] = (uint8_t)(((fz() % 3u) << 6) | ((uint32_t)b << 3) | (uint32_t)a);
+                     p[n++] = disp; break;
+            case 24: p[n++] = 0x89; p[n++] = (uint8_t)(0x44 | (b << 3) | 4); p[n++] = 0x24; p[n++] = disp; break;
+            case 25: p[n++] = 0x8B; p[n++] = (uint8_t)(0x44 | (a << 3) | 4); p[n++] = 0x24; p[n++] = disp; break;
+            case 26: p[n++] = (uint8_t)((fz() & 1u) ? 0x11 : 0x19); p[n++] = modrm; break;
+            case 27: p[n++] = 0xF7; p[n++] = (uint8_t)(0xC0 | ((2u + (fz() % 2u)) << 3) | (uint32_t)a); break;
+            case 28: p[n++] = (uint8_t)(0xB0 + a); p[n++] = (uint8_t)fz(); break;
+            case 29: p[n++] = 0x99; break; /* cdq */
+        }
+    }
+    p[n++] = 0xF4;
+    return n;
+}
+
+/* Run random programs through the interpreter and the JIT from identical
+ * state and report the first difference. Host diagnostics only. */
+int tmnf_jit_arm64_fuzz_test(char *log, size_t log_cap, int iters, uint32_t seed) {
+    int pos = 0;
+    if (log && log_cap) log[0] = '\0';
+    if (!g_tmnf_guest_base || g_tmnf_guest_size < JIT_TEST_HI) {
+        jlog(log, log_cap, &pos, "fuzz SKIP: no guest memory");
+        return 0;
+    }
+    (void)jit_init();
+    if (!J.available) { jlog(log, log_cap, &pos, "fuzz SKIP: no JIT memory"); return 0; }
+    void *saved_ctx = NULL; TmnfJitExecuteFn saved_exec = NULL; TmnfJitClearFn saved_clear = NULL;
+    x86_get_jit_hook(&saved_ctx, &saved_exec, &saved_clear);
+    int saved_enabled = J.enabled;
+    J.enabled = 1;
+    jit_flush_internal();
+    g_fuzz_seed = seed ? seed : 1u;
+    int ok = 1;
+    for (int it = 0; it < iters && ok; it++) {
+        uint8_t prog[1024];
+        int plen = fuzz_gen(prog, (int)sizeof(prog));
+        JitTestInit init;
+        __builtin_memset(&init, 0, sizeof(init));
+        for (int r = 0; r < 8; r++) init.gpr[r] = fz() & 0x7FFFFFFFu;
+        init.gpr[REG_ESP] = JIT_TEST_STACK;
+        init.gpr[REG_EBP] = JIT_TEST_STACK + 0x200u;
+        init.eflags = 0x202u | (fz() & 0xCD5u);
+        init.nwrites = 8;
+        for (int w = 0; w < 8; w++) {
+            init.writes[w].addr = JIT_TEST_STACK - 0x40u + (uint32_t)w * 4u;
+            init.writes[w].val = fz();
+        }
+        JitTest t;
+        t.name = "fuzz"; t.code = prog; t.len = (uint32_t)plen; t.init = &init;
+        t.steps = 512; t.expect_jit = 1; t.run_cold = 0; t.expect_inval = 0;
+        jit_test_run_one(&t, 0);
+        jit_test_capture(0);
+        jit_test_run_one(&t, 1);
+        jit_test_capture(1);
+        const char *f = jit_cmp_state(&g_t_state[0], CPU);
+        int memdiff = __builtin_memcmp(g_t_cmp[0], g_t_cmp[1], sizeof(g_t_cmp[0])) != 0;
+        if (f || memdiff) {
+            ok = 0;
+            jlog(log, log_cap, &pos, "fuzz FAIL iter="); jlog_dec(log, log_cap, &pos, "", (uint64_t)it);
+            jlog(log, log_cap, &pos, " field="); jlog(log, log_cap, &pos, f ? f : "memory");
+            jlog_hex(log, log_cap, &pos, " prog=", JIT_TEST_CODE);
+            jlog_hex(log, log_cap, &pos, " len=", (uint32_t)plen);
+            jlog(log, log_cap, &pos, "\n  bytes:");
+            for (int i = 0; i < plen && i < 200; i++) {
+                static const char hx[] = "0123456789ABCDEF";
+                char hb[4] = { ' ', hx[prog[i] >> 4], hx[prog[i] & 15], 0 };
+                jlog(log, log_cap, &pos, hb);
+            }
+            jlog(log, log_cap, &pos, "\n");
+            jlog_hex(log, log_cap, &pos, "  interp_eip=", g_t_state[0].eip);
+            jlog_hex(log, log_cap, &pos, " jit_eip=", CPU->eip);
+            jlog_hex(log, log_cap, &pos, " interp_eax=", g_t_state[0].gpr[0]);
+            jlog_hex(log, log_cap, &pos, " jit_eax=", CPU->gpr[0]);
+            jlog_hex(log, log_cap, &pos, " interp_ecx=", g_t_state[0].gpr[1]);
+            jlog_hex(log, log_cap, &pos, " jit_ecx=", CPU->gpr[1]);
+            jlog_hex(log, log_cap, &pos, " interp_edx=", g_t_state[0].gpr[2]);
+            jlog_hex(log, log_cap, &pos, " jit_edx=", CPU->gpr[2]);
+            jlog_hex(log, log_cap, &pos, " interp_ebx=", g_t_state[0].gpr[3]);
+            jlog_hex(log, log_cap, &pos, " jit_ebx=", CPU->gpr[3]);
+            jlog_hex(log, log_cap, &pos, " interp_eflags=", g_t_state[0].eflags);
+            jlog_hex(log, log_cap, &pos, " jit_eflags=", CPU->eflags);
+            jlog_hex(log, log_cap, &pos, "\n  init_eax=", init.gpr[0]);
+            jlog_hex(log, log_cap, &pos, " init_ecx=", init.gpr[1]);
+            jlog_hex(log, log_cap, &pos, " init_edx=", init.gpr[2]);
+            jlog_hex(log, log_cap, &pos, " init_ebx=", init.gpr[3]);
+            jlog_hex(log, log_cap, &pos, " init_esi=", init.gpr[6]);
+            jlog_hex(log, log_cap, &pos, " init_edi=", init.gpr[7]);
+            jlog_hex(log, log_cap, &pos, " init_eflags=", init.eflags);
+        }
+    }
+    J.enabled = saved_enabled;
+    jit_flush_internal();
+    x86_set_jit_hook(saved_ctx, saved_exec, saved_clear);
+    if (ok) {
+        jlog(log, log_cap, &pos, "fuzz PASS iters=");
+        jlog_dec(log, log_cap, &pos, "", (uint64_t)iters);
+    }
+    return ok;
+}
+
 #else /* !X86_JIT_ARM64 */
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
@@ -3839,6 +4018,10 @@ int tmnf_jit_arm64_bench(uint32_t iters, double *a, double *b, uint64_t *n) {
     if (a) *a = 0.0;
     if (b) *b = 0.0;
     if (n) *n = 0;
+    return 0;
+}
+int tmnf_jit_arm64_fuzz_test(char *log, size_t log_cap, int iters, uint32_t seed) {
+    (void)log; (void)log_cap; (void)iters; (void)seed;
     return 0;
 }
 void x86_jit_arm64_install_default(void) {}

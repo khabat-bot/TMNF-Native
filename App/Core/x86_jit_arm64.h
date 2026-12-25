@@ -46,6 +46,10 @@ int tmnf_jit_arm64_self_test(char *log, size_t log_cap);
 int tmnf_jit_arm64_bench(uint32_t iters, double *out_ips_interp,
                          double *out_ips_jit, uint64_t *out_insns);
 
+/* Differential fuzz (host diagnostics): random x86 programs through the
+ * interpreter and the JIT, comparing the final state. */
+int tmnf_jit_arm64_fuzz_test(char *log, size_t log_cap, int iters, uint32_t seed);
+
 /* Installs the JIT hook as the default hook (called from x86_init when the
  * JIT is compiled for arm64). Safe to call on any architecture. */
 void x86_jit_arm64_install_default(void);

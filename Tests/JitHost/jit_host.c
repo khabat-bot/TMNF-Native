@@ -150,6 +150,7 @@ static void install_segv(void) {
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap);
 int tmnf_jit_arm64_bench(uint32_t iters, double *ips_i, double *ips_j, uint64_t *insns);
+int tmnf_jit_arm64_fuzz_test(char *log, size_t log_cap, int iters, uint32_t seed);
 int x86_jit_arm64_available(void);
 
 void _start(void) {
@@ -191,6 +192,12 @@ void _start(void) {
         out("\n");
     } else {
         out("BENCH failed\n");
+    }
+    {
+        static char flog[2048];
+        int fok = tmnf_jit_arm64_fuzz_test(flog, sizeof(flog), 2000, 12345u);
+        out("FUZZ "); out(fok ? "PASS " : "FAIL "); out(flog); out("\n");
+        if (!fok) ok = 0;
     }
     sys_call(SYS_exit, ok ? 0 : 1, 0, 0, 0, 0, 0);
     for (;;) {}
