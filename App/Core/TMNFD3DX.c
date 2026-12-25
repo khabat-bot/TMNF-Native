@@ -4025,6 +4025,28 @@ int tmnf_d3dx_compile_hlsl_to_tokens(const char *src, uint32_t len,
 #define D3DX_FMT_DXT1              0x31545844u
 #define D3DX_FMT_DXT3              0x33545844u
 #define D3DX_FMT_DXT5              0x35545844u
+/* 0.16.19: D3DX_DEFAULT and D3DX_DEFAULT_NONPOW2 (d3dx9tex.h). Games pass
+ * them for Width/Height/MipLevels/Format/Pool of D3DXCreateTextureFromFile*;
+ * 0xFFFFFFFF used to be taken as a literal texture size (8192 clamp), so the
+ * menu background TGA creation failed with D3DERR_INVALIDCALL. */
+#define D3DX_DEFAULT_DIM           0xFFFFFFFFu
+#define D3DX_DEFAULT_NONPOW2_DIM   0xFFFFFFFEu
+
+static int d3dx_is_default_u32(uint32_t v) {
+    return v == 0u || v == D3DX_DEFAULT_DIM || v == D3DX_DEFAULT_NONPOW2_DIM;
+}
+
+static uint32_t d3dx_dim_or_default(uint32_t v, uint32_t fallback) {
+    return d3dx_is_default_u32(v) ? fallback : v;
+}
+
+static uint32_t d3dx_levels_or_full(uint32_t v, uint32_t w, uint32_t h) {
+    if (!d3dx_is_default_u32(v)) return v > 16u ? 16u : v;
+    uint32_t levels = 1u;
+    uint32_t m = w > h ? w : h;
+    while (m > 1u && levels < 16u) { m >>= 1; levels++; }
+    return levels;
+}
 
 static uint32_t d3dx_rd32le(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -6080,10 +6102,19 @@ static uint32_t d3dx_create_texture_from_rgba(uint32_t device, const uint8_t *rg
                                               uint32_t format, uint32_t pool,
                                               uint32_t pp_texture, char *log, size_t log_cap) {
     if (!device || !rgba || iw == 0u || ih == 0u) return D3DX_HR_D3DERR_INVALIDCALL;
-    uint32_t tw = req_w ? req_w : iw;
-    uint32_t th = req_h ? req_h : ih;
-    if (tw == 0u || th == 0u || tw > 8192u || th > 8192u) return D3DX_HR_D3DERR_INVALIDCALL;
+    uint32_t tw = d3dx_dim_or_default(req_w, iw);
+    uint32_t th = d3dx_dim_or_default(req_h, ih);
+    if (tw == 0u || th == 0u || tw > 8192u || th > 8192u) {
+        if (log && log_cap) {
+            d3dx_log_append(log, log_cap, " bad size req=(0x%08X,0x%08X) src=%ux%u -> D3DERR_INVALIDCALL",
+                            req_w, req_h, iw, ih);
+        }
+        return D3DX_HR_D3DERR_INVALIDCALL;
+    }
     uint32_t fmt = (format == D3DX_FMT_X8R8G8B8) ? D3DX_FMT_X8R8G8B8 : D3DX_FMT_A8R8G8B8;
+    uint32_t levels_out = d3dx_levels_or_full(levels, tw, th);
+    if (d3dx_is_default_u32(pool)) pool = 1u; /* D3DPOOL_MANAGED */
+    levels = levels_out;
     if (levels == 0u) levels = 1u;
     if (levels > 16u) levels = 16u;
     uint8_t *scaled = NULL;
@@ -7940,17 +7971,21 @@ static uint32_t d3dx_guest_create_texture_like(const char *name, const uint32_t 
     uint32_t hr = 0x80004001u;
     if (strcmp(name, "D3DXCreateTexture") == 0) {
         memset(a, 0, sizeof(a));
-        a[0] = D3DX_ARG(1); a[1] = D3DX_ARG(2); a[2] = D3DX_ARG(3);
+        uint32_t w = d3dx_dim_or_default(D3DX_ARG(1), 1u);
+        uint32_t h = d3dx_dim_or_default(D3DX_ARG(2), 1u);
+        uint32_t lv = D3DX_ARG(3) == D3DX_DEFAULT_DIM || D3DX_ARG(3) == D3DX_DEFAULT_NONPOW2_DIM ? 0u : D3DX_ARG(3);
+        a[0] = w; a[1] = h; a[2] = lv;
         a[3] = D3DX_ARG(4); a[4] = D3DX_ARG(5); a[5] = D3DX_ARG(6); a[6] = pp;
         hr = d3dx_d3d9_call(device, 23u, a, 8);
     } else if (strcmp(name, "D3DXCreateCubeTexture") == 0) {
         memset(a, 0, sizeof(a));
-        a[0] = D3DX_ARG(1); a[1] = D3DX_ARG(2); a[2] = D3DX_ARG(3);
+        a[0] = d3dx_dim_or_default(D3DX_ARG(1), 1u); a[1] = D3DX_ARG(2); a[2] = D3DX_ARG(3);
         a[3] = D3DX_ARG(4); a[4] = D3DX_ARG(5); a[5] = pp;
         hr = d3dx_d3d9_call(device, 25u, a, 7);
     } else {
         memset(a, 0, sizeof(a));
-        a[0] = D3DX_ARG(1); a[1] = D3DX_ARG(2); a[2] = D3DX_ARG(3); a[3] = D3DX_ARG(4);
+        a[0] = d3dx_dim_or_default(D3DX_ARG(1), 1u); a[1] = d3dx_dim_or_default(D3DX_ARG(2), 1u);
+        a[2] = d3dx_dim_or_default(D3DX_ARG(3), 1u); a[3] = D3DX_ARG(4);
         a[4] = D3DX_ARG(5); a[5] = D3DX_ARG(6); a[6] = D3DX_ARG(7); a[7] = pp;
         hr = d3dx_d3d9_call(device, 24u, a, 9);
     }
@@ -8350,6 +8385,11 @@ uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int na
             return D3DX_HR_D3DXERR_INVALIDDATA;
         }
         free(data);
+        if (log && log_cap) {
+            d3dx_log_append(log, log_cap, "(file=0x%08X, req=%u/%u lv=%u fmt=%u pool=%u)",
+                            D3DX_ARG(1), D3DX_ARG(2), D3DX_ARG(3), D3DX_ARG(4),
+                            D3DX_ARG(6), D3DX_ARG(7));
+        }
         hr = d3dx_create_texture_from_rgba(D3DX_ARG(0), rgba, iw, ih,
                                            D3DX_ARG(2), D3DX_ARG(3), D3DX_ARG(4), D3DX_ARG(5),
                                            D3DX_ARG(6), D3DX_ARG(7), pp, log, log_cap);
@@ -8663,12 +8703,42 @@ int tmnf_d3dx_self_test_texture(char *log, size_t log_cap) {
     a[0] = tex; a[1] = 0u; a[2] = 0u; a[3] = 0u;
     hr = d3dx_test_dispatch("D3DXFilterTexture", a, 4, dlog, sizeof(dlog));
     if (hr != 0u) pass = 0u;
+    /* 0.16.19: D3DX_DEFAULT (0xFFFFFFFF) for Width, Height, MipLevels, Format
+     * and Pool must create the texture at the source size with a full mip
+     * chain, like the real d3dx9_30. */
+    uint32_t def_ok = 0u;
+    uint32_t def_tex = 0u;
+    uint32_t def_levels = 0u;
+    {
+        uint32_t pp2 = tmnf_win32_heap_alloc(4u, 1);
+        gzero(pp2, 4u);
+        memset(a, 0, sizeof(a));
+        a[0] = 0x000A1440u; a[1] = bmp; a[2] = bmp_size;
+        a[3] = D3DX_DEFAULT_DIM; a[4] = D3DX_DEFAULT_DIM;
+        a[5] = D3DX_DEFAULT_DIM; a[6] = 0u;
+        a[7] = D3DX_DEFAULT_DIM; a[8] = D3DX_DEFAULT_DIM;
+        a[14] = pp2;
+        uint32_t dhr = d3dx_test_dispatch("D3DXCreateTextureFromFileInMemoryEx", a, 15, dlog, sizeof(dlog));
+        def_tex = d3dx_gr32(pp2);
+        if (dhr == 0u && def_tex) {
+            def_levels = d3dx_d3d9_call(def_tex, 13u, NULL, 0);
+            uint32_t desc = tmnf_win32_heap_alloc(32u, 1);
+            gzero(desc, 32u);
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = desc;
+            uint32_t dhr2 = d3dx_d3d9_call(def_tex, 17u, a, 2);
+            uint32_t dw = d3dx_gr32(desc + 24u), dh = d3dx_gr32(desc + 28u);
+            def_ok = (dhr2 == 0u && dw == 2u && dh == 2u && def_levels == 2u) ? 1u : 0u;
+        }
+        if (!def_ok) pass = 0u;
+    }
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3DX texture self-test %s: info=%ux%u filefmt=%u texture=0x%08X "
-                 "lock=0x%08X pitch=%u pixels=%d filter=0x%08X",
+                 "lock=0x%08X pitch=%u pixels=%d filter=0x%08X default_ok=%u default_tex=0x%08X default_levels=%u",
                  pass ? "PASS" : "FAIL", d3dx_gr32(info), d3dx_gr32(info + 4u),
-                 d3dx_gr32(info + 24u), tex, lock_hr, pitch, pixels_ok, hr);
+                 d3dx_gr32(info + 24u), tex, lock_hr, pitch, pixels_ok, hr,
+                 def_ok, def_tex, def_levels);
     }
     d3dx_test_end();
     return (int)pass;

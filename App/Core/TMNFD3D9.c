@@ -680,7 +680,7 @@ static int d3d9_shader_ensure_msl(D3D9Shader *s, int is_pixel) {
         if (*cnt < 2) {
             (*cnt)++;
             size_t full = strlen(buf);
-            size_t limit = full > 1700u ? 1700u : full;
+            size_t limit = full > 6000u ? 6000u : full;
             log_line("D3D9 %s shader 0x%08X MSL (%u bytes):\n",
                      is_pixel ? "pixel" : "vertex", s->obj, (unsigned)full);
             size_t off = 0u;
@@ -4240,15 +4240,16 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t old = 0u;
             if (st < 16u) { old = d->textures[st]; d->textures[st] = val; }
             else if (st >= 256u && st <= 260u) { old = d->vs_textures[st - 256u]; d->vs_textures[st - 256u] = val; }
-            if (old != val && (st < 8u || (st >= 256u && st <= 260u)) && g_d3d9_tex_set_logs < 96) {
+            if (old != val && (st < 8u || (st >= 256u && st <= 260u)) && g_d3d9_tex_set_logs < 400) {
                 g_d3d9_tex_set_logs++;
                 D3D9Texture *nt = d3d9_tex_from_obj(val);
                 D3D9Texture *ot = d3d9_tex_from_obj(old);
-                log_line("D3D9 SetTexture stage=%u tex=0x%08X \"%s\" %ux%u%s (was 0x%08X \"%s\")\n",
+                log_line("D3D9 SetTexture stage=%u tex=0x%08X \"%s\" %ux%u%s (was 0x%08X \"%s\") p=%d d=%u\n",
                          st, val, nt && nt->name[0] ? nt->name : "-",
                          nt ? nt->width : 0u, nt ? nt->height : 0u,
                          (val && !nt) ? " missing" : "",
-                         old, ot && ot->name[0] ? ot->name : "-");
+                         old, ot && ot->name[0] ? ot->name : "-",
+                         g_d3d9_present_count, g_d3d9_frame_draw_count);
             }
             com_ret(c, 2u, 0u);
             return 1;
