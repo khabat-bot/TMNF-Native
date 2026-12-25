@@ -383,7 +383,14 @@ static struct {
 } J;
 
 static int g_user_enabled = 1; /* persisted user toggle (diagnostics) */
+#ifndef X86_JIT_HOST_FREESTANDING
+static int g_jit_verify = -1;
+#endif
+uint32_t x86_run(uint32_t max_steps);
+void x86_set_recomp(int enabled);
 static uint32_t g_jit_skip_lo = 0u, g_jit_skip_hi = 0u; /* host bisect: don't JIT eips in [lo,hi) */
+static uint32_t g_jit_only_lo = 0u, g_jit_only_hi = 0u; /* host bisect: only JIT eips in [lo,hi) */
+static int g_jit_only_set = 0;
 static int g_jit_skip_init = 0;
 static void jit_skip_init_once(void) {
 #ifndef X86_JIT_HOST_FREESTANDING
@@ -393,6 +400,12 @@ static void jit_skip_init_once(void) {
     if (lo && hi) {
         g_jit_skip_lo = (uint32_t)strtoul(lo, NULL, 16);
         g_jit_skip_hi = (uint32_t)strtoul(hi, NULL, 16);
+    }
+    const char *olo = getenv("JIT_ONLY_LO"), *ohi = getenv("JIT_ONLY_HI");
+    if (olo && ohi) {
+        g_jit_only_lo = (uint32_t)strtoul(olo, NULL, 16);
+        g_jit_only_hi = (uint32_t)strtoul(ohi, NULL, 16);
+        g_jit_only_set = 1;
     }
 #endif
 }
@@ -1177,7 +1190,7 @@ static void em_load_mem(Ctx *x, uint32_t size, int rd) {
     em_check(x, size);
     switch (size) {
         case 1: EM(x, enc_ldst_reg(0, 1, rd, C_BASE, TADDR, OPT_UXTW, 0)); break;
-        case 2: EM(x, enc_ldst_reg(1, 1, rd, C_BASE, TADDR, OPT_UXTW, 1)); break;
+        case 2: EM(x, enc_ldst_reg(1, 1, rd, C_BASE, TADDR, OPT_UXTW, 0)); break;
         default: EM(x, enc_ldst_reg(2, 1, rd, C_BASE, TADDR, OPT_UXTW, 2)); break;
     }
 }
@@ -1185,7 +1198,7 @@ static void em_store_mem(Ctx *x, uint32_t size, int rs) {
     em_check(x, size);
     switch (size) {
         case 1: EM(x, enc_ldst_reg(0, 0, rs, C_BASE, TADDR, OPT_UXTW, 0)); break;
-        case 2: EM(x, enc_ldst_reg(1, 0, rs, C_BASE, TADDR, OPT_UXTW, 1)); break;
+        case 2: EM(x, enc_ldst_reg(1, 0, rs, C_BASE, TADDR, OPT_UXTW, 0)); break;
         default: EM(x, enc_ldst_reg(2, 0, rs, C_BASE, TADDR, OPT_UXTW, 2)); break;
     }
     /* self-modifying code check: page_bitmap[addr >> 12] != 0 sets w18 = 1;
@@ -2989,6 +3002,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (eip == HOST_RETURN_ADDR) break;
         jit_skip_init_once();
         if (eip >= g_jit_skip_lo && eip < g_jit_skip_hi) break;
+        if (g_jit_only_set && (eip < g_jit_only_lo || eip >= g_jit_only_hi)) break;
         JitBlock *b = jit_lookup(eip);
         if (!b) {
             if (!jit_hot_hit(eip, threshold)) break;
@@ -3002,7 +3016,32 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         }
         J.stats.blocks_executed++;
         blocks++;
-        uint32_t r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
+        uint32_t r;
+#ifndef X86_JIT_HOST_FREESTANDING
+        if (g_jit_verify < 0) g_jit_verify = getenv("JIT_VERIFY") ? 1 : 0;
+        if (g_jit_verify) {
+            CpuState pre;
+            __builtin_memcpy(&pre, c, sizeof pre);
+            r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
+            CpuState post;
+            __builtin_memcpy(&post, c, sizeof post);
+            __builtin_memcpy(c, &pre, sizeof pre);
+            x86_set_recomp(0);
+            x86_run(b->insn_count);
+            x86_set_recomp(1);
+            if (__builtin_memcmp(post.gpr, c->gpr, sizeof post.gpr) != 0 || post.eip != c->eip ||
+                post.eflags != c->eflags) {
+                fprintf(stderr, "JITVERIFY eip=0x%08X n=%u jit_eax=0x%08X interp_eax=0x%08X jit_eip=0x%08X interp_eip=0x%08X jit_fl=0x%08X interp_fl=0x%08X jit_esi=0x%08X interp_esi=0x%08X jit_ebx=0x%08X interp_ebx=0x%08X\n",
+                        eip, (unsigned)b->insn_count, post.gpr[0], c->gpr[0], post.eip, c->eip, post.eflags, c->eflags, post.gpr[6], c->gpr[6], post.gpr[3], c->gpr[3]);
+                fflush(stderr);
+            }
+            __builtin_memcpy(c, &post, sizeof post);
+        } else {
+            r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
+        }
+#else
+        r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
+#endif
         J.stats.guest_instructions += c->insn_count - before;
         g_jit_blocks_total++;
         if (g_jit_blocks_total <= 16u || (g_jit_blocks_total % 512u) == 0u) {
@@ -3664,6 +3703,11 @@ static const uint8_t kCodeAdcBp16[] = { 0x66,0x83,0xD5,0x9B, 0xF4 }; /* adc bp,-
 static const JitTestInit kInitAdcBp16 = {
     { 0, 0, 0, 0, 0, 0x1234u, 0, 0 }, 0x201u, 0, 0, 0, {{0,0}} };
 
+
+static const uint8_t kCodeMovzxWMem[] = { 0x0F,0xB7,0x06, 0xF4 };
+static const JitTestInit kInitMovzxWMem = {
+    { 0,0,0,0,0,0, 0x00408000u, 0 }, 0, 0, 0, 1, {{ 0x00408000u, 0x12345678u }} };
+
 static const JitTest kTests[] = {
     { "cmpx-mini", kCodeCmpx, sizeof(kCodeCmpx), &kInitCmpx, 32, 1, 0, 0 },
     { "xadd-mini", kCodeXadd, sizeof(kCodeXadd), &kInitXadd, 16, 1, 0, 0 },
@@ -3688,6 +3732,7 @@ static const JitTest kTests[] = {
     { "sar-cl-zero", kCodeSarCl0, sizeof(kCodeSarCl0), &kInitSarCl0, 32, 1, 0, 0 },
     { "shift-cl-zero", kCodeShiftCl0, sizeof(kCodeShiftCl0), &kInitShiftCl0, 32, 1, 0, 0 },
     { "adc-bp-16", kCodeAdcBp16, sizeof(kCodeAdcBp16), &kInitAdcBp16, 8, 1, 0, 0 },
+    { "movzx-wmem", kCodeMovzxWMem, sizeof(kCodeMovzxWMem), &kInitMovzxWMem, 8, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
