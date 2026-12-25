@@ -470,6 +470,10 @@ static int g_d3d9_shader_set_logs = 0;
 static uint8_t g_d3d9_draw_index_logged[64];
 static int g_d3d9_menu_table_logged = 0;
 static int g_d3d9_steady_table_logged = 0;
+static uint32_t g_d3d9_sb_capture_count = 0u;
+static uint32_t g_d3d9_sb_apply_count = 0u;
+static uint32_t g_d3d9_sb_created_count = 0u;
+static uint32_t g_d3d9_sb_recorded_count = 0u;
 static int g_d3d9_clear_logs = 0;
 static int g_d3d9_retire_logs = 0;
 static int g_d3d9_last_ds_valid = 0;
@@ -3510,10 +3514,6 @@ static D3D9StateSnapshot *g_d3d9_sb_rec_base = NULL;
 static int g_d3d9_sb_logs = 0;
 static int g_d3d9_sb_capture_logs = 0;
 static int g_d3d9_sb_apply_logs = 0;
-static uint32_t g_d3d9_sb_capture_count = 0u;
-static uint32_t g_d3d9_sb_apply_count = 0u;
-static uint32_t g_d3d9_sb_created_count = 0u;
-static uint32_t g_d3d9_sb_recorded_count = 0u;
 
 static void d3d9_sb_snapshot_save(D3D9StateSnapshot *s) {
     if (!s) return;
