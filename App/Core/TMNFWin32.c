@@ -1367,7 +1367,7 @@ static int win_get_file_attributes_w(CpuState *c) {
     uint32_t attr = fs_file_attributes(name);
     uint32_t caller = gr32(c->gpr[REG_ESP]);
     log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u caller=0x%08X\n", name, attr, g_last_error, caller);
-    if (g_tmnf_guest_base && caller >= 16u && (uint64_t)caller + 8u < (uint64_t)g_tmnf_guest_size) {
+    if (g_tmnf_guest_base && caller >= 16u && (uint64_t)caller + 24u <= (uint64_t)g_tmnf_guest_size) {
         char b[160];
         int o = 0;
         static const char hx[] = "0123456789ABCDEF";
