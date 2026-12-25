@@ -1438,6 +1438,11 @@ static int win_peek_message_w(CpuState *c) {
     return win_ret(c, 5u, 0u);
 }
 static int win_post_quit(CpuState *c) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t caller = gr32(esp);
+    log_append("[diag] PostQuitMessage from eip=0x%08X esp=0x%08X stack=%08X %08X %08X %08X %08X %08X %08X %08X\n",
+               caller, esp, gr32(esp), gr32(esp + 4u), gr32(esp + 8u), gr32(esp + 12u),
+               gr32(esp + 16u), gr32(esp + 20u), gr32(esp + 24u), gr32(esp + 28u));
     g_quit_posted = 1;
     g_quit_delivered = 0;
     return win_ret(c, 1u, 0u);
