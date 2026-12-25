@@ -2337,10 +2337,10 @@ static int translate_one(Ctx *x) {
                     break;
                 case 2: { /* CALL r/m32 */
                     uint32_t next = x->ip;
-                    em_read_rm(x, &m, 32, 3);
+                    em_read_rm(x, &m, 32, 4);   /* target in w4: em_push32 uses w3 */
                     em_const32(x, 16, next);
                     em_push32(x, 16);
-                    em_exit_dyn(x, x->epilogue, 3, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_exit_dyn(x, x->epilogue, 4, x->insn_index + 1, JEXIT_FALLTHROUGH);
                     x->terminal = 1;
                     break;
                 }
@@ -3563,6 +3563,31 @@ static const JitTestInit kInitTestJne = {
     { { 0x003FF004u, 0xFFFFFFFFu }, { 0x003FF008u, 0x12345678u },
       { 0x0040004Cu, 0x000000F4u } } };
 
+/* The TMNF startup block 0x404EEA: mov [esp+8],eax; mov eax,[esp+8];
+ * pop esi; ret. On the phone the compiled ret handed back eip=0. */
+static const uint8_t kCodeEspAliasRet[] = {
+    0x89,0x44,0x24,0x08,             /* mov [esp+8],eax */
+    0x8B,0x44,0x24,0x08,             /* mov eax,[esp+8] */
+    0x5E,                            /* pop esi */
+    0xC3                             /* ret */
+};
+static const JitTestInit kInitEspAliasRet = {
+    { 0x67C884B6u, 0, 0, 0, 0x003FF000u, 0, 0, 0 }, 0, 0, 0, 4,
+    { { 0x003FF000u, 0x11111111u }, { 0x003FF004u, 0x00400040u },
+      { 0x003FF008u, 0x00000000u }, { 0x00400040u, 0x000000F4u } } };
+
+/* Indirect call: FF /2 must push the return address and jump to the target,
+ * not fall through. */
+static const uint8_t kCodeCallReg[] = {
+    0xB8,0x00,0x10,0x40,0x00,       /* mov eax,0x00401000 */
+    0xFF,0xD0,                      /* call eax */
+    0x90,                           /* nop */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitCallReg = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 1,
+    { { 0x00401000u, 0xF4C34040u } } }; /* inc eax; inc eax; ret; hlt */
+
 static const JitTest kTests[] = {
     { "cmpx-mini", kCodeCmpx, sizeof(kCodeCmpx), &kInitCmpx, 32, 1, 0, 0 },
     { "xadd-mini", kCodeXadd, sizeof(kCodeXadd), &kInitXadd, 16, 1, 0, 0 },
@@ -3582,6 +3607,8 @@ static const JitTest kTests[] = {
     { "smc-invalidate", kCodeSmc, sizeof(kCodeSmc), &kInitSmc, 32, 1, 0, 1 },
     { "stack-args-ret", kCodeStackArgs, sizeof(kCodeStackArgs), &kInitStackArgs, 16, 1, 0, 0 },
     { "test-jne", kCodeTestJne, sizeof(kCodeTestJne), &kInitTestJne, 16, 1, 0, 0 },
+    { "esp-alias-ret", kCodeEspAliasRet, sizeof(kCodeEspAliasRet), &kInitEspAliasRet, 16, 1, 0, 0 },
+    { "call-reg", kCodeCallReg, sizeof(kCodeCallReg), &kInitCallReg, 16, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
