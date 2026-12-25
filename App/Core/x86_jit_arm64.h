@@ -57,6 +57,9 @@ int x86_jit_arm64_enabled(void);
 void x86_jit_arm64_flush(void);
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out);
 
+/* Interpreter fetch fault at eip: dumps the JIT trace ring (diagnostics). */
+void x86_jit_arm64_trace_bad_fetch(uint32_t eip, uint32_t last_eip);
+
 /* Optional trace logger: called for the first JIT steps (init, hook, first
  * compile/run). The app points it at the persistent log file. */
 typedef void (*TmnfJitLogFn)(const char *line);

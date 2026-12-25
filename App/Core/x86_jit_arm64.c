@@ -383,22 +383,28 @@ static struct {
 } J;
 
 /* Optional trace hook (set from the app) so a frozen run's saved log shows
- * the last JIT step reached. Capped so it never floods the log. */
+ * the last JIT step reached. Capped so it never floods the log. The most
+ * recent lines always stay in a ring so a bad exit can dump them. */
+#define JIT_TRACE_CAP 400
+#define JIT_TRACE_RING 64u
 static TmnfJitLogFn g_jit_trace_fn = NULL;
 static int g_jit_trace_count = 0;
 static uint32_t g_jit_hook_calls = 0;
 static uint32_t g_jit_blocks_total = 0;
+static char g_jit_ring[JIT_TRACE_RING][96];
+static uint32_t g_jit_ring_next = 0;
 
 void x86_jit_arm64_set_log(TmnfJitLogFn fn) {
     g_jit_trace_fn = fn;
     g_jit_trace_count = 0;
     g_jit_hook_calls = 0;
     g_jit_blocks_total = 0;
+    g_jit_ring_next = 0;
+    for (uint32_t i = 0; i < JIT_TRACE_RING; i++) g_jit_ring[i][0] = '\0';
 }
 
 static void jit_trace(const char *what, uint32_t a, uint32_t b) {
-    if (!g_jit_trace_fn || g_jit_trace_count >= 400) return;
-    g_jit_trace_count++;
+    if (!g_jit_trace_fn) return;
     static const char hx[] = "0123456789ABCDEF";
     char buf[96];
     int pos = 0;
@@ -416,7 +422,37 @@ static void jit_trace(const char *what, uint32_t a, uint32_t b) {
         for (int i = 0; i < 8; i++) buf[pos++] = hx[(b >> (28 - 4 * i)) & 15u];
     }
     buf[pos] = '\0';
+    __builtin_memcpy(g_jit_ring[g_jit_ring_next], buf, (size_t)pos + 1u);
+    g_jit_ring_next = (g_jit_ring_next + 1u) % JIT_TRACE_RING;
+    if (g_jit_trace_count >= JIT_TRACE_CAP) return;
+    g_jit_trace_count++;
     g_jit_trace_fn(buf);
+}
+
+/* Write the last ring of trace lines to the log (a bad exit happened). */
+static void jit_trace_dump_ring(const char *why, uint32_t a, uint32_t b) {
+    if (!g_jit_trace_fn) return;
+    g_jit_trace_count = 0;
+    for (uint32_t i = 0; i < JIT_TRACE_RING; i++) {
+        uint32_t idx = (g_jit_ring_next + i) % JIT_TRACE_RING;
+        if (g_jit_ring[idx][0]) g_jit_trace_fn(g_jit_ring[idx]);
+    }
+    jit_trace(why, a, b);
+}
+
+/* Dump 32 guest bytes at eip as trace lines (for a bad exit). */
+static void jit_trace_guest_bytes(uint32_t eip) {
+    if (!g_jit_trace_fn || !g_tmnf_guest_base) return;
+    uint32_t d[8];
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t a = eip + i * 4u;
+        d[i] = 0;
+        if (a + 4u <= J.mem_limit) __builtin_memcpy(&d[i], g_tmnf_guest_base + a, 4u);
+    }
+    jit_trace("bad bytes 0", d[0], d[1]);
+    jit_trace("bad bytes 8", d[2], d[3]);
+    jit_trace("bad bytes 16", d[4], d[5]);
+    jit_trace("bad bytes 24", d[6], d[7]);
 }
 
 static void jit_flush_internal(void) {
@@ -579,6 +615,14 @@ void x86_jit_arm64_set_enabled(int enabled) { J.enabled = enabled ? 1 : 0; }
 int x86_jit_arm64_enabled(void) { return J.enabled && x86_jit_arm64_available(); }
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out) { if (out) *out = J.stats; }
 void x86_jit_arm64_flush(void) { jit_flush_internal(); }
+
+/* The interpreter is about to fault on a fetch at eip: dump the JIT trace
+ * ring so the log shows the blocks that led there. */
+void x86_jit_arm64_trace_bad_fetch(uint32_t eip, uint32_t last_eip) {
+    jit_trace("bad fetch", eip, last_eip);
+    jit_trace_guest_bytes(last_eip);
+    jit_trace_dump_ring("ring end", eip, last_eip);
+}
 
 /* ------------------------------------------------------------- emitter -- */
 typedef struct Asm {
@@ -2919,6 +2963,15 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         } else {
             jit_trace("block run", eip, r);
         }
+        if (c->eip < 0x1000u) {
+            /* A block handed back a wild next eip (0 or unmapped): dump the
+             * ring so the log shows the last blocks before the fault. */
+            jit_trace("bad next eip", eip, c->eip);
+            jit_trace("bad block exit", r, (uint32_t)b->insn_count);
+            jit_trace_guest_bytes(eip);
+            jit_trace_guest_bytes(c->eip);
+            jit_trace_dump_ring("ring end", eip, c->eip);
+        }
         /* A block that made no instruction progress must not spin the hook
          * or the recomp loop: stop and let the interpreter run it. */
         if (c->insn_count <= before) {
@@ -3766,6 +3819,10 @@ int x86_jit_arm64_available(void) { return 0; }
 void x86_jit_arm64_set_enabled(int enabled) { (void)enabled; }
 int x86_jit_arm64_enabled(void) { return 0; }
 void x86_jit_arm64_flush(void) {}
+void x86_jit_arm64_trace_bad_fetch(uint32_t eip, uint32_t last_eip) {
+    (void)eip;
+    (void)last_eip;
+}
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out) {
     if (out) *out = (TmnfJitArm64Stats){ 0 };
 }

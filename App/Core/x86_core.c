@@ -419,6 +419,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             c->stop_reason = STOP_FAULT;
             c->fault_kind = FAULT_FETCH;
             c->fault_addr = start_eip;
+            x86_jit_arm64_trace_bad_fetch(start_eip, c->last_eip);
             return STOP_FAULT;
         }
 
