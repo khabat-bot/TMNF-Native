@@ -2,13 +2,28 @@ import XCTest
 @testable import TMNFNative
 
 final class JitArm64Tests: XCTestCase {
+    // One guest memory block for the whole test process: the C core keeps
+    // g_tmnf_guest_base (and the JIT's cached pointer) after a test returns,
+    // so freeing the buffer between tests made the next JIT test write into
+    // unmapped memory.
+    private static let guestSize = 16 * 1024 * 1024
+    private static var guestMemory: UnsafeMutableRawPointer?
+
+    @discardableResult
+    private static func initGuest() -> Bool {
+        let mem: UnsafeMutableRawPointer
+        if let existing = guestMemory {
+            mem = existing
+        } else {
+            mem = UnsafeMutableRawPointer.allocate(byteCount: guestSize, alignment: 16)
+            guestMemory = mem
+        }
+        memset(mem, 0, guestSize)
+        return tmnf_core_init(mem.assumingMemoryBound(to: UInt8.self), UInt32(guestSize)) != 0
+    }
+
     func testArm64JitSelfTestAndBench() {
-        let memSize = 16 * 1024 * 1024
-        let mem = UnsafeMutableRawPointer.allocate(byteCount: memSize, alignment: 16)
-        defer { mem.deallocate() }
-        memset(mem, 0, memSize)
-        let base = mem.assumingMemoryBound(to: UInt8.self)
-        XCTAssertTrue(tmnf_core_init(base, UInt32(memSize)) != 0)
+        XCTAssertTrue(Self.initGuest())
 
 #if targetEnvironment(simulator) && arch(arm64)
         // The simulator runs on the Mac's arm64 memory rules (no debugger is
@@ -46,6 +61,7 @@ final class JitArm64Tests: XCTestCase {
     }
 
     func testHookRespectsBudgetFrameStopAndSelfLoop() {
+        XCTAssertTrue(Self.initGuest())
         guard x86_jit_arm64_available() != 0 else { return }
         var insns: UInt64 = 0
 
@@ -77,6 +93,7 @@ final class JitArm64Tests: XCTestCase {
     }
 
     func testJitTraceReportsHookSteps() {
+        XCTAssertTrue(Self.initGuest())
         guard x86_jit_arm64_available() != 0 else { return }
         defer { x86_jit_arm64_set_log(nil) }
         x86_jit_arm64_test_trace_start()

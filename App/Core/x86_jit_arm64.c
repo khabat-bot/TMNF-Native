@@ -2359,6 +2359,7 @@ static int translate_one(Ctx *x) {
                 } else {
                     ld_gpr(x, 0, WB);
                     EM(x, enc_umull(6, WA, WB));
+                    EM(x, enc_sbfm(1, 2, 7, 6, 32, 63)); /* lsr x7, x6, #32: high 32 bits */
                     st_gpr(x, 0, 6);
                     st_gpr(x, 2, 7);
                     EM(x, enc_addsub_imm(1, 1, 0, 31, 7, 0, 0));
@@ -2382,6 +2383,7 @@ static int translate_one(Ctx *x) {
                 } else {
                     ld_gpr(x, 0, WB);
                     EM(x, enc_smull(6, WA, WB));
+                    EM(x, enc_sbfm(1, 2, 7, 6, 32, 63)); /* lsr x7, x6, #32: high 32 bits */
                     st_gpr(x, 0, 6);
                     st_gpr(x, 2, 7);
                     EM(x, enc_sxtw_w(13, 6));
