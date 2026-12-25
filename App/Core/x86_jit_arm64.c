@@ -151,6 +151,8 @@ static void jit_tables_set_limits(uint32_t mem_limit) {
     g_tables.lim16 = base - 16u;
 }
 
+static void jit_trace(const char *what, uint32_t a, uint32_t b);
+
 /* ------------------------------------------------------ platform layer -- */
 #if defined(X86_JIT_HOST_FREESTANDING)
 extern void *x86_jit_os_alloc(size_t len);
