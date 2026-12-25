@@ -39,13 +39,23 @@ jobs:
           UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/ {print $2; exit}')"
           test -n "$UDID"
           echo "Using simulator $UDID"
+          mkdir -p build-sim
+          set +e
           xcodebuild \
             -project TMNF-Native.xcodeproj \
             -scheme TMNF-Native \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=$UDID" \
             -derivedDataPath build-sim \
-            test
+            test 2>&1 | tee build-sim/self-test.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "===== self-test failure details ====="
+            grep -n -E "JITTEST|JIT self-test|JIT bench|JitArm64Tests|Restarting after|Failing tests|failed \\(|error:|Fatal error|Crash|crashed|EXC_|SIGABRT|SIGSEGV|SIGBUS|SIGILL|Assertion" build-sim/self-test.log | head -n 70 || true
+            echo "===== end failure details ====="
+          fi
+          exit "$status"
 
       - name: Cache device build
         uses: actions/cache@v4

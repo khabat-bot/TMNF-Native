@@ -30,12 +30,28 @@
 
 
 #if !defined(X86_JIT_HOST_FREESTANDING)
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 int tmnf_core_init(uint8_t *memory, uint32_t size);
 #endif
 #include <stddef.h>
+
+#ifndef X86_JIT_HOST_FREESTANDING
+/* Test progress to stdout so the CI test log shows the last step before a
+ * crash or hang; the app itself never calls the self-test. */
+static void jit_test_logf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    fflush(stdout);
+}
+#else
+#define jit_test_logf(...) ((void)0)
+#endif
 
 #if defined(__aarch64__) || defined(__arm64__) || defined(X86_JIT_HOST_FREESTANDING)
 #define X86_JIT_ARM64 1
@@ -1176,11 +1192,11 @@ static void em_ea(Ctx *x, const JitModRM *m, int seg) {
 
 static int size_to_idx(uint32_t size) {
     switch (size) {
-        case 1: return 1;
-        case 2: return 2;
-        case 4: return 4;
-        case 8: return 8;
-        default: return 16;
+        case 1: return 0;
+        case 2: return 1;
+        case 4: return 2;
+        case 8: return 3;
+        default: return 4;
     }
 }
 /* Bounds-check [w17, +size) exactly like check_addr(); branch to fault stub on failure. */
@@ -3194,8 +3210,11 @@ int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_i
     jit_flush_internal();
     J.guest_base = g_tmnf_guest_base;
     J.mem_limit = c.mem_limit;
+    jit_test_logf("JITTEST hook_limits mode=%d start", mode);
     (void)jit_hook_execute(NULL, &c, stop_eip, stop_insn, 0, 1u);
     if (out_insns) *out_insns = c.insn_count;
+    jit_test_logf("JITTEST hook_limits mode=%d done insns=%llu eip=0x%08X", mode,
+                  (unsigned long long)c.insn_count, c.eip);
     if (c.insn_count > stop_insn) return 0;
     if (mode == 1) return c.insn_count == 0;
     if (mode == 0) return c.insn_count > 0 && c.insn_count <= stop_insn;
@@ -3780,9 +3799,11 @@ int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
         const JitTest *t = &kTests[ti];
         TmnfJitArm64Stats s0 = J.stats;
 
+        jit_test_logf("JITTEST self-test case %s interp", t->name);
         jit_test_run_one(t, 0);
         jit_test_capture(0);
 
+        jit_test_logf("JITTEST self-test case %s jit", t->name);
         jit_test_run_one(t, 1);
         jit_test_capture(1);
 
@@ -3920,7 +3941,11 @@ static int jit_bench_run(uint8_t *mem, uint32_t mem_size, uint32_t iters, int us
     uint64_t steps = (uint64_t)iters * (JIT_BENCH_BODY_INSNS + 1u) + 16u;
     if (steps > 0xF0000000u) steps = 0xF0000000u;
     double t0 = jit_now_seconds();
+    jit_test_logf("JITTEST bench %s start steps=%llu", use_jit ? "jit" : "interp",
+                  (unsigned long long)steps);
     uint32_t stop = x86_run((uint32_t)steps);
+    jit_test_logf("JITTEST bench %s done stop=%u insns=%llu", use_jit ? "jit" : "interp",
+                  stop, (unsigned long long)c->insn_count);
     double t1 = jit_now_seconds();
     g_jit_test_threshold = 0;
     *out_insns = c->insn_count;

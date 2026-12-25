@@ -25,6 +25,7 @@ final class JitArm64Tests: XCTestCase {
         }
 
         var buf = [CChar](repeating: 0, count: 4096)
+        print("JIT test: self-test start")
         let ok = buf.withUnsafeMutableBufferPointer { ptr in
             tmnf_jit_arm64_self_test(ptr.baseAddress, ptr.count)
         }
@@ -36,6 +37,7 @@ final class JitArm64Tests: XCTestCase {
         var ipsInterp = 0.0
         var ipsJit = 0.0
         var insns: UInt64 = 0
+        print("JIT test: bench start")
         let benchOk = tmnf_jit_arm64_bench(200000, &ipsInterp, &ipsJit, &insns)
         XCTAssertEqual(benchOk, 1)
         XCTAssertGreaterThan(ipsInterp, 0.0)
