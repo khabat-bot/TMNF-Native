@@ -337,6 +337,7 @@ final class D3DXRealTests: XCTestCase {
         XCTAssertTrue(text.contains("info=2x2 filefmt=0"), text)
         XCTAssertTrue(text.contains("pixels=1"), text)
         XCTAssertTrue(text.contains("default_ok=1"), text)
+        XCTAssertTrue(text.contains("srcinfo_ok=1"), text)
     }
 
     func testSurfaceLoadSaveSelfTest() {

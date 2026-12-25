@@ -480,6 +480,9 @@ static uint32_t g_d3d9_sb_created_count = 0u;
 static uint32_t g_d3d9_sb_recorded_count = 0u;
 static int g_d3d9_clear_logs = 0;
 static int g_d3d9_retire_logs = 0;
+static int g_d3d9_tex_diag_logs = 0;
+static int g_d3d9_bound_release_logs = 0;
+static int g_d3d9_texture_pool_logged = 0;
 static int g_d3d9_last_ds_valid = 0;
 static uint32_t g_d3d9_last_ds_vs = 0u, g_d3d9_last_ds_ps = 0u;
 static uint32_t g_d3d9_last_ds_tex = 0u, g_d3d9_last_ds_fmt = 0u;
@@ -769,6 +772,9 @@ static void d3d9_free_resources(void) {
     g_d3d9_steady_table_logged = 0;
     g_d3d9_clear_logs = 0;
     g_d3d9_retire_logs = 0;
+    g_d3d9_tex_diag_logs = 0;
+    g_d3d9_bound_release_logs = 0;
+    g_d3d9_texture_pool_logged = 0;
     memset(g_d3d9_draw_index_logged, 0, sizeof(g_d3d9_draw_index_logged));
     g_d3d9_last_ds_valid = 0;
     g_d3d9_last_ds_vs = 0u;
@@ -1033,11 +1039,11 @@ static void d3d9_sweep_retired_objects(void) {
         }
         /* 0.16.16: return the texture's guest memory (all mip levels) to the
          * guest heap so later menu textures can be allocated. */
-        if (g_d3d9_retire_logs < 32) {
+        if (g_d3d9_retire_logs < 64) {
             g_d3d9_retire_logs++;
-            log_line("D3D9 retire texture 0x%08X \"%s\" %ux%u fmt=%u levels=%u heap_free=0x%08X\n",
+            log_line("D3D9 retire texture 0x%08X \"%s\" %ux%u fmt=%u levels=%u p=%d heap_free=0x%08X\n",
                      t->obj, t->name[0] ? t->name : "-", t->width, t->height, t->format,
-                     t->levels, tmnf_win32_heap_available());
+                     t->levels, g_d3d9_present_count, tmnf_win32_heap_available());
         }
         for (uint32_t l = 0u; l < t->levels && l < D3D9_MAX_LEVELS; l++) {
             if (t->level_data[l]) {
@@ -1711,6 +1717,24 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
         if (slot == 2u) {
             if (t->refs > 0) t->refs--;
             if (t->refs == 0) t->retired = 1;
+            /* 0.16.22: a Released texture stays alive while the device has it
+             * bound, so log when the game releases a texture that is still on
+             * a stage (the slot must not be reused while the stage holds it). */
+            if (t->retired && g_d3d9_bound_release_logs < 64) {
+                int bound_at = -1;
+                for (int s = 0; s < 16; s++)
+                    if (g_d3d9_dev.textures[s] == t->obj) { bound_at = s; break; }
+                if (bound_at < 0) {
+                    for (int s = 0; s < 5; s++)
+                        if (g_d3d9_dev.vs_textures[s] == t->obj) { bound_at = 256 + s; break; }
+                }
+                if (bound_at >= 0) {
+                    g_d3d9_bound_release_logs++;
+                    log_line("D3D9 Release bound texture 0x%08X \"%s\" %ux%u at stage %d refs->%d p=%d d=%u\n",
+                             t->obj, t->name[0] ? t->name : "-", t->width, t->height,
+                             bound_at, t->refs, g_d3d9_present_count, g_d3d9_frame_draw_count);
+                }
+            }
             com_ret(c, 0u, (uint32_t)t->refs);
             return 1;
         }
@@ -3317,6 +3341,25 @@ static void d3d9_log_detail_draw_state(const D3D9DeviceState *d, const D3D9DrawC
              d->proj[4], d->proj[5], d->proj[6], d->proj[7],
              d->proj[8], d->proj[9], d->proj[10], d->proj[11],
              d->proj[12], d->proj[13], d->proj[14], d->proj[15]);
+    /* 0.16.22: the texture names and the vertex-sampler binding of this draw,
+     * so the log shows whether the background image ever reaches the draw. */
+    {
+        D3D9Texture *t0 = d3d9_tex_from_obj(ctx->stage_tex_obj[0]);
+        D3D9Texture *t1 = d3d9_tex_from_obj(ctx->stage_tex_obj[1]);
+        D3D9Texture *vt0 = d3d9_tex_from_obj(ctx->vs_tex_obj[0]);
+        D3D9Texture *vt1 = d3d9_tex_from_obj(ctx->vs_tex_obj[1]);
+        log_line("    textures: s0=0x%08X \"%s\" %ux%u/%u s1=0x%08X \"%s\" %ux%u/%u "
+                 "vs0=0x%08X \"%s\" %ux%u/%u vs1=0x%08X \"%s\" %ux%u/%u vsmask=0x%X psmask=0x%X\n",
+                 ctx->stage_tex_obj[0], t0 && t0->name[0] ? t0->name : "-",
+                 t0 ? t0->width : 0u, t0 ? t0->height : 0u, t0 ? t0->format : 0u,
+                 ctx->stage_tex_obj[1], t1 && t1->name[0] ? t1->name : "-",
+                 t1 ? t1->width : 0u, t1 ? t1->height : 0u, t1 ? t1->format : 0u,
+                 ctx->vs_tex_obj[0], vt0 && vt0->name[0] ? vt0->name : "-",
+                 vt0 ? vt0->width : 0u, vt0 ? vt0->height : 0u, vt0 ? vt0->format : 0u,
+                 ctx->vs_tex_obj[1], vt1 && vt1->name[0] ? vt1->name : "-",
+                 vt1 ? vt1->width : 0u, vt1 ? vt1->height : 0u, vt1 ? vt1->format : 0u,
+                 ctx->vs_sampler_mask, ctx->ps_sampler_mask);
+    }
 }
 
 static void d3d9_log_detail_vertex(const D3D9DrawCtx *ctx, uint32_t vi, const TmnfMetalVertex *tv) {
@@ -3348,6 +3391,55 @@ static void d3d9_log_capture_grid(const uint8_t *rgba, uint32_t w, uint32_t h) {
         }
         log_line("%s\n", line);
     }
+}
+
+/* 0.16.22: once at the steady frame, list every live texture in the pool with
+ * the device stage (if any) that currently references it, so the log shows
+ * whether the menu background texture exists and where it is bound. */
+static void d3d9_log_texture_pool(void) {
+    if (g_d3d9_texture_pool_logged || g_d3d9_present_count != 25) return;
+    g_d3d9_texture_pool_logged = 1;
+    int live = 0;
+    for (int i = 0; i < D3D9_MAX_TEX; i++) if (g_d3d9_tex[i].used) live++;
+    log_line("D3D9 texture pool: present=%d live=%d created=%u stage0=0x%08X vs0=0x%08X heap_free=0x%08X\n",
+             g_d3d9_present_count, live, g_d3d9_textures_created,
+             g_d3d9_dev.textures[0], g_d3d9_dev.vs_textures[0], tmnf_win32_heap_available());
+    for (int i = 0; i < D3D9_MAX_TEX; i++) {
+        D3D9Texture *t = &g_d3d9_tex[i];
+        if (!t->used) continue;
+        int bound_at = -1;
+        for (int s = 0; s < 16; s++) if (g_d3d9_dev.textures[s] == t->obj) { bound_at = s; break; }
+        if (bound_at < 0) {
+            for (int s = 0; s < 5; s++) if (g_d3d9_dev.vs_textures[s] == t->obj) { bound_at = 256 + s; break; }
+        }
+        log_line("  tex 0x%08X \"%s\" %ux%u fmt=%u levels=%u refs=%d retired=%d bound=%d ov=%d\n",
+                 t->obj, t->name[0] ? t->name : "-", t->width, t->height, t->format,
+                 t->levels, t->refs, t->retired, bound_at, t->rgba_override ? 1 : 0);
+    }
+}
+
+/* 0.16.22: the stage-0..2 and vertex-sampler textures the device holds at the
+ * start of present 24/25/26 (end of the previous frame's UI pass / 3D pass). */
+static void d3d9_log_stage_bindings(const char *when) {
+    int p = g_d3d9_present_count;
+    if (!(p == 24 || p == 25 || p == 26)) return;
+    if (g_d3d9_tex_diag_logs > 1400) return;
+    g_d3d9_tex_diag_logs++;
+    char line[520];
+    int n = snprintf(line, sizeof(line), "D3D9 stages %s p=%d d=%u:", when, p, g_d3d9_frame_draw_count);
+    for (uint32_t s = 0u; s < 3u && n > 0 && (size_t)n < sizeof(line) - 150u; s++) {
+        D3D9Texture *t = d3d9_tex_from_obj(g_d3d9_dev.textures[s]);
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " s%u=0x%08X\"%.12s\"%ux%u",
+                      s, g_d3d9_dev.textures[s], t && t->name[0] ? t->name : "-",
+                      t ? t->width : 0u, t ? t->height : 0u);
+    }
+    for (uint32_t s = 0u; s < 3u && n > 0 && (size_t)n < sizeof(line) - 60u; s++) {
+        D3D9Texture *t = d3d9_tex_from_obj(g_d3d9_dev.vs_textures[1u + s]);
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " v%u=0x%08X\"%.12s\"%ux%u",
+                      257u + s, g_d3d9_dev.vs_textures[1u + s], t && t->name[0] ? t->name : "-",
+                      t ? t->width : 0u, t ? t->height : 0u);
+    }
+    log_line("%s\n", line);
 }
 
 typedef struct {
@@ -3916,6 +4008,8 @@ static int d3d9_present_device(void) {
     d3d9_log_menu_frame_table();
     d3d9_log_steady_frame_table();
     d3d9_log_steady_detail();
+    d3d9_log_texture_pool();
+    d3d9_log_stage_bindings("end");
     if (g_d3d9_present_count == 25) g_d3d9_capture_next = 1;
     uint32_t dc = g_d3d9_frame_draw_count;
     if (g_d3d9_metal_draw_cap < dc) {
@@ -4648,8 +4742,11 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t old = 0u;
             if (st < 16u) { old = d->textures[st]; d->textures[st] = val; }
             else if (st >= 256u && st <= 260u) { old = d->vs_textures[st - 256u]; d->vs_textures[st - 256u] = val; }
-            if (old != val && (st < 8u || (st >= 256u && st <= 260u)) && g_d3d9_tex_set_logs < 400) {
+            if (old != val && (st < 8u || (st >= 256u && st <= 260u)) &&
+                (g_d3d9_tex_set_logs < 400 ||
+                 (g_d3d9_present_count >= 23 && g_d3d9_present_count <= 25 && g_d3d9_tex_diag_logs < 1800))) {
                 g_d3d9_tex_set_logs++;
+                g_d3d9_tex_diag_logs++;
                 D3D9Texture *nt = d3d9_tex_from_obj(val);
                 D3D9Texture *ot = d3d9_tex_from_obj(old);
                 log_line("D3D9 SetTexture stage=%u tex=0x%08X \"%s\" %ux%u%s (was 0x%08X \"%s\") p=%d d=%u\n",

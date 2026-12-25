@@ -7044,9 +7044,15 @@ static uint32_t d3dx_guest_texture_from_mem(const uint32_t *a, uint32_t device,
         }
         return D3DX_HR_D3DXERR_INVALIDDATA;
     }
+    /* 0.16.22: real D3DX fills the caller's D3DXIMAGE_INFO (arg 12); the game
+     * may rely on it for the texture size/format. */
+    TmnfD3dxImageInfo srcinfo;
+    int have_info = tmnf_d3dx_get_image_info(g_tmnf_guest_base + data_ptr, size, &srcinfo);
     uint32_t hr = d3dx_create_texture_from_rgba(device, rgba, iw, ih, req_w, req_h,
                                                 levels, usage, format, pool, pp, log, log_cap);
     free(rgba);
+    if (hr == 0u && have_info) d3dx_write_guest_info(a[12], &srcinfo);
+    if (log && log_cap) d3dx_log_append(log, log_cap, " info=%d", have_info);
     return hr;
 }
 
@@ -8373,6 +8379,17 @@ uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int na
         uint8_t *data = NULL; uint32_t size = 0u;
         uint32_t pp = D3DX_ARG(13);
         if (pp) d3dx_gw32(pp, 0u);
+        {
+            char pathbuf[160];
+            pathbuf[0] = '\0';
+            if (D3DX_ARG(1)) {
+                if (wide) d3dx_guest_wstr(D3DX_ARG(1), pathbuf, sizeof(pathbuf));
+                else d3dx_guest_cstr(D3DX_ARG(1), pathbuf, sizeof(pathbuf));
+            }
+            if (log && log_cap) {
+                d3dx_log_append(log, log_cap, " \"%s\"", d3dx_file_basename(pathbuf));
+            }
+        }
         uint32_t hr = d3dx_guest_load_file(D3DX_ARG(1), wide, &data, &size);
         if (hr != 0u) {
             if (log && log_cap) d3dx_log_append(log, log_cap, "(file=0x%08X) -> D3DXERR_INVALIDDATA", D3DX_ARG(1));
@@ -8384,6 +8401,9 @@ uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int na
             if (log && log_cap) d3dx_log_append(log, log_cap, "(file=0x%08X) -> D3DXERR_INVALIDDATA", D3DX_ARG(1));
             return D3DX_HR_D3DXERR_INVALIDDATA;
         }
+        /* 0.16.22: real D3DX fills the caller's D3DXIMAGE_INFO (arg 11). */
+        TmnfD3dxImageInfo srcinfo;
+        int have_info = tmnf_d3dx_get_image_info(data, size, &srcinfo);
         free(data);
         if (log && log_cap) {
             d3dx_log_append(log, log_cap, "(file=0x%08X, req=%u/%u lv=%u fmt=%u pool=%u)",
@@ -8394,6 +8414,8 @@ uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int na
                                            D3DX_ARG(2), D3DX_ARG(3), D3DX_ARG(4), D3DX_ARG(5),
                                            D3DX_ARG(6), D3DX_ARG(7), pp, log, log_cap);
         free(rgba);
+        if (hr == 0u && have_info) d3dx_write_guest_info(D3DX_ARG(11), &srcinfo);
+        if (log && log_cap) d3dx_log_append(log, log_cap, " info=%d", have_info);
         if (hr == 0u && pp) d3dx_guest_name_texture(d3dx_gr32(pp), D3DX_ARG(1), wide);
         return hr;
     }
@@ -8673,10 +8695,17 @@ int tmnf_d3dx_self_test_texture(char *log, size_t log_cap) {
         d3dx_gr32(info + 24u) != 0u) pass = 0u;
     memset(a, 0, sizeof(a));
     a[0] = 0x000A1440u; a[1] = bmp; a[2] = bmp_size;
+    uint32_t info2 = tmnf_win32_heap_alloc(32u, 1);
+    for (uint32_t i = 0u; i < 8u; i++) d3dx_gw32(info2 + i * 4u, 0u);
+    a[12] = info2;
     a[14] = pp;
     hr = d3dx_test_dispatch("D3DXCreateTextureFromFileInMemoryEx", a, 15, dlog, sizeof(dlog));
     uint32_t tex = d3dx_gr32(pp);
     if (hr != 0u || !tex) pass = 0u;
+    /* 0.16.22: real D3DX fills the pSrcInfo D3DXIMAGE_INFO out pointer (arg 12). */
+    int srcinfo_ok = (d3dx_gr32(info2 + 0u) == 2u && d3dx_gr32(info2 + 4u) == 2u &&
+                      d3dx_gr32(info2 + 24u) == 0u) ? 1 : 0;
+    if (!srcinfo_ok) pass = 0u;
     uint32_t base = g_d3dx_scratch;
     uint32_t locked = base + 0x20u;
     memset(a, 0, sizeof(a));
@@ -8735,10 +8764,11 @@ int tmnf_d3dx_self_test_texture(char *log, size_t log_cap) {
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3DX texture self-test %s: info=%ux%u filefmt=%u texture=0x%08X "
-                 "lock=0x%08X pitch=%u pixels=%d filter=0x%08X default_ok=%u default_tex=0x%08X default_levels=%u",
+                 "lock=0x%08X pitch=%u pixels=%d filter=0x%08X default_ok=%u default_tex=0x%08X "
+                 "default_levels=%u srcinfo_ok=%d",
                  pass ? "PASS" : "FAIL", d3dx_gr32(info), d3dx_gr32(info + 4u),
                  d3dx_gr32(info + 24u), tex, lock_hr, pitch, pixels_ok, hr,
-                 def_ok, def_tex, def_levels);
+                 def_ok, def_tex, def_levels, srcinfo_ok);
     }
     d3dx_test_end();
     return (int)pass;
