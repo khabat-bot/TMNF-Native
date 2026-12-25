@@ -249,6 +249,7 @@ static int x86_jit_os_rx(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(1); return 0; }
 #endif
+    if (g_ios_prepared) { (void)p; (void)len; return 0; }
     if (mprotect(p, len, PROT_READ | PROT_EXEC) != 0) return -1;
     /* After a successful StikJIT prepare + detach the process is no longer
      * CS_DEBUGGED, but the prepared regions can still be switched RW/RX. */
@@ -259,6 +260,7 @@ static int x86_jit_os_rw(void *p, size_t len) {
 #if X86_JIT_APPLE_WRITE_PROTECT
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(0); return 0; }
 #endif
+    if (g_ios_prepared) { (void)p; (void)len; return 0; }
     return mprotect(p, len, PROT_READ | PROT_WRITE) == 0 ? 0 : -1;
 }
 static void x86_jit_os_flush(void *p, size_t len) { sys_icache_invalidate(p, len); }
@@ -457,7 +459,7 @@ static int jit_init(void) {
     }
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 7, 0); /* 7 = prepared regions survive detach */
+    jit_trace("init build", 8, 0); /* 8 = prepared RX pages written directly */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
@@ -476,8 +478,7 @@ static int jit_init(void) {
      * debug connection (StikJIT universal script), then the script detaches. */
     for (int i = 0; i < J.nchunks; i++) {
         if (x86_jit_os_rx(J.chunks[i], JIT_CHUNK_SIZE) != 0 ||
-            x86_jit26_prepare_region(J.chunks[i], JIT_CHUNK_SIZE) == NULL ||
-            x86_jit_os_rw(J.chunks[i], JIT_CHUNK_SIZE) != 0) {
+            x86_jit26_prepare_region(J.chunks[i], JIT_CHUNK_SIZE) == NULL) {
             J.available = 0;
             jit_trace("init prepare failed", (uint32_t)i, 0);
             return 0;
@@ -486,6 +487,14 @@ static int jit_init(void) {
     x86_jit26_detach();
     g_ios_prepared = 1;
     jit_trace("init prepared", (uint32_t)J.nchunks, 0);
+    /* The prepared RX pages can be written directly (TXM blesses them), so
+     * no mprotect toggling is needed after this point. */
+    J.cur_chunk = 0;
+    J.chunk_used = 0;
+    J.chunk_rx = 1;
+    J.available = 1;
+    jit_trace("init available", 1, 0);
+    return 1;
 #endif
     if (x86_jit_os_rx(J.chunks[0], JIT_CHUNK_SIZE) != 0) {
         J.available = 0;
