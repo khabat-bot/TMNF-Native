@@ -202,6 +202,7 @@ static void x86_jit26_detach(void) {
 }
 #endif
 static int g_os_mapjit = 0;
+static int g_ios_prepared = 0; /* regions prepared via the StikJIT script */
 
 #if !TARGET_OS_OSX
 /* On iOS a plain mprotect(PROT_READ|PROT_EXEC) can return 0 while the kernel
@@ -249,7 +250,9 @@ static int x86_jit_os_rx(void *p, size_t len) {
     if (g_os_mapjit) { (void)p; (void)len; pthread_jit_write_protect_np(1); return 0; }
 #endif
     if (mprotect(p, len, PROT_READ | PROT_EXEC) != 0) return -1;
-    if (!x86_jit_os_allows_exec()) return -1;
+    /* After a successful StikJIT prepare + detach the process is no longer
+     * CS_DEBUGGED, but the prepared regions can still be switched RW/RX. */
+    if (!g_ios_prepared && !x86_jit_os_allows_exec()) return -1;
     return 0;
 }
 static int x86_jit_os_rw(void *p, size_t len) {
@@ -454,7 +457,7 @@ static int jit_init(void) {
     }
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 6, 0); /* 6 = StikJIT prepare + retryable init */
+    jit_trace("init build", 7, 0); /* 7 = prepared regions survive detach */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
@@ -481,6 +484,7 @@ static int jit_init(void) {
         }
     }
     x86_jit26_detach();
+    g_ios_prepared = 1;
     jit_trace("init prepared", (uint32_t)J.nchunks, 0);
 #endif
     if (x86_jit_os_rx(J.chunks[0], JIT_CHUNK_SIZE) != 0) {
