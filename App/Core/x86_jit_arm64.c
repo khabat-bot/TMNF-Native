@@ -347,7 +347,7 @@ typedef struct JitBlock {
 } JitBlock;
 
 #define JIT_CHUNK_SIZE        (64u * 1024u)
-#define JIT_MAX_CHUNKS        64
+#define JIT_MAX_CHUNKS        128
 #define JIT_BLOCK_SLOTS       8192
 #define JIT_TABLE_SIZE        4096u
 #define JIT_HOT_SLOTS         2048u
@@ -2850,6 +2850,11 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     uint32_t len = x.a.len;
     if (len == 0u || len > JIT_BLOCK_MAX_CODE) return NULL;
     uint8_t *dst = jit_chunk_take(len);
+    if (!dst) {
+        /* Code cache full: drop the translated blocks and reuse the chunks. */
+        jit_flush_internal();
+        dst = jit_chunk_take(len);
+    }
     if (!dst) { jit_trace("compile take failed", len, 0); return NULL; }
     jit_trace("compile take", (uint32_t)(uintptr_t)dst, len);
     __builtin_memcpy(dst, tmp, len);
