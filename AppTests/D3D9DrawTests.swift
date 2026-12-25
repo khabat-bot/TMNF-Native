@@ -166,5 +166,19 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("point_ok=1"), log)
         XCTAssertTrue(log.contains("linear_ok=1"), log)
         XCTAssertTrue(log.contains("alpha_ok=1"), log)
+        XCTAssertTrue(log.contains("stage0_ok=1"), log)
+    }
+
+    func testTexturePoolReclaimsReleasedTextures() {
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_texture_pool_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 texture pool self-test PASS"), log)
+        XCTAssertTrue(log.contains("create1_ok=1"), log)
+        XCTAssertTrue(log.contains("sweep_ok=1"), log)
+        XCTAssertTrue(log.contains("create2_ok=1"), log)
     }
 }

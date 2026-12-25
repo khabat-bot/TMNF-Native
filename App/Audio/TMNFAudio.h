@@ -224,6 +224,7 @@ typedef struct TmnfAudioSelfTestResult {
     double output_rate;
     unsigned output_channels;
     int alc_ok;
+    int alloc_ok;
     char summary[256];
 } TmnfAudioSelfTestResult;
 

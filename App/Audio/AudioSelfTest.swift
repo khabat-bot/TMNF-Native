@@ -15,6 +15,7 @@ struct AudioSelfTestResult {
     let outputRate: Double
     let outputChannels: UInt32
     let alcOk: Bool
+    let allocOk: Bool
     let summary: String
     let logLines: [String]
 }
@@ -29,7 +30,7 @@ enum AudioSelfTestRunner {
                                        sampleRate: 0, format: "UNKNOWN", durationSeconds: 0,
                                        engineRunning: false, outputSetup: false,
                                        outputRunning: false, outputRate: 0,
-                                       outputChannels: 0, alcOk: false,
+                                       outputChannels: 0, alcOk: false, allocOk: false,
                                        summary: "Audio FAIL: self test returned no result",
                                        logLines: audioLogLines())
         }
@@ -52,6 +53,7 @@ enum AudioSelfTestRunner {
             outputRate: result.output_rate,
             outputChannels: result.output_channels,
             alcOk: result.alc_ok != 0,
+            allocOk: result.alloc_ok != 0,
             summary: summary,
             logLines: audioLogLines())
     }

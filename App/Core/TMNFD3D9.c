@@ -211,13 +211,13 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
  * Device state, vertex/index buffers, textures, transforms, draw collection.
  * ------------------------------------------------------------------------ */
 
-#define D3D9_MAX_TEX     64
-#define D3D9_MAX_VB      64
-#define D3D9_MAX_IB      32
-#define D3D9_MAX_SURF    64
-#define D3D9_MAX_VDECL   32
-#define D3D9_MAX_VS      32
-#define D3D9_MAX_PS      32
+#define D3D9_MAX_TEX     256
+#define D3D9_MAX_VB      128
+#define D3D9_MAX_IB      64
+#define D3D9_MAX_SURF    128
+#define D3D9_MAX_VDECL   64
+#define D3D9_MAX_VS      64
+#define D3D9_MAX_PS      64
 #define D3D9_RES_STRIDE  0x20u
 #define D3D9_TEX_BASE    0x000A4000u
 #define D3D9_VB_BASE     (D3D9_TEX_BASE + D3D9_MAX_TEX * D3D9_RES_STRIDE)
@@ -240,6 +240,7 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
 typedef struct {
     int used;
     int refs;
+    int retired;    /* 0.16.9: Released; freed after the next Present */
     uint32_t obj;
     uint32_t width, height, format;
     uint32_t levels, usage, pool;
@@ -254,6 +255,7 @@ typedef struct {
 typedef struct {
     int used;
     int refs;
+    int retired;
     uint32_t obj;
     uint32_t type; /* D3D9_TYPE_VB or D3D9_TYPE_IB */
     uint32_t length, usage, fvf_or_format, pool;
@@ -828,6 +830,39 @@ static void d3d9_mark_texture_dirty(uint32_t tex_obj) {
     if (t) t->dirty = 1;
 }
 
+/* 0.16.9: Released textures and buffers stay alive while the device still has
+ * them bound (D3D9 keeps its own reference), then the slot is reclaimed after
+ * the frame is presented. The old pools never freed a slot (64 textures was
+ * the whole game session), so later menu texture loads failed. */
+static int d3d9_texture_is_bound(uint32_t obj) {
+    if (!obj) return 0;
+    for (int i = 0; i < 16; i++) if (g_d3d9_dev.textures[i] == obj) return 1;
+    for (int i = 0; i < 5; i++) if (g_d3d9_dev.vs_textures[i] == obj) return 1;
+    return 0;
+}
+
+static void d3d9_sweep_retired_objects(void) {
+    for (int i = 0; i < D3D9_MAX_TEX; i++) {
+        D3D9Texture *t = &g_d3d9_tex[i];
+        if (!t->used || !t->retired || t->refs > 0) continue;
+        if (d3d9_texture_is_bound(t->obj)) continue;
+        if (t->rgba) free(t->rgba);
+        memset(t, 0, sizeof(*t));
+    }
+    for (int i = 0; i < D3D9_MAX_VB; i++) {
+        D3D9Buffer *b = &g_d3d9_vb[i];
+        if (!b->used || !b->retired || b->refs > 0) continue;
+        int bound = 0;
+        for (int s = 0; s < 16; s++) if (g_d3d9_dev.stream_vb[s] == b->obj) { bound = 1; break; }
+        if (!bound) memset(b, 0, sizeof(*b));
+    }
+    for (int i = 0; i < D3D9_MAX_IB; i++) {
+        D3D9Buffer *b = &g_d3d9_ib[i];
+        if (!b->used || !b->retired || b->refs > 0) continue;
+        if (g_d3d9_dev.ib_obj != b->obj) memset(b, 0, sizeof(*b));
+    }
+}
+
 /* ---- Texture decode (BGRA/BGR/16-bit/DXT1/3/5) to RGBA8 for Metal ---- */
 static uint16_t rd16g(uint32_t a) {
     if (!guest_ok(a, 2u)) return 0u;
@@ -1103,6 +1138,12 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
     if (type == D3D9_TYPE_TEX) {
         D3D9Texture *t = d3d9_tex_from_obj(this_ptr);
         if (!t) return 0;
+        if (slot == 2u) {
+            if (t->refs > 0) t->refs--;
+            if (t->refs == 0) t->retired = 1;
+            com_ret(c, 0u, (uint32_t)t->refs);
+            return 1;
+        }
         if (d3d9_base_resource_slot(c, this_ptr, slot, &t->refs, 3u)) return 1;
         switch (slot) {
             case 11u: com_ret(c, 1u, 0u); return 1;
@@ -1160,6 +1201,12 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
         D3D9Buffer *b = (type == D3D9_TYPE_VB) ? d3d9_vb_from_obj(this_ptr) : d3d9_ib_from_obj(this_ptr);
         if (!b) return 0;
         const char *iface = (type == D3D9_TYPE_VB) ? "IDirect3DVertexBuffer9" : "IDirect3DIndexBuffer9";
+        if (slot == 2u) {
+            if (b->refs > 0) b->refs--;
+            if (b->refs == 0) b->retired = 1;
+            com_ret(c, 0u, (uint32_t)b->refs);
+            return 1;
+        }
         if (d3d9_base_resource_slot(c, this_ptr, slot, &b->refs,
                                      type == D3D9_TYPE_VB ? 6u : 7u)) return 1;
         switch (slot) {
@@ -1729,6 +1776,16 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
             log_line("D3D9 shader draw (vs=0x%08X ps=0x%08X): Metal vertex shader pipeline inputs=%u pixel=%s\n",
                      d->vs_obj, d->ps_obj, ctx->shader_input_count,
                      ctx->ps_msl ? "shader" : "fixed-function");
+            D3D9Texture *t0 = d3d9_tex_from_obj(ctx->stage_tex_obj[0]);
+            log_line("D3D9 draw state: stage0_tex=0x%08X%s%ux%u fmt=%u tss0=(cop=%u ca1=0x%X ca2=0x%X aop=%u) "
+                     "stages=%u blend=0x%X\n",
+                     ctx->stage_tex_obj[0], t0 ? " " : " missing ", t0 ? t0->width : 0u,
+                     t0 ? t0->height : 0u, t0 ? t0->format : 0u,
+                     ctx->fixed_pixel.stages[0].color_op,
+                     ctx->fixed_pixel.stages[0].color_arg1,
+                     ctx->fixed_pixel.stages[0].color_arg2,
+                     ctx->fixed_pixel.stages[0].alpha_op,
+                     ctx->fixed_pixel.stage_count, ctx->blend_state);
         }
     } else if (d->vs_obj || d->ps_obj) {
         if (!g_d3d9_shader_draw_warned) {
@@ -2435,14 +2492,15 @@ static int d3d9_present_device(void) {
         log_line("D3D9 Present #%d -> Metal present FAILED: %s elapsed_ms=%llu\n",
                  g_d3d9_present_count, metal_log, (unsigned long long)tmnf_core_elapsed_ms());
     } else if (g_d3d9_present_count <= 3) {
-        log_line("D3D9 Present #%d -> Metal: %s (game draws=%u triangles=%u) elapsed_ms=%llu\n",
-                 g_d3d9_present_count, metal_log, dc, triangles,
+        log_line("D3D9 Present #%d -> Metal: %s (game draws=%u triangles=%u textures=%u) elapsed_ms=%llu\n",
+                 g_d3d9_present_count, metal_log, dc, triangles, g_d3d9_textures_created,
                  (unsigned long long)tmnf_core_elapsed_ms());
     }
     g_d3d9_last_draws = dc;
     g_d3d9_last_triangles = triangles;
     g_d3d9_last_present_ok = ok;
     d3d9_clear_frame();
+    d3d9_sweep_retired_objects();
     return ok;
 }
 
@@ -2571,6 +2629,12 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             if (obj && g_d3d9_textures_created <= 8u) {
                 log_line("D3D9 CreateTexture(%ux%u fmt=%u levels=%u) -> 0x%08X\n",
                          w, h, fmt, lvls, obj);
+            } else if (!obj) {
+                static int tex_fail_logs = 0;
+                if (++tex_fail_logs <= 8) {
+                    log_line("D3D9 CreateTexture(%ux%u fmt=%u) FAILED: pool full (%u/%u slots, created=%u)\n",
+                             w, h, fmt, D3D9_MAX_TEX, D3D9_MAX_TEX, g_d3d9_textures_created);
+                }
             }
             com_ret(c, 8u, obj ? 0u : 0x8007000Eu);
             return 1;
@@ -2660,7 +2724,20 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             return 1;
         }
         case 30u: com_ret(c, 4u, 0u); return 1;  /* UpdateSurface */
-        case 31u: com_ret(c, 2u, 0u); return 1;  /* UpdateTexture */
+        case 31u: {
+            uint32_t src_obj = com_arg(c, 0), dst_obj = com_arg(c, 1);
+            D3D9Texture *s = d3d9_tex_from_obj(src_obj);
+            D3D9Texture *t = d3d9_tex_from_obj(dst_obj);
+            if (s && t && s != t && s->data_ptr && t->data_ptr) {
+                uint32_t n = s->byte_size < t->byte_size ? s->byte_size : t->byte_size;
+                if (n > 0u && guest_ok(s->data_ptr, n) && guest_ok(t->data_ptr, n)) {
+                    memcpy(guest_base() + t->data_ptr, guest_base() + s->data_ptr, n);
+                    t->dirty = 1;
+                }
+            }
+            com_ret(c, 2u, 0u);
+            return 1;
+        }
         case 32u: com_ret(c, 2u, 0u); return 1;  /* GetRenderTargetData */
         case 33u: com_ret(c, 2u, 0u); return 1;  /* GetFrontBufferData */
         case 34u: com_ret(c, 5u, 0u); return 1;  /* StretchRect */
@@ -4059,9 +4136,9 @@ int tmnf_d3d9_fixed_pixel_self_test(char *log, size_t log_cap) {
         return 0;
     }
     int pass = 0;
-    int setup_ok = 0, tss_ok = 0, point_ok = 0, linear_ok = 0, alpha_ok = 0;
+    int setup_ok = 0, tss_ok = 0, point_ok = 0, linear_ok = 0, alpha_ok = 0, stage0_ok = 0;
     uint8_t p_combine[4] = {0,0,0,0}, p_point[4] = {0,0,0,0};
-    uint8_t p_linear[4] = {0,0,0,0}, p_alpha[4] = {0,0,0,0};
+    uint8_t p_linear[4] = {0,0,0,0}, p_alpha[4] = {0,0,0,0}, p_stage0[4] = {0,0,0,0};
     const char *stage = "init";
     d3d9_init_if_needed();
     (void)tmnf_d3d9_direct3d_create9(0x20u);
@@ -4250,17 +4327,132 @@ int tmnf_d3d9_fixed_pixel_self_test(char *log, size_t log_cap) {
     if (!d3d9_present_capture_center(dev, p_alpha2)) goto done;
     alpha_ok = (alpha_ok && d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 255, 0, 0, 100)) ? 1 : 0;
 
-    pass = (setup_ok && tss_ok && point_ok && linear_ok && alpha_ok) ? 1 : 0;
+    /* 0.16.9: a fixed-function pixel draw must sample the texture bound at
+     * stage 0 for that draw with its sampler (not a stale or higher stage
+     * texture): bind the green texture at stage 0, select only stage 0's
+     * texture texel (SELECTARG1 / TEXTURE), and require pure green even
+     * though the vertex color is blue and the previous stage-0 texture was
+     * red. */
+    stage = "Stage0Texture";
+    memset(a, 0, sizeof(a)); a[0] = 15u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex_obj[1]; (void)d3d9_st_call(dev, 65u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 1u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 2u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 3u; a[2] = 1u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 4u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 5u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = 1u; a[2] = 1u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = 4u; a[2] = 1u; (void)d3d9_st_call(dev, 67u, a, 3);
+    for (int v = 0; v < 3; v++) { gwf32(vbuf + (uint32_t)(v * 4 + 2) * 4u, 0.25f); }
+    stage = "PresentStage0";
+    d3d9_fixed_pixel_test_once(dev, vbuf, 0xFF0000FFu);
+    if (!d3d9_present_capture_center(dev, p_stage0)) goto done;
+    stage0_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 255, 0, 255) ? 1 : 0;
+
+    pass = (setup_ok && tss_ok && point_ok && linear_ok && alpha_ok && stage0_ok) ? 1 : 0;
 done:
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3D9 fixed pixel self-test %s: setup_ok=%d tss_ok=%d point_ok=%d linear_ok=%d alpha_ok=%d "
-                 "combine=(%u,%u,%u,%u) point=(%u,%u,%u,%u) linear=(%u,%u,%u,%u) alpha=(%u,%u,%u,%u) stage=%s",
-                 pass ? "PASS" : "FAIL", setup_ok, tss_ok, point_ok, linear_ok, alpha_ok,
+                 "stage0_ok=%d combine=(%u,%u,%u,%u) point=(%u,%u,%u,%u) linear=(%u,%u,%u,%u) "
+                 "alpha=(%u,%u,%u,%u) stage0=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, tss_ok, point_ok, linear_ok, alpha_ok, stage0_ok,
                  p_combine[0], p_combine[1], p_combine[2], p_combine[3],
                  p_point[0], p_point[1], p_point[2], p_point[3],
                  p_linear[0], p_linear[1], p_linear[2], p_linear[3],
-                 p_alpha[0], p_alpha[1], p_alpha[2], p_alpha[3], stage);
+                 p_alpha[0], p_alpha[1], p_alpha[2], p_alpha[3],
+                 p_stage0[0], p_stage0[1], p_stage0[2], p_stage0[3], stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+
+/* 0.16.9: texture slots are large enough for more than the old 64 texture
+ * limit and Released textures are reclaimed after Present, so loading a new
+ * menu background after the earlier screens works. */
+int tmnf_d3d9_texture_pool_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 texture pool self-test FAIL: no guest memory");
+        return 0;
+    }
+    int create1_ok = 0, release_ok = 0, sweep_ok = 0, create2_ok = 0, pass = 0;
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[8];
+    uint32_t outDev = 0x00318000u, pp = 0x00319000u, outTex = 0x00319050u;
+    gzero(0x00318000u, 0x1000u);
+    gw32(pp + 0u, 8u);
+    gw32(pp + 4u, 8u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+    enum { POOL_BATCH = 200 };
+    uint32_t tex[POOL_BATCH];
+    stage = "Batch1";
+    create1_ok = 1;
+    for (int i = 0; i < POOL_BATCH; i++) {
+        tex[i] = 0u;
+        memset(a, 0, sizeof(a));
+        a[0] = 8u; a[1] = 8u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
+        (void)d3d9_st_call(dev, 23u, a, 8);
+        tex[i] = gr32(outTex);
+        if (tex[i] == 0u) create1_ok = 0;
+    }
+    stage = "Release1";
+    release_ok = create1_ok;
+    for (int i = 0; i < POOL_BATCH; i++) {
+        if (!tex[i]) continue;
+        uint32_t refs = d3d9_st_call(tex[i], 2u, NULL, 0);
+        if (refs != 0u) release_ok = 0;
+    }
+    stage = "PresentSweep";
+    memset(a, 0, sizeof(a));
+    (void)d3d9_st_call(dev, 17u, a, 4);
+    int still_used = 0;
+    for (int i = 0; i < D3D9_MAX_TEX; i++) if (g_d3d9_tex[i].used) still_used++;
+    sweep_ok = (still_used == 0) ? 1 : 0;
+    stage = "Batch2";
+    create2_ok = 1;
+    for (int i = 0; i < POOL_BATCH; i++) {
+        tex[i] = 0u;
+        memset(a, 0, sizeof(a));
+        a[0] = 8u; a[1] = 8u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
+        (void)d3d9_st_call(dev, 23u, a, 8);
+        tex[i] = gr32(outTex);
+        if (tex[i] == 0u) create2_ok = 0;
+    }
+    for (int i = 0; i < POOL_BATCH; i++) {
+        if (tex[i]) (void)d3d9_st_call(tex[i], 2u, NULL, 0);
+    }
+    pass = (create1_ok && release_ok && sweep_ok && create2_ok) ? 1 : 0;
+done:
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 texture pool self-test %s: create1_ok=%d release_ok=%d sweep_ok=%d "
+                 "create2_ok=%d slots=%u batch=200 stage=%s",
+                 pass ? "PASS" : "FAIL", create1_ok, release_ok, sweep_ok, create2_ok,
+                 (unsigned)D3D9_MAX_TEX, stage);
     }
     d3d9_reset_state();
     if (temp) {

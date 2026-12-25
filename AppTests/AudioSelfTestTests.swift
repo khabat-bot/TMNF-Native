@@ -23,6 +23,14 @@ final class AudioSelfTestTests: XCTestCase {
                        result.logLines.joined(separator: "\n"))
         XCTAssertTrue(result.summary.contains("alc=ok"), result.summary)
         XCTAssertTrue(result.summary.contains("output=playback"), result.summary)
+        // 0.16.9: alBufferData and alGenSources(75) (plus a large batch) must
+        // not hit AL_OUT_OF_MEMORY; the old 128 source pool did.
+        XCTAssertTrue(result.allocOk, result.summary + "\n" + result.logLines.joined(separator: "\n"))
+        XCTAssertTrue(result.summary.contains("alloc=ok"), result.summary)
+        XCTAssertTrue(result.logLines.contains(where: { $0.contains("alloc test PASS") && $0.contains("ids_ok=1") }),
+                      result.logLines.joined(separator: "\n"))
+        XCTAssertFalse(result.logLines.contains(where: { $0.contains("AL_OUT_OF_MEMORY") }),
+                       result.logLines.joined(separator: "\n"))
         // 0.16.7: when AVAudioEngine is running the play must be accepted by
         // the backend (not fall back to silent mode because the player was
         // disconnected from a stopped engine).

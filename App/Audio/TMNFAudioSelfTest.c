@@ -105,7 +105,51 @@ const TmnfAudioSelfTestResult *tmnf_audio_self_test_run(void) {
                     output_category[0] ? output_category : "unknown",
                     output_running ? "running" : "silent", output_rate, output_channels, alc_ok);
 
-    int passed = (current && bufferOk && sourceOk && playingOk && alc_ok) ? 1 : 0;
+    /* 0.16.9: the menu log showed alGenSources(75) right after
+     * alBufferData(buffer 3, MONO16, 1024 bytes) and then hundreds of
+     * AL_OUT_OF_MEMORY lines because the source pool held only 128 sources.
+     * Allocate well past the old limits and check every id and error. */
+    int alloc_ok = 0;
+    {
+        enum { ALLOC_BUFFERS = 16, ALLOC_SOURCES = 256, ALLOC_EXTRA = 75 };
+        ALuint ab[ALLOC_BUFFERS];
+        ALuint as[ALLOC_SOURCES];
+        ALuint ax[ALLOC_EXTRA];
+        for (int i = 0; i < ALLOC_BUFFERS; i++) ab[i] = 0u;
+        for (int i = 0; i < ALLOC_SOURCES; i++) as[i] = 0u;
+        for (int i = 0; i < ALLOC_EXTRA; i++) ax[i] = 0u;
+        (void)alGetError();
+        alGenBuffers(ALLOC_BUFFERS, ab);
+        ALenum e_buf = alGetError();
+        alBufferData(ab[3], AL_FORMAT_MONO16, pcm, 1024, (ALsizei)rate);
+        ALenum e_data = alGetError();
+        ALint got_size = 0;
+        alGetBufferi(ab[3], AL_SIZE, &got_size);
+        ALenum e_query = alGetError();
+        alGenSources(ALLOC_SOURCES, as);
+        ALenum e_src = alGetError();
+        alGenSources(ALLOC_EXTRA, ax);
+        ALenum e_extra = alGetError();
+        int ids_ok = 1;
+        for (int i = 0; i < ALLOC_BUFFERS; i++) if (ab[i] == 0u) ids_ok = 0;
+        for (int i = 0; i < ALLOC_SOURCES; i++) if (as[i] == 0u) ids_ok = 0;
+        for (int i = 0; i < ALLOC_EXTRA; i++) if (ax[i] == 0u) ids_ok = 0;
+        alloc_ok = (ids_ok && got_size == 1024 && e_buf == AL_NO_ERROR && e_data == AL_NO_ERROR &&
+                    e_query == AL_NO_ERROR && e_src == AL_NO_ERROR &&
+                    e_extra == AL_NO_ERROR) ? 1 : 0;
+        tmnf_audio_logf("[audio] alloc test %s: buffers=%d sources=%d+%d buffer_3=%d bytes ids_ok=%d "
+                        "err=0x%04X/0x%04X/0x%04X/0x%04X\n",
+                        alloc_ok ? "PASS" : "FAIL", ALLOC_BUFFERS, ALLOC_SOURCES, ALLOC_EXTRA,
+                        (int)got_size, ids_ok, (unsigned)e_buf, (unsigned)e_data,
+                        (unsigned)e_src, (unsigned)e_extra);
+        (void)alGetError();
+        alDeleteSources(ALLOC_EXTRA, ax);
+        alDeleteSources(ALLOC_SOURCES, as);
+        alDeleteBuffers(ALLOC_BUFFERS, ab);
+        (void)alGetError();
+    }
+
+    int passed = (current && bufferOk && sourceOk && playingOk && alc_ok && alloc_ok) ? 1 : 0;
     free(pcm);
 
     g_self_test.passed = passed;
@@ -121,12 +165,14 @@ const TmnfAudioSelfTestResult *tmnf_audio_self_test_run(void) {
     g_self_test.output_rate = output_rate;
     g_self_test.output_channels = output_channels;
     g_self_test.alc_ok = alc_ok;
+    g_self_test.alloc_ok = alloc_ok;
     snprintf(g_self_test.summary, sizeof(g_self_test.summary),
-             "Audio %s: buffer=%u samples=%u format=%s rate=%u duration=%.3fs engine=%s alc=%s output=%s",
+             "Audio %s: buffer=%u samples=%u format=%s rate=%u duration=%.3fs engine=%s alc=%s alloc=%s output=%s",
              passed ? "PASS" : "FAIL", (unsigned)buffer, (unsigned)samples,
              tmnf_audio_format_name(AL_FORMAT_MONO16), (unsigned)rate,
              (double)samples / (double)rate, engine ? "running" : "silent",
-             alc_ok ? "ok" : "error", output_setup ? "playback" : "other");
+             alc_ok ? "ok" : "error", alloc_ok ? "ok" : "error",
+             output_setup ? "playback" : "other");
     tmnf_audio_logf("[audio] self test %s\n", g_self_test.summary);
 
     /* Clean up so the app starts with a clean audio state. */

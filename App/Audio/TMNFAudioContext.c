@@ -132,14 +132,20 @@ static const char *alc_error_name(ALCenum e) {
 
 void tmnf_audio_set_al_error(ALenum err) {
     if (err == AL_NO_ERROR) return;
-    if (g_audio.alError == AL_NO_ERROR) g_audio.alError = err;
-    tmnf_audio_logf("[audio] AL error 0x%04X (%s)\n", (unsigned)err, al_error_name(err));
+    /* Log only when no error is already pending: alGenSources/alGenBuffers on
+     * a full pool no longer flood the phone log with identical lines. */
+    if (g_audio.alError == AL_NO_ERROR) {
+        g_audio.alError = err;
+        tmnf_audio_logf("[audio] AL error 0x%04X (%s)\n", (unsigned)err, al_error_name(err));
+    }
 }
 
 void tmnf_audio_set_alc_error(ALCenum err) {
     if (err == ALC_NO_ERROR) return;
-    if (g_audio.alcError == ALC_NO_ERROR) g_audio.alcError = err;
-    tmnf_audio_logf("[audio] ALC error 0x%04X (%s)\n", (unsigned)err, alc_error_name(err));
+    if (g_audio.alcError == ALC_NO_ERROR) {
+        g_audio.alcError = err;
+        tmnf_audio_logf("[audio] ALC error 0x%04X (%s)\n", (unsigned)err, alc_error_name(err));
+    }
 }
 
 /* MARK: ALC */
@@ -349,10 +355,10 @@ void alcGetIntegerv(ALCdevice *device, ALCenum param, ALCsizei size, ALCint *val
             values[0] = 0;
             break;
         case ALC_MONO_SOURCES:
-            values[0] = TMNF_AUDIO_MAX_SOURCES;
+            values[0] = TMNF_AUDIO_ALC_MONO_SOURCES;
             break;
         case ALC_STEREO_SOURCES:
-            values[0] = TMNF_AUDIO_MAX_SOURCES;
+            values[0] = TMNF_AUDIO_ALC_STEREO_SOURCES;
             break;
         case ALC_CAPTURE_SAMPLES:
             values[0] = 0;

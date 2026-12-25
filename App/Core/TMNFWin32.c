@@ -129,7 +129,7 @@ static uint32_t g_next_timer_id = 1u;
  * and context pointers here. */
 #define WIN32_OPENAL_DEVICE_HANDLE  0x7F00A001u
 #define WIN32_OPENAL_CONTEXT_HANDLE 0x7F00A002u
-#define WIN32_OPENAL_STR_BASE       0x000B0000u
+#define WIN32_OPENAL_STR_BASE       0x000C0000u
 #define WIN32_OPENAL_STR_SLOT       128u
 #define WIN32_OPENAL_STR_MAX        16
 static ALCdevice *g_oa_device = NULL;
