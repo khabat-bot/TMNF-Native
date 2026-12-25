@@ -863,6 +863,13 @@ static void frame_runner_log_stop(const char *reason, uint32_t stop, const CpuSt
                        reason, (unsigned long long)g_frame_frames, fs.present_count,
                        stop, c ? c->eip : g_frame_last_eip, (unsigned long long)insns,
                        (unsigned long long)tmnf_core_elapsed_ms());
+    if (c) {
+        startup_log_append("[game] frame stop regs: eax=0x%08X ebx=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X eflags=0x%08X\n",
+                           c->gpr[REG_EAX], c->gpr[REG_EBX], c->gpr[REG_ECX], c->gpr[REG_EDX],
+                           c->gpr[REG_ESP], c->gpr[REG_EBP], c->gpr[REG_ESI], c->gpr[REG_EDI],
+                           c->eflags);
+    }
+    tmnf_win32_log_summary();
 }
 
 int tmnf_game_frame_start(void) {
