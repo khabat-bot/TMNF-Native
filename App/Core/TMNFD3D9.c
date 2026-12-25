@@ -2019,7 +2019,11 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
         ctx->ps_shader = ps_ok ? ps : NULL;
         ctx->vs_msl = vs->msl;
         ctx->ps_msl = (ps_ok && ps->msl) ? ps->msl : NULL;
-        ctx->vs_sampler_mask = vs->info.used_sampler_mask & 0xFu;
+        uint32_t vsmask = 0u;
+        for (int k = 0; k < 16; k++) {
+            if (vs->info.used_sampler_mask & (1u << k)) vsmask |= 1u << (k & 3);
+        }
+        ctx->vs_sampler_mask = vsmask;
         ctx->ps_sampler_mask = ps_ok ? ps->info.used_sampler_mask : 0u;
         uint32_t mask = vs->info.used_input_mask;
         if (mask == 0u) mask = 1u;
@@ -4947,7 +4951,7 @@ int tmnf_d3d9_pixel_shader_self_test(char *log, size_t log_cap) {
     gw8(pe + 2u, 0u); gw8(pe + 4u, 1u); gw8(pe + 5u, 0u); gw8(pe + 6u, 0u); gw8(pe + 7u, 0u);
     gw8(pe + 10u, 8u); gw8(pe + 12u, 1u); gw8(pe + 13u, 0u); gw8(pe + 14u, 5u); gw8(pe + 15u, 0u);
     gw8(pe + 18u, 16u); gw8(pe + 20u, 1u); gw8(pe + 21u, 0u); gw8(pe + 22u, 5u); gw8(pe + 23u, 1u);
-    gw8(pe + 24u, 2u); gw8(pe + 25u, 0xFFu); gw8(pe + 28u, 17u);
+    gw8(pe + 24u, 0xFFu); gw8(pe + 25u, 0u); gw8(pe + 28u, 17u);
     memset(a, 0, sizeof(a)); a[0] = pe; a[1] = outVDecl;
     (void)d3d9_st_call(dev, 86u, a, 2);
     uint32_t vdecl = gr32(outVDecl);

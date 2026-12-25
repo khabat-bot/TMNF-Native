@@ -171,7 +171,9 @@ int tmnf_shader_analyze(const uint32_t *tokens, uint32_t count, int is_pixel,
             }
         } else if (op == 66 && pc >= 1) {
             int sn = texld_sampler_index(tokens, count, idx, next, info->version_major);
-            if (sn >= 0 && sn < 16) info->used_sampler_mask |= 1u << sn;
+            if (!is_pixel) sn &= 3;
+            else if (sn < 0 || sn >= 16) sn = 0;
+            info->used_sampler_mask |= 1u << sn;
         }
         if (!is_pixel && op != 81 && op != 48 && op != 47) {
             /* Any source operand of type v# is also an input, even without a
@@ -542,8 +544,9 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             int sn = texld_sampler_index(tokens, count, p, end, ctx.major);
             if (!is_pixel) {
                 if (!valid_vs_sampler(sn)) sn &= 3;
-                sampler_mask |= 1u << (sn & 31);
-            } else if (valid_ps_sampler(sn)) {
+                sampler_mask |= 1u << (sn & 3);
+            } else {
+                if (!valid_ps_sampler(sn)) sn = 0;
                 sampler_mask |= 1u << sn;
             }
         }
