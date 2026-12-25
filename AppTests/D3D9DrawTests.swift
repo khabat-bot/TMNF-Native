@@ -305,4 +305,23 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("pixel_ok=1"), log)
         XCTAssertTrue(log.contains("center=(255,0,0,255)"), log)
     }
+
+    func testFixedFunctionTexGenAndTextureMatrix() {
+        // 0.16.15: camera-space normal / reflection texture coordinate
+        // generation, a COUNT2 texture transform matrix and a normal read from
+        // vertex stream 1 feed the fixed-function pixel stage.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_texgen_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 texgen self-test PASS"), log)
+        XCTAssertTrue(log.contains("setup_ok=1"), log)
+        XCTAssertTrue(log.contains("stream_ok=1"), log)
+        XCTAssertTrue(log.contains("normal_ok=1"), log)
+        XCTAssertTrue(log.contains("reflection_ok=1"), log)
+        XCTAssertTrue(log.contains("normal=(255,255,255,255)"), log)
+        XCTAssertTrue(log.contains("refl=(255,0,0,255)"), log)
+    }
 }

@@ -420,4 +420,23 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("vs_version=0xFFFE0101"), log)
         XCTAssertTrue(log.contains("ps_version=0xFFFF0200"), log)
     }
+
+    func testD3DXCompileShaderMatrixRegistersAndCTAB() {
+        // 0.16.15: a float4x4 HLSL uniform reserves 4 constant registers, the
+        // next uniform starts at c4, and mul(matrix, vector) uses all rows.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_hlsl_matrix_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX hlsl matrix self-test PASS"), log)
+        XCTAssertTrue(log.contains("compile_ok=1"), log)
+        XCTAssertTrue(log.contains("regs_ok=1"), log)
+        XCTAssertTrue(log.contains("matrix_ok=1"), log)
+        XCTAssertTrue(log.contains("xlate_ok=1"), log)
+        XCTAssertTrue(log.contains("log_ok=1"), log)
+        XCTAssertTrue(log.contains("esp_ok=1"), log)
+        XCTAssertTrue(log.contains("version=0xFFFE0200"), log)
+    }
 }

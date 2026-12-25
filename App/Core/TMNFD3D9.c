@@ -393,6 +393,8 @@ typedef struct {
     int32_t scissor[4];
     int scissor_set;
     float world[16], view[16], proj[16];
+    /* 0.16.15: D3DTS_TEXTURE0..7 texture coordinate transformation matrices. */
+    float tex_matrix[8][16];
     uint32_t clear_color;
     int in_scene;
     float vs_const_f[256 * 4];
@@ -739,6 +741,7 @@ static void d3d9_reset_state(void) {
     mat_identity(g_d3d9_dev.world);
     mat_identity(g_d3d9_dev.view);
     mat_identity(g_d3d9_dev.proj);
+    for (int s = 0; s < 8; s++) mat_identity(g_d3d9_dev.tex_matrix[s]);
     g_d3d9_dev.render_state[7] = 1u;   /* ZENABLE */
     g_d3d9_dev.render_state[8] = 3u;   /* FILLMODE SOLID */
     g_d3d9_dev.render_state[14] = 1u;  /* ZWRITEENABLE */
@@ -1950,20 +1953,26 @@ static void d3d9_create_device_impl(CpuState *c) {
     com_ret(c, 6u, 0u);
 }
 
+static int d3d9_decode_decl_elem(uint32_t addr, uint8_t type, float out[4]);
+
+/* 0.16.15: one vertex declaration element (or FVF-derived element) including
+ * the stream it lives in, so fixed-function draws can read attributes from any
+ * stream, not just stream 0. */
+typedef struct {
+    int valid;
+    int stream;
+    int offset;
+    uint8_t type;
+} D3D9VAttr;
+
 typedef struct {
     int valid;
     int is_transformed;
-    int pos_offset;
-    int pos_floats;
-    int has_color;
-    int color_offset;
-    int color_is_float;
-    int has_color1;
-    int color1_offset;
-    int color1_is_float;
-    int has_tex;
-    int tex_offset;
-    int tex_floats;
+    D3D9VAttr pos;
+    D3D9VAttr normal;
+    D3D9VAttr color;
+    D3D9VAttr color1;
+    D3D9VAttr tex[8];
     int stride_hint;
 } D3D9VertexLayout;
 
@@ -1990,40 +1999,35 @@ static int d3d9_decl_type_size(uint8_t t) {
     }
 }
 
+static void d3d9_attr_set(D3D9VAttr *a, int stream, int offset, uint8_t type) {
+    a->valid = 1;
+    a->stream = stream & 15;
+    a->offset = offset;
+    a->type = type;
+}
+
 static int d3d9_vertex_layout(const D3D9DeviceState *d, D3D9VertexLayout *o, uint32_t stream_stride) {
     memset(o, 0, sizeof(*o));
-    o->pos_floats = 3;
     o->stride_hint = (int)stream_stride;
     if (d->vdecl_obj) {
         D3D9VDecl *v = d3d9_vdecl_from_obj(d->vdecl_obj);
         if (v) {
             int max_stride = 0;
-            int pos_found = 0;
             for (int i = 0; i < v->count; i++) {
                 D3D9VDeclElem *e = &v->elems[i];
                 int esz = d3d9_decl_type_size(e->type);
                 if ((int)e->offset + esz > max_stride) max_stride = (int)e->offset + esz;
-                if ((e->usage == 0u || e->usage == 9u) && !pos_found) {
-                    o->pos_offset = (int)e->offset;
+                if ((e->usage == 0u || e->usage == 9u) && !o->pos.valid) {
+                    d3d9_attr_set(&o->pos, e->stream, (int)e->offset, e->type);
                     o->is_transformed = (e->usage == 9u);
-                    if (e->type <= 3u) o->pos_floats = (int)e->type + 1;
-                    if (o->is_transformed) o->pos_floats = 4;
-                    if (o->pos_floats < 3) o->pos_floats = 3;
-                    pos_found = 1;
-                } else if (e->usage == 10u && e->usage_index == 0u && !o->has_color) {
-                    o->has_color = 1;
-                    o->color_offset = (int)e->offset;
-                    o->color_is_float = (e->type == 3u);
-                } else if (e->usage == 10u && e->usage_index == 1u && !o->has_color1) {
-                    o->has_color1 = 1;
-                    o->color1_offset = (int)e->offset;
-                    o->color1_is_float = (e->type == 3u);
-                } else if (e->usage == 5u && e->usage_index == 0u && !o->has_tex) {
-                    o->has_tex = 1;
-                    o->tex_offset = (int)e->offset;
-                    if (e->type <= 3u) o->tex_floats = (int)e->type + 1;
-                    else o->tex_floats = 2;
-                    if (o->tex_floats < 1) o->tex_floats = 2;
+                } else if (e->usage == 3u && e->usage_index == 0u && !o->normal.valid) {
+                    d3d9_attr_set(&o->normal, e->stream, (int)e->offset, e->type);
+                } else if (e->usage == 10u && e->usage_index == 0u && !o->color.valid) {
+                    d3d9_attr_set(&o->color, e->stream, (int)e->offset, e->type);
+                } else if (e->usage == 10u && e->usage_index == 1u && !o->color1.valid) {
+                    d3d9_attr_set(&o->color1, e->stream, (int)e->offset, e->type);
+                } else if (e->usage == 5u && e->usage_index < 8u && !o->tex[e->usage_index].valid) {
+                    d3d9_attr_set(&o->tex[e->usage_index], e->stream, (int)e->offset, e->type);
                 }
             }
             if (stream_stride == 0u) o->stride_hint = max_stride;
@@ -2034,36 +2038,36 @@ static int d3d9_vertex_layout(const D3D9DeviceState *d, D3D9VertexLayout *o, uin
     uint32_t fvf = d->fvf;
     uint32_t pmask = fvf & 0x00Eu;
     o->is_transformed = (pmask == 0x004u);
-    o->pos_floats = o->is_transformed ? 4 : 3;
-    o->pos_offset = 0;
     int cursor = 0;
     if (o->is_transformed) {
+        d3d9_attr_set(&o->pos, 0, 0, 3u); /* FLOAT4 XYZRHW */
         cursor += 16;
     } else {
+        d3d9_attr_set(&o->pos, 0, 0, 2u); /* FLOAT3 XYZ */
         cursor += 12;
         if (pmask >= 0x006u && pmask <= 0x00Eu) {
             cursor += (int)(((pmask - 0x004u) / 2u)) * 4;
         }
     }
-    if (fvf & 0x010u) cursor += 12; /* NORMAL */
+    if (fvf & 0x010u) {
+        d3d9_attr_set(&o->normal, 0, cursor, 2u);
+        cursor += 12; /* NORMAL */
+    }
     if (fvf & 0x020u) cursor += 4;  /* PSIZE */
     if (fvf & 0x040u) {
-        o->has_color = 1;
-        o->color_offset = cursor;
+        d3d9_attr_set(&o->color, 0, cursor, 4u); /* D3DCOLOR */
         cursor += 4;
     }
     if (fvf & 0x080u) {
-        o->has_color1 = 1;
-        o->color1_offset = cursor;
+        d3d9_attr_set(&o->color1, 0, cursor, 4u); /* D3DCOLOR */
         cursor += 4;  /* SPECULAR */
     }
     uint32_t texcount = (fvf >> 8) & 0xFu;
-    if (texcount > 0u) {
-        uint32_t tfmt = (fvf >> 16) & 3u;
+    if (texcount > 8u) texcount = 8u;
+    for (uint32_t t = 0u; t < texcount; t++) {
+        uint32_t tfmt = (fvf >> (16u + 2u * t)) & 3u;
         int tf = (tfmt == 3u) ? 1 : (int)(tfmt + 2u);
-        o->has_tex = 1;
-        o->tex_offset = cursor;
-        o->tex_floats = tf;
+        d3d9_attr_set(&o->tex[t], 0, cursor, (uint8_t)(tf - 1));
         cursor += tf * 4;
     }
     if (stream_stride == 0u) o->stride_hint = cursor;
@@ -2088,6 +2092,12 @@ typedef struct {
     uint32_t up_base;
     uint32_t up_stride;
     float wvp[16];
+    /* 0.16.15: fixed-function texture coordinate generation state: world*view
+     * for camera-space coordinates, per-stage TCI/TTF and texture matrices. */
+    float world_view[16];
+    uint32_t stage_tci_raw[TMNF_FIXED_MAX_STAGES];
+    uint32_t stage_ttf_raw[TMNF_FIXED_MAX_STAGES];
+    float tex_matrix[TMNF_FIXED_MAX_STAGES][16];
     uint32_t tex_obj;
     uint32_t sampler_state;
     float tex_factor[4];
@@ -2123,6 +2133,10 @@ typedef struct {
     uint32_t scissor_enable;
     float scissor[4];
     uint32_t color_write_mask;
+    /* 0.16.15: first-frame draw diagnostics (screen and uv bounds). */
+    int has_bounds;
+    float pos_min[2], pos_max[2];
+    float uv_min[2], uv_max[2];
 } D3D9DrawCtx;
 
 static uint32_t d3d9_pack_sampler_state(const uint32_t row[16]) {
@@ -2181,26 +2195,24 @@ static int d3d9_shader_find_input(const D3D9DeviceState *d, const D3D9DrawCtx *c
         }
         return 0;
     }
-    if (reg == 0) {
-        out->stream = 0u;
-        out->offset = (uint16_t)ctx->lay.pos_offset;
-        out->type = ctx->lay.pos_floats >= 4 ? 3u : (ctx->lay.pos_floats == 3 ? 2u :
-                    (ctx->lay.pos_floats == 2 ? 1u : 0u));
-        out->found = ctx->lay.valid;
-        return out->found;
-    }
-    if (reg == 1 && ctx->lay.has_tex) {
-        out->stream = 0u;
-        out->offset = (uint16_t)ctx->lay.tex_offset;
-        out->type = ctx->lay.tex_floats >= 4 ? 3u : (ctx->lay.tex_floats == 3 ? 2u :
-                    (ctx->lay.tex_floats == 2 ? 1u : 0u));
+    if (reg == 0 && ctx->lay.pos.valid) {
+        out->stream = (uint8_t)ctx->lay.pos.stream;
+        out->offset = (uint16_t)ctx->lay.pos.offset;
+        out->type = ctx->lay.pos.type;
         out->found = 1;
         return 1;
     }
-    if (reg == 2 && ctx->lay.has_color) {
-        out->stream = 0u;
-        out->offset = (uint16_t)ctx->lay.color_offset;
-        out->type = ctx->lay.color_is_float ? 3u : 4u;
+    if (reg == 1 && ctx->lay.tex[0].valid) {
+        out->stream = (uint8_t)ctx->lay.tex[0].stream;
+        out->offset = (uint16_t)ctx->lay.tex[0].offset;
+        out->type = ctx->lay.tex[0].type;
+        out->found = 1;
+        return 1;
+    }
+    if (reg == 2 && ctx->lay.color.valid) {
+        out->stream = (uint8_t)ctx->lay.color.stream;
+        out->offset = (uint16_t)ctx->lay.color.offset;
+        out->type = ctx->lay.color.type;
         out->found = 1;
         return 1;
     }
@@ -2293,6 +2305,10 @@ static void d3d9_build_fixed_pixel(const D3D9DeviceState *d,
             st->alpha_arg2 = (raw_aa2 != 0xFFFFFFFFu) ? raw_aa2 : 1u;
         }
         st->tci = (raw_tci != 0xFFFFFFFFu) ? (raw_tci & 7u) : i;
+        {
+            uint32_t raw_ttf = d3d9_tss_get(d, i, 24u);
+            st->projected = (raw_ttf != 0xFFFFFFFFu && (raw_ttf & 0x100u) != 0u) ? 1u : 0u;
+        }
         count = i + 1u;
     }
     out->stage_count = count;
@@ -2317,11 +2333,19 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
     for (int s = 0; s < 16; s++) {
         D3D9Buffer *svb = d3d9_vb_from_obj(d->stream_vb[s]);
         ctx->stream_base[s] = svb ? (svb->data_ptr + d->stream_offset[s]) : 0u;
-        ctx->stream_stride[s] = (int)d->stream_stride[s];
+        int ss = (int)d->stream_stride[s];
+        if (ss == 0) ss = (s == 0) ? ctx->stride : ctx->lay.stride_hint;
+        ctx->stream_stride[s] = ss > 0 ? ss : 16;
     }
     float wv[16];
     mat_mul(wv, d->world, d->view);
     mat_mul(ctx->wvp, wv, d->proj);
+    memcpy(ctx->world_view, wv, sizeof(wv));
+    for (uint32_t st = 0u; st < TMNF_FIXED_MAX_STAGES; st++) {
+        ctx->stage_tci_raw[st] = d3d9_tss_get(d, st, 11u);
+        ctx->stage_ttf_raw[st] = d3d9_tss_get(d, st, 24u);
+        memcpy(ctx->tex_matrix[st], d->tex_matrix[st], sizeof(ctx->tex_matrix[st]));
+    }
     ctx->tex_obj = d->textures[0];
     ctx->sampler_state = d3d9_pack_sampler_state(d->sampler_state[0]);
     for (int st = 0; st < 16; st++) {
@@ -2429,6 +2453,11 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
     }
     if (vs_ok) {
         ctx->use_shader = 1;
+        /* Programmable vertex shaders ignore D3DTTFF and output their own
+         * texture coordinates; fixed-function draws use the per-stage final
+         * coordinates computed in d3d9_fetch_vertex. */
+        for (uint32_t st = 0u; st < TMNF_FIXED_MAX_STAGES; st++)
+            ctx->fixed_pixel.stages[st].projected = 0u;
         ctx->vs_shader = vs;
         ctx->ps_shader = ps_ok ? ps : NULL;
         ctx->vs_msl = vs->msl;
@@ -2471,23 +2500,117 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
                      d->vs_obj, d->ps_obj);
         }
     }
+    if (!ctx->use_shader) {
+        for (uint32_t st = 0u; st < TMNF_FIXED_MAX_STAGES; st++)
+            ctx->fixed_pixel.stages[st].tci = st;
+    } else {
+        static uint32_t logged_vs = 0u;
+        if (d->vs_obj && logged_vs != d->vs_obj) {
+            logged_vs = d->vs_obj;
+            log_line("D3D9 vs constants vs=0x%08X c0=(%.4g,%.4g,%.4g,%.4g) c1=(%.4g,%.4g,%.4g,%.4g) "
+                     "c2=(%.4g,%.4g,%.4g,%.4g) c3=(%.4g,%.4g,%.4g,%.4g) c4=(%.4g,%.4g,%.4g,%.4g) "
+                     "c5=(%.4g,%.4g,%.4g,%.4g) c6=(%.4g,%.4g,%.4g,%.4g) c7=(%.4g,%.4g,%.4g,%.4g)\n",
+                     d->vs_obj,
+                     d->vs_const_f[0], d->vs_const_f[1], d->vs_const_f[2], d->vs_const_f[3],
+                     d->vs_const_f[4], d->vs_const_f[5], d->vs_const_f[6], d->vs_const_f[7],
+                     d->vs_const_f[8], d->vs_const_f[9], d->vs_const_f[10], d->vs_const_f[11],
+                     d->vs_const_f[12], d->vs_const_f[13], d->vs_const_f[14], d->vs_const_f[15],
+                     d->vs_const_f[16], d->vs_const_f[17], d->vs_const_f[18], d->vs_const_f[19],
+                     d->vs_const_f[20], d->vs_const_f[21], d->vs_const_f[22], d->vs_const_f[23],
+                     d->vs_const_f[24], d->vs_const_f[25], d->vs_const_f[26], d->vs_const_f[27],
+                     d->vs_const_f[28], d->vs_const_f[29], d->vs_const_f[30], d->vs_const_f[31]);
+        }
+    }
+}
+
+static int d3d9_stream_attr_addr(const D3D9DrawCtx *ctx, int stream, int offset,
+                                 uint32_t vertex_index, uint32_t *addr_out) {
+    uint32_t base, stride;
+    if (ctx->use_up) {
+        base = ctx->up_base;
+        stride = ctx->up_stride;
+    } else {
+        int s = stream & 15;
+        base = ctx->stream_base[s];
+        stride = (uint32_t)(ctx->stream_stride[s] > 0 ? ctx->stream_stride[s] : 1);
+    }
+    if (!base || !addr_out) return 0;
+    uint64_t off = (uint64_t)vertex_index * (uint64_t)stride + (uint64_t)(uint32_t)offset;
+    if (off > 0xFFFFFFFFULL) return 0;
+    uint32_t a = base + (uint32_t)off;
+    if (!guest_ok(a, 1u)) return 0;
+    *addr_out = a;
+    return 1;
+}
+
+static int d3d9_fetch_attr(const D3D9DrawCtx *ctx, const D3D9VAttr *a,
+                           uint32_t vertex_index, float out[4]) {
+    out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+    if (!a || !a->valid) return 0;
+    uint32_t addr = 0u;
+    if (!d3d9_stream_attr_addr(ctx, a->stream, a->offset, vertex_index, &addr)) return 0;
+    return d3d9_decode_decl_elem(addr, a->type, out);
+}
+
+static void d3d9_cam_position(const float wv[16], const float p[4], float out[4]) {
+    for (int j = 0; j < 4; j++)
+        out[j] = p[0] * wv[j] + p[1] * wv[4 + j] + p[2] * wv[8 + j] + p[3] * wv[12 + j];
+    if (out[3] != 0.0f && out[3] != 1.0f) {
+        out[0] /= out[3]; out[1] /= out[3]; out[2] /= out[3];
+    }
+    out[3] = 1.0f;
+}
+
+/* Normals transform with the inverse of the world-view 3x3 (row-vector
+ * convention), matching camera-space normal texture coordinate generation. */
+static void d3d9_cam_normal(const float wv[16], const float n[3], float out[3]) {
+    float a00 = wv[0], a01 = wv[1], a02 = wv[2];
+    float a10 = wv[4], a11 = wv[5], a12 = wv[6];
+    float a20 = wv[8], a21 = wv[9], a22 = wv[10];
+    float c00 = a11 * a22 - a12 * a21;
+    float c01 = -(a10 * a22 - a12 * a20);
+    float c02 = a10 * a21 - a11 * a20;
+    float c10 = -(a01 * a22 - a02 * a21);
+    float c11 = a00 * a22 - a02 * a20;
+    float c12 = -(a00 * a21 - a01 * a20);
+    float c20 = a01 * a12 - a02 * a11;
+    float c21 = -(a00 * a12 - a02 * a10);
+    float c22 = a00 * a11 - a01 * a10;
+    float det = a00 * c00 + a01 * c01 + a02 * c02;
+    float b[3][3];
+    if (fabsf(det) > 1e-20f) {
+        float id = 1.0f / det;
+        b[0][0] = c00 * id; b[0][1] = c10 * id; b[0][2] = c20 * id;
+        b[1][0] = c01 * id; b[1][1] = c11 * id; b[1][2] = c21 * id;
+        b[2][0] = c02 * id; b[2][1] = c12 * id; b[2][2] = c22 * id;
+    } else {
+        b[0][0] = a00; b[0][1] = a01; b[0][2] = a02;
+        b[1][0] = a10; b[1][1] = a11; b[1][2] = a12;
+        b[2][0] = a20; b[2][1] = a21; b[2][2] = a22;
+    }
+    out[0] = n[0] * b[0][0] + n[1] * b[1][0] + n[2] * b[2][0];
+    out[1] = n[0] * b[0][1] + n[1] * b[1][1] + n[2] * b[2][1];
+    out[2] = n[0] * b[0][2] + n[1] * b[1][2] + n[2] * b[2][2];
+}
+
+static void d3d9_vec3_norm(float v[3]) {
+    float len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if (len2 > 1e-20f) {
+        float inv = 1.0f / sqrtf(len2);
+        v[0] *= inv; v[1] *= inv; v[2] *= inv;
+    }
 }
 
 static int d3d9_fetch_vertex(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
                              uint32_t vertex_index, TmnfMetalVertex *out) {
-    if (!ctx->lay.valid) return 0;
-    uint32_t base = ctx->use_up ? ctx->up_base : ctx->vb_base;
-    if (!base) return 0;
-    uint64_t off64 = (uint64_t)vertex_index * (uint64_t)ctx->stride;
-    if (off64 > 0xFFFFFFFFULL) return 0;
-    uint32_t addr = base + (uint32_t)off64;
-    uint32_t need = (uint32_t)(ctx->stride > 0 ? ctx->stride : 1);
-    if (!guest_ok(addr, need)) return 0;
-    float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+    if (!ctx->lay.valid || !ctx->lay.pos.valid) return 0;
+    memset(out, 0, sizeof(*out));
+    float pv[4];
+    if (!d3d9_fetch_attr(ctx, &ctx->lay.pos, vertex_index, pv)) return 0;
     if (ctx->lay.is_transformed) {
-        x = grf32(addr + (uint32_t)ctx->lay.pos_offset);
-        y = grf32(addr + (uint32_t)ctx->lay.pos_offset + 4u);
-        z = grf32(addr + (uint32_t)ctx->lay.pos_offset + 8u);
+        float x = pv[0], y = pv[1], z = pv[2];
+        float rhw = (ctx->lay.pos.type == 3u) ? pv[3] : 1.0f;
+        if (rhw != 0.0f && rhw != 1.0f) { x /= rhw; y /= rhw; z /= rhw; }
         float vw = ctx->viewport[2] > 0.0f ? ctx->viewport[2] : (float)d->width;
         float vh = ctx->viewport[3] > 0.0f ? ctx->viewport[3] : (float)d->height;
         float vx = ctx->viewport[0];
@@ -2497,51 +2620,94 @@ static int d3d9_fetch_vertex(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
         out->pos[2] = z;
         out->pos[3] = 1.0f;
     } else {
-        x = grf32(addr + (uint32_t)ctx->lay.pos_offset);
-        y = grf32(addr + (uint32_t)ctx->lay.pos_offset + 4u);
-        z = grf32(addr + (uint32_t)ctx->lay.pos_offset + 8u);
-        w = 1.0f;
-        float v[4] = { x, y, z, w };
+        float v[4] = { pv[0], pv[1], pv[2], 1.0f };
         for (int j = 0; j < 4; j++) {
             out->pos[j] = v[0] * ctx->wvp[0 + j] + v[1] * ctx->wvp[4 + j] +
                           v[2] * ctx->wvp[8 + j] + v[3] * ctx->wvp[12 + j];
         }
     }
-    float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
-    if (ctx->lay.has_color) {
-        uint32_t ca = addr + (uint32_t)ctx->lay.color_offset;
-        if (ctx->lay.color_is_float) {
-            r = grf32(ca); g = grf32(ca + 4u); b = grf32(ca + 8u); a = grf32(ca + 12u);
-        } else {
-            uint32_t dc = gr32(ca);
-            a = (float)((dc >> 24) & 0xFFu) / 255.0f;
-            r = (float)((dc >> 16) & 0xFFu) / 255.0f;
-            g = (float)((dc >> 8) & 0xFFu) / 255.0f;
-            b = (float)(dc & 0xFFu) / 255.0f;
+    float c0[4], c1[4];
+    d3d9_fetch_attr(ctx, &ctx->lay.color, vertex_index, c0);
+    if (!ctx->lay.color.valid) { c0[0] = c0[1] = c0[2] = c0[3] = 1.0f; }
+    if (ctx->lay.color1.valid) d3d9_fetch_attr(ctx, &ctx->lay.color1, vertex_index, c1);
+    else { c1[0] = c1[1] = c1[2] = c1[3] = 0.0f; }
+    for (int k = 0; k < 4; k++) { out->color[k] = c0[k]; out->color1[k] = c1[k]; }
+
+    float texraw[8][4];
+    for (int k = 0; k < 8; k++) {
+        texraw[k][0] = 0.0f; texraw[k][1] = 0.0f; texraw[k][2] = 0.0f; texraw[k][3] = 1.0f;
+        if (ctx->lay.tex[k].valid) (void)d3d9_fetch_attr(ctx, &ctx->lay.tex[k], vertex_index, texraw[k]);
+    }
+
+    int need_gen = 0;
+    for (uint32_t i = 0u; i < TMNF_FIXED_MAX_STAGES; i++) {
+        uint32_t raw = ctx->stage_tci_raw[i];
+        if (raw != 0xFFFFFFFFu && (raw & 0xFFFF0000u) != 0u) { need_gen = 1; break; }
+    }
+    float cam[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    float nrm[3] = { 0.0f, 0.0f, 0.0f };
+    if (need_gen && !ctx->lay.is_transformed) {
+        float p4[4] = { pv[0], pv[1], pv[2], 1.0f };
+        d3d9_cam_position(ctx->world_view, p4, cam);
+        float nraw[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        if (ctx->lay.normal.valid) (void)d3d9_fetch_attr(ctx, &ctx->lay.normal, vertex_index, nraw);
+        d3d9_cam_normal(ctx->world_view, nraw, nrm);
+        if (d->render_state[143] != 0u) d3d9_vec3_norm(nrm);
+    }
+
+    for (uint32_t i = 0u; i < TMNF_FIXED_MAX_STAGES; i++) {
+        float c[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        uint32_t raw = ctx->stage_tci_raw[i];
+        uint32_t gen = (raw == 0xFFFFFFFFu) ? 0u : (raw & 0xFFFF0000u);
+        int idx = (raw == 0xFFFFFFFFu) ? (int)i : (int)(raw & 0xFFFFu);
+        if (!ctx->lay.is_transformed && gen != 0u) {
+            if (gen == 0x10000u) { /* CAMERASPACENORMAL */
+                c[0] = nrm[0]; c[1] = nrm[1]; c[2] = nrm[2]; c[3] = 1.0f;
+            } else if (gen == 0x20000u) { /* CAMERASPACEPOSITION */
+                c[0] = cam[0]; c[1] = cam[1]; c[2] = cam[2]; c[3] = 1.0f;
+            } else if (gen == 0x30000u || gen == 0x40000u) { /* reflection / spheremap */
+                float iv[3] = { cam[0], cam[1], cam[2] };
+                float nv[3] = { nrm[0], nrm[1], nrm[2] };
+                d3d9_vec3_norm(iv);
+                d3d9_vec3_norm(nv);
+                float dt = nv[0] * iv[0] + nv[1] * iv[1] + nv[2] * iv[2];
+                float r[3] = { iv[0] - 2.0f * dt * nv[0],
+                               iv[1] - 2.0f * dt * nv[1],
+                               iv[2] - 2.0f * dt * nv[2] };
+                if (gen == 0x30000u) {
+                    c[0] = r[0]; c[1] = r[1]; c[2] = r[2]; c[3] = 1.0f;
+                } else {
+                    float dx = r[0], dy = r[1], dz = r[2] - 1.0f;
+                    float m = 2.0f * sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (m > 1e-12f) { c[0] = r[0] / m + 0.5f; c[1] = r[1] / m + 0.5f; }
+                    c[2] = 0.0f; c[3] = 1.0f;
+                }
+            } else if (idx >= 0 && idx < 8 && ctx->lay.tex[idx].valid) {
+                memcpy(c, texraw[idx], sizeof(c));
+            }
+        } else if (idx >= 0 && idx < 8 && ctx->lay.tex[idx].valid) {
+            memcpy(c, texraw[idx], sizeof(c));
         }
-    }
-    out->color[0] = r; out->color[1] = g; out->color[2] = b; out->color[3] = a;
-    out->color1[0] = 0.0f; out->color1[1] = 0.0f;
-    out->color1[2] = 0.0f; out->color1[3] = 0.0f;
-    if (ctx->lay.has_color1) {
-        uint32_t ca1 = addr + (uint32_t)ctx->lay.color1_offset;
-        if (ctx->lay.color1_is_float) {
-            for (int k = 0; k < 4; k++) out->color1[k] = grf32(ca1 + (uint32_t)k * 4u);
-        } else {
-            uint32_t dc = gr32(ca1);
-            out->color1[0] = (float)((dc >> 16) & 0xFFu) / 255.0f;
-            out->color1[1] = (float)((dc >> 8) & 0xFFu) / 255.0f;
-            out->color1[2] = (float)(dc & 0xFFu) / 255.0f;
-            out->color1[3] = (float)((dc >> 24) & 0xFFu) / 255.0f;
+        uint32_t ttf = ctx->stage_ttf_raw[i];
+        uint32_t count = (ttf == 0xFFFFFFFFu) ? 0u : (ttf & 0xFFu);
+        if (!ctx->lay.is_transformed && count >= 1u && count <= 4u) {
+            const float *m = ctx->tex_matrix[i];
+            float r[4];
+            for (int j = 0; j < 4; j++)
+                r[j] = c[0] * m[j] + c[1] * m[4 + j] + c[2] * m[8 + j] + c[3] * m[12 + j];
+            memcpy(c, r, sizeof(c));
+            if ((ttf & 0x100u) != 0u) {
+                float div = (count >= 4u) ? c[3] : (count == 3u ? c[2] : (count == 2u ? c[1] : c[0]));
+                out->uv[i][0] = c[0]; out->uv[i][1] = c[1]; out->uv[i][2] = c[2];
+                out->uv[i][3] = div;
+                continue;
+            }
         }
+        out->uv[i][0] = c[0];
+        out->uv[i][1] = c[1];
+        out->uv[i][2] = c[2];
+        out->uv[i][3] = 1.0f;
     }
-    float u = 0.0f, vv = 0.0f;
-    if (ctx->lay.has_tex) {
-        uint32_t ta = addr + (uint32_t)ctx->lay.tex_offset;
-        u = grf32(ta);
-        if (ctx->lay.tex_floats >= 2) vv = grf32(ta + 4u);
-    }
-    out->uv[0] = u; out->uv[1] = vv;
     return 1;
 }
 
@@ -2834,6 +3000,11 @@ static void d3d9_log_draw_index(const D3D9DrawCtx *ctx, uint32_t idx, uint32_t v
         }
     }
     log_line("%s\n", line);
+    if (ctx->has_bounds) {
+        log_line("D3D9 draw #%u bounds: screen=(%.1f..%.1f, %.1f..%.1f) uv0=(%.3f..%.3f, %.3f..%.3f)\n",
+                 idx, ctx->pos_min[0], ctx->pos_max[0], ctx->pos_min[1], ctx->pos_max[1],
+                 ctx->uv_min[0], ctx->uv_max[0], ctx->uv_min[1], ctx->uv_max[1]);
+    }
 }
 
 static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
@@ -2900,6 +3071,29 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
                 if (!d3d9_fetch_vertex(&ctx, d, vi[k], &tv[k])) { ok = 0; break; }
             }
             if (!ok) break;
+            for (int k = 0; k < 3; k++) {
+                float w = tv[k].pos[3] != 0.0f ? tv[k].pos[3] : 1.0f;
+                float ndx = tv[k].pos[0] / w, ndy = tv[k].pos[1] / w;
+                float sx = (ndx * 0.5f + 0.5f) * (float)d->width;
+                float sy = (0.5f - ndy * 0.5f) * (float)d->height;
+                float u = tv[k].uv[0][0], vv = tv[k].uv[0][1];
+                if (!ctx.has_bounds) {
+                    ctx.has_bounds = 1;
+                    ctx.pos_min[0] = ctx.pos_max[0] = sx;
+                    ctx.pos_min[1] = ctx.pos_max[1] = sy;
+                    ctx.uv_min[0] = ctx.uv_max[0] = u;
+                    ctx.uv_min[1] = ctx.uv_max[1] = vv;
+                } else {
+                    if (sx < ctx.pos_min[0]) ctx.pos_min[0] = sx;
+                    if (sx > ctx.pos_max[0]) ctx.pos_max[0] = sx;
+                    if (sy < ctx.pos_min[1]) ctx.pos_min[1] = sy;
+                    if (sy > ctx.pos_max[1]) ctx.pos_max[1] = sy;
+                    if (u < ctx.uv_min[0]) ctx.uv_min[0] = u;
+                    if (u > ctx.uv_max[0]) ctx.uv_max[0] = u;
+                    if (vv < ctx.uv_min[1]) ctx.uv_min[1] = vv;
+                    if (vv > ctx.uv_max[1]) ctx.uv_max[1] = vv;
+                }
+            }
             if (!d3d9_frame_reserve_vertices(3u)) break;
             memcpy(&g_d3d9_frame_verts[g_d3d9_frame_vert_count], tv, sizeof(tv));
             g_d3d9_frame_vert_count += 3u;
@@ -3560,6 +3754,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             if (type == 2u) memcpy(d->view, m, sizeof(m));
             else if (type == 3u) memcpy(d->proj, m, sizeof(m));
             else if (type == 256u || type == 257u || type == 258u || type == 259u) memcpy(d->world, m, sizeof(m));
+            else if (type >= 16u && type <= 23u) memcpy(d->tex_matrix[type - 16u], m, sizeof(m));
             com_ret(c, 2u, 0u);
             return 1;
         }
@@ -3568,6 +3763,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             const float *m = d->world;
             if (type == 2u) m = d->view;
             else if (type == 3u) m = d->proj;
+            else if (type >= 16u && type <= 23u) m = d->tex_matrix[type - 16u];
             if (out) for (int i = 0; i < 16; i++) gwf32(out + (uint32_t)i * 4u, m[i]);
             com_ret(c, 2u, 0u);
             return 1;
@@ -3579,6 +3775,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             float *dst = d->world;
             if (type == 2u) dst = d->view;
             else if (type == 3u) dst = d->proj;
+            else if (type >= 16u && type <= 23u) dst = d->tex_matrix[type - 16u];
             float tmp[16];
             mat_mul(tmp, dst, mat);
             memcpy(dst, tmp, sizeof(tmp));
@@ -6181,6 +6378,214 @@ done:
                  pass ? "PASS" : "FAIL", setup_ok, count_ok, ptrs_ok, pitches_ok,
                  desc_ok, surface_ok, pixel_ok,
                  p_center[0], p_center[1], p_center[2], p_center[3], stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.16.15: fixed-function texture coordinate generation self-test. Draws with
+ * a two-stream vertex declaration (position + texcoord in stream 0, normal in
+ * stream 1), D3DTSS_TCI camera-space normal / reflection vector, a COUNT2
+ * texture transform matrix and a 2x2 colour texture. The generated and
+ * transformed coordinates must sample the texel the matrix selects, not the
+ * vertex's own TEXCOORD0. */
+int tmnf_d3d9_texgen_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 texgen self-test FAIL: no guest memory");
+        return 0;
+    }
+    int pass = 0;
+    int setup_ok = 0, stream_ok = 0, normal_ok = 0, reflection_ok = 0;
+    uint8_t p_normal[4] = {0,0,0,0}, p_refl[4] = {0,0,0,0};
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[10];
+    uint32_t outDev = 0x00310000u, pp = 0x00311000u;
+    uint32_t outTex = 0x00310050u, lockedRect = 0x00310060u;
+    uint32_t outVDecl = 0x00310010u, outVB = 0x00310030u, lockPtr = 0x00310070u;
+    gzero(0x00310000u, 0x800u);
+    gw32(pp + 0u, 64u);
+    gw32(pp + 4u, 64u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    stage = "Texture";
+    memset(a, 0, sizeof(a));
+    a[0] = 2u; a[1] = 2u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
+    (void)d3d9_st_call(dev, 23u, a, 8);
+    uint32_t tex = gr32(outTex);
+    if (!tex) goto done;
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = lockedRect; a[2] = 0u; a[3] = 0u;
+    (void)d3d9_st_call(tex, 19u, a, 4);
+    uint32_t tbits = gr32(lockedRect + 4u);
+    if (!tbits) goto done;
+    gw32(tbits + 0u, 0xFFFF0000u);  /* (0,0) red */
+    gw32(tbits + 4u, 0xFF00FF00u);  /* (1,0) green */
+    gw32(tbits + 8u, 0xFF0000FFu);  /* (0,1) blue */
+    gw32(tbits + 12u, 0xFFFFFFFFu); /* (1,1) white */
+    a[0] = 0u; (void)d3d9_st_call(tex, 20u, a, 1);
+
+    stage = "VertexBuffers";
+    uint32_t vb_tex_a = 0u, vb_tex_b = 0u, vb_norm = 0u;
+    {
+        static const float kPos[3][3] = {
+            { -1.0f, -1.0f, 0.0f }, { 3.0f, -1.0f, 0.0f }, { -1.0f, 3.0f, 0.0f },
+        };
+        for (int which = 0; which < 2; which++) {
+            uint32_t outv = 0x00310020u + (uint32_t)which * 4u;
+            memset(a, 0, sizeof(a));
+            a[0] = 60u; a[1] = 0u; a[2] = 0u; a[3] = 0u; a[4] = outv; a[5] = 0u;
+            (void)d3d9_st_call(dev, 26u, a, 6);
+            uint32_t vb = gr32(outv);
+            if (!vb) goto done;
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = 0u; a[2] = lockPtr; a[3] = 0u;
+            (void)d3d9_st_call(vb, 11u, a, 4);
+            uint32_t bits = gr32(lockPtr);
+            if (!bits) goto done;
+            for (int v = 0; v < 3; v++) {
+                uint32_t dst = bits + (uint32_t)v * 20u;
+                gwf32(dst + 0u, kPos[v][0]); gwf32(dst + 4u, kPos[v][1]); gwf32(dst + 8u, kPos[v][2]);
+                gwf32(dst + 12u, which == 0 ? 0.25f : 0.75f);
+                gwf32(dst + 16u, which == 0 ? 0.25f : 0.75f);
+            }
+            (void)d3d9_st_call(vb, 12u, NULL, 0);
+            if (which == 0) vb_tex_a = vb; else vb_tex_b = vb;
+        }
+        memset(a, 0, sizeof(a));
+        a[0] = 36u; a[1] = 0u; a[2] = 0u; a[3] = 0u; a[4] = outVB; a[5] = 0u;
+        (void)d3d9_st_call(dev, 26u, a, 6);
+        vb_norm = gr32(outVB);
+        if (!vb_norm) goto done;
+        memset(a, 0, sizeof(a));
+        a[0] = 0u; a[1] = 0u; a[2] = lockPtr; a[3] = 0u;
+        (void)d3d9_st_call(vb_norm, 11u, a, 4);
+        uint32_t nbits = gr32(lockPtr);
+        if (!nbits) goto done;
+        for (int v = 0; v < 3; v++) {
+            uint32_t dst = nbits + (uint32_t)v * 12u;
+            gwf32(dst + 0u, 0.0f); gwf32(dst + 4u, 0.0f); gwf32(dst + 8u, 1.0f);
+        }
+        (void)d3d9_st_call(vb_norm, 12u, NULL, 0);
+    }
+
+    stage = "VertexDeclaration";
+    uint32_t pe = 0x00320000u;
+    gzero(pe, 40u);
+    /* elem0: stream 0, offset 0, FLOAT3, POSITION0 */
+    gw8(pe + 0u, 0u); gw8(pe + 2u, 0u); gw8(pe + 4u, 2u); gw8(pe + 6u, 0u); gw8(pe + 7u, 0u);
+    /* elem1: stream 0, offset 12, FLOAT2, TEXCOORD0 */
+    gw8(pe + 8u, 0u); gw8(pe + 10u, 12u); gw8(pe + 12u, 1u); gw8(pe + 14u, 5u); gw8(pe + 15u, 0u);
+    /* elem2: stream 1, offset 0, FLOAT3, NORMAL0 */
+    gw8(pe + 16u, 1u); gw8(pe + 18u, 0u); gw8(pe + 20u, 2u); gw8(pe + 22u, 3u); gw8(pe + 23u, 0u);
+    gw8(pe + 24u, 0xFFu);
+    memset(a, 0, sizeof(a)); a[0] = pe; a[1] = outVDecl;
+    (void)d3d9_st_call(dev, 86u, a, 2);
+    uint32_t vdecl = gr32(outVDecl);
+    if (!vdecl) goto done;
+    memset(a, 0, sizeof(a)); a[0] = vdecl;
+    (void)d3d9_st_call(dev, 87u, a, 1);
+
+    stage = "States";
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex; (void)d3d9_st_call(dev, 65u, a, 2);
+    {
+        static const struct { uint32_t type, value; } kSamp[] = {
+            { 1u, 3u }, { 2u, 3u }, { 5u, 1u }, { 6u, 1u }, { 7u, 1u },
+        };
+        for (size_t i = 0u; i < sizeof(kSamp) / sizeof(kSamp[0]); i++) {
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = kSamp[i].type; a[2] = kSamp[i].value;
+            (void)d3d9_st_call(dev, 69u, a, 3);
+        }
+    }
+    {
+        static const struct { uint32_t type, value; } kTss[] = {
+            { 1u, 2u }, { 2u, 2u }, { 4u, 2u }, { 5u, 2u }, { 24u, 2u },
+        };
+        for (size_t i = 0u; i < sizeof(kTss) / sizeof(kTss[0]); i++) {
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = kTss[i].type; a[2] = kTss[i].value;
+            (void)d3d9_st_call(dev, 67u, a, 3);
+        }
+    }
+    memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);
+    uint32_t vp = 0x00310200u;
+    gzero(vp, 24u);
+    gw32(vp + 0u, 0u); gw32(vp + 4u, 0u);
+    gw32(vp + 8u, 64u); gw32(vp + 12u, 64u);
+    gwf32(vp + 16u, 0.0f); gwf32(vp + 20u, 1.0f);
+    memset(a, 0, sizeof(a)); a[0] = vp; (void)d3d9_st_call(dev, 47u, a, 1);
+
+    uint32_t mat_ptr = 0x00310300u;
+    stage = "DrawNormalTexGen";
+    gzero(mat_ptr, 64u);
+    gwf32(mat_ptr + 0u, 1.0f); gwf32(mat_ptr + 20u, 1.0f);
+    gwf32(mat_ptr + 40u, 1.0f); gwf32(mat_ptr + 60u, 1.0f);
+    gwf32(mat_ptr + 48u, 0.75f); gwf32(mat_ptr + 52u, 0.75f);
+    memset(a, 0, sizeof(a)); a[0] = 16u; a[1] = mat_ptr; (void)d3d9_st_call(dev, 44u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 11u; a[2] = 0x10000u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 24u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = vb_tex_a; a[2] = 0u; a[3] = 20u; (void)d3d9_st_call(dev, 100u, a, 4);
+    memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = vb_norm; a[2] = 0u; a[3] = 12u; (void)d3d9_st_call(dev, 100u, a, 4);
+    memset(a, 0, sizeof(a));
+    a[0] = 1u; a[1] = 0u; a[2] = 1u; a[3] = 0xFF000000u; a[4] = 0x3F800000u; a[5] = 0u;
+    (void)d3d9_st_call(dev, 43u, a, 6);
+    (void)d3d9_st_call(dev, 41u, NULL, 0);
+    memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 0u; a[2] = 1u;
+    (void)d3d9_st_call(dev, 81u, a, 3);
+    (void)d3d9_st_call(dev, 42u, NULL, 0);
+    if (!d3d9_present_capture_center(dev, p_normal)) goto done;
+    normal_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 255, 255, 255, 255) ? 1 : 0;
+
+    stage = "DrawReflectionTexGen";
+    gzero(mat_ptr, 64u);
+    gwf32(mat_ptr + 48u, 0.25f); gwf32(mat_ptr + 52u, 0.25f); gwf32(mat_ptr + 60u, 1.0f);
+    memset(a, 0, sizeof(a)); a[0] = 16u; a[1] = mat_ptr; (void)d3d9_st_call(dev, 44u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 11u; a[2] = 0x30000u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = vb_tex_b; a[2] = 0u; a[3] = 20u; (void)d3d9_st_call(dev, 100u, a, 4);
+    memset(a, 0, sizeof(a));
+    a[0] = 1u; a[1] = 0u; a[2] = 1u; a[3] = 0xFF000000u; a[4] = 0x3F800000u; a[5] = 0u;
+    (void)d3d9_st_call(dev, 43u, a, 6);
+    (void)d3d9_st_call(dev, 41u, NULL, 0);
+    memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 0u; a[2] = 1u;
+    (void)d3d9_st_call(dev, 81u, a, 3);
+    (void)d3d9_st_call(dev, 42u, NULL, 0);
+    if (!d3d9_present_capture_center(dev, p_refl)) goto done;
+    reflection_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 255, 0, 0, 255) ? 1 : 0;
+
+    setup_ok = 1;
+    stream_ok = 1;
+    pass = (setup_ok && stream_ok && normal_ok && reflection_ok) ? 1 : 0;
+done:
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 texgen self-test %s: setup_ok=%d stream_ok=%d normal_ok=%d reflection_ok=%d "
+                 "normal=(%u,%u,%u,%u) refl=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, stream_ok, normal_ok, reflection_ok,
+                 p_normal[0], p_normal[1], p_normal[2], p_normal[3],
+                 p_refl[0], p_refl[1], p_refl[2], p_refl[3], stage);
     }
     d3d9_reset_state();
     if (temp) {

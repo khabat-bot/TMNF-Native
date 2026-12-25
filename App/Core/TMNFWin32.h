@@ -63,5 +63,6 @@ int tmnf_win32_d3dx_semantics_self_test(char *log, size_t log_cap);
 int tmnf_win32_wininet_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_vs_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_extra_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_hlsl_matrix_self_test(char *log, size_t log_cap);
 
 #endif

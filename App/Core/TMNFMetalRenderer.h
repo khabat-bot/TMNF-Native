@@ -6,8 +6,9 @@
 
 typedef struct TmnfMetalVertex {
     float pos[4];
-    float uv[2];
-    float pad[2];
+    /* 0.16.15: final texture coordinates for fixed-function stages 0..3
+     * (passthrough/generated coordinates, texture matrix and projection). */
+    float uv[4][4];
     float color[4];
     float color1[4];
 } TmnfMetalVertex;
@@ -42,6 +43,7 @@ typedef struct TmnfMetalFixedStage {
     uint32_t alpha_arg1;
     uint32_t alpha_arg2;
     uint32_t tci;
+    uint32_t projected;
 } TmnfMetalFixedStage;
 
 typedef struct TmnfMetalFixedPixel {

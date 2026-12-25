@@ -10885,3 +10885,93 @@ int tmnf_win32_d3dx_hlsl_extra_self_test(char *log, size_t log_cap) {
     t_d3dx_guest_end(temp, saved_base, saved_size);
     return pass;
 }
+
+/* 0.16.15: HLSL matrix uniforms occupy one constant register per row/column
+ * (4 registers for float4x4), following constants start after them, the CTAB
+ * reports matrix class/rows/cols/register count, and mul(matrix, vector)
+ * reads every matrix register. */
+int tmnf_win32_d3dx_hlsl_matrix_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3DX hlsl matrix self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    static char wlog[65536];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+    uint32_t th_compile = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCompileShader");
+    static const char vs_src[] =
+        "float4x4 GbxCam;\n"
+        "float4 GbxInfo;\n"
+        "float4 GbxDay;\n"
+        "struct VS_INPUT {\n"
+        "    float4 Position : POSITION;\n"
+        "};\n"
+        "struct VS_OUTPUT {\n"
+        "    float4 Position : POSITION;\n"
+        "    float2 TexCoord : TEXCOORD0;\n"
+        "};\n"
+        "vs_2_0 VS_OUTPUT vsMain(VS_INPUT v) {\n"
+        "    VS_OUTPUT o = (VS_OUTPUT)0;\n"
+        "    o.Position = mul(GbxCam, float4(v.Position.xyz, 1));\n"
+        "    o.TexCoord = float2(0.5 + 0.5 * (GbxInfo.x * v.Position.x), GbxDay.y);\n"
+        "    return o;\n"
+        "}\n";
+    uint32_t src_ptr = 0x00370000u;
+    uint32_t fn_main = 0x00372000u, prof = 0x00372020u;
+    uint32_t pp_sh = 0x00373000u, pp_err = 0x00373004u;
+    t_d3dx_puts(src_ptr, vs_src);
+    t_d3dx_puts(fn_main, "vsMain");
+    t_d3dx_puts(prof, "vs_2_0");
+    CpuState c;
+    uint32_t a[16];
+    memset(a, 0, sizeof(a));
+    gw32(pp_sh, 0xDEADBEEFu); gw32(pp_err, 0xDEADBEEFu);
+    a[0] = src_ptr; a[1] = (uint32_t)strlen(vs_src);
+    a[4] = fn_main; a[5] = prof; a[7] = pp_sh; a[8] = pp_err;
+    uint32_t hr = win_self_call(&c, th_compile, a, 10);
+    int esp_ok = t_d3dx_esp(&c, 10u);
+    uint32_t sh_obj = gr32(pp_sh), err_obj = gr32(pp_err);
+    uint32_t data_ptr = 0u, data_size = 0u;
+    int compile_ok = 0, regs_ok = 0, matrix_ok = 0, xlate_ok = 0, log_ok = 0;
+    uint32_t first_tok = 0u;
+    if (hr == 0u && sh_obj != 0u && sh_obj != 0xDEADBEEFu && err_obj == 0u &&
+        t_d3dx_buffer_abi(sh_obj, &data_ptr, &data_size) && data_ptr != 0u && data_size >= 8u) {
+        first_tok = gr32(data_ptr);
+        compile_ok = (first_tok == 0xFFFE0200u) ? 1 : 0;
+        uint32_t ntok = data_size / 4u;
+        if (ntok > 4096u) ntok = 4096u;
+        static uint32_t host_tokens[4096];
+        for (uint32_t i = 0u; i < ntok; i++) host_tokens[i] = gr32(data_ptr + i * 4u);
+        static char msl[65536];
+        char slog[512];
+        slog[0] = '\0';
+        msl[0] = '\0';
+        int tr = tmnf_translate_dx9_shader(host_tokens, ntok, 0,
+                                           msl, sizeof(msl), slog, sizeof(slog));
+        matrix_ok = (tr && strstr(msl, "tmnf_vertex") != NULL &&
+                     strstr(msl, "vc[1]") != NULL && strstr(msl, "vc[2]") != NULL &&
+                     strstr(msl, "vc[3]") != NULL && strstr(msl, "vc[4]") != NULL) ? 1 : 0;
+        xlate_ok = (tr && msl[0] != '\0') ? 1 : 0;
+    }
+    regs_ok = (strstr(wlog, "GbxCam=c0[4x4cm]") != NULL &&
+               strstr(wlog, "GbxInfo=c4") != NULL &&
+               strstr(wlog, "GbxDay=c5") != NULL) ? 1 : 0;
+    log_ok = (strstr(wlog, "profile=\"vs_2_0\"") != NULL &&
+              strstr(wlog, "-> S_OK bytes=") != NULL) ? 1 : 0;
+    int pass = (compile_ok && regs_ok && matrix_ok && xlate_ok && log_ok && esp_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX hlsl matrix self-test %s: compile_ok=%d regs_ok=%d matrix_ok=%d xlate_ok=%d "
+                 "log_ok=%d esp_ok=%d version=0x%08X",
+                 pass ? "PASS" : "FAIL", compile_ok, regs_ok, matrix_ok, xlate_ok,
+                 log_ok, esp_ok, first_tok);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}

@@ -385,13 +385,13 @@ static int scene_init(char *log, size_t cap) {
     NSString *src =
         @"#include <metal_stdlib>\n"
         "using namespace metal;\n"
-        "struct VIn { float4 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; float4 color [[attribute(2)]]; float4 color1 [[attribute(3)]]; };\n"
+        "struct VIn { float4 pos [[attribute(0)]]; float4 uv0 [[attribute(1)]]; float4 uv1 [[attribute(2)]]; float4 uv2 [[attribute(3)]]; float4 uv3 [[attribute(4)]]; float4 color [[attribute(5)]]; float4 color1 [[attribute(6)]]; };\n"
         "struct VOut { float4 position [[position]]; float4 uv; float4 uv1; float4 uv2; float4 uv3; float4 uv4; float4 uv5; float4 uv6; float4 uv7; float4 color; float4 color1; float4 fog; float4 pts; };\n"
         "vertex VOut tmnf_scene_vertex(const device VIn *verts [[buffer(0)]], uint vid [[vertex_id]]) {\n"
         "  VOut o;\n"
         "  o.position = verts[vid].pos;\n"
-        "  o.uv = float4(verts[vid].uv, 0.0, 1.0);\n"
-        "  o.uv1 = float4(0.0); o.uv2 = float4(0.0); o.uv3 = float4(0.0);\n"
+        "  o.uv = verts[vid].uv0;\n"
+        "  o.uv1 = verts[vid].uv1; o.uv2 = verts[vid].uv2; o.uv3 = verts[vid].uv3;\n"
         "  o.uv4 = float4(0.0); o.uv5 = float4(0.0); o.uv6 = float4(0.0); o.uv7 = float4(0.0);\n"
         "  o.color = verts[vid].color;\n"
         "  o.color1 = verts[vid].color1;\n"
@@ -411,15 +411,17 @@ static int scene_init(char *log, size_t cap) {
     g_scene_vd.attributes[0].format = MTLVertexFormatFloat4;
     g_scene_vd.attributes[0].offset = 0;
     g_scene_vd.attributes[0].bufferIndex = 0;
-    g_scene_vd.attributes[1].format = MTLVertexFormatFloat2;
-    g_scene_vd.attributes[1].offset = 16;
-    g_scene_vd.attributes[1].bufferIndex = 0;
-    g_scene_vd.attributes[2].format = MTLVertexFormatFloat4;
-    g_scene_vd.attributes[2].offset = 32;
-    g_scene_vd.attributes[2].bufferIndex = 0;
-    g_scene_vd.attributes[3].format = MTLVertexFormatFloat4;
-    g_scene_vd.attributes[3].offset = 48;
-    g_scene_vd.attributes[3].bufferIndex = 0;
+    for (int a = 0; a < 4; a++) {
+        g_scene_vd.attributes[1 + a].format = MTLVertexFormatFloat4;
+        g_scene_vd.attributes[1 + a].offset = 16 + (NSUInteger)a * 16;
+        g_scene_vd.attributes[1 + a].bufferIndex = 0;
+    }
+    g_scene_vd.attributes[5].format = MTLVertexFormatFloat4;
+    g_scene_vd.attributes[5].offset = 80;
+    g_scene_vd.attributes[5].bufferIndex = 0;
+    g_scene_vd.attributes[6].format = MTLVertexFormatFloat4;
+    g_scene_vd.attributes[6].offset = 96;
+    g_scene_vd.attributes[6].bufferIndex = 0;
     g_scene_vd.layouts[0].stride = sizeof(TmnfMetalVertex);
     g_scene_vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
     MTLTextureDescriptor *wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
@@ -439,7 +441,7 @@ static int scene_init(char *log, size_t cap) {
         "};\n"
         "struct TmnfFixedStage {\n"
         "  uint hasTex; uint colorOp; uint colorArg1; uint colorArg2;\n"
-        "  uint alphaOp; uint alphaArg1; uint alphaArg2; uint tci;\n"
+        "  uint alphaOp; uint alphaArg1; uint alphaArg2; uint tci; uint projected;\n"
         "};\n"
         "struct TmnfFixedPixel {\n"
         "  float4 textureFactor; float alphaRef; uint stageCount; uint alphaTest; uint alphaFunc;\n"
@@ -506,14 +508,16 @@ static int scene_init(char *log, size_t cap) {
         "    if (st.colorOp == 1u) break;\n"
         "    float4 tex = float4(1.0);\n"
         "    if (st.hasTex != 0u) {\n"
-        "      float2 uv = in.uv.xy;\n"
-        "      if (st.tci == 1u) uv = in.uv1.xy;\n"
-        "      else if (st.tci == 2u) uv = in.uv2.xy;\n"
-        "      else if (st.tci == 3u) uv = in.uv3.xy;\n"
-        "      else if (st.tci == 4u) uv = in.uv4.xy;\n"
-        "      else if (st.tci == 5u) uv = in.uv5.xy;\n"
-        "      else if (st.tci == 6u) uv = in.uv6.xy;\n"
-        "      else if (st.tci == 7u) uv = in.uv7.xy;\n"
+        "      float4 tc = in.uv;\n"
+        "      if (st.tci == 1u) tc = in.uv1;\n"
+        "      else if (st.tci == 2u) tc = in.uv2;\n"
+        "      else if (st.tci == 3u) tc = in.uv3;\n"
+        "      else if (st.tci == 4u) tc = in.uv4;\n"
+        "      else if (st.tci == 5u) tc = in.uv5;\n"
+        "      else if (st.tci == 6u) tc = in.uv6;\n"
+        "      else if (st.tci == 7u) tc = in.uv7;\n"
+        "      float2 uv = tc.xy;\n"
+        "      if (st.projected != 0u) uv = tc.xy / (tc.w == 0.0 ? 1.0 : tc.w);\n"
         "      if (i == 0u) tex = t0.sample(s0, uv);\n"
         "      else if (i == 1u) tex = t1.sample(s1, uv);\n"
         "      else if (i == 2u) tex = t2.sample(s2, uv);\n"

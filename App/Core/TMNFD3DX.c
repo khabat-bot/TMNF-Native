@@ -856,6 +856,11 @@ typedef struct {
     char name[40];
     int width;
     int reg;
+    /* 0.16.15: HLSL matrix uniforms (float4x4 etc.) span one constant
+     * register per row or column and need matrix packing in the CTAB. */
+    int rows;
+    int cols;
+    int row_major;
     int array_count;
     int has_def;
     float def[4];
@@ -1033,6 +1038,25 @@ static int h_type_width(const char *t) {
     }
     return 1;
 }
+static int h_parse_matrix_dims(const char *t, int *rows, int *cols) {
+    if (!t) return 0;
+    if (strcasecmp(t, "matrix") == 0) { *rows = 4; *cols = 4; return 1; }
+    static const char *bases[] = { "float", "half", "fixed", "double", "real", "int", "uint", "bool", NULL };
+    const char *rest = NULL;
+    for (int i = 0; bases[i]; i++) {
+        size_t n = strlen(bases[i]);
+        if (strncasecmp(t, bases[i], n) == 0) { rest = t + n; break; }
+    }
+    if (!rest || !isdigit((unsigned char)rest[0])) return 0;
+    int r = (int)(rest[0] - '0');
+    if (rest[1] != 'x' && rest[1] != 'X') return 0;
+    if (!isdigit((unsigned char)rest[2]) || rest[3] != '\0') return 0;
+    int c = (int)(rest[2] - '0');
+    if (r < 1 || r > 4 || c < 1 || c > 4) return 0;
+    *rows = r; *cols = c;
+    return 1;
+}
+
 static int h_is_qualifier(const char *t) {
     static const char *q[] = { "const", "static", "uniform", "extern", "inline", "volatile",
                                "shared", "row_major", "column_major", "in", "out", "inout",
@@ -1641,22 +1665,31 @@ static int h_parse_sampler_decl(HlslCtx *h, int is_sampler) {
     if (is_sampler) return h_add_sampler(h, name, index);
     return 1;
 }
-static int h_add_global_const(HlslCtx *h, const char *name, int width, int reg,
-                              int has_def, const float def[4]) {
+static int h_add_global_const(HlslCtx *h, const char *name, int width, int rows, int cols,
+                              int row_major, int reg, int has_def, const float def[4]) {
     if (h->nglobals >= HLSL_MAX_GLOBALS) return h_fail(h, "too many global variables");
     HGlobal *g = &h->globals[h->nglobals];
     memset(g, 0, sizeof(*g));
     snprintf(g->name, sizeof(g->name), "%s", name);
     g->width = width;
+    g->rows = rows > 1 ? rows : 1;
+    g->cols = cols > 1 ? cols : (width > 1 ? width : 1);
+    g->row_major = row_major ? 1 : 0;
     g->reg = reg;
+    int need = 1;
+    if (g->rows > 1 && g->cols > 1) need = g->row_major ? g->rows : g->cols;
     if (g->reg < 0) {
-        for (int cand = 0; cand < HLSL_MAX_CONSTS; cand++) {
-            if (!(h->const_mask & (1u << cand))) { g->reg = cand; break; }
+        for (int cand = 0; cand + need <= HLSL_MAX_CONSTS; cand++) {
+            int free = 1;
+            for (int k = 0; k < need; k++) if (h->const_mask & (1u << (cand + k))) { free = 0; break; }
+            if (free) { g->reg = cand; break; }
         }
     }
-    if (g->reg < 0 || g->reg >= HLSL_MAX_CONSTS) return h_fail(h, "too many constant registers");
-    if (h->const_mask & (1u << g->reg)) return h_fail(h, "constant register c%d already used", g->reg);
-    h->const_mask |= 1u << g->reg;
+    if (g->reg < 0 || g->reg + need > HLSL_MAX_CONSTS) return h_fail(h, "too many constant registers");
+    for (int k = 0; k < need; k++) {
+        if (h->const_mask & (1u << (g->reg + k))) return h_fail(h, "constant register c%d already used", g->reg + k);
+    }
+    for (int k = 0; k < need; k++) h->const_mask |= 1u << (g->reg + k);
     if (has_def) {
         g->has_def = 1;
         for (int k = 0; k < 4; k++) g->def[k] = def[k];
@@ -1692,8 +1725,11 @@ static int h_parse_function(HlslCtx *h, int ret_width, int ret_struct, const cha
     if (!h_punct(h_at(h, 0), ")")) {
         for (;;) {
             int saw_uniform = 0;
+            int param_row_major = 0;
             while (h_at(h, 0) && h_at(h, 0)->kind == 1 && h_is_qualifier(h_at(h, 0)->text)) {
                 if (h_word(h_at(h, 0), "uniform")) saw_uniform = 1;
+                if (h_word(h_at(h, 0), "row_major")) param_row_major = 1;
+                if (h_word(h_at(h, 0), "column_major")) param_row_major = 0;
                 h->pos++;
             }
             const HTok *tt = h_at(h, 0);
@@ -1727,6 +1763,8 @@ static int h_parse_function(HlslCtx *h, int ret_width, int ret_struct, const cha
             } else {
                 int sidx = h_find_struct(h, tname);
                 int width = h_type_width(tname);
+                int mrows = 0, mcols = 0;
+                int is_matrix = h_parse_matrix_dims(tname, &mrows, &mcols);
                 if (sidx < 0 && width == 0) return h_fail(h, "unknown parameter type '%s'", tname);
                 const HTok *pn = h_at(h, 0);
                 char pname[40] = "";
@@ -1763,9 +1801,11 @@ static int h_parse_function(HlslCtx *h, int ret_width, int ret_struct, const cha
                 } else if (saw_uniform || reg >= 0 || has_def) {
                     float d4[4];
                     for (int k = 0; k < 4; k++) d4[k] = def[k];
-                    if (!h_add_global_const(h, pname, width, reg, has_def, d4)) return 0;
+                    if (!h_add_global_const(h, pname, is_matrix ? mcols : width,
+                                            is_matrix ? mrows : 1, is_matrix ? mcols : (width > 1 ? width : 1),
+                                            is_matrix ? param_row_major : 0, reg, has_def, d4)) return 0;
                     p->is_uniform = 1;
-                    p->width = width;
+                    p->width = is_matrix ? mcols : width;
                     snprintf(p->type_name, sizeof(p->type_name), "%s", pname);
                     snprintf(p->sem, sizeof(p->sem), "%s", "uniform");
                 } else {
@@ -1800,7 +1840,8 @@ static int h_parse_function(HlslCtx *h, int ret_width, int ret_struct, const cha
     h->nfuncs++;
     return 1;
 }
-static int h_parse_global_decl(HlslCtx *h, int width, const char *first_name) {
+static int h_parse_global_decl(HlslCtx *h, int width, int mrows, int mcols, int row_major,
+                               const char *first_name) {
     char name[40];
     snprintf(name, sizeof(name), "%s", first_name);
     for (;;) {
@@ -1809,6 +1850,9 @@ static int h_parse_global_decl(HlslCtx *h, int width, const char *first_name) {
         memset(g, 0, sizeof(*g));
         snprintf(g->name, sizeof(g->name), "%s", name);
         g->width = width;
+        g->rows = mrows > 1 ? mrows : 1;
+        g->cols = mcols > 1 ? mcols : (width > 1 ? width : 1);
+        g->row_major = row_major ? 1 : 0;
         g->reg = -1;
         if (h_accept_punct(h, "[")) {
             const HTok *an = h_at(h, 0);
@@ -1859,7 +1903,9 @@ static int h_parse_global_decl(HlslCtx *h, int width, const char *first_name) {
                 for (int k = 0; k < 4; k++) g->def[k] = k < w ? vals[k] : vals[w > 0 ? w - 1 : 0];
             }
         }
-        int need = g->array_count > 0 ? g->array_count : 1;
+        int regs_per = (g->rows > 1 && g->cols > 1) ? (g->row_major ? g->rows : g->cols) : 1;
+        if (regs_per < 1) regs_per = 1;
+        int need = (g->array_count > 0 ? g->array_count : 1) * regs_per;
         if (g->reg < 0) {
             int found = -1;
             for (int s = 0; s + need <= HLSL_MAX_CONSTS; s++) {
@@ -1898,7 +1944,12 @@ static int h_parse_top(HlslCtx *h) {
     char pending_profile[16] = "";
     while (h_at(h, 0) && !h->failed) {
         if (h_accept_punct(h, ";")) continue;
-        h_skip_qualifiers(h);
+        int top_row_major = 0;
+        while (h_at(h, 0) && h_at(h, 0)->kind == 1 && h_is_qualifier(h_at(h, 0)->text)) {
+            if (h_word(h_at(h, 0), "row_major")) top_row_major = 1;
+            else if (h_word(h_at(h, 0), "column_major")) top_row_major = 0;
+            h->pos++;
+        }
         const HTok *tt = h_at(h, 0);
         if (!tt) break;
         if (h_word(tt, "struct")) { if (!h_parse_struct(h)) return 0; continue; }
@@ -1930,6 +1981,9 @@ static int h_parse_top(HlslCtx *h) {
         char type_name[40];
         snprintf(type_name, sizeof(type_name), "%s", tt->text);
         int width = h_type_width(type_name);
+        int mrows = 0, mcols = 0;
+        int is_matrix = h_parse_matrix_dims(type_name, &mrows, &mcols);
+        if (is_matrix) width = mcols;
         if (width == 0 && strcasecmp(type_name, "void") != 0) {
             if (h_find_struct(h, type_name) >= 0) width = 4;
             else return h_fail(h, "unsupported type '%s'", type_name);
@@ -1947,7 +2001,7 @@ static int h_parse_top(HlslCtx *h) {
             pending_profile[0] = '\0';
         } else {
             if (width == 0) return h_fail(h, "void variable '%s'", name);
-            if (!h_parse_global_decl(h, width, name)) return 0;
+            if (!h_parse_global_decl(h, width, mrows, mcols, top_row_major, name)) return 0;
             pending_profile[0] = '\0';
         }
     }
@@ -2142,6 +2196,106 @@ static int h_emit_dot(HlslCtx *h, const HVal *a, const HVal *b, HVal *out) {
     out->neg = 0;
     return 1;
 }
+static const HGlobal *h_val_matrix(HlslCtx *h, const HVal *v) {
+    if (!h || !v || v->base[0] != 'c' || v->base[1] == '\0') return NULL;
+    char *end = NULL;
+    long rn = strtol(v->base + 1, &end, 10);
+    if (!end || *end != '\0') return NULL;
+    for (int i = 0; i < h->nglobals; i++) {
+        const HGlobal *g = &h->globals[i];
+        if (g->rows > 1 && g->cols > 1 && g->reg == (int)rn) return g;
+    }
+    return NULL;
+}
+
+static void h_val_comp_src(const HVal *v, int idx, char *out, size_t cap) {
+    int w = v->width > 1 ? v->width : 1;
+    int i = idx < w ? idx : w - 1;
+    char c = (i >= 0 && i < 4 && v->swz[i]) ? v->swz[i] : 'x';
+    snprintf(out, cap, "%s%s.%c", v->neg ? "-" : "", v->base, c);
+}
+
+static void h_mat_elem_src(const HVal *m, const HGlobal *g, int row, int col,
+                           char *out, size_t cap) {
+    int off, comp;
+    if (g->row_major) { off = row; comp = col; }
+    else { off = col; comp = row; }
+    char pfx = m->base[0] ? m->base[0] : 'c';
+    int base = atoi(m->base + 1);
+    snprintf(out, cap, "%c%d.%c", pfx, base + off, "xyzw"[comp & 3]);
+}
+
+/* HLSL mul(matrix, vector): result_i = dot(row_i, v). Column-major matrices
+ * store one column per constant register (D3DX9 default). */
+static int h_emit_mat_vec(HlslCtx *h, const HVal *a, const HGlobal *mg, const HVal *v, HVal *out) {
+    int rows = mg->rows, cols = mg->cols;
+    if (rows > 4) rows = 4;
+    if (cols > 4) cols = 4;
+    int dst = h_alloc_temp(h, 0);
+    if (dst < 0) return 0;
+    int tmp = h_alloc_temp(h, 0);
+    if (tmp < 0) return 0;
+    char dreg[8], treg[8];
+    snprintf(dreg, sizeof(dreg), "r%d", dst);
+    snprintf(treg, sizeof(treg), "r%d", tmp);
+    for (int i = 0; i < rows; i++) {
+        int first = 1;
+        for (int k = 0; k < cols; k++) {
+            char ms[48], vs[96];
+            h_mat_elem_src(a, mg, i, k, ms, sizeof(ms));
+            h_val_comp_src(v, k, vs, sizeof(vs));
+            if (first) {
+                h_emit(h, "mul %s.%c, %s, %s\n", dreg, "xyzw"[i], ms, vs);
+                first = 0;
+            } else {
+                h_emit(h, "mul %s.x, %s, %s\n", treg, ms, vs);
+                h_emit(h, "add %s.%c, %s.%c, %s.x\n", dreg, "xyzw"[i], dreg, "xyzw"[i], treg);
+            }
+        }
+    }
+    h->temp_mask &= ~(1u << tmp);
+    snprintf(out->base, sizeof(out->base), "%s", dreg);
+    strcpy(out->swz, "xyzw");
+    out->width = rows;
+    out->neg = 0;
+    return 1;
+}
+
+/* HLSL mul(vector, matrix): result_j = dot(v, column_j). */
+static int h_emit_vec_mat(HlslCtx *h, const HVal *v, const HVal *b, const HGlobal *mg, HVal *out) {
+    int rows = mg->rows, cols = mg->cols;
+    if (rows > 4) rows = 4;
+    if (cols > 4) cols = 4;
+    int dst = h_alloc_temp(h, 0);
+    if (dst < 0) return 0;
+    int tmp = h_alloc_temp(h, 0);
+    if (tmp < 0) return 0;
+    char dreg[8], treg[8];
+    snprintf(dreg, sizeof(dreg), "r%d", dst);
+    snprintf(treg, sizeof(treg), "r%d", tmp);
+    for (int j = 0; j < cols; j++) {
+        int first = 1;
+        for (int k = 0; k < rows; k++) {
+            char ms[48], vs[96];
+            h_mat_elem_src(b, mg, k, j, ms, sizeof(ms));
+            h_val_comp_src(v, k, vs, sizeof(vs));
+            if (first) {
+                h_emit(h, "mul %s.%c, %s, %s\n", dreg, "xyzw"[j], vs, ms);
+                first = 0;
+            } else {
+                h_emit(h, "mul %s.x, %s, %s\n", treg, vs, ms);
+                h_emit(h, "add %s.%c, %s.%c, %s.x\n", dreg, "xyzw"[j], dreg, "xyzw"[j], treg);
+            }
+        }
+    }
+    h->temp_mask &= ~(1u << tmp);
+    snprintf(out->base, sizeof(out->base), "%s", dreg);
+    strcpy(out->swz, "xyzw");
+    out->width = cols;
+    out->neg = 0;
+    return 1;
+}
+
 static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
     /* current token is '(' */
     h->pos++;
@@ -2183,8 +2337,15 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
     }
     if (!h_accept_punct(h, ")")) return h_fail(h, "expected ')' after %s", name);
     if (strcasecmp(name, "dot") == 0 && n == 2) return h_emit_dot(h, &args[0], &args[1], out);
-    if ((strcasecmp(name, "mul") == 0 || strcasecmp(name, "add") == 0 || strcasecmp(name, "sub") == 0) && n == 2)
-        return h_emit_bin(h, name[0] == 'm' ? '*' : (name[0] == 'a' ? '+' : '-'), &args[0], &args[1], out);
+    if (strcasecmp(name, "mul") == 0 && n == 2) {
+        const HGlobal *ma = h_val_matrix(h, &args[0]);
+        const HGlobal *mb = h_val_matrix(h, &args[1]);
+        if (ma && !mb) return h_emit_mat_vec(h, &args[0], ma, &args[1], out);
+        if (!ma && mb) return h_emit_vec_mat(h, &args[0], &args[1], mb, out);
+        return h_emit_bin(h, '*', &args[0], &args[1], out);
+    }
+    if ((strcasecmp(name, "add") == 0 || strcasecmp(name, "sub") == 0) && n == 2)
+        return h_emit_bin(h, name[0] == 'a' ? '+' : '-', &args[0], &args[1], out);
     if (strcasecmp(name, "mad") == 0 && n == 3) {
         HVal t;
         if (!h_emit_bin(h, '*', &args[0], &args[1], &t)) return 0;
@@ -3356,16 +3517,24 @@ static int hlsl_build_ctab(const HlslCtx *h, const char *target, uint32_t versio
         e->regset = 2u; /* D3DXRS_FLOAT4 */
         e->regindex = (uint16_t)(g->reg < 0 ? 0 : g->reg);
         int elements = g->array_count > 0 ? g->array_count : 1;
-        int cols = g->width > 0 ? g->width : 1;
-        if (cols > 4) cols = 4;
         if (elements > HLSL_MAX_ARRAY) elements = HLSL_MAX_ARRAY;
-        e->regcount = (uint16_t)elements;
-        e->cls = (cols == 1) ? 0u : 1u; /* SCALAR / VECTOR */
         e->type = 3u; /* D3DXPT_FLOAT */
-        e->rows = 1u;
-        e->cols = (uint16_t)cols;
         e->elements = (uint16_t)elements;
         e->def_count = 0;
+        if (g->rows > 1 && g->cols > 1) {
+            int regs_per = g->row_major ? g->rows : g->cols;
+            e->cls = g->row_major ? 2u : 3u; /* D3DXPC_MATRIX_ROWS / MATRIX_COLUMNS */
+            e->rows = (uint16_t)g->rows;
+            e->cols = (uint16_t)g->cols;
+            e->regcount = (uint16_t)(elements * (regs_per < 1 ? 1 : regs_per));
+            continue;
+        }
+        int cols = g->width > 0 ? g->width : 1;
+        if (cols > 4) cols = 4;
+        e->regcount = (uint16_t)elements;
+        e->cls = (cols == 1) ? 0u : 1u; /* SCALAR / VECTOR */
+        e->rows = 1u;
+        e->cols = (uint16_t)cols;
         if (elements > 1) {
             if (g->elem_def_count > 0) {
                 for (int el = 0; el < elements; el++) {
@@ -3808,7 +3977,21 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
             return 0;
         }
         free(ctab);
-        if (log && log_cap) snprintf(log, log_cap, "hlsl compiled %s (%d tokens)", prof, out_count ? (int)*out_count : 0);
+        if (log && log_cap) {
+            size_t used = (size_t)snprintf(log, log_cap, "hlsl compiled %s (%d tokens)",
+                                           prof, out_count ? (int)*out_count : 0);
+            for (int gi = 0; gi < h.nglobals && used + 48u < log_cap; gi++) {
+                const HGlobal *g = &h.globals[gi];
+                if (g->rows > 1 && g->cols > 1) {
+                    used += (size_t)snprintf(log + used, log_cap - used, " %s=c%d[%dx%d%s]",
+                                             g->name, g->reg, g->rows, g->cols,
+                                             g->row_major ? "rm" : "cm");
+                } else {
+                    used += (size_t)snprintf(log + used, log_cap - used, " %s=c%d",
+                                             g->name, g->reg);
+                }
+            }
+        }
         free(h.toks);
         return 1;
     }
@@ -7169,6 +7352,7 @@ static uint32_t d3dx_guest_shader_compile(const uint32_t *args, int nargs,
                         src_ptr, src_len, profile, fn, flags, prepended ? ", profile prepended" : "",
                         bytes, version, buf);
         if (pp_ct) d3dx_log_append(log, log_cap, " table=0x%08X", table);
+        if (is_hlsl && elog[0]) d3dx_log_append(log, log_cap, " %s", elog);
     }
     return D3DX_HR_OK;
 }
