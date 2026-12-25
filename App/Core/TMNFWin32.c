@@ -162,6 +162,25 @@ static int g_oa_str_count = 0;
 static int32_t g_cursor_x = 400;
 static int32_t g_cursor_y = 300;
 static int g_cursor_show = 0;
+/* 0.16.24: input state fed by the touch overlay. The game reads it through
+ * GetAsyncKeyState / GetKeyState / GetKeyboardState, GetCursorPos and its
+ * window message loop (WM_KEY*, WM_CHAR, WM_MOUSE*). */
+static uint8_t g_key_state[256];
+#define WIN32_INPUT_MSGS 256
+typedef struct {
+    uint32_t hwnd;
+    uint32_t msg;
+    uint32_t wp;
+    uint32_t lp;
+    double ts;
+} Win32InputMsg;
+static Win32InputMsg g_input_msgs[WIN32_INPUT_MSGS];
+static int g_input_msg_head = 0;
+static int g_input_msg_count = 0;
+static int g_input_read_logs = 0;
+static int g_input_dispatch_logs = 0;
+static int32_t g_cursor_log_x = -1;
+static int32_t g_cursor_log_y = -1;
 static WinFind g_finds[WIN32_MAX_FINDS];
 static WinMapping g_mappings[WIN32_MAX_MAPPINGS];
 static uint64_t g_missing_total = 0;
@@ -390,6 +409,121 @@ static double now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+/* ---- 0.16.24: touch/on-screen input state ------------------------------ */
+
+/* The game window client area (GetClientRect) is 800x600 and the menu is
+ * drawn in that space; the client cursor stays inside it. */
+#define WIN32_CLIENT_W 800
+#define WIN32_CLIENT_H 600
+
+static uint32_t win32_mouse_lparam(int32_t x, int32_t y) {
+    return (((uint32_t)y & 0xFFFFu) << 16) | ((uint32_t)x & 0xFFFFu);
+}
+
+static uint32_t win32_mouse_buttons_wp(void) {
+    uint32_t wp = 0u;
+    if (g_key_state[0x01] & 0x80u) wp |= 0x0001u; /* MK_LBUTTON */
+    if (g_key_state[0x02] & 0x80u) wp |= 0x0002u; /* MK_RBUTTON */
+    if (g_key_state[0x04] & 0x80u) wp |= 0x0010u; /* MK_MBUTTON */
+    return wp;
+}
+
+static void win32_post_input_msg(uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (g_input_msg_count >= WIN32_INPUT_MSGS) {
+        g_input_msg_head = (g_input_msg_head + 1) % WIN32_INPUT_MSGS;
+        g_input_msg_count--;
+    }
+    int idx = (g_input_msg_head + g_input_msg_count) % WIN32_INPUT_MSGS;
+    g_input_msgs[idx].hwnd = g_main_hwnd;
+    g_input_msgs[idx].msg = msg;
+    g_input_msgs[idx].wp = wp;
+    g_input_msgs[idx].lp = lp;
+    g_input_msgs[idx].ts = now_ms();
+    g_input_msg_count++;
+}
+
+void tmnf_win32_set_cursor_client(int32_t x, int32_t y) {
+    if (x < 0) x = 0;
+    if (x > WIN32_CLIENT_W - 1) x = WIN32_CLIENT_W - 1;
+    if (y < 0) y = 0;
+    if (y > WIN32_CLIENT_H - 1) y = WIN32_CLIENT_H - 1;
+    g_cursor_x = x;
+    g_cursor_y = y;
+}
+
+void tmnf_win32_get_cursor_client(int32_t *x, int32_t *y) {
+    if (x) *x = g_cursor_x;
+    if (y) *y = g_cursor_y;
+}
+
+void tmnf_win32_input_mouse_move(int32_t x, int32_t y) {
+    tmnf_win32_set_cursor_client(x, y);
+    win32_post_input_msg(0x0200u, win32_mouse_buttons_wp(),
+                         win32_mouse_lparam(g_cursor_x, g_cursor_y));
+}
+
+void tmnf_win32_input_mouse_button(uint32_t button, int down) {
+    uint32_t vk = button == 0u ? 0x01u : (button == 1u ? 0x02u : 0x04u);
+    g_key_state[vk] = down ? 0x80u : 0u;
+    uint32_t lp = win32_mouse_lparam(g_cursor_x, g_cursor_y);
+    uint32_t msg;
+    uint32_t wp = 0u;
+    if (button == 0u) {
+        msg = down ? 0x0201u : 0x0202u;
+        if (down) wp = 0x0001u;
+    } else if (button == 1u) {
+        msg = down ? 0x0204u : 0x0205u;
+        if (down) wp = 0x0002u;
+    } else {
+        msg = down ? 0x0207u : 0x0208u;
+        if (down) wp = 0x0010u;
+    }
+    win32_post_input_msg(msg, wp, lp);
+}
+
+void tmnf_win32_input_key(uint32_t vk, uint32_t dik, int extended, int down) {
+    vk &= 0xFFu;
+    if (vk == 0u) return;
+    g_key_state[vk] = down ? 0x80u : 0u;
+    uint32_t scan = dik & 0x7Fu;
+    uint32_t ext = (extended || (dik & 0x80u)) ? 1u : 0u;
+    /* WM_KEYDOWN/WM_KEYUP lParam: repeat count 1, scan code, extended bit,
+     * previous/transition state bits for key up. */
+    uint32_t lp = (down ? 1u : 0xC0000001u) | (scan << 16) | (ext ? 0x01000000u : 0u);
+    win32_post_input_msg(down ? 0x0100u : 0x0101u, vk, lp);
+}
+
+void tmnf_win32_input_char(uint32_t ch) {
+    win32_post_input_msg(0x0102u, ch & 0xFFFFu, 1u);
+}
+
+void tmnf_win32_input_release_all(void) {
+    static const uint32_t btn_vk[3] = { 0x01u, 0x02u, 0x04u };
+    static const uint32_t btn_up[3] = { 0x0202u, 0x0205u, 0x0208u };
+    for (int b = 0; b < 3; b++) {
+        if (!(g_key_state[btn_vk[b]] & 0x80u)) continue;
+        g_key_state[btn_vk[b]] = 0u;
+        win32_post_input_msg(btn_up[b], 0u, win32_mouse_lparam(g_cursor_x, g_cursor_y));
+    }
+    for (uint32_t vk = 0u; vk < 256u; vk++) {
+        if (vk == 0x01u || vk == 0x02u || vk == 0x04u) continue;
+        if (!(g_key_state[vk] & 0x80u)) continue;
+        g_key_state[vk] = 0u;
+        win32_post_input_msg(0x0101u, vk, 0xC0000001u);
+    }
+}
+
+static void win32_input_log_read(const char *fmt, ...) {
+    if (g_input_read_logs >= 64) return;
+    g_input_read_logs++;
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    log_append("input read %s\n", buf);
 }
 
 static uint64_t filetime_now(void) {
@@ -3035,8 +3169,33 @@ static int win_fill_message(uint32_t msg_ptr, uint32_t hwnd, uint32_t msg, uint3
     return 1;
 }
 
+static int win_take_input_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32_t min_msg,
+                                  uint32_t max_msg, int remove, uint32_t *out_kind) {
+    for (int i = 0; i < g_input_msg_count; i++) {
+        int idx = (g_input_msg_head + i) % WIN32_INPUT_MSGS;
+        Win32InputMsg *m = &g_input_msgs[idx];
+        if (hwnd_filter != 0u && m->hwnd != hwnd_filter) continue;
+        if (min_msg != 0u && m->msg < min_msg) continue;
+        if (max_msg != 0u && m->msg > max_msg) continue;
+        uint32_t kind = m->msg;
+        if (!win_fill_message(msg_ptr, m->hwnd, m->msg, m->wp, m->lp)) return 0;
+        if (remove) {
+            for (int j = i; j < g_input_msg_count - 1; j++) {
+                int a = (g_input_msg_head + j) % WIN32_INPUT_MSGS;
+                int b = (g_input_msg_head + j + 1) % WIN32_INPUT_MSGS;
+                g_input_msgs[a] = g_input_msgs[b];
+            }
+            g_input_msg_count--;
+        }
+        if (out_kind) *out_kind = kind;
+        return 1;
+    }
+    return 0;
+}
+
 static int win_take_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32_t min_msg,
                             uint32_t max_msg, int remove, uint32_t *out_kind) {
+    if (win_take_input_message(msg_ptr, hwnd_filter, min_msg, max_msg, remove, out_kind)) return 1;
     if (g_quit_posted && !g_quit_delivered) {
         if (!win_fill_message(msg_ptr, g_main_hwnd, WIN32_WM_QUIT, 0u, 0u)) return 0;
         if (remove) g_quit_delivered = 1;
@@ -3093,6 +3252,13 @@ static int win_dispatch_message(CpuState *c) {
         r = tmnf_core_call_guest(lp, args, 4);
     } else if (g_main_wndproc) {
         r = tmnf_core_call_guest(g_main_wndproc, args, 4);
+    }
+    if ((msg >= 0x0100u && msg <= 0x0109u) || (msg >= 0x0200u && msg <= 0x020Eu)) {
+        if (g_input_dispatch_logs < 48) {
+            g_input_dispatch_logs++;
+            log_append("input dispatch msg=0x%04X wp=0x%08X lp=0x%08X ret=0x%08X\n",
+                       msg, wp, lp, r);
+        }
     }
     return win_ret(c, 1u, r);
 }
@@ -3190,11 +3356,64 @@ static int win_rect_empty(CpuState *c) {
 static int win_cursor_pos(CpuState *c) {
     uint32_t p = arg(c, 0);
     if (p) { gw32(p, (uint32_t)g_cursor_x); gw32(p + 4u, (uint32_t)g_cursor_y); }
+    if (g_cursor_x != g_cursor_log_x || g_cursor_y != g_cursor_log_y) {
+        g_cursor_log_x = g_cursor_x;
+        g_cursor_log_y = g_cursor_y;
+        win32_input_log_read("GetCursorPos -> %d,%d", (int)g_cursor_x, (int)g_cursor_y);
+    }
     return win_ret(c, 1u, 1u);
 }
+static int win_set_cursor_pos(CpuState *c) {
+    int32_t x = (int32_t)arg(c, 0), y = (int32_t)arg(c, 1);
+    tmnf_win32_set_cursor_client(x, y);
+    if (g_input_read_logs < 64) {
+        g_input_read_logs++;
+        log_append("input SetCursorPos(%d,%d) -> %d,%d\n",
+                   (int)x, (int)y, (int)g_cursor_x, (int)g_cursor_y);
+    }
+    return win_ret(c, 2u, 1u);
+}
 static int win_get_keyboard_state(CpuState *c) {
-    gzero(arg(c, 0), 256u);
+    uint32_t p = arg(c, 0);
+    if (gw_valid(p, 256u) && g_tmnf_guest_base) memcpy(g_tmnf_guest_base + p, g_key_state, 256u);
+    else gzero(p, 256u);
+    int down = 0;
+    uint32_t first = 0u;
+    for (uint32_t vk = 0u; vk < 256u; vk++) {
+        if (g_key_state[vk] & 0x80u) {
+            if (!down) first = vk;
+            down++;
+        }
+    }
+    if (down > 0 && g_input_read_logs < 48) {
+        g_input_read_logs++;
+        log_append("input read GetKeyboardState -> %d keys down first=0x%02X\n",
+                   down, (unsigned)first);
+    }
     return win_ret(c, 1u, 1u);
+}
+static int win_set_keyboard_state(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (gw_valid(p, 256u) && g_tmnf_guest_base) memcpy(g_key_state, g_tmnf_guest_base + p, 256u);
+    return win_ret(c, 1u, 1u);
+}
+static int win_get_key_state(CpuState *c) {
+    uint32_t vk = arg(c, 0) & 0xFFu;
+    uint32_t r = (g_key_state[vk] & 0x80u) ? 0x8000u : 0u;
+    if (r && g_input_read_logs < 48) {
+        g_input_read_logs++;
+        log_append("input read GetKeyState(0x%02X) -> 0x%04X\n", (unsigned)vk, r);
+    }
+    return win_ret(c, 1u, r);
+}
+static int win_get_async_key_state(CpuState *c) {
+    uint32_t vk = arg(c, 0) & 0xFFu;
+    uint32_t r = (g_key_state[vk] & 0x80u) ? 0x8001u : 0u;
+    if (r && g_input_read_logs < 48) {
+        g_input_read_logs++;
+        log_append("input read GetAsyncKeyState(0x%02X) -> 0x%04X\n", (unsigned)vk, r);
+    }
+    return win_ret(c, 1u, r);
 }
 static int win_get_async_key_state2(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
 
@@ -5192,7 +5411,8 @@ static const Win32Def g_defs[] = {
     U_FN("CopyRect", 2, win_rect_copy),
     U_FN("GetCursorPos", 1, win_cursor_pos),
     U_FN("GetKeyboardState", 1, win_get_keyboard_state),
-    U_SIMPLE("GetKeyState", 1, 0u),
+    U_FN("SetKeyboardState", 1, win_set_keyboard_state),
+    U_FN("GetKeyState", 1, win_get_key_state),
     U_SIMPLE("GetActiveWindow", 0, WIN32_MAIN_HWND),
     U_SIMPLE("GetForegroundWindow", 0, WIN32_MAIN_HWND),
     U_SIMPLE("GetParent", 1, 0u),
@@ -5653,7 +5873,7 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("GetDC", 1, 0x00200001u),
     U_SIMPLE("ReleaseDC", 2, 1u),
     U_SIMPLE("ShowCursor", 1, 0u),
-    U_SIMPLE("SetCursorPos", 2, 1u),
+    U_FN("SetCursorPos", 2, win_set_cursor_pos),
     U_SIMPLE("GetCursor", 0, 0x00300001u),
     U_SIMPLE("LoadCursorW", 2, 0x00300001u),
     U_SIMPLE("LoadIconW", 2, 0x00300002u),
@@ -5677,7 +5897,7 @@ static const Win32Def g_defs[] = {
     U_FN("PostQuitMessage", 1, win_post_quit),
     U_SIMPLE("PostThreadMessageA", 4, 1u),
     U_FN("MsgWaitForMultipleObjects", 5, win_msg_wait_multi),
-    U_SIMPLE("GetAsyncKeyState", 1, 0u),
+    U_FN("GetAsyncKeyState", 1, win_get_async_key_state),
     U_SIMPLE("CharUpperW", 1, 0u),
     U_FN("MessageBoxW", 4, win_message_box_w),
     U_FN("MessageBoxA", 4, win_message_box_a),
@@ -6879,6 +7099,13 @@ void tmnf_win32_reset(const char *game_root) {
     g_cursor_x = 400;
     g_cursor_y = 300;
     g_cursor_show = 0;
+    memset(g_key_state, 0, sizeof(g_key_state));
+    g_input_msg_head = 0;
+    g_input_msg_count = 0;
+    g_input_read_logs = 0;
+    g_input_dispatch_logs = 0;
+    g_cursor_log_x = -1;
+    g_cursor_log_y = -1;
     g_window_userdata = 0u;
     g_window_style = 0u;
     g_rand_seed = 1u;
@@ -7999,6 +8226,149 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
                  pass ? "PASS" : "FAIL", caps_ret, caps_min, caps_max, begin_ret,
                  end_ret, ddex, out_ex, dd, out_dd);
     }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+/* 0.16.24: touch/on-screen input state: the cursor in the 800x600 client,
+ * key state through GetAsyncKeyState / GetKeyState / GetKeyboardState /
+ * SetCursorPos, and the queued Win32 input messages (WM_KEYDOWN/UP, WM_CHAR,
+ * WM_MOUSEMOVE, WM_LBUTTONDOWN/UP, ...) read back through PeekMessage. */
+int tmnf_win32_input_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 2u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 input self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 2u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    static char wlog[16384];
+    wlog[0] = '\0';
+    tmnf_win32_set_log(wlog, sizeof(wlog));
+
+    uint32_t th_cursor = tmnf_win32_register_import("user32.dll", "GetCursorPos");
+    uint32_t th_setcursor = tmnf_win32_register_import("user32.dll", "SetCursorPos");
+    uint32_t th_async = tmnf_win32_register_import("user32.dll", "GetAsyncKeyState");
+    uint32_t th_keystate = tmnf_win32_register_import("user32.dll", "GetKeyState");
+    uint32_t th_kbstate = tmnf_win32_register_import("user32.dll", "GetKeyboardState");
+    uint32_t th_peek = tmnf_win32_register_import("user32.dll", "PeekMessageW");
+
+    CpuState c;
+    uint32_t args[8];
+    uint32_t p_pt = 0x00090000u, p_keys = 0x00090100u, p_msg = 0x00090300u;
+
+    /* Pointer: the overlay sets the client cursor, GetCursorPos reads it back
+     * and SetCursorPos moves it. */
+    tmnf_win32_input_mouse_move(640, 480);
+    memset(args, 0, sizeof(args));
+    args[0] = p_pt;
+    uint32_t cur_ret = win_self_call(&c, th_cursor, args, 1);
+    uint32_t cur_x = gr32(p_pt), cur_y = gr32(p_pt + 4u);
+    memset(args, 0, sizeof(args));
+    args[0] = 100u; args[1] = 200u;
+    uint32_t setcur_ret = win_self_call(&c, th_setcursor, args, 2);
+    memset(args, 0, sizeof(args));
+    args[0] = p_pt;
+    (void)win_self_call(&c, th_cursor, args, 1);
+    uint32_t cur_x2 = gr32(p_pt), cur_y2 = gr32(p_pt + 4u);
+    int cursor_ok = (cur_ret == 1u && cur_x == 640u && cur_y == 480u &&
+                     setcur_ret == 1u && cur_x2 == 100u && cur_y2 == 200u) ? 1 : 0;
+
+    /* Key state: down then up (Enter, VK 0x0D, scan 0x1C). */
+    tmnf_win32_input_key(0x0Du, 0x1Cu, 0, 1);
+    memset(args, 0, sizeof(args));
+    args[0] = 0x0Du;
+    uint32_t async_down = win_self_call(&c, th_async, args, 1);
+    args[0] = 0x0Du;
+    uint32_t key_down = win_self_call(&c, th_keystate, args, 1);
+    memset(args, 0, sizeof(args));
+    args[0] = p_keys;
+    uint32_t kb_ret = win_self_call(&c, th_kbstate, args, 1);
+    uint8_t kb_enter = gr8(p_keys + 0x0Du);
+    tmnf_win32_input_key(0x0Du, 0x1Cu, 0, 0);
+    memset(args, 0, sizeof(args));
+    args[0] = 0x0Du;
+    uint32_t async_up = win_self_call(&c, th_async, args, 1);
+    memset(args, 0, sizeof(args));
+    args[0] = p_keys;
+    (void)win_self_call(&c, th_kbstate, args, 1);
+    uint8_t kb_enter_up = gr8(p_keys + 0x0Du);
+    int keys_ok = (async_down == 0x8001u && key_down == 0x8000u && kb_ret == 1u &&
+                   kb_enter == 0x80u && async_up == 0u && kb_enter_up == 0u) ? 1 : 0;
+
+    /* Message queue: the move, the key down/up, the character and the click
+     * arrive in order and PeekMessage with PM_REMOVE returns each one. */
+    tmnf_win32_input_char('a');
+    tmnf_win32_input_mouse_button(0, 1);
+    tmnf_win32_input_mouse_button(0, 0);
+    uint32_t got_msg[8], got_wp[8], got_lp[8];
+    int got_n = 0;
+    for (int i = 0; i < 8; i++) {
+        memset(args, 0, sizeof(args));
+        args[0] = p_msg; args[1] = 0u; args[2] = 0u; args[3] = 0u; args[4] = 1u;
+        uint32_t r = win_self_call(&c, th_peek, args, 5);
+        if (!r) break;
+        got_msg[got_n] = gr32(p_msg + 4u);
+        got_wp[got_n] = gr32(p_msg + 8u);
+        got_lp[got_n] = gr32(p_msg + 12u);
+        got_n++;
+    }
+    uint32_t move_lp = ((uint32_t)480u << 16) | 640u;
+    uint32_t click_lp = ((uint32_t)200u << 16) | 100u; /* cursor moved to 100,200 */
+    int msg_ok = (got_n == 6 &&
+                  got_msg[0] == 0x0200u && got_wp[0] == 0u && got_lp[0] == move_lp &&
+                  got_msg[1] == 0x0100u && got_wp[1] == 0x0Du && ((got_lp[1] >> 16) & 0xFFu) == 0x1Cu &&
+                  got_msg[2] == 0x0101u && got_wp[2] == 0x0Du &&
+                  got_msg[3] == 0x0102u && got_wp[3] == 0x61u &&
+                  got_msg[4] == 0x0201u && got_wp[4] == 1u && got_lp[4] == click_lp &&
+                  got_msg[5] == 0x0202u && got_wp[5] == 0u && got_lp[5] == click_lp) ? 1 : 0;
+
+    /* Release all clears held keys and buttons and queues their ups. */
+    tmnf_win32_input_key(0x25u, 0xCBu, 1, 1); /* left arrow, extended */
+    tmnf_win32_input_mouse_button(1, 1);      /* right button */
+    tmnf_win32_input_release_all();
+    memset(args, 0, sizeof(args));
+    args[0] = 0x25u;
+    uint32_t rel_arrow = win_self_call(&c, th_async, args, 1);
+    memset(args, 0, sizeof(args));
+    args[0] = 0x02u;
+    uint32_t rel_right = win_self_call(&c, th_async, args, 1);
+    int ups = 0;
+    for (int i = 0; i < 8; i++) {
+        memset(args, 0, sizeof(args));
+        args[0] = p_msg; args[1] = 0u; args[2] = 0u; args[3] = 0u; args[4] = 1u;
+        if (!win_self_call(&c, th_peek, args, 5)) break;
+        uint32_t m = gr32(p_msg + 4u);
+        if (m == 0x0101u || m == 0x0205u) ups++;
+    }
+    int release_ok = (rel_arrow == 0u && rel_right == 0u && ups >= 2) ? 1 : 0;
+
+    int log_ok = (strstr(wlog, "input read GetCursorPos -> 640,480") != NULL &&
+                  strstr(wlog, "input SetCursorPos(100,200)") != NULL &&
+                  strstr(wlog, "input read GetAsyncKeyState(0x0D) -> 0x8001") != NULL &&
+                  strstr(wlog, "input read GetKeyState(0x0D) -> 0x8000") != NULL &&
+                  strstr(wlog, "input read GetKeyboardState -> 1 keys down first=0x0D") != NULL) ? 1 : 0;
+
+    int pass = (cursor_ok && keys_ok && msg_ok && release_ok && log_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Win32 input self-test %s: cursor_ok=%d keys_ok=%d msg_ok=%d release_ok=%d "
+                 "log_ok=%d messages=%d cursor=%u,%u setcursor=%u,%u async=0x%04X/0x%04X "
+                 "msg0=0x%04X msg1=0x%04X msg2=0x%04X msg3=0x%04X msg4=0x%04X msg5=0x%04X",
+                 pass ? "PASS" : "FAIL", cursor_ok, keys_ok, msg_ok, release_ok, log_ok,
+                 got_n, cur_x, cur_y, cur_x2, cur_y2, async_down, async_up,
+                 got_n > 0 ? got_msg[0] : 0u, got_n > 1 ? got_msg[1] : 0u,
+                 got_n > 2 ? got_msg[2] : 0u, got_n > 3 ? got_msg[3] : 0u,
+                 got_n > 4 ? got_msg[4] : 0u, got_n > 5 ? got_msg[5] : 0u);
+    }
+    tmnf_win32_set_log(NULL, 0);
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
     g_tmnf_guest_size = saved_size;

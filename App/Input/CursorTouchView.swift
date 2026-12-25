@@ -15,6 +15,9 @@ final class CursorTouchView: UIView {
     private let router: GameInputRouter
     /// Pointer speed multiplier for finger movement.
     var sensitivity: CGFloat = 1.6
+    /// Called when the view size changes (full screen points).
+    var onSizeChange: ((CGSize) -> Void)?
+    private var lastReportedSize: CGSize = .zero
     private let tapMoveLimit: CGFloat = 10
     private let tapTimeLimit: TimeInterval = 0.45
 
@@ -45,6 +48,10 @@ final class CursorTouchView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if bounds.width > 0, bounds.height > 0, bounds.size != lastReportedSize {
+            lastReportedSize = bounds.size
+            onSizeChange?(bounds.size)
+        }
         placePointerDot()
     }
 
@@ -103,10 +110,20 @@ final class CursorTouchView: UIView {
 /// on-screen keys still work while cursor mode is on.
 struct CursorTouchRepresentable: UIViewRepresentable {
     let router: GameInputRouter
+    let onSizeChange: ((CGSize) -> Void)?
 
-    func makeUIView(context: Context) -> CursorTouchView {
-        CursorTouchView(router: router)
+    init(router: GameInputRouter, onSizeChange: ((CGSize) -> Void)? = nil) {
+        self.router = router
+        self.onSizeChange = onSizeChange
     }
 
-    func updateUIView(_ view: CursorTouchView, context: Context) {}
+    func makeUIView(context: Context) -> CursorTouchView {
+        let view = CursorTouchView(router: router)
+        view.onSizeChange = onSizeChange
+        return view
+    }
+
+    func updateUIView(_ view: CursorTouchView, context: Context) {
+        view.onSizeChange = onSizeChange
+    }
 }

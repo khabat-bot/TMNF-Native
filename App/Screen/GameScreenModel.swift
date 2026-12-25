@@ -160,6 +160,12 @@ final class GameScreenModel: ObservableObject {
     /// state the game reads (`App/Game/GameInputBridge.swift`).
     let inputBridge: GameInputBridge
 
+    /// Full-screen size of the input layer, reported by the game screen so the
+    /// bridge maps taps through the aspect-fit game frame to the 800x600 client.
+    func setInputViewSize(_ size: CGSize) {
+        inputBridge.viewSize = size
+    }
+
     init(session: GameSession? = nil, inputSink: GameInputSink? = nil) {
         PersistentLogFile.reset()
         x86_jit_arm64_set_log { message in

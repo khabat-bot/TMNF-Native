@@ -31,6 +31,16 @@ void tmnf_win32_log_summary(void);
 /* 0.16.5: runs due Win32 timers and reports a posted WM_QUIT between game
  * frames. Returns 1 when WM_QUIT has been posted. */
 int tmnf_win32_pump_messages(void);
+/* 0.16.24: touch and on-screen input state the game reads: keyboard virtual
+ * keys, the client cursor, mouse buttons and the Win32 input message queue. */
+void tmnf_win32_input_key(uint32_t vk, uint32_t dik, int extended, int down);
+void tmnf_win32_input_char(uint32_t ch);
+void tmnf_win32_input_mouse_move(int32_t x, int32_t y);
+void tmnf_win32_input_mouse_button(uint32_t button, int down);
+void tmnf_win32_input_release_all(void);
+void tmnf_win32_set_cursor_client(int32_t x, int32_t y);
+void tmnf_win32_get_cursor_client(int32_t *x, int32_t *y);
+int tmnf_win32_input_self_test(char *log, size_t log_cap);
 uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero);
 void tmnf_win32_heap_free(uint32_t ptr);
 /* 0.16.16: bytes left in the guest heap window plus reusable freed blocks. */
