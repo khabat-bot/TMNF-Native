@@ -199,19 +199,20 @@ extern kern_return_t mach_vm_remap(vm_map_t target_task,
                                    vm_prot_t *cur_protection,
                                    vm_prot_t *max_protection,
                                    vm_inherit_t inheritance);
-/* Split W^X: the prepared page is RX; write the code through a writable
- * alias of the same physical pages (mach_vm_remap), execute from the RX
- * address. */
-static void *x86_jit26_writable_alias(void *rx, size_t len) {
+/* Split W^X, same order as QEMU's alloc_code_gen_buffer_splitwx_vmremap:
+ * the chunk stays an anonymous RW mapping (write code there), and
+ * mach_vm_remap(copy=FALSE) makes a second virtual view of the same physical
+ * pages which is mprotected RX (and prepared via StikJIT on TXM). */
+static void *x86_jit26_exec_alias(void *rw, size_t len) {
     mach_vm_address_t alias = 0;
-    vm_prot_t cur = VM_PROT_READ | VM_PROT_WRITE;
-    vm_prot_t max = VM_PROT_READ | VM_PROT_WRITE;
+    vm_prot_t cur = 0, max = 0;
     kern_return_t kr = mach_vm_remap(mach_task_self(), &alias,
                                      (mach_vm_size_t)len, 0,
                                      VM_FLAGS_ANYWHERE, mach_task_self(),
-                                     (mach_vm_address_t)(uintptr_t)rx, FALSE,
+                                     (mach_vm_address_t)(uintptr_t)rw, FALSE,
                                      &cur, &max, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS || alias == 0) return NULL;
+    if (mprotect((void *)(uintptr_t)alias, len, PROT_READ | PROT_EXEC) != 0) return NULL;
     return (void *)(uintptr_t)alias;
 }
 __attribute__((noinline, naked))
@@ -358,8 +359,8 @@ static struct {
     int force_unavailable;
     uint8_t *guest_base;
     uint32_t mem_limit;
-    uint8_t *chunks[JIT_MAX_CHUNKS];     /* executable (RX) chunk base */
-    uint8_t *wchunks[JIT_MAX_CHUNKS];    /* writable alias of the same pages */
+    uint8_t *chunks[JIT_MAX_CHUNKS];     /* writable chunk base (mmap RW) */
+    uint8_t *xchunks[JIT_MAX_CHUNKS];    /* executable view (alias on iOS) */
     int nchunks;
     int cur_chunk;
     uint32_t chunk_used;
@@ -446,7 +447,7 @@ static uint8_t *jit_chunk_take(uint32_t need) {
         if (J.cur_chunk < 0) return NULL;
         if ((JIT_CHUNK_SIZE - J.chunk_used) < need) {
             if (J.chunk_used > 0) {
-                x86_jit_os_flush(J.chunks[J.cur_chunk], J.chunk_used);
+                x86_jit_os_flush(J.xchunks[J.cur_chunk], J.chunk_used);
                 if (!J.chunk_rx) {
                     if (x86_jit_os_rx(J.chunks[J.cur_chunk], JIT_CHUNK_SIZE) != 0) return NULL;
                     J.chunk_rx = 1;
@@ -460,7 +461,7 @@ static uint8_t *jit_chunk_take(uint32_t need) {
             J.chunk_rx = 0;
         }
         jit_os_write_begin();
-        uint8_t *p = &J.wchunks[J.cur_chunk][J.chunk_used];
+        uint8_t *p = &J.chunks[J.cur_chunk][J.chunk_used];
         J.chunk_used += need;
         return p;
     }
@@ -469,7 +470,7 @@ static uint8_t *jit_chunk_take(uint32_t need) {
 static int jit_chunk_seal(void) {
     if (J.cur_chunk < 0) return 0;
     jit_os_write_end();
-    x86_jit_os_flush(J.chunks[J.cur_chunk], J.chunk_used);
+    x86_jit_os_flush(J.xchunks[J.cur_chunk], J.chunk_used);
     if (!J.chunk_rx) {
         if (x86_jit_os_rx(J.chunks[J.cur_chunk], JIT_CHUNK_SIZE) != 0) return -1;
         J.chunk_rx = 1;
@@ -490,7 +491,7 @@ static int jit_init(void) {
     }
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 10, 0); /* 10 = fine compile traces */
+    jit_trace("init build", 11, 0); /* 11 = RW chunk + RX alias (QEMU split-wx) */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
@@ -500,7 +501,7 @@ static int jit_init(void) {
         uint8_t *p = (uint8_t *)x86_jit_os_alloc(JIT_CHUNK_SIZE);
         if (p == NULL) break;
         J.chunks[i] = p;
-        J.wchunks[i] = p;
+        J.xchunks[i] = p;
         J.nchunks = i + 1;
     }
     jit_trace("init chunks", (uint32_t)J.nchunks, (uint32_t)JIT_CHUNK_SIZE);
@@ -509,21 +510,20 @@ static int jit_init(void) {
     /* iOS 26 TXM/SPTM: every executable region must be prepared over the
      * debug connection (StikJIT universal script), then the script detaches. */
     for (int i = 0; i < J.nchunks; i++) {
-        if (x86_jit_os_rx(J.chunks[i], JIT_CHUNK_SIZE) != 0 ||
-            x86_jit26_prepare_region(J.chunks[i], JIT_CHUNK_SIZE) == NULL) {
-            J.available = 0;
-            jit_trace("init prepare failed", (uint32_t)i, 0);
-            return 0;
-        }
-    }
-    for (int i = 0; i < J.nchunks; i++) {
-        void *w = x86_jit26_writable_alias(J.chunks[i], JIT_CHUNK_SIZE);
-        if (w == NULL) {
+        void *rx = x86_jit26_exec_alias(J.chunks[i], JIT_CHUNK_SIZE);
+        if (rx == NULL) {
             J.available = 0;
             jit_trace("init alias failed", (uint32_t)i, 0);
             return 0;
         }
-        J.wchunks[i] = (uint8_t *)w;
+        J.xchunks[i] = (uint8_t *)rx;
+    }
+    for (int i = 0; i < J.nchunks; i++) {
+        if (x86_jit26_prepare_region(J.xchunks[i], JIT_CHUNK_SIZE) == NULL) {
+            J.available = 0;
+            jit_trace("init prepare failed", (uint32_t)i, 0);
+            return 0;
+        }
     }
     x86_jit26_detach();
     g_ios_prepared = 1;
@@ -2772,7 +2772,7 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     jit_trace("compile sealed", 0, 0);
     /* On iOS dst is in the writable alias; execute from the matching RX
      * address in the prepared chunk. */
-    uint8_t *dst_rx = J.chunks[J.cur_chunk] + (dst - J.wchunks[J.cur_chunk]);
+    uint8_t *dst_rx = J.xchunks[J.cur_chunk] + (dst - J.chunks[J.cur_chunk]);
 
     uint32_t p0 = eip >> 12, p1 = (next_eip - 1u) >> 12;
     if (p1 < p0) p1 = p0;
