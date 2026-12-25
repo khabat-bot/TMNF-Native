@@ -31,9 +31,11 @@ struct StartupResult: Equatable {
     }
 
     var logLines: [String] {
-        logText
+        var lines = logText
             .split(separator: "\n", omittingEmptySubsequences: true)
             .map(String.init)
+        lines.append(JitDiagnostics.currentStartupLogLine)
+        return lines
     }
 
     static func failedRead() -> StartupResult {

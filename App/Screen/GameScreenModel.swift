@@ -111,6 +111,18 @@ final class GameScreenModel: ObservableObject {
     @Published var logLines: [String] = []
     @Published var showLog = false
     @Published private(set) var startupLine: String?
+
+    /// JIT on/off, persisted; applied when the game starts (diagnostics toggle).
+    @Published var jitEnabled: Bool = {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "tmnf.jit.enabled") == nil { return true }
+        return defaults.bool(forKey: "tmnf.jit.enabled")
+    }() {
+        didSet {
+            UserDefaults.standard.set(jitEnabled, forKey: "tmnf.jit.enabled")
+            x86_jit_arm64_set_enabled(jitEnabled ? 1 : 0)
+        }
+    }
     let versionLine: String
     let router: GameInputRouter
     let inputModel: InputOverlayModel
@@ -149,6 +161,11 @@ final class GameScreenModel: ObservableObject {
     let inputBridge: GameInputBridge
 
     init(session: GameSession? = nil, inputSink: GameInputSink? = nil) {
+        PersistentLogFile.reset()
+        x86_jit_arm64_set_log { message in
+            guard let message else { return }
+            PersistentLogFile.append("[jit] \(String(cString: message))")
+        }
         let box = GameScreenStateBox()
         self.stateBox = box
         self.router = GameInputRouter()
@@ -241,6 +258,7 @@ final class GameScreenModel: ObservableObject {
         if logLines.count > 20000 {
             logLines.removeFirst(logLines.count - 20000)
         }
+        PersistentLogFile.append(line)
     }
 
     func toggleLog() {
@@ -285,6 +303,7 @@ final class GameScreenModel: ObservableObject {
     private func requestStart() {
         guard !isGameActive else { return }
         showLog = true
+        x86_jit_arm64_set_enabled(jitEnabled ? 1 : 0)
         appendLog("[launch] Version \(versionLine)")
         appendLog("[game] start requested")
         session.start()

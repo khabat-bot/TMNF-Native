@@ -1235,11 +1235,15 @@ static FILE *file_for_handle(uint32_t h) {
 static int win_create_file_a(CpuState *c) {
     char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
     uint32_t h = file_open_handle(name, arg(c, 1), arg(c, 4));
+    if (h == 0xFFFFFFFFu) log_append("[diag] CreateFileA failed: \"%s\" err=%u access=0x%08X creation=%u\n",
+                                     name, g_last_error, arg(c, 1), arg(c, 4));
     return win_ret(c, 7u, h);
 }
 static int win_create_file_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
     uint32_t h = file_open_handle(name, arg(c, 1), arg(c, 4));
+    if (h == 0xFFFFFFFFu) log_append("[diag] CreateFileW failed: \"%s\" err=%u access=0x%08X creation=%u\n",
+                                     name, g_last_error, arg(c, 1), arg(c, 4));
     return win_ret(c, 7u, h);
 }
 static int win_read_file(CpuState *c) {
@@ -1360,11 +1364,27 @@ static uint32_t fs_file_attributes(const char *winpath) {
 }
 static int win_get_file_attributes_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
-    return win_ret(c, 1u, fs_file_attributes(name));
+    uint32_t attr = fs_file_attributes(name);
+    uint32_t caller = gr32(c->gpr[REG_ESP]);
+    log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u caller=0x%08X\n", name, attr, g_last_error, caller);
+    if (g_tmnf_guest_base && caller >= 16u && (uint64_t)caller + 24u <= (uint64_t)g_tmnf_guest_size) {
+        char b[160];
+        int o = 0;
+        static const char hx[] = "0123456789ABCDEF";
+        for (int i = -16; i < 24; i++) {
+            uint8_t v = g_tmnf_guest_base[caller + (uint32_t)i];
+            b[o++] = hx[v >> 4]; b[o++] = hx[v & 15]; b[o++] = ' ';
+        }
+        b[o] = '\0';
+        log_append("[diag] GFAttr caller code: %s\n", b);
+    }
+    return win_ret(c, 1u, attr);
 }
 static int win_get_file_attributes_a(CpuState *c) {
     char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
-    return win_ret(c, 1u, fs_file_attributes(name));
+    uint32_t attr = fs_file_attributes(name);
+    log_append("[diag] GetFileAttributesA \"%s\" -> 0x%08X err=%u\n", name, attr, g_last_error);
+    return win_ret(c, 1u, attr);
 }
 static int win_create_directory_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
@@ -1438,6 +1458,23 @@ static int win_peek_message_w(CpuState *c) {
     return win_ret(c, 5u, 0u);
 }
 static int win_post_quit(CpuState *c) {
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t caller = gr32(esp);
+    log_append("[diag] PostQuitMessage from eip=0x%08X esp=0x%08X stack=%08X %08X %08X %08X %08X %08X %08X %08X\n",
+               caller, esp, gr32(esp), gr32(esp + 4u), gr32(esp + 8u), gr32(esp + 12u),
+               gr32(esp + 16u), gr32(esp + 20u), gr32(esp + 24u), gr32(esp + 28u));
+    if (g_tmnf_guest_base && caller >= 16u && (uint64_t)caller + 8u < (uint64_t)g_tmnf_guest_size) {
+        char b[80];
+        int o = 0;
+        static const char hx[] = "0123456789ABCDEF";
+        for (int i = -16; i < 8; i++) {
+            uint8_t v = g_tmnf_guest_base[caller + (uint32_t)i];
+            b[o++] = hx[v >> 4]; b[o++] = hx[v & 15]; b[o++] = ' ';
+        }
+        b[o] = '\0';
+        log_append("[diag] caller code -16..+8: %s\n", b);
+    }
+    tmnf_win32_log_summary();
     g_quit_posted = 1;
     g_quit_delivered = 0;
     return win_ret(c, 1u, 0u);
@@ -6995,8 +7032,9 @@ typedef struct {
     uint32_t last_eip;
 } JitHookProbe;
 
-static int jit_probe_exec(void *context, CpuState *c, uint64_t stop_insn,
-                          int depth, uint16_t threshold) {
+static int jit_probe_exec(void *context, CpuState *c, uint32_t stop_eip,
+                          uint64_t stop_insn, int depth, uint16_t threshold) {
+    (void)stop_eip;
     (void)stop_insn;
     (void)depth;
     (void)threshold;

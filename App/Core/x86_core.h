@@ -99,11 +99,12 @@ typedef struct {
 
 /* Optional arm64 JIT hook: return 1 when the hook executed the block and
  * updated CpuState; 0 falls back to the interpreter. */
-typedef int (*TmnfJitExecuteFn)(void *context, CpuState *c, uint64_t stop_insn,
-                               int depth, uint16_t threshold);
+typedef int (*TmnfJitExecuteFn)(void *context, CpuState *c, uint32_t stop_eip,
+                               uint64_t stop_insn, int depth, uint16_t threshold);
 typedef void (*TmnfJitClearFn)(void *context);
 void x86_set_jit_hook(void *context, TmnfJitExecuteFn execute, TmnfJitClearFn clear);
-int x86_jit_execute_hook(CpuState *c, uint64_t stop_insn, int depth, uint16_t threshold);
+void x86_get_jit_hook(void **context, TmnfJitExecuteFn *execute, TmnfJitClearFn *clear);
+int x86_jit_execute_hook(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth, uint16_t threshold);
 void x86_jit_clear_hook(void);
 
 #endif

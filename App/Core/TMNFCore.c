@@ -6,6 +6,7 @@
 #include "TMNFWin32.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
+#include "x86_jit_arm64.h"
 #include "x86_mem.h"
 
 #include <math.h>
@@ -563,9 +564,16 @@ static void startup_log_stop(const CpuState *c, uint64_t start_insn, uint32_t st
         startup_log_fault_module(c->eip, image_base, image_size);
         startup_log_fault_stack(c);
         startup_log_fault_calls();
+        x86_jit_arm64_trace_bad_fetch(c->eip, c->last_eip);
     } else {
         startup_log_append("[game] stop: stop=%u eip=0x%08X instructions=%llu\n",
                            stop, c->eip, (unsigned long long)(c->insn_count - start_insn));
+        if (stop == STOP_UNIMPL || stop == STOP_INT3) {
+            startup_log_append("[game] stop info: opcode=0x%X prefix=%u last_eip=0x%08X\n",
+                               c->unimpl_opcode, c->unimpl_prefix, c->last_eip);
+            startup_log_append_code(c->eip);
+            x86_jit_arm64_trace_bad_fetch(c->eip, c->last_eip);
+        }
     }
 }
 
@@ -855,6 +863,13 @@ static void frame_runner_log_stop(const char *reason, uint32_t stop, const CpuSt
                        reason, (unsigned long long)g_frame_frames, fs.present_count,
                        stop, c ? c->eip : g_frame_last_eip, (unsigned long long)insns,
                        (unsigned long long)tmnf_core_elapsed_ms());
+    if (c) {
+        startup_log_append("[game] frame stop regs: eax=0x%08X ebx=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X eflags=0x%08X\n",
+                           c->gpr[REG_EAX], c->gpr[REG_EBX], c->gpr[REG_ECX], c->gpr[REG_EDX],
+                           c->gpr[REG_ESP], c->gpr[REG_EBP], c->gpr[REG_ESI], c->gpr[REG_EDI],
+                           c->eflags);
+    }
+    tmnf_win32_log_summary();
 }
 
 int tmnf_game_frame_start(void) {
