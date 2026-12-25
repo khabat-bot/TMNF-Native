@@ -46,6 +46,9 @@ int tmnf_d3d9_texgen_self_test(char *log, size_t log_cap);
 /* 0.16.16: mid-frame Clear clears the render target (splitting the Metal pass)
  * without discarding the draws already collected in the frame. */
 int tmnf_d3d9_midframe_clear_self_test(char *log, size_t log_cap);
+/* 0.16.20: IDirect3DStateBlock9 Capture/Apply and Begin/EndStateBlock restore
+ * the saved device state (textures, texture stage state, render state). */
+int tmnf_d3d9_stateblock_self_test(char *log, size_t log_cap);
 void tmnf_d3d9_log_missing_summary(void);
 /* FPS cap for D3D9 Present pacing: 0 = uncapped. Set from tmnf.display.fpsCap. */
 void tmnf_d3d9_set_fps_cap(uint32_t fps);

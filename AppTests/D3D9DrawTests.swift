@@ -170,6 +170,27 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("right_ok=1"), log)
     }
 
+    func testStateBlockCaptureApplyRestoresDeviceState() {
+        // 0.16.20: the menu saves the 3D scene state with CreateStateBlock /
+        // Capture and restores it after the UI pass with Apply; a recorded
+        // Begin/EndStateBlock applies the fields changed while recording, and
+        // a PIXELSTATE block restores pixel state without the viewport.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_stateblock_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 state block self-test PASS"), log)
+        XCTAssertTrue(log.contains("setup_ok=1"), log)
+        XCTAssertTrue(log.contains("capture_api_ok=1"), log)
+        XCTAssertTrue(log.contains("capture_draw_ok=1"), log)
+        XCTAssertTrue(log.contains("record_api_ok=1"), log)
+        XCTAssertTrue(log.contains("record_draw_ok=1"), log)
+        XCTAssertTrue(log.contains("pixel_ok=1"), log)
+        XCTAssertTrue(log.contains("reuse_ok=1"), log)
+    }
+
     func testFixedPixelStageBindsTexturesSamplersAndAlphaTest() {
         // 0.16.8: the fixed-function pixel stage evaluates D3D9 texture stage
         // states over multiple stages, binds each stage's texture and sampler

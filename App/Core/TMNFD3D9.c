@@ -9,6 +9,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -459,6 +460,10 @@ static int g_d3d9_shader_draw_logs = 0;
 static int g_d3d9_shader_draw_warned = 0;
 static int g_d3d9_draw_state_logs = 0;
 static int g_d3d9_tex_set_logs = 0;
+static uint32_t g_d3d9_gettex_calls = 0u;
+static uint32_t g_d3d9_gettss_calls = 0u;
+static int g_d3d9_gettex_logs = 0;
+static int g_d3d9_gettss_logs = 0;
 static int g_d3d9_surface_load_logs = 0;
 static int g_d3d9_tss_logs = 0;
 static int g_d3d9_shader_set_logs = 0;
@@ -745,6 +750,10 @@ static void d3d9_free_resources(void) {
     g_d3d9_material_logged = 0;
     g_d3d9_draw_state_logs = 0;
     g_d3d9_tex_set_logs = 0;
+    g_d3d9_gettex_calls = 0u;
+    g_d3d9_gettss_calls = 0u;
+    g_d3d9_gettex_logs = 0;
+    g_d3d9_gettss_logs = 0;
     g_d3d9_surface_load_logs = 0;
     g_d3d9_tss_logs = 0;
     g_d3d9_shader_set_logs = 0;
@@ -3137,8 +3146,12 @@ static void d3d9_log_steady_frame_table(void) {
     if (g_d3d9_steady_table_logged) return;
     if (g_d3d9_present_count < 20 || g_d3d9_frame_draw_count < 45u) return;
     g_d3d9_steady_table_logged = 1;
-    log_line("D3D9 steady frame table: present=%d draws=%u heap_free=0x%08X\n",
-             g_d3d9_present_count, g_d3d9_frame_draw_count, tmnf_win32_heap_available());
+    log_line("D3D9 steady frame table: present=%d draws=%u heap_free=0x%08X sb_capture=%u sb_apply=%u "
+             "sb_created=%u sb_recorded=%u gettex=%u gettss=%u\n",
+             g_d3d9_present_count, g_d3d9_frame_draw_count, tmnf_win32_heap_available(),
+             g_d3d9_sb_capture_count, g_d3d9_sb_apply_count,
+             g_d3d9_sb_created_count, g_d3d9_sb_recorded_count,
+             g_d3d9_gettex_calls, g_d3d9_gettss_calls);
     uint32_t n = g_d3d9_frame_draw_count;
     if (n > 32u) n = 32u;
     for (uint32_t i = 0u; i < n; i++) {
@@ -3404,10 +3417,191 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
 #define D3D9_TYPE_QUERY 10u
 #define D3D9_TYPE_D3DXBUF 11u
 
-typedef struct { int used; int refs; uint32_t obj; } D3D9StateBlock;
+/* 0.16.20: IDirect3DStateBlock9 snapshot. Capture saves the device state and
+ * Apply puts it back. The menu's 2D UI pass saves the 3D scene state around
+ * its draws; with stubbed Capture/Apply the next frame's 3D background draws
+ * inherited the UI's stage-0 icon sheet texture and stage state. */
+typedef struct {
+    uint32_t render_state[512];
+    uint32_t sampler_state[16][16];
+    uint32_t vs_sampler_state[5][16];
+    uint32_t tex_stage_state[8][32];
+    uint32_t textures[16];
+    uint32_t vs_textures[5];
+    uint32_t stream_vb[16];
+    uint32_t stream_offset[16];
+    uint32_t stream_stride[16];
+    uint32_t ib_obj, vdecl_obj, fvf;
+    uint32_t vs_obj, ps_obj;
+    uint32_t viewport[4];
+    float viewport_minz, viewport_maxz;
+    int32_t scissor[4];
+    int scissor_set;
+    float world[16], view[16], proj[16];
+    float tex_matrix[8][16];
+    float vs_const_f[256 * 4];
+    float ps_const_f[224 * 4];
+    int32_t vs_const_i[16 * 4];
+    int32_t vs_const_b[16];
+    int32_t ps_const_i[16 * 4];
+    int32_t ps_const_b[16];
+    float material[17];
+    int material_set;
+} D3D9StateSnapshot;
+
+#define D3D9_SB_F_PIXEL 1u
+#define D3D9_SB_F_VERTEX 2u
+#define D3D9_SB_F_BOTH (D3D9_SB_F_PIXEL | D3D9_SB_F_VERTEX)
+#define D3D9_SB_FIELD(field, grp) \
+    { offsetof(D3D9StateSnapshot, field), offsetof(D3D9DeviceState, field), \
+      sizeof(((D3D9StateSnapshot *)0)->field), (grp) }
+typedef struct { size_t snap_off, dev_off, size; uint32_t group; } D3D9SbField;
+static const D3D9SbField g_d3d9_sb_fields[] = {
+    D3D9_SB_FIELD(render_state, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(sampler_state, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(tex_stage_state, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(textures, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(ps_obj, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(ps_const_f, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(ps_const_i, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(ps_const_b, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(scissor, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(scissor_set, D3D9_SB_F_PIXEL),
+    D3D9_SB_FIELD(vs_sampler_state, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(vs_textures, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(stream_vb, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(stream_offset, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(stream_stride, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(ib_obj, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(vdecl_obj, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(fvf, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(vs_obj, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(viewport, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(viewport_minz, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(viewport_maxz, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(world, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(view, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(proj, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(tex_matrix, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(vs_const_f, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(vs_const_i, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(vs_const_b, D3D9_SB_F_VERTEX),
+    D3D9_SB_FIELD(material, D3D9_SB_F_BOTH),
+    D3D9_SB_FIELD(material_set, D3D9_SB_F_BOTH),
+};
+#undef D3D9_SB_FIELD
+#define D3D9_SB_FIELD_COUNT ((int)(sizeof(g_d3d9_sb_fields) / sizeof(g_d3d9_sb_fields[0])))
+
+typedef struct {
+    int used;
+    int refs;
+    uint32_t obj;
+    uint32_t block_type;
+    int from_record;
+    int has_snap;
+    D3D9StateSnapshot *snap;
+    uint8_t *changed; /* per-field flags for Begin/EndStateBlock blocks */
+} D3D9StateBlock;
 typedef struct { int used; int refs; uint32_t obj; uint32_t qtype; } D3D9Query;
 static D3D9StateBlock g_d3d9_sb[D3D9_MAX_STATEMB];
 static D3D9Query g_d3d9_query[D3D9_MAX_QUERY];
+static int g_d3d9_sb_recording = 0;
+static D3D9StateSnapshot *g_d3d9_sb_rec_base = NULL;
+static int g_d3d9_sb_logs = 0;
+static int g_d3d9_sb_capture_logs = 0;
+static int g_d3d9_sb_apply_logs = 0;
+static uint32_t g_d3d9_sb_capture_count = 0u;
+static uint32_t g_d3d9_sb_apply_count = 0u;
+static uint32_t g_d3d9_sb_created_count = 0u;
+static uint32_t g_d3d9_sb_recorded_count = 0u;
+
+static void d3d9_sb_snapshot_save(D3D9StateSnapshot *s) {
+    if (!s) return;
+    for (int f = 0; f < D3D9_SB_FIELD_COUNT; f++) {
+        const D3D9SbField *fd = &g_d3d9_sb_fields[f];
+        memcpy((uint8_t *)s + fd->snap_off, (const uint8_t *)&g_d3d9_dev + fd->dev_off, fd->size);
+    }
+}
+
+static D3D9StateBlock *d3d9_sb_new(uint32_t block_type) {
+    int idx = -1;
+    for (int i = 0; i < D3D9_MAX_STATEMB; i++) if (!g_d3d9_sb[i].used) { idx = i; break; }
+    if (idx < 0) return NULL;
+    D3D9StateBlock *sb = &g_d3d9_sb[idx];
+    memset(sb, 0, sizeof(*sb));
+    sb->used = 1;
+    sb->refs = 1;
+    sb->block_type = block_type;
+    sb->obj = D3D9_STATEMB_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
+    d3d9_init_res_obj(sb->obj, D3D9_TYPE_STATEMB, (uint32_t)idx);
+    return sb;
+}
+
+static void d3d9_sb_release_data(D3D9StateBlock *sb) {
+    if (!sb) return;
+    if (sb->snap) { free(sb->snap); sb->snap = NULL; }
+    if (sb->changed) { free(sb->changed); sb->changed = NULL; }
+    sb->has_snap = 0;
+    sb->from_record = 0;
+}
+
+static void d3d9_sb_capture(D3D9StateBlock *sb) {
+    if (!sb) return;
+    if (!sb->snap) sb->snap = (D3D9StateSnapshot *)malloc(sizeof(D3D9StateSnapshot));
+    if (!sb->snap) return;
+    d3d9_sb_snapshot_save(sb->snap);
+    if (sb->changed) { free(sb->changed); sb->changed = NULL; }
+    sb->from_record = 0;
+    sb->has_snap = 1;
+    g_d3d9_sb_capture_count++;
+    if (g_d3d9_sb_capture_logs < 10) {
+        g_d3d9_sb_capture_logs++;
+        D3D9Texture *t0 = d3d9_tex_from_obj(g_d3d9_dev.textures[0]);
+        log_line("D3D9 StateBlock Capture sb=%u type=%u tex0=0x%08X \"%s\" rs(Z=%u A=%u cull=%u) #%u\n",
+                 (unsigned)((sb->obj - D3D9_STATEMB_BASE) / D3D9_RES_STRIDE), sb->block_type,
+                 g_d3d9_dev.textures[0], t0 && t0->name[0] ? t0->name : "-",
+                 g_d3d9_dev.render_state[7], g_d3d9_dev.render_state[27],
+                 g_d3d9_dev.render_state[22], g_d3d9_sb_capture_count);
+    }
+}
+
+static void d3d9_sb_apply(D3D9StateBlock *sb) {
+    if (!sb || !sb->has_snap || !sb->snap) return;
+    uint32_t before0 = g_d3d9_dev.textures[0];
+    int applied_fields = 0;
+    for (int f = 0; f < D3D9_SB_FIELD_COUNT; f++) {
+        const D3D9SbField *fd = &g_d3d9_sb_fields[f];
+        int apply = 0;
+        if (sb->from_record) {
+            apply = (sb->changed && sb->changed[f]) ? 1 : 0;
+        } else if (sb->block_type == 1u) {
+            apply = (fd->group & D3D9_SB_F_PIXEL) != 0u;
+        } else if (sb->block_type == 2u) {
+            apply = (fd->group & D3D9_SB_F_VERTEX) != 0u;
+        } else {
+            apply = 1;
+        }
+        if (apply) {
+            memcpy((uint8_t *)&g_d3d9_dev + fd->dev_off, (const uint8_t *)sb->snap + fd->snap_off, fd->size);
+            applied_fields++;
+        }
+    }
+    g_d3d9_dev.vs_const_serial++;
+    g_d3d9_dev.ps_const_serial++;
+    g_d3d9_sb_apply_count++;
+    if (g_d3d9_sb_apply_logs < 12) {
+        g_d3d9_sb_apply_logs++;
+        D3D9Texture *tb = d3d9_tex_from_obj(before0);
+        D3D9Texture *ta = d3d9_tex_from_obj(g_d3d9_dev.textures[0]);
+        log_line("D3D9 StateBlock Apply sb=%u type=%u rec=%d fields=%d tex0=0x%08X \"%s\" -> 0x%08X \"%s\" "
+                 "rs(Z=%u A=%u) #%u\n",
+                 (unsigned)((sb->obj - D3D9_STATEMB_BASE) / D3D9_RES_STRIDE), sb->block_type,
+                 sb->from_record, applied_fields,
+                 before0, tb && tb->name[0] ? tb->name : "-",
+                 g_d3d9_dev.textures[0], ta && ta->name[0] ? ta->name : "-",
+                 g_d3d9_dev.render_state[7], g_d3d9_dev.render_state[27], g_d3d9_sb_apply_count);
+    }
+}
 
 /* D3DX buffer objects (ID3DXBuffer from D3DXCreateBuffer and
  * D3DXAssembleShader, 0.15.6): vtable slots 0..4 are QueryInterface,
@@ -3434,7 +3628,17 @@ static void d3d9_free_d3dx_buffers(void) {
  * D3D9 objects; clear them when the device is reset (a new startup run in
  * the same app process starts from a clean device). */
 static void d3d9_free_extra_objects(void) {
+    for (int i = 0; i < D3D9_MAX_STATEMB; i++) d3d9_sb_release_data(&g_d3d9_sb[i]);
     memset(g_d3d9_sb, 0, sizeof(g_d3d9_sb));
+    if (g_d3d9_sb_rec_base) { free(g_d3d9_sb_rec_base); g_d3d9_sb_rec_base = NULL; }
+    g_d3d9_sb_recording = 0;
+    g_d3d9_sb_logs = 0;
+    g_d3d9_sb_capture_logs = 0;
+    g_d3d9_sb_apply_logs = 0;
+    g_d3d9_sb_capture_count = 0u;
+    g_d3d9_sb_apply_count = 0u;
+    g_d3d9_sb_created_count = 0u;
+    g_d3d9_sb_recorded_count = 0u;
     memset(g_d3d9_query, 0, sizeof(g_d3d9_query));
 }
 
@@ -3479,13 +3683,13 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
         if (slot == 1u) { sb->refs++; com_ret(c, 0u, (uint32_t)sb->refs); return 1; }
         if (slot == 2u) {
             if (sb->refs > 0) sb->refs--;
-            if (sb->refs == 0) sb->used = 0;
+            if (sb->refs == 0) { d3d9_sb_release_data(sb); sb->used = 0; }
             com_ret(c, 0u, (uint32_t)sb->refs);
             return 1;
         }
         if (slot == 3u) { uint32_t out = com_arg(c, 0); if (out) gw32(out, D3D9_DEV_OBJ); com_ret(c, 1u, 0u); return 1; }
-        if (slot == 4u) { com_ret(c, 0u, 0u); return 1; }
-        if (slot == 5u) { com_ret(c, 0u, 0u); return 1; }
+        if (slot == 4u) { d3d9_sb_capture(sb); com_ret(c, 0u, 0u); return 1; }
+        if (slot == 5u) { d3d9_sb_apply(sb); com_ret(c, 0u, 0u); return 1; }
         com_ret(c, 0u, 0u);
         return 1;
     }
@@ -4202,23 +4406,63 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             com_ret(c, 2u, 0u);
             return 1;
         }
-        case 59u: case 61u: {
-            uint32_t out = slot == 59u ? com_arg(c, 1) : com_arg(c, 0);
-            int idx = -1;
-            for (int i = 0; i < D3D9_MAX_STATEMB; i++) if (!g_d3d9_sb[i].used) { idx = i; break; }
-            uint32_t obj = 0u;
-            if (idx >= 0) {
-                g_d3d9_sb[idx].used = 1;
-                g_d3d9_sb[idx].refs = 1;
-                g_d3d9_sb[idx].obj = D3D9_STATEMB_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
-                d3d9_init_res_obj(g_d3d9_sb[idx].obj, D3D9_TYPE_STATEMB, (uint32_t)idx);
-                obj = g_d3d9_sb[idx].obj;
+        case 59u: { /* CreateStateBlock(Type, ppSB): start from the current device state */
+            uint32_t btype = com_arg(c, 0);
+            uint32_t out = com_arg(c, 1);
+            D3D9StateBlock *sb = d3d9_sb_new(btype);
+            uint32_t obj = sb ? sb->obj : 0u;
+            if (sb) {
+                d3d9_sb_capture(sb);
+                g_d3d9_sb_created_count++;
+                if (g_d3d9_sb_logs < 24) {
+                    g_d3d9_sb_logs++;
+                    log_line("D3D9 CreateStateBlock(type=%u) -> 0x%08X\n", btype, obj);
+                }
             }
             if (out) gw32(out, obj);
-            com_ret(c, kD3d9DevNargs[slot], obj ? 0u : 0x8007000Eu);
+            com_ret(c, 2u, obj ? 0u : 0x8007000Eu);
             return 1;
         }
-        case 60u: com_ret(c, 0u, 0u); return 1;
+        case 60u: { /* BeginStateBlock(): remember the state changes start from */
+            if (!g_d3d9_sb_rec_base) g_d3d9_sb_rec_base = (D3D9StateSnapshot *)malloc(sizeof(D3D9StateSnapshot));
+            if (g_d3d9_sb_rec_base) d3d9_sb_snapshot_save(g_d3d9_sb_rec_base);
+            g_d3d9_sb_recording = 1;
+            com_ret(c, 0u, 0u);
+            return 1;
+        }
+        case 61u: { /* EndStateBlock(ppSB): block holds the fields changed since Begin */
+            uint32_t out = com_arg(c, 0);
+            D3D9StateBlock *sb = d3d9_sb_new(0u);
+            uint32_t obj = sb ? sb->obj : 0u;
+            if (sb) {
+                if (!sb->snap) sb->snap = (D3D9StateSnapshot *)malloc(sizeof(D3D9StateSnapshot));
+                if (sb->snap) {
+                    d3d9_sb_snapshot_save(sb->snap);
+                    sb->has_snap = 1;
+                    if (g_d3d9_sb_recording && g_d3d9_sb_rec_base) {
+                        sb->from_record = 1;
+                        sb->changed = (uint8_t *)calloc((size_t)D3D9_SB_FIELD_COUNT, 1u);
+                    }
+                }
+                if (sb->from_record && sb->changed) {
+                    for (int f = 0; f < D3D9_SB_FIELD_COUNT; f++) {
+                        const D3D9SbField *fd = &g_d3d9_sb_fields[f];
+                        if (memcmp((const uint8_t *)sb->snap + fd->snap_off,
+                                   (const uint8_t *)g_d3d9_sb_rec_base + fd->snap_off, fd->size) != 0)
+                            sb->changed[f] = 1;
+                    }
+                }
+                g_d3d9_sb_recording = 0;
+                g_d3d9_sb_recorded_count++;
+                if (g_d3d9_sb_logs < 24) {
+                    g_d3d9_sb_logs++;
+                    log_line("D3D9 EndStateBlock() -> 0x%08X recorded=%d\n", obj, sb->from_record);
+                }
+            }
+            if (out) gw32(out, obj);
+            com_ret(c, 1u, obj ? 0u : 0x8007000Eu);
+            return 1;
+        }
         case 62u: com_ret(c, 1u, 0u); return 1;  /* SetClipStatus */
         case 63u: {                               /* GetClipStatus */
             uint32_t out = com_arg(c, 0);
@@ -4232,6 +4476,14 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             if (st < 16u) v = d->textures[st];
             else if (st >= 256u && st <= 260u) v = d->vs_textures[st - 256u];
             if (out) gw32(out, v);
+            g_d3d9_gettex_calls++;
+            if (g_d3d9_gettex_logs < 8) {
+                g_d3d9_gettex_logs++;
+                D3D9Texture *t = d3d9_tex_from_obj(v);
+                log_line("D3D9 GetTexture stage=%u -> 0x%08X \"%s\" p=%d d=%u\n",
+                         st, v, t && t->name[0] ? t->name : "-",
+                         g_d3d9_present_count, g_d3d9_frame_draw_count);
+            }
             com_ret(c, 2u, 0u);
             return 1;
         }
@@ -4258,6 +4510,12 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t st = com_arg(c, 0), ty = com_arg(c, 1), out = com_arg(c, 2);
             uint32_t v = (st < 8u && ty < 32u) ? d->tex_stage_state[st][ty] : 0u;
             if (out) gw32(out, v);
+            g_d3d9_gettss_calls++;
+            if (g_d3d9_gettss_logs < 8) {
+                g_d3d9_gettss_logs++;
+                log_line("D3D9 GetTextureStageState stage=%u type=%u -> 0x%X p=%d d=%u\n",
+                         st, ty, v, g_d3d9_present_count, g_d3d9_frame_draw_count);
+            }
             com_ret(c, 3u, 0u);
             return 1;
         }
@@ -7267,6 +7525,247 @@ done:
                  pass ? "PASS" : "FAIL", setup_ok, kept_ok, depth_ok,
                  p_center[0], p_center[1], p_center[2], p_center[3],
                  p_corner[0], p_corner[1], p_corner[2], p_corner[3], stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+
+/* 0.16.20: IDirect3DStateBlock9 self-test. The menu saves the 3D scene state
+ * with CreateStateBlock/Capture and restores it after the UI pass with Apply,
+ * and records blocks with BeginStateBlock/EndStateBlock. Checks that Capture
+ * + Apply restores the stage-0 texture, render state and texture stage state
+ * (the next draw samples the saved texture, not the one bound in between),
+ * that a recorded block applies the fields changed while recording, and that
+ * a PIXELSTATE block restores pixel state but leaves the viewport. */
+int tmnf_d3d9_stateblock_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 state block self-test FAIL: no guest memory");
+        return 0;
+    }
+    int pass = 0;
+    int setup_ok = 0, capture_api_ok = 0, capture_draw_ok = 0;
+    int record_api_ok = 0, record_draw_ok = 0, pixel_ok = 0, reuse_ok = 0;
+    uint8_t p_capture[4] = {0,0,0,0}, p_record[4] = {0,0,0,0};
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[8];
+    uint32_t outDev = 0x00310000u, pp = 0x00311000u;
+    uint32_t outTex = 0x00310050u, lockedRect = 0x00310060u;
+    uint32_t outVDecl = 0x00310010u, outShader = 0x00310020u;
+    uint32_t outSB = 0x00310030u, outSB2 = 0x00310038u, outSB3 = 0x00310040u;
+    uint32_t outVal = 0x00310070u;
+    gzero(0x00310000u, 0x400u);
+    gw32(pp + 0u, 64u);
+    gw32(pp + 4u, 64u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    /* Two solid 2x2 textures: A red, B green. */
+    uint32_t tex[2] = { 0u, 0u };
+    for (int ti = 0; ti < 2; ti++) {
+        stage = (ti == 0) ? "CreateTextureA" : "CreateTextureB";
+        memset(a, 0, sizeof(a));
+        a[0] = 2u; a[1] = 2u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
+        (void)d3d9_st_call(dev, 23u, a, 8);
+        tex[ti] = gr32(outTex);
+        if (!tex[ti]) goto done;
+        memset(a, 0, sizeof(a));
+        a[0] = 0u; a[1] = lockedRect; a[2] = 0u; a[3] = 0u;
+        (void)d3d9_st_call(tex[ti], 19u, a, 4);
+        uint32_t bits = gr32(lockedRect + 4u);
+        if (!bits) goto done;
+        uint32_t px = (ti == 0) ? 0xFFFF0000u : 0xFF00FF00u;
+        for (uint32_t i = 0u; i < 4u; i++) gw32(bits + i * 4u, px);
+        a[0] = 0u; (void)d3d9_st_call(tex[ti], 20u, a, 1);
+    }
+
+    stage = "VertexDeclaration";
+    uint32_t pe = 0x00320000u;
+    gzero(pe, 24u);
+    gw8(pe + 2u, 0u); gw8(pe + 4u, 1u); gw8(pe + 5u, 0u); gw8(pe + 6u, 0u); gw8(pe + 7u, 0u);
+    gw8(pe + 10u, 8u); gw8(pe + 12u, 1u); gw8(pe + 13u, 0u); gw8(pe + 14u, 5u); gw8(pe + 15u, 0u);
+    gw8(pe + 16u, 0xFFu); gw8(pe + 20u, 17u);
+    memset(a, 0, sizeof(a)); a[0] = pe; a[1] = outVDecl;
+    (void)d3d9_st_call(dev, 86u, a, 2);
+    uint32_t vdecl = gr32(outVDecl);
+    if (vdecl) {
+        memset(a, 0, sizeof(a)); a[0] = vdecl;
+        (void)d3d9_st_call(dev, 87u, a, 1);
+    }
+
+    stage = "Shader";
+    static uint32_t host_tokens[8192];
+    uint32_t ntok = 0u;
+    char elog[256];
+    elog[0] = '\0';
+    static const char vs_asm[] =
+        "vs_2_0\n"
+        "dcl_position v0\n"
+        "dcl_texcoord0 v1\n"
+        "mov oPos, v0\n"
+        "mov oT0, v1\n";
+    int compile_ok = tmnf_d3dx_assemble_shader(vs_asm, (uint32_t)strlen(vs_asm),
+                                               host_tokens, 8192u, &ntok, elog, sizeof(elog));
+    uint32_t tok_ptr = 0x00322000u;
+    gw32(outShader, 0u);
+    if (compile_ok && ntok > 0u) {
+        if (!guest_ok(tok_ptr, ntok * 4u)) compile_ok = 0;
+        for (uint32_t i = 0u; compile_ok && i < ntok; i++) gw32(tok_ptr + i * 4u, host_tokens[i]);
+    }
+    uint32_t vs_obj = 0u;
+    if (compile_ok) {
+        memset(a, 0, sizeof(a)); a[0] = tok_ptr; a[1] = outShader;
+        (void)d3d9_st_call(dev, 91u, a, 2);
+        vs_obj = gr32(outShader);
+    }
+    if (vs_obj) {
+        memset(a, 0, sizeof(a)); a[0] = vs_obj;
+        (void)d3d9_st_call(dev, 92u, a, 1);
+    }
+
+    /* Stage 0 selects its texture straight (SELECTARG1 / TEXTURE). */
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex[0]; (void)d3d9_st_call(dev, 65u, a, 2);
+    static const struct { uint32_t type, value; } kTss[] = {
+        { 1u, 2u }, { 2u, 2u }, { 4u, 2u }, { 5u, 2u }, { 11u, 0u },
+    };
+    for (size_t i = 0u; i < sizeof(kTss) / sizeof(kTss[0]); i++) {
+        memset(a, 0, sizeof(a));
+        a[0] = 0u; a[1] = kTss[i].type; a[2] = kTss[i].value;
+        (void)d3d9_st_call(dev, 67u, a, 3);
+    }
+
+    stage = "Geometry";
+    uint32_t vbuf = 0x00321000u;
+    static const float verts[3][4] = {
+        { -0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.0f,  0.5f, 0.25f, 0.25f },
+    };
+    for (int v = 0; v < 3; v++)
+        for (int k = 0; k < 4; k++) gwf32(vbuf + (uint32_t)(v * 4 + k) * 4u, verts[v][k]);
+    uint32_t vp = 0x00310200u;
+    gzero(vp, 24u);
+    gw32(vp + 0u, 0u); gw32(vp + 4u, 0u);
+    gw32(vp + 8u, 64u); gw32(vp + 12u, 64u);
+    gwf32(vp + 16u, 0.0f); gwf32(vp + 20u, 1.0f);
+    memset(a, 0, sizeof(a)); a[0] = vp; (void)d3d9_st_call(dev, 47u, a, 1);
+    memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 7u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);
+    setup_ok = (vs_obj != 0u && vdecl != 0u) ? 1 : 0;
+
+    /* A: CreateStateBlock(ALL) + Capture, change texture/render/TSS state, Apply. */
+    stage = "CaptureBlock";
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = outSB;
+    (void)d3d9_st_call(dev, 59u, a, 2);
+    uint32_t sb1 = gr32(outSB);
+    if (!sb1) goto done;
+    (void)d3d9_st_call(sb1, 4u, NULL, 0); /* Capture */
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex[1]; (void)d3d9_st_call(dev, 65u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 7u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 1u; a[2] = 1u; (void)d3d9_st_call(dev, 67u, a, 3);
+    stage = "ApplyBlock";
+    (void)d3d9_st_call(sb1, 5u, NULL, 0); /* Apply */
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = outVal;
+    (void)d3d9_st_call(dev, 64u, a, 2);
+    uint32_t got_tex = gr32(outVal);
+    memset(a, 0, sizeof(a)); a[0] = 7u; a[1] = outVal;
+    (void)d3d9_st_call(dev, 58u, a, 2);
+    uint32_t got_rs = gr32(outVal);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 1u; a[2] = outVal;
+    (void)d3d9_st_call(dev, 66u, a, 3);
+    uint32_t got_tss = gr32(outVal);
+    capture_api_ok = (got_tex == tex[0] && got_rs == 1u && got_tss == 2u) ? 1 : 0;
+
+    stage = "PresentCapture";
+    d3d9_fixed_pixel_test_once(dev, vbuf, 0xFF0000FFu);
+    if (!d3d9_present_capture_center(dev, p_capture)) goto done;
+    capture_draw_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 255, 0, 0, 255) ? 1 : 0;
+
+    /* B: BeginStateBlock, bind green, EndStateBlock, bind red, Apply: the
+     * recorded block puts green back because only the texture changed in it. */
+    stage = "RecordBlock";
+    (void)d3d9_st_call(dev, 60u, NULL, 0); /* BeginStateBlock */
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex[1]; (void)d3d9_st_call(dev, 65u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = outSB2;
+    (void)d3d9_st_call(dev, 61u, a, 1); /* EndStateBlock(ppSB) */
+    uint32_t sb2 = gr32(outSB2);
+    if (!sb2) goto done;
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex[0]; (void)d3d9_st_call(dev, 65u, a, 2);
+    (void)d3d9_st_call(sb2, 5u, NULL, 0); /* Apply */
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = outVal;
+    (void)d3d9_st_call(dev, 64u, a, 2);
+    got_tex = gr32(outVal);
+    record_api_ok = (got_tex == tex[1]) ? 1 : 0;
+
+    stage = "PresentRecord";
+    d3d9_fixed_pixel_test_once(dev, vbuf, 0xFF0000FFu);
+    if (!d3d9_present_capture_center(dev, p_record)) goto done;
+    record_draw_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 255, 0, 255) ? 1 : 0;
+
+    /* C: PIXELSTATE block restores the texture but leaves the viewport (a
+     * vertex state). */
+    stage = "PixelStateBlock";
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex[0]; (void)d3d9_st_call(dev, 65u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = outSB3;
+    (void)d3d9_st_call(dev, 59u, a, 2);
+    uint32_t sb3 = gr32(outSB3);
+    if (!sb3) goto done;
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex[1]; (void)d3d9_st_call(dev, 65u, a, 2);
+    gw32(vp + 8u, 32u); gw32(vp + 12u, 32u);
+    memset(a, 0, sizeof(a)); a[0] = vp; (void)d3d9_st_call(dev, 47u, a, 1);
+    (void)d3d9_st_call(sb3, 5u, NULL, 0); /* Apply */
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = outVal;
+    (void)d3d9_st_call(dev, 64u, a, 2);
+    uint32_t got_tex3 = gr32(outVal);
+    memset(a, 0, sizeof(a)); a[0] = vp; (void)d3d9_st_call(dev, 48u, a, 1);
+    uint32_t got_vp_w = gr32(vp + 8u);
+    pixel_ok = (got_tex3 == tex[0] && got_vp_w == 32u) ? 1 : 0;
+
+    /* Release the blocks and create a new one in a freed slot. */
+    stage = "ReleaseBlocks";
+    (void)d3d9_st_call(sb1, 2u, NULL, 0);
+    (void)d3d9_st_call(sb2, 2u, NULL, 0);
+    (void)d3d9_st_call(sb3, 2u, NULL, 0);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = outSB;
+    (void)d3d9_st_call(dev, 59u, a, 2);
+    uint32_t sb4 = gr32(outSB);
+    reuse_ok = (sb4 != 0u) ? 1 : 0;
+    if (sb4) (void)d3d9_st_call(sb4, 2u, NULL, 0);
+
+    pass = (setup_ok && capture_api_ok && capture_draw_ok && record_api_ok &&
+            record_draw_ok && pixel_ok && reuse_ok) ? 1 : 0;
+done:
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 state block self-test %s: setup_ok=%d capture_api_ok=%d capture_draw_ok=%d "
+                 "record_api_ok=%d record_draw_ok=%d pixel_ok=%d reuse_ok=%d "
+                 "capture=(%u,%u,%u,%u) record=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, capture_api_ok, capture_draw_ok,
+                 record_api_ok, record_draw_ok, pixel_ok, reuse_ok,
+                 p_capture[0], p_capture[1], p_capture[2], p_capture[3],
+                 p_record[0], p_record[1], p_record[2], p_record[3], stage);
     }
     d3d9_reset_state();
     if (temp) {
