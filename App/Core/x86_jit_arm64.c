@@ -199,21 +199,31 @@ extern kern_return_t mach_vm_remap(vm_map_t target_task,
                                    vm_prot_t *cur_protection,
                                    vm_prot_t *max_protection,
                                    vm_inherit_t inheritance);
-/* Split W^X, same order as QEMU's alloc_code_gen_buffer_splitwx_vmremap:
- * the chunk stays an anonymous RW mapping (write code there), and
- * mach_vm_remap(copy=FALSE) makes a second virtual view of the same physical
- * pages which is mprotected RX (and prepared via StikJIT on TXM). */
-static void *x86_jit26_exec_alias(void *rw, size_t len) {
+/* Split W^X the way AetherPS4/MeloNX do: the debugger allocates and prepares
+ * the RX region (_M<size>,rx via JIT26PrepareRegion(NULL, size)), then
+ * mach_vm_remap(copy=FALSE) makes a writable alias of the same physical
+ * pages. Code is written through the alias and runs from the RX mapping. */
+static void *x86_jit26_rw_alias(void *rx, size_t len) {
     mach_vm_address_t alias = 0;
     vm_prot_t cur = 0, max = 0;
     kern_return_t kr = mach_vm_remap(mach_task_self(), &alias,
                                      (mach_vm_size_t)len, 0,
                                      VM_FLAGS_ANYWHERE, mach_task_self(),
-                                     (mach_vm_address_t)(uintptr_t)rw, FALSE,
+                                     (mach_vm_address_t)(uintptr_t)rx, FALSE,
                                      &cur, &max, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS || alias == 0) return NULL;
-    if (mprotect((void *)(uintptr_t)alias, len, PROT_READ | PROT_EXEC) != 0) return NULL;
+    if (mprotect((void *)(uintptr_t)alias, len, PROT_READ | PROT_WRITE) != 0) return NULL;
     return (void *)(uintptr_t)alias;
+}
+/* StikDebug prepares a region by writing 0x69 to the start of every 16 KiB
+ * page through the debug connection. A page that was not prepared stays
+ * non-executable and faults when run, so verify the mark came through. */
+static int x86_jit26_prepared(const void *rx, size_t len) {
+    const uint8_t *p = (const uint8_t *)rx;
+    for (size_t off = 0; off < len; off += 16384u) {
+        if (p[off] != 0x69) return 0;
+    }
+    return 1;
 }
 __attribute__((noinline, naked))
 static void *x86_jit26_prepare_region(void *address, size_t length) {
@@ -491,12 +501,51 @@ static int jit_init(void) {
     }
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 11, 0); /* 11 = RW chunk + RX alias (QEMU split-wx) */
+    jit_trace("init build", 12, 0); /* 12 = debugger-allocated RX prepared, then RW alias */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
     J.enabled = 1;
     J.cur_chunk = -1;
+#if X86_JIT_IOS_TRUE_DEVICE
+    /* iOS 26 TXM/SPTM (AetherPS4/MeloNX flow): the debugger allocates and
+     * prepares the RX region (JIT26PrepareRegion(NULL, size) -> _M<size>,rx),
+     * then a writable alias shares the prepared physical pages. A region we
+     * map ourselves stays non-executable even after prepare, so it must come
+     * from the debugger. */
+    if (!x86_jit_os_allows_exec()) { J.available = 0; jit_trace("init no debugger", 0, 0); return 0; }
+    for (int i = 0; i < JIT_MAX_CHUNKS; i++) {
+        void *rx = x86_jit26_prepare_region(NULL, JIT_CHUNK_SIZE);
+        if (rx == NULL) break;
+        if (!x86_jit26_prepared(rx, JIT_CHUNK_SIZE)) {
+            J.available = 0;
+            jit_trace("init not prepared", (uint32_t)i, 0);
+            return 0;
+        }
+        J.xchunks[i] = (uint8_t *)rx;
+        J.nchunks = i + 1;
+    }
+    jit_trace("init prepared", (uint32_t)J.nchunks, 0);
+    if (J.nchunks == 0) { J.available = 0; jit_trace("init no rx", 0, 0); return 0; }
+    for (int i = 0; i < J.nchunks; i++) {
+        void *rw = x86_jit26_rw_alias(J.xchunks[i], JIT_CHUNK_SIZE);
+        if (rw == NULL) {
+            J.available = 0;
+            jit_trace("init alias failed", (uint32_t)i, 0);
+            return 0;
+        }
+        J.chunks[i] = (uint8_t *)rw;
+    }
+    jit_trace("init alias", (uint32_t)(uintptr_t)J.xchunks[0], (uint32_t)(uintptr_t)J.chunks[0]);
+    x86_jit26_detach();
+    g_ios_prepared = 1;
+    J.cur_chunk = 0;
+    J.chunk_used = 0;
+    J.chunk_rx = 1;
+    J.available = 1;
+    jit_trace("init available", 1, 0);
+    return 1;
+#else
     for (int i = 0; i < JIT_MAX_CHUNKS; i++) {
         uint8_t *p = (uint8_t *)x86_jit_os_alloc(JIT_CHUNK_SIZE);
         if (p == NULL) break;
@@ -506,37 +555,6 @@ static int jit_init(void) {
     }
     jit_trace("init chunks", (uint32_t)J.nchunks, (uint32_t)JIT_CHUNK_SIZE);
     if (J.nchunks == 0) { J.available = 0; jit_trace("init no chunks", 0, 0); return 0; }
-#if X86_JIT_IOS_TRUE_DEVICE
-    /* iOS 26 TXM/SPTM: every executable region must be prepared over the
-     * debug connection (StikJIT universal script), then the script detaches. */
-    for (int i = 0; i < J.nchunks; i++) {
-        void *rx = x86_jit26_exec_alias(J.chunks[i], JIT_CHUNK_SIZE);
-        if (rx == NULL) {
-            J.available = 0;
-            jit_trace("init alias failed", (uint32_t)i, 0);
-            return 0;
-        }
-        J.xchunks[i] = (uint8_t *)rx;
-    }
-    for (int i = 0; i < J.nchunks; i++) {
-        if (x86_jit26_prepare_region(J.xchunks[i], JIT_CHUNK_SIZE) == NULL) {
-            J.available = 0;
-            jit_trace("init prepare failed", (uint32_t)i, 0);
-            return 0;
-        }
-    }
-    x86_jit26_detach();
-    g_ios_prepared = 1;
-    jit_trace("init prepared", (uint32_t)J.nchunks, 0);
-    /* The prepared RX pages can be written directly (TXM blesses them), so
-     * no mprotect toggling is needed after this point. */
-    J.cur_chunk = 0;
-    J.chunk_used = 0;
-    J.chunk_rx = 1;
-    J.available = 1;
-    jit_trace("init available", 1, 0);
-    return 1;
-#endif
     if (x86_jit_os_rx(J.chunks[0], JIT_CHUNK_SIZE) != 0) {
         J.available = 0;
         jit_trace("init rx failed", 0, 0);
@@ -553,6 +571,7 @@ static int jit_init(void) {
     J.available = 1;
     jit_trace("init available", 1, 0);
     return 1;
+#endif
 }
 
 int x86_jit_arm64_available(void) { return J.available && !J.force_unavailable; }
