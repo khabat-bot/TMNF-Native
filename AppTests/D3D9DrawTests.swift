@@ -150,6 +150,26 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertFalse(captured.contains("ShaderPipeline::slot_0"), captured)
     }
 
+    func testBackgroundShaderUsesStageTextureAndIgnoresTci() {
+        // 0.16.18: a fullscreen quad drawn by the menu's background vs_2_0 HLSL
+        // shader (TexCoord0 computed from the clip-space position with texture
+        // and render size constants) samples stage 0 at the vertex shader's
+        // oT0 even when D3DTSS_TEXCOORDINDEX says 1.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_background_shader_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 background shader self-test PASS"), log)
+        XCTAssertTrue(log.contains("hlsl_ok=1"), log)
+        XCTAssertTrue(log.contains("shader_ok=1"), log)
+        XCTAssertTrue(log.contains("draw_ok=1"), log)
+        XCTAssertTrue(log.contains("tci_ok=1"), log)
+        XCTAssertTrue(log.contains("left_ok=1"), log)
+        XCTAssertTrue(log.contains("right_ok=1"), log)
+    }
+
     func testFixedPixelStageBindsTexturesSamplersAndAlphaTest() {
         // 0.16.8: the fixed-function pixel stage evaluates D3D9 texture stage
         // states over multiple stages, binds each stage's texture and sampler

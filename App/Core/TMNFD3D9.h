@@ -13,6 +13,10 @@ int tmnf_d3d9_device_dispatch_self_test(char *log, size_t log_cap);
  * vs_2_0 shader renders through Metal. */
 int tmnf_d3d9_shader_self_test(char *log, size_t log_cap);
 int tmnf_d3d9_menu_shader_self_test(char *log, size_t log_cap);
+/* 0.16.18: the menu's fullscreen background shader pattern draws through the
+ * shader pipeline + fixed pixel stage and samples stage 0 at the vertex
+ * shader's oT0, ignoring D3DTSS_TEXCOORDINDEX. */
+int tmnf_d3d9_background_shader_self_test(char *log, size_t log_cap);
 /* 0.16.8: fixed-function pixel stage texture stage state, sampler and alpha test. */
 int tmnf_d3d9_fixed_pixel_self_test(char *log, size_t log_cap);
 /* 0.16.9: texture pool size and release reclamation. */
