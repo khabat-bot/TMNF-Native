@@ -12,6 +12,10 @@ typedef struct TmnfWin32Stats {
 } TmnfWin32Stats;
 
 void tmnf_win32_reset(const char *game_root);
+/* 0.16.12: basename of the last image file (.tga/.dds/.bmp/.png/.jpg) the
+ * game opened for reading, used to name textures created through D3DX from
+ * memory so draw logs show the file each texture came from. */
+const char *tmnf_win32_last_read_image(void);
 void tmnf_win32_set_image_base(uint32_t image_base);
 void tmnf_win32_set_log(char *buf, size_t cap);
 /* Recomputed log length after TMNFCore writes the startup log directly. */
@@ -29,10 +33,13 @@ void tmnf_win32_log_summary(void);
 int tmnf_win32_pump_messages(void);
 uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero);
 void tmnf_win32_heap_free(uint32_t ptr);
+/* 0.16.16: bytes left in the guest heap window plus reusable freed blocks. */
+uint32_t tmnf_win32_heap_available(void);
 /* Guest heap cursor, for self-tests that swap in their own guest memory.
  * rewind(0) starts at WIN32_HEAP_START; a saved mark restores the cursor. */
 uint32_t tmnf_win32_heap_mark(void);
 void tmnf_win32_heap_rewind(uint32_t mark);
+int tmnf_win32_heap_self_test(char *log, size_t log_cap);
 int tmnf_win32_fls_self_test(char *log, size_t log_cap);
 int tmnf_win32_openal_self_test(char *log, size_t log_cap);
 int tmnf_win32_loop_self_test(char *log, size_t log_cap);
@@ -40,6 +47,7 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap);
 int tmnf_win32_thread_self_test(char *log, size_t log_cap);
 int tmnf_jit_hook_self_test(char *log, size_t log_cap);
 int tmnf_win32_compat_self_test(char *log, size_t log_cap);
+int tmnf_win32_winmm_self_test(const char *game_root, char *log, size_t log_cap);
 int tmnf_win32_ws2_self_test(char *log, size_t log_cap);
 int tmnf_win32_rpc_self_test(char *log, size_t log_cap);
 int tmnf_win32_bink_self_test(char *log, size_t log_cap);
@@ -57,5 +65,7 @@ int tmnf_win32_d3dx_samplers_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_semantics_self_test(char *log, size_t log_cap);
 int tmnf_win32_wininet_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_vs_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_hlsl_extra_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_hlsl_matrix_self_test(char *log, size_t log_cap);
 
 #endif

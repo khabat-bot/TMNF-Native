@@ -9,15 +9,19 @@ void alGenBuffers(ALsizei n, ALuint *buffers) {
         return;
     }
     tmnf_audio_lock();
+    int failed = 0;
     for (ALsizei i = 0; i < n; i++) {
         ALuint id = 0u;
         if (tmnf_audio_alloc_buffer(&id) == NULL) {
-            tmnf_audio_set_al_error(AL_OUT_OF_MEMORY);
+            failed = 1;
             buffers[i] = 0u;
         } else {
             buffers[i] = id;
         }
     }
+    /* 0.16.9: one AL_OUT_OF_MEMORY per call (the old per-item error call
+     * flooded the log and made a full pool look like hundreds of failures). */
+    if (failed) tmnf_audio_set_al_error(AL_OUT_OF_MEMORY);
     tmnf_audio_unlock();
 }
 
@@ -88,15 +92,17 @@ void alGenSources(ALsizei n, ALuint *sources) {
         return;
     }
     tmnf_audio_lock();
+    int failed = 0;
     for (ALsizei i = 0; i < n; i++) {
         ALuint id = 0u;
         if (tmnf_audio_alloc_source(&id) == NULL) {
-            tmnf_audio_set_al_error(AL_OUT_OF_MEMORY);
+            failed = 1;
             sources[i] = 0u;
         } else {
             sources[i] = id;
         }
     }
+    if (failed) tmnf_audio_set_al_error(AL_OUT_OF_MEMORY);
     tmnf_audio_unlock();
 }
 

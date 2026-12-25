@@ -1,8 +1,33 @@
 #import "TMNFAudioBackendInternal.h"
+#include <stdio.h>
 
 /* Engine, audio session and the C backend entry points. Every function is
  * safe to call when the engine is not running: it returns 0 and the C
  * front-end keeps its own silent-mode clock. */
+
+static BOOL backend_configure_session(void) {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *error = nil;
+    /* 0.16.8: .playback (with mixWithOthers) is audible even when the iPhone
+     * ring/silent switch is in silent mode. .ambient obeyed the switch, so
+     * the menu music played silently on phones with the switch flipped. */
+    BOOL ok = [session setCategory:AVAudioSessionCategoryPlayback
+                       withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                             error:&error];
+    if (!ok) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioSession setCategory failed: %@",
+                                error.localizedDescription ?: @"error"]);
+        return NO;
+    }
+    error = nil;
+    ok = [session setActive:YES error:&error];
+    if (!ok) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioSession setActive failed: %@",
+                                error.localizedDescription ?: @"error"]);
+        return NO;
+    }
+    return YES;
+}
 
 int tmnf_audio_backend_start(void) {
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
@@ -12,23 +37,7 @@ int tmnf_audio_backend_start(void) {
         return 1;
     }
     @try {
-        AVAudioSession *session = [AVAudioSession sharedInstance];
-        NSError *error = nil;
-        /* .ambient + mixWithOthers: the game mixes with other audio and
-         * follows the ring switch, so it can be silent and still run. */
-        BOOL ok = [session setCategory:AVAudioSessionCategoryAmbient
-                           withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                                 error:&error];
-        if (!ok) {
-            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioSession setCategory failed: %@",
-                                    error.localizedDescription ?: @"error"]);
-        }
-        error = nil;
-        ok = [session setActive:YES error:&error];
-        if (!ok) {
-            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioSession setActive failed: %@",
-                                    error.localizedDescription ?: @"error"]);
-            [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+        if (!backend_configure_session()) {
             [b.lock unlock];
             return 0;
         }
@@ -37,18 +46,20 @@ int tmnf_audio_backend_start(void) {
         double outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
         unsigned outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
         [b.engine prepare];
-        error = nil;
+        NSError *error = nil;
         BOOL started = [b.engine startAndReturnError:&error];
         if (!started || !b.engine.isRunning) {
             tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine start failed: %@",
                                     error.localizedDescription ?: @"not running"]);
             b.engine = nil;
-            [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+            [[AVAudioSession sharedInstance] setActive:NO
+                                           withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                                 error:nil];
             [b.lock unlock];
             return 0;
         }
         b.running = YES;
-        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine running: output_rate=%.0f channels=%u session=ambient",
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine running: output_rate=%.0f channels=%u session=playback mixable",
                                 outputRate, outputChannels]);
     } @catch (NSException *ex) {
         tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] audio start exception: %@", ex.reason ?: @"exception"]);
@@ -63,6 +74,75 @@ int tmnf_audio_backend_start(void) {
 int tmnf_audio_backend_is_running(void) {
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
     return b.running ? 1 : 0;
+}
+
+/* 0.16.8: reports the current output setup for the audio self-test. Returns 1
+ * when the AVAudioSession category is Playback (audible with the silent
+ * switch on), and fills the engine running/output format details. */
+int tmnf_audio_backend_output_setup(int *running, char *category, size_t cap,
+                                    double *rate, unsigned *channels) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    int is_running = 0;
+    double out_rate = 0.0;
+    unsigned out_channels = 0u;
+    BOOL playback = NO;
+    @try {
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        playback = [session.category isEqualToString:AVAudioSessionCategoryPlayback];
+        [b.lock lock];
+        is_running = (b.running && b.engine && b.engine.isRunning) ? 1 : 0;
+        AVAudioFormat *fmt = b.engine ? [b.engine.outputNode outputFormatForBus:0] : nil;
+        if (fmt) {
+            out_rate = fmt.sampleRate;
+            out_channels = (unsigned)fmt.channelCount;
+        }
+        [b.lock unlock];
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    if (running) *running = is_running;
+    if (rate) *rate = out_rate;
+    if (channels) *channels = out_channels;
+    if (category && cap > 0u) {
+        snprintf(category, cap, "%s", playback ? "playback" : "other");
+    }
+    return playback ? 1 : 0;
+}
+
+/* 0.16.7: AVAudioEngine can stop on its own after the graph changes (a new
+ * player/varispeed chain or a different clip format is connected) or while
+ * no node is connected. Calling -play on a player whose engine is stopped
+ * raises "player started when in a disconnected state". Restart the engine
+ * whenever it is not running before scheduling/starting a player. */
+static int backend_ensure_engine_running(TmnfAudioBackend *b) {
+    if (!b || !b.engine) return 0;
+    if (b.engine.isRunning) {
+        b.running = YES;
+        return 1;
+    }
+    @try {
+        if (!backend_configure_session()) {
+            b.running = NO;
+            return 0;
+        }
+        NSError *error = nil;
+        [b.engine prepare];
+        BOOL started = [b.engine startAndReturnError:&error];
+        if (!started || !b.engine.isRunning) {
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine restart failed: %@",
+                                    error.localizedDescription ?: @"not running"]);
+            b.running = NO;
+            return 0;
+        }
+        b.running = YES;
+        tmnf_audio_backend_log(@"[audio] AVAudioEngine restarted");
+        return 1;
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine restart exception: %@",
+                                ex.reason ?: @"exception"]);
+        b.running = NO;
+        return 0;
+    }
 }
 
 void tmnf_audio_backend_shutdown(void) {
@@ -110,10 +190,11 @@ int tmnf_audio_backend_play_single(uint32_t source_id, const TmnfAudioClip *clip
     [b.lock lock];
     int ok = 0;
     @try {
-        if (b.running && b.engine && clip) {
+        if (b.engine && clip) {
             TmnfBackendSource *src = [b sourceForId:source_id create:YES];
             AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
-            if (src && buffer && [b connectSource:src format:buffer.format]) {
+            if (src && buffer && [b connectSource:src format:buffer.format] &&
+                backend_ensure_engine_running(b)) {
                 src.generation = generation;
                 src.looping = looping != 0;
                 [src.roundBuffers removeAllObjects];
@@ -152,7 +233,7 @@ int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips
     [b.lock lock];
     int ok = 0;
     @try {
-        if (b.running && b.engine && clips && count > 0) {
+        if (b.engine && clips && count > 0) {
             TmnfBackendSource *src = [b sourceForId:source_id create:YES];
             NSMutableArray<AVAudioPCMBuffer *> *buffers = [NSMutableArray array];
             AVAudioFormat *format = nil;
@@ -171,7 +252,8 @@ int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips
                 }
                 [buffers addObject:buffer];
             }
-            if (src && format && buffers.count > 0 && [b connectSource:src format:format]) {
+            if (src && format && buffers.count > 0 && [b connectSource:src format:format] &&
+                backend_ensure_engine_running(b)) {
                 src.generation = generation;
                 src.looping = looping != 0;
                 [src.player stop];
@@ -195,10 +277,11 @@ int tmnf_audio_backend_append_clip(uint32_t source_id, const TmnfAudioClip *clip
     [b.lock lock];
     int ok = 0;
     @try {
-        if (b.running && b.engine && clip) {
+        if (b.engine && clip) {
             TmnfBackendSource *src = b.sources[@(source_id)];
             AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
             if (src && buffer && src.connected &&
+                backend_ensure_engine_running(b) &&
                 [src.formatKey isEqualToString:[b formatKeyFor:buffer.format]]) {
                 src.looping = looping != 0;
                 src.generation = generation;
@@ -240,7 +323,7 @@ void tmnf_audio_backend_pause(uint32_t source_id, int paused) {
             TmnfBackendSource *src = b.sources[@(source_id)];
             if (src) {
                 if (paused) [src.player pause];
-                else [src.player play];
+                else if (backend_ensure_engine_running(b)) [src.player play];
             }
         }
     } @catch (NSException *ex) {

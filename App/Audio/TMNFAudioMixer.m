@@ -47,7 +47,7 @@ void tmnf_audio_backend_log(NSString *text) {
 - (TmnfBackendSource *)sourceForId:(uint32_t)sid create:(BOOL)create {
     NSNumber *key = @(sid);
     TmnfBackendSource *src = self.sources[key];
-    if (!src && create && self.running && self.engine) {
+    if (!src && create && self.engine) {
         src = [[TmnfBackendSource alloc] init];
         self.sources[key] = src;
     }
@@ -113,6 +113,8 @@ void tmnf_audio_backend_log(NSString *text) {
     NSString *key = [self formatKeyFor:format];
     if (src.connected && [src.formatKey isEqualToString:key]) return YES;
     @try {
+        BOOL restart = self.running || self.engine.isRunning;
+        if (self.engine.isRunning) [self.engine stop];
         if (src.connected) {
             [self.engine disconnectNodeOutput:src.player];
             [self.engine disconnectNodeOutput:src.varispeed];
@@ -127,6 +129,18 @@ void tmnf_audio_backend_log(NSString *text) {
         [self.engine connect:src.varispeed to:self.engine.mainMixerNode format:format];
         src.connected = YES;
         src.formatKey = key;
+        if (restart) {
+            NSError *error = nil;
+            [self.engine prepare];
+            if (![self.engine startAndReturnError:&error] || !self.engine.isRunning) {
+                tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] connect restart failed: %@",
+                                        error.localizedDescription ?: @"not running"]);
+                self.running = NO;
+                src.connected = NO;
+                return NO;
+            }
+            self.running = YES;
+        }
         return YES;
     } @catch (NSException *ex) {
         tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] connect failed: %@", ex.reason ?: @"exception"]);

@@ -16,8 +16,12 @@
 #include <string.h>
 #include <time.h>
 
-#define TMNF_AUDIO_MAX_BUFFERS 256
-#define TMNF_AUDIO_MAX_SOURCES 128
+#define TMNF_AUDIO_MAX_BUFFERS 2048
+#define TMNF_AUDIO_MAX_SOURCES 1024
+/* Reported to the game as ALC_MONO_SOURCES/ALC_STEREO_SOURCES; their sum stays
+ * below the source pool so the game's own source allocation fits with room. */
+#define TMNF_AUDIO_ALC_MONO_SOURCES 512
+#define TMNF_AUDIO_ALC_STEREO_SOURCES 32
 #define TMNF_AUDIO_LOG_CAP 16384
 
 struct TmnfAudioDevice {

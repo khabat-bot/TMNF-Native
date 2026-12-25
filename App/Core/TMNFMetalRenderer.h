@@ -6,22 +6,109 @@
 
 typedef struct TmnfMetalVertex {
     float pos[4];
-    float uv[2];
-    float pad[2];
+    /* 0.16.15: final texture coordinates for fixed-function stages 0..3
+     * (passthrough/generated coordinates, texture matrix and projection). */
+    float uv[4][4];
     float color[4];
+    float color1[4];
 } TmnfMetalVertex;
+
+/* 0.16.7: a compiled D3D9 vertex/pixel shader draw. The vertex shader is
+ * translated from the game's SM2 bytecode to Metal Shader Language, and the
+ * vertex buffer holds the converted shader input registers (float4 each, in
+ * the order listed in input_regs). */
+typedef struct TmnfMetalShaderTexture {
+    const uint8_t *rgba;
+    uint32_t width;
+    uint32_t height;
+    uint32_t sampler_state;
+    /* 0.16.10: bumped by D3D9 when the source pixels change, so the renderer
+     * can cache GPU textures and mip chains between draws. */
+    uint32_t revision;
+    /* Number of texture levels D3D9 created; >1 enables generated mipmaps. */
+    uint32_t mip_levels;
+} TmnfMetalShaderTexture;
+
+/* 0.16.8: fixed-function pixel stage texture stage state (one stage). The
+ * fields mirror D3DTSS_* values so the Metal fragment shader can evaluate the
+ * D3D9 combiners without compiling a separate pipeline per state change. */
+#define TMNF_FIXED_MAX_STAGES 4
+
+typedef struct TmnfMetalFixedStage {
+    uint32_t has_texture;
+    uint32_t color_op;
+    uint32_t color_arg1;
+    uint32_t color_arg2;
+    uint32_t alpha_op;
+    uint32_t alpha_arg1;
+    uint32_t alpha_arg2;
+    uint32_t tci;
+    uint32_t projected;
+} TmnfMetalFixedStage;
+
+typedef struct TmnfMetalFixedPixel {
+    float texture_factor[4];
+    float alpha_ref;
+    uint32_t stage_count;
+    uint32_t alpha_test;
+    uint32_t alpha_func;
+    TmnfMetalFixedStage stages[TMNF_FIXED_MAX_STAGES];
+    /* 0.16.10: rgb = D3DRS_FOGCOLOR, a > 0.5 when D3DRS_FOGENABLE is on. */
+    float fog_color[4];
+} TmnfMetalFixedPixel;
+
+typedef struct TmnfMetalShaderPipeline {
+    const char *vertex_msl;
+    const char *fragment_msl; /* NULL = fixed-function pixel stage */
+    uint32_t input_regs[16];
+    uint32_t input_count;
+    const float *vertices; /* input_count float4s per vertex */
+    uint32_t vertex_count;
+    const float *vs_constants;
+    uint32_t vs_constant_count;
+    const float *ps_constants;
+    uint32_t ps_constant_count;
+    uint32_t vertex_sampler_mask;
+    uint32_t fragment_sampler_mask;
+    TmnfMetalShaderTexture vertex_textures[4];
+    TmnfMetalShaderTexture fragment_textures[16];
+    TmnfMetalFixedPixel fixed_pixel;
+} TmnfMetalShaderPipeline;
 
 typedef struct TmnfMetalDrawCall {
     const TmnfMetalVertex *vertices;
     uint32_t vertex_count;
-    const uint8_t *texture_rgba;
-    uint32_t texture_width;
-    uint32_t texture_height;
-    uint32_t has_texture;
-    uint32_t sampler_state;
+    TmnfMetalShaderTexture fixed_textures[TMNF_FIXED_MAX_STAGES];
+    TmnfMetalFixedPixel fixed_pixel;
     float texture_factor[4];
     uint32_t blend_state;
     float viewport[4];
+    /* Non-NULL when the draw uses a D3D9 shader pipeline instead of the
+     * fixed-function vertex path. */
+    const TmnfMetalShaderPipeline *shader;
+    /* 0.16.10: D3D9 render state parity (depth, cull, scissor, write mask,
+     * blend equation/factor, fog and alpha test for translated pixel shaders). */
+    uint32_t blend_op_rgb;
+    uint32_t blend_op_alpha;
+    uint32_t blend_factor;
+    uint32_t depth_test;
+    uint32_t depth_write;
+    uint32_t depth_func;
+    uint32_t cull_mode;
+    uint32_t scissor_enable;
+    float scissor[4];
+    uint32_t color_write_mask;
+    float fog_color[4];
+    float alpha_ref;
+    uint32_t alpha_test;
+    uint32_t alpha_func;
+    /* 0.16.16: mid-frame D3D9 Clear marker (0 = a normal draw). A marker ends
+     * the current pass and starts the next one on the same targets, clearing
+     * the colour (flags & 1) and/or depth (flags & 2). */
+    uint32_t is_clear;
+    uint32_t clear_flags;
+    uint32_t clear_color;
+    float clear_z;
 } TmnfMetalDrawCall;
 
 typedef struct TmnfMetalScene {
@@ -42,8 +129,12 @@ typedef struct TmnfMetalScene {
 #define TMNF_SAMPLER_ADDRV(s)    ((uint32_t)(((s) >> 4) & 0xFu))
 #define TMNF_SAMPLER_MAG(s)      ((uint32_t)(((s) >> 8) & 0xFu))
 #define TMNF_SAMPLER_MIN(s)      ((uint32_t)(((s) >> 12) & 0xFu))
+#define TMNF_SAMPLER_MIP(s)      ((uint32_t)(((s) >> 16) & 0xFu))
+#define TMNF_SAMPLER_PACK_MIP(u, v, mag, min, mip) \
+    ((uint32_t)(((u) & 0xFu) | (((v) & 0xFu) << 4) | (((mag) & 0xFu) << 8) | \
+                (((min) & 0xFu) << 12) | (((mip) & 0xFu) << 16)))
 #define TMNF_SAMPLER_PACK(u, v, mag, min) \
-    ((uint32_t)(((u) & 0xFu) | (((v) & 0xFu) << 4) | (((mag) & 0xFu) << 8) | (((min) & 0xFu) << 12)))
+    TMNF_SAMPLER_PACK_MIP((u), (v), (mag), (min), 2u)
 
 typedef struct TmnfRenderTestResult {
     int passed;

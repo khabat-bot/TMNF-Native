@@ -277,6 +277,13 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         tmnf_audio_logf("[audio] source %u resume\n", s->id);
         return;
     }
+    /* 0.16.10: alSourcePlay on a source that is already streaming is a no-op
+     * (the browser port only schedules queued buffers when none are active),
+     * so repeated Play calls do not restart the queue from the start. */
+    if (s->state == AL_PLAYING && s->queueCount > 0) {
+        tmnf_audio_push_source(s);
+        return;
+    }
     if (s->buffer == 0u && s->queueCount <= 0) {
         tmnf_audio_mark_stopped(s, "no buffer");
         return;

@@ -219,6 +219,12 @@ typedef struct TmnfAudioSelfTestResult {
     ALenum format;
     double duration_seconds;
     int engine_running;
+    int output_setup;
+    int output_running;
+    double output_rate;
+    unsigned output_channels;
+    int alc_ok;
+    int alloc_ok;
     char summary[256];
 } TmnfAudioSelfTestResult;
 

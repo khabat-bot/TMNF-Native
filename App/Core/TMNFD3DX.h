@@ -11,6 +11,12 @@
 int tmnf_d3dx_assemble_shader(const char *src, uint32_t len,
                               uint32_t *tokens, uint32_t token_cap,
                               uint32_t *out_count, char *log, size_t log_cap);
+/* 0.16.7: compiles the supported HLSL subset (ps_2_0 / vs_2_0) to D3D9
+ * shader bytecode for the D3D9 shader-pipeline self-tests. */
+int tmnf_d3dx_compile_hlsl_to_tokens(const char *src, uint32_t len,
+                                     const char *fn_name, const char *profile,
+                                     uint32_t *tokens, uint32_t token_cap,
+                                     uint32_t *out_count, char *log, size_t log_cap);
 
 /* D3DXSEMANTIC, used by D3DXGetShaderInputSemantics / OutputSemantics. */
 typedef struct {
@@ -47,8 +53,9 @@ void tmnf_d3dx_plane_transform(const float plane[4], const float matrix[16], flo
 
 /* Image header parsing and decoding. Supported files: BMP (8/24/32-bit),
  * PNG (8-bit color types 0/2/3/4/6), baseline JPEG, DDS (DXT1/3/5 and
- * uncompressed). Decode writes tightly packed RGBA8 pixels. Returns 1 on
- * success. The caller frees *rgba. */
+ * uncompressed), TGA (true-color, grayscale, colormapped; raw and RLE).
+ * Decode writes tightly packed RGBA8 pixels. Returns 1 on success. The caller
+ * frees *rgba. */
 int tmnf_d3dx_get_image_info(const void *data, uint32_t size, TmnfD3dxImageInfo *info);
 int tmnf_d3dx_decode_image(const void *data, uint32_t size, uint8_t **rgba,
                            uint32_t *width, uint32_t *height);
@@ -79,5 +86,8 @@ int tmnf_d3dx_write_file_path(const char *winpath, const uint8_t *data, uint32_t
 int tmnf_d3dx_self_test_guest(char *log, size_t log_cap);
 int tmnf_d3dx_self_test_texture(char *log, size_t log_cap);
 int tmnf_d3dx_self_test_surface(char *log, size_t log_cap);
+/* 0.16.11: D3DX surface loads into compressed textures (RGBA override, source
+ * rect offset, ColorKey, DXT4 decode) without overflowing texture memory. */
+int tmnf_d3dx_self_test_surface_formats(char *log, size_t log_cap);
 
 #endif

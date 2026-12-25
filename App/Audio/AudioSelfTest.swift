@@ -10,6 +10,12 @@ struct AudioSelfTestResult {
     let format: String
     let durationSeconds: Double
     let engineRunning: Bool
+    let outputSetup: Bool
+    let outputRunning: Bool
+    let outputRate: Double
+    let outputChannels: UInt32
+    let alcOk: Bool
+    let allocOk: Bool
     let summary: String
     let logLines: [String]
 }
@@ -22,7 +28,9 @@ enum AudioSelfTestRunner {
         guard let pointer = tmnf_audio_self_test_run() else {
             return AudioSelfTestResult(passed: false, bufferId: 0, sourceId: 0, sampleCount: 0,
                                        sampleRate: 0, format: "UNKNOWN", durationSeconds: 0,
-                                       engineRunning: false,
+                                       engineRunning: false, outputSetup: false,
+                                       outputRunning: false, outputRate: 0,
+                                       outputChannels: 0, alcOk: false, allocOk: false,
                                        summary: "Audio FAIL: self test returned no result",
                                        logLines: audioLogLines())
         }
@@ -40,6 +48,12 @@ enum AudioSelfTestRunner {
             format: formatName(result.format),
             durationSeconds: result.duration_seconds,
             engineRunning: result.engine_running != 0,
+            outputSetup: result.output_setup != 0,
+            outputRunning: result.output_running != 0,
+            outputRate: result.output_rate,
+            outputChannels: result.output_channels,
+            alcOk: result.alc_ok != 0,
+            allocOk: result.alloc_ok != 0,
             summary: summary,
             logLines: audioLogLines())
     }

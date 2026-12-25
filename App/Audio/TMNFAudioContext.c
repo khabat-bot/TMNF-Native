@@ -132,14 +132,20 @@ static const char *alc_error_name(ALCenum e) {
 
 void tmnf_audio_set_al_error(ALenum err) {
     if (err == AL_NO_ERROR) return;
-    if (g_audio.alError == AL_NO_ERROR) g_audio.alError = err;
-    tmnf_audio_logf("[audio] AL error 0x%04X (%s)\n", (unsigned)err, al_error_name(err));
+    /* Log only when no error is already pending: alGenSources/alGenBuffers on
+     * a full pool no longer flood the phone log with identical lines. */
+    if (g_audio.alError == AL_NO_ERROR) {
+        g_audio.alError = err;
+        tmnf_audio_logf("[audio] AL error 0x%04X (%s)\n", (unsigned)err, al_error_name(err));
+    }
 }
 
 void tmnf_audio_set_alc_error(ALCenum err) {
     if (err == ALC_NO_ERROR) return;
-    if (g_audio.alcError == ALC_NO_ERROR) g_audio.alcError = err;
-    tmnf_audio_logf("[audio] ALC error 0x%04X (%s)\n", (unsigned)err, alc_error_name(err));
+    if (g_audio.alcError == ALC_NO_ERROR) {
+        g_audio.alcError = err;
+        tmnf_audio_logf("[audio] ALC error 0x%04X (%s)\n", (unsigned)err, alc_error_name(err));
+    }
 }
 
 /* MARK: ALC */
@@ -254,7 +260,7 @@ ALCboolean alcMakeContextCurrent(ALCcontext *context) {
         g_audio.engineRunning = started ? 1 : 0;
         tmnf_audio_unlock();
         if (started) {
-            tmnf_audio_logf("[audio] engine started: backend=AVAudioEngine session=ambient mixable rate=%d\n",
+            tmnf_audio_logf("[audio] engine started: backend=AVAudioEngine session=playback mixable rate=%d\n",
                             (int)g_audio.context.frequency);
         } else {
             tmnf_audio_logf("[audio] engine not started (silent mode): the game runs without sound\n");
@@ -339,6 +345,24 @@ void alcGetIntegerv(ALCdevice *device, ALCenum param, ALCsizei size, ALCint *val
         case ALC_ATTRIBUTES_SIZE:
             values[0] = 7;
             break;
+        case ALC_FREQUENCY:
+            values[0] = g_audio.context.frequency > 0 ? g_audio.context.frequency : 44100;
+            break;
+        case ALC_REFRESH:
+            values[0] = 60;
+            break;
+        case ALC_SYNC:
+            values[0] = 0;
+            break;
+        case ALC_MONO_SOURCES:
+            values[0] = TMNF_AUDIO_ALC_MONO_SOURCES;
+            break;
+        case ALC_STEREO_SOURCES:
+            values[0] = TMNF_AUDIO_ALC_STEREO_SOURCES;
+            break;
+        case ALC_CAPTURE_SAMPLES:
+            values[0] = 0;
+            break;
         case ALC_ALL_ATTRIBUTES:
             if (size >= 7) {
                 values[0] = ALC_FREQUENCY;
@@ -351,6 +375,7 @@ void alcGetIntegerv(ALCdevice *device, ALCenum param, ALCsizei size, ALCint *val
             }
             break;
         default:
+            tmnf_audio_logf("[audio] alcGetIntegerv unknown param 0x%04X\n", (unsigned)param);
             tmnf_audio_set_alc_error(ALC_INVALID_ENUM);
             break;
     }
