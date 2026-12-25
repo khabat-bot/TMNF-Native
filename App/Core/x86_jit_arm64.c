@@ -770,6 +770,11 @@ static uint32_t enc_lsl_imm(int rd, int rn, int amt) {
     if (amt == 0) return enc_logical_reg(1, 0, 0, rd, 31, rn, 0, 0);
     return enc_sbfm(0, 2, rd, rn, (uint32_t)(32 - amt), (uint32_t)(31 - amt));
 }
+static uint32_t enc_lsl_imm64(int rd, int rn, int amt) {
+    /* 64-bit LSL imm via UBFM: immr = 64-amt, imms = 63-amt */
+    if (amt == 0) return enc_logical_reg(1, 0, 1, rd, 31, rn, 0, 0);
+    return enc_sbfm(1, 2, rd, rn, (uint32_t)(64 - amt), (uint32_t)(63 - amt));
+}
 static uint32_t enc_lsr_imm(int rd, int rn, int amt) {
     if (amt == 0) return enc_logical_reg(1, 0, 0, rd, 31, rn, 0, 0);
     return enc_sbfm(0, 2, rd, rn, (uint32_t)amt, 31);
@@ -1260,7 +1265,26 @@ static void em_alu(Ctx *x, int op, int width) {
             /* ARM SBC/SBCS subtracts 1-C, so SBB needs the inverted carry. */
             if (op == 3) EM(x, (uint32_t)enc_logical_imm32(2, 3, 3, 1u)); /* eor w3, w3, #1 */
             EM(x, enc_addsub_imm(1, 1, 0, 31, 3, 1, 0)); /* cmp w3, #1 -> C = CF */
-            EM(x, enc_adc_reg(op == 3 ? 1 : 0, 1, WR, WA, WB));
+            if (shift) {
+                /* For 8/16-bit ops, do the arithmetic in 64-bit with the
+                 * operands shifted to the top: the 64-bit carry/overflow then
+                 * match the small width (ADCS adds its carry at bit 0, which
+                 * is below the shifted value, so ADC adds CF at the width
+                 * bit afterwards without touching NZCV). w8/w9 hold the
+                 * shifted operands (WA/WB stay as the shift-left values
+                 * em_finish_alu needs for AF). */
+                EM(x, enc_logical_reg(1, 0, 0, 8, 31, WA, 0, 0)); /* w8 = WA */
+                EM(x, enc_logical_reg(1, 0, 0, 9, 31, WB, 0, 0)); /* w9 = WB */
+                EM(x, enc_lsl_imm64(8, 8, 32));
+                EM(x, enc_lsl_imm64(9, 9, 32));
+                EM(x, enc_adc_reg(op == 3 ? 1 : 0, 1, WR, 8, 9) | 0x80000000u);
+                EM(x, enc_sbfm(1, 2, WR, WR, 32, 63)); /* lsr x6, x6, #32 */
+                if (op == 2) {
+                    EM(x, enc_addsub_reg(0, 0, 0, WR, WR, 3, 0, shift));
+                }
+            } else {
+                EM(x, enc_adc_reg(op == 3 ? 1 : 0, 1, WR, WA, WB));
+            }
             em_finish_alu(x, op == 3 ? 1 : 0, TBL_OFF_CLEAR, shift);
             break;
         case 4: /* AND */
@@ -3613,6 +3637,11 @@ static const uint8_t kCodeSarCl0[] = {
 static const JitTestInit kInitSarCl0 = {
     { 0, 0, 0, 0, 0, 0, 0, 0 }, 0x202u, 0, 0, 0, {{0,0}} };
 
+
+static const uint8_t kCodeAdcBp16[] = { 0x66,0x83,0xD5,0x9B, 0xF4 }; /* adc bp,-0x65 */
+static const JitTestInit kInitAdcBp16 = {
+    { 0, 0, 0, 0, 0, 0x1234u, 0, 0 }, 0x201u, 0, 0, 0, {{0,0}} };
+
 static const JitTest kTests[] = {
     { "cmpx-mini", kCodeCmpx, sizeof(kCodeCmpx), &kInitCmpx, 32, 1, 0, 0 },
     { "xadd-mini", kCodeXadd, sizeof(kCodeXadd), &kInitXadd, 16, 1, 0, 0 },
@@ -3636,6 +3665,7 @@ static const JitTest kTests[] = {
     { "call-reg", kCodeCallReg, sizeof(kCodeCallReg), &kInitCallReg, 16, 1, 0, 0 },
     { "sar-cl-zero", kCodeSarCl0, sizeof(kCodeSarCl0), &kInitSarCl0, 32, 1, 0, 0 },
     { "shift-cl-zero", kCodeShiftCl0, sizeof(kCodeShiftCl0), &kInitShiftCl0, 32, 1, 0, 0 },
+    { "adc-bp-16", kCodeAdcBp16, sizeof(kCodeAdcBp16), &kInitAdcBp16, 8, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
@@ -3872,7 +3902,7 @@ static int fuzz_gen(uint8_t *p, int cap) {
     int n = 0;
     int cnt = 8 + (int)(fz() % 24u);
     for (int i = 0; i < cnt && n + 40 < cap; i++) {
-        uint32_t k = fz() % 45u;
+        uint32_t k = fz() % 55u;
         int a = fzr(), b = fzr();
         uint8_t modrm = (uint8_t)(0xC0 | (b << 3) | a);
         uint32_t imm = fz();
@@ -3964,6 +3994,29 @@ static int fuzz_gen(uint8_t *p, int cap) {
                 p[n++] = (uint8_t)(((fz() % 3u) << 6) | ((uint32_t)b << 3) | (uint32_t)a);
                 p[n++] = disp; break;                  /* alu r32, [base+index*scale+disp] */
             }
+            case 45: p[n++] = 0x66; p[n++] = alu32[fz() % 6u]; p[n++] = modrm; break; /* 16-bit alu */
+            case 46: p[n++] = 0x66; p[n++] = (uint8_t)((fz() & 1u) ? 0x89 : 0x8B);
+                     p[n++] = modrm; break;                                      /* 16-bit mov */
+            case 47: { uint16_t v16 = (uint16_t)fz();
+                     p[n++] = 0x66; p[n++] = (uint8_t)(0xB8 + a);
+                     p[n++] = (uint8_t)v16; p[n++] = (uint8_t)(v16 >> 8); break; } /* mov r16, imm16 */
+            case 48: p[n++] = 0x66; p[n++] = 0x83;
+                     p[n++] = (uint8_t)(0xC0 | ((fz() % 8u) << 3) | (uint32_t)a);
+                     p[n++] = (uint8_t)fz(); break;                              /* 16-bit alu, imm8 */
+            case 49: p[n++] = (uint8_t)((fz() & 1u) ? 0x11 : 0x19);
+                     p[n++] = (uint8_t)(0x44 | ((uint32_t)b << 3));
+                     p[n++] = 0x24; p[n++] = disp; break;                        /* adc/sbb [esp+disp], r32 */
+            case 50: p[n++] = 0xF7; p[n++] = (uint8_t)(0x44 | ((2u + (fz() % 2u)) << 3));
+                     p[n++] = 0x24; p[n++] = disp; break;                        /* neg/not [esp+disp] */
+            case 51: p[n++] = 0x87; p[n++] = (uint8_t)(0x44 | ((uint32_t)b << 3));
+                     p[n++] = 0x24; p[n++] = disp; break;                        /* xchg [esp+disp], r32 */
+            case 52: p[n++] = 0xC1; p[n++] = (uint8_t)(0x44 | ((4u + (fz() % 4u)) << 3));
+                     p[n++] = 0x24; p[n++] = disp; p[n++] = (uint8_t)(fz() % 33u); break; /* shift [esp+disp],imm */
+            case 53: p[n++] = 0x85; p[n++] = (uint8_t)(0x44 | ((uint32_t)b << 3));
+                     p[n++] = 0x24; p[n++] = disp; break;                        /* test [esp+disp], r32 */
+            case 54: if (fz() & 1u) { p[n++] = 0xFF; p[n++] = 0x74; }
+                     else { p[n++] = 0x8F; p[n++] = 0x44; }
+                     p[n++] = 0x24; p[n++] = disp; break;                        /* push/pop [esp+disp] */
         }
     }
     p[n++] = 0xF4;
