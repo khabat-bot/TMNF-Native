@@ -115,6 +115,16 @@ typedef struct { uint32_t addr; uint32_t total; } WinHeapFreeBlock;
 static WinHeapFreeBlock g_heap_free[WIN32_HEAP_FREELIST_MAX];
 static int g_heap_free_count = 0;
 static int g_heap_fail_logs = 0;
+/* 0.16.17: heap blocks are zeroed on every allocation, even without
+ * HEAP_ZERO_MEMORY. The old bump arena always handed out zeroed memory (guest
+ * memory is cleared at run start and never reused); reusing a freed block
+ * without clearing it exposed stale bytes to code that relied on that, which
+ * crashed the menu setup with a garbage pointer read from a recycled block. */
+#define WIN32_MAX_MAP_VIEWS 64
+typedef struct { uint32_t base; uint32_t len; } WinMapView;
+static WinMapView g_map_views[WIN32_MAX_MAP_VIEWS];
+static int g_map_view_count = 0;
+static int g_va_logs = 0, g_vf_logs = 0, g_map_view_logs = 0, g_unmap_view_logs = 0;
 static FILE *g_files[WIN32_MAX_FILES];
 static int g_file_readonly[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
@@ -516,7 +526,8 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
     gw32(hdr + 4u, WIN32_HEAP_MAGIC);
     gw32(hdr + 8u, block_total);
     uint32_t ptr = hdr + 16u;
-    if (zero) gzero(ptr, total);
+    (void)zero;
+    gzero(ptr, total);
     return ptr;
 }
 
@@ -589,12 +600,36 @@ static int win_heap_free(CpuState *c) {
 }
 static int win_heap_size(CpuState *c) { return win_ret(c, 3u, heap_size_of(arg(c, 2))); }
 static int win_virtual_alloc(CpuState *c) {
-    uint32_t addr = arg(c, 0), size = arg(c, 1);
-    if (addr && gw_valid(addr, size)) { gzero(addr, size); return win_ret(c, 4u, addr); }
-    return win_ret(c, 4u, heap_alloc_size(size, 1));
+    uint32_t addr = arg(c, 0), size = arg(c, 1), type = arg(c, 2);
+    if (addr && gw_valid(addr, size)) {
+        gzero(addr, size);
+        if (g_va_logs < 16) {
+            g_va_logs++;
+            log_append("VirtualAlloc(addr=0x%08X, size=%u, type=0x%X) -> 0x%08X\n", addr, size, type, addr);
+        }
+        return win_ret(c, 4u, addr);
+    }
+    uint32_t ptr = heap_alloc_size(size, 1);
+    if (g_va_logs < 16) {
+        g_va_logs++;
+        log_append("VirtualAlloc(addr=0x%08X, size=%u, type=0x%X) -> 0x%08X\n", addr, size, type, ptr);
+    }
+    return win_ret(c, 4u, ptr);
 }
 static int win_virtual_free(CpuState *c) {
-    heap_free_block(arg(c, 0));
+    uint32_t ptr = arg(c, 0), size = arg(c, 1), type = arg(c, 2);
+    if (g_vf_logs < 16) {
+        g_vf_logs++;
+        log_append("VirtualFree(ptr=0x%08X, size=%u, type=0x%X)\n", ptr, size, type);
+    }
+    /* MEM_RELEASE (0x8000) returns the block; MEM_DECOMMIT (0x4000) keeps the
+     * address range reserved, so the block must not go to the free list or a
+     * later allocation would overlap the game's still-reserved pages. */
+    if ((type & 0x8000u) != 0u) {
+        heap_free_block(ptr);
+    } else if ((type & 0x4000u) != 0u && ptr && size && gw_valid(ptr, size)) {
+        gzero(ptr, size);
+    }
     return win_ret(c, 3u, 1u);
 }
 static int win_global_alloc(CpuState *c) {
@@ -2608,11 +2643,35 @@ static int win_map_view_of_file(CpuState *c) {
     size_t len = bytes && bytes < avail ? bytes : avail;
     uint32_t ptr = heap_alloc_size((uint32_t)len, 1);
     if (ptr && gw_valid(ptr, (uint32_t)len)) memcpy(g_tmnf_guest_base + ptr, m->data + off, len);
+    if (ptr && g_map_view_count < WIN32_MAX_MAP_VIEWS) {
+        g_map_views[g_map_view_count].base = ptr;
+        g_map_views[g_map_view_count].len = (uint32_t)len;
+        g_map_view_count++;
+    }
+    if (g_map_view_logs < 16) {
+        g_map_view_logs++;
+        log_append("MapViewOfFile(h=0x%08X, off=%llu, bytes=%u) -> 0x%08X (%u bytes)\n",
+                   h, (unsigned long long)off, bytes, ptr, (unsigned)(ptr ? len : 0u));
+    }
     return win_ret(c, 5u, ptr);
 }
 
 static int win_unmap_view_of_file(CpuState *c) {
-    heap_free_block(arg(c, 0));
+    uint32_t ptr = arg(c, 0);
+    if (g_unmap_view_logs < 16) {
+        g_unmap_view_logs++;
+        log_append("UnmapViewOfFile(0x%08X)\n", ptr);
+    }
+    /* Only free a view this emulator mapped and has not unmapped yet: a second
+     * unmap of a stale pointer must not free a heap block that was reused for
+     * something else in between. */
+    for (int i = 0; i < g_map_view_count; i++) {
+        if (g_map_views[i].base == ptr) {
+            heap_free_block(ptr);
+            g_map_views[i] = g_map_views[--g_map_view_count];
+            break;
+        }
+    }
     return win_ret(c, 1u, 1u);
 }
 static int win_get_file_size_ex(CpuState *c) {
@@ -6741,6 +6800,11 @@ void tmnf_win32_reset(const char *game_root) {
     g_heap_next = WIN32_HEAP_START;
     heap_freelist_reset();
     g_heap_fail_logs = 0;
+    g_map_view_count = 0;
+    g_va_logs = 0;
+    g_vf_logs = 0;
+    g_map_view_logs = 0;
+    g_unmap_view_logs = 0;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
         g_file_readonly[i] = 0;
@@ -11098,10 +11162,12 @@ int tmnf_win32_d3dx_hlsl_matrix_self_test(char *log, size_t log_cap) {
 
 
 
-/* 0.16.16: the guest heap reuses freed blocks (HeapFree/LocalFree/GlobalFree/
- * VirtualFree/UnmapViewOfFile and D3D9 texture retirement) instead of only
- * bumping a cursor. Checks reuse, preserved bytes, double-free safety, block
- * size reporting and that availability grows after frees. */
+/* 0.16.17: the guest heap reuses freed blocks (HeapFree/LocalFree/GlobalFree/
+ * VirtualFree MEM_RELEASE/UnmapViewOfFile and D3D9 texture retirement)
+ * instead of only bumping a cursor. Checks reuse, that every allocation comes
+ * back zeroed (so a recycled block behaves like the old fresh bump memory),
+ * double-free safety, block size reporting, availability after frees, and that
+ * VirtualFree MEM_DECOMMIT keeps the block reserved until MEM_RELEASE. */
 int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     uint8_t *saved_base = g_tmnf_guest_base;
@@ -11117,7 +11183,8 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
     g_tmnf_guest_size = mem_size;
     tmnf_win32_reset(NULL);
     tmnf_win32_heap_rewind(0u);
-    int reuse_ok = 0, content_ok = 0, double_free_ok = 0, size_ok = 0, avail_ok = 0;
+    int reuse_ok = 0, zero_ok = 0, double_free_ok = 0, size_ok = 0, avail_ok = 0;
+    int decommit_ok = 0, release_ok = 0;
     uint32_t a = tmnf_win32_heap_alloc(64u, 1);
     uint32_t b = tmnf_win32_heap_alloc(256u, 1);
     if (a && b && a != b) {
@@ -11127,7 +11194,7 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
         tmnf_win32_heap_free(a); /* double free must be ignored */
         uint32_t c = tmnf_win32_heap_alloc(64u, 0);
         reuse_ok = (c == a) ? 1 : 0;
-        content_ok = (c == a && gr32(c) == 0xA5A5A5A5u) ? 1 : 0;
+        zero_ok = (c == a && gr32(c) == 0u) ? 1 : 0;
         double_free_ok = (c == a) ? 1 : 0;
         size_ok = (c == a && heap_size_of(c) == 64u) ? 1 : 0;
         tmnf_win32_heap_free(b);
@@ -11138,12 +11205,37 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
         tmnf_win32_heap_free(c);
         tmnf_win32_heap_free(0x00001234u); /* foreign pointer must be ignored */
     }
-    int pass = (reuse_ok && content_ok && double_free_ok && size_ok && avail_ok) ? 1 : 0;
+    {
+        uint32_t th_va = tmnf_win32_register_import("KERNEL32.dll", "VirtualAlloc");
+        uint32_t th_vf = tmnf_win32_register_import("KERNEL32.dll", "VirtualFree");
+        CpuState cpu;
+        uint32_t args[4];
+        args[0] = 0u; args[1] = 4096u; args[2] = 0x3000u; args[3] = 4u;
+        uint32_t p = win_self_call(&cpu, th_va, args, 4);
+        if (p) {
+            gw32(p, 0x12345678u);
+            args[0] = p; args[1] = 4096u; args[2] = 0x4000u; /* MEM_DECOMMIT */
+            (void)win_self_call(&cpu, th_vf, args, 3);
+            int cleared = (gr32(p) == 0u) ? 1 : 0;
+            uint32_t q = tmnf_win32_heap_alloc(4096u, 1);
+            decommit_ok = (cleared && q && q != p) ? 1 : 0;
+            gw32(p, 0x87654321u); /* game reuses its still-reserved pages */
+            args[0] = p; args[1] = 0u; args[2] = 0x8000u; /* MEM_RELEASE */
+            (void)win_self_call(&cpu, th_vf, args, 3);
+            uint32_t r = tmnf_win32_heap_alloc(4096u, 1);
+            release_ok = (r == p && gr32(p) == 0u) ? 1 : 0;
+            if (q) tmnf_win32_heap_free(q);
+            if (r) tmnf_win32_heap_free(r);
+        }
+    }
+    int pass = (reuse_ok && zero_ok && double_free_ok && size_ok && avail_ok &&
+                decommit_ok && release_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
-                 "Win32 heap self-test %s: reuse_ok=%d content_ok=%d double_free_ok=%d "
-                 "size_ok=%d avail_ok=%d",
-                 pass ? "PASS" : "FAIL", reuse_ok, content_ok, double_free_ok, size_ok, avail_ok);
+                 "Win32 heap self-test %s: reuse_ok=%d zero_ok=%d double_free_ok=%d "
+                 "size_ok=%d avail_ok=%d decommit_ok=%d release_ok=%d",
+                 pass ? "PASS" : "FAIL", reuse_ok, zero_ok, double_free_ok, size_ok,
+                 avail_ok, decommit_ok, release_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;

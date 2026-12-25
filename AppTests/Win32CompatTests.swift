@@ -19,8 +19,11 @@ final class Win32CompatTests: XCTestCase {
     }
 
     func testGuestHeapReusesFreedBlocks() {
-        // 0.16.16: HeapFree/UnmapViewOfFile and the D3D9 resource sweep return
-        // guest heap blocks to a free list so the 144 MB window is reused.
+        // 0.16.17: HeapFree/UnmapViewOfFile and the D3D9 resource sweep return
+        // guest heap blocks to a free list so the heap window is reused, and
+        // every allocation comes back zeroed (a recycled block must behave
+        // like the old fresh bump memory). VirtualFree MEM_DECOMMIT keeps the
+        // block reserved until MEM_RELEASE.
         var buf = [CChar](repeating: 0, count: 2048)
         let ok = buf.withUnsafeMutableBufferPointer { ptr in
             tmnf_win32_heap_self_test(ptr.baseAddress, ptr.count)
@@ -29,9 +32,11 @@ final class Win32CompatTests: XCTestCase {
         XCTAssertEqual(ok, 1, log)
         XCTAssertTrue(log.contains("Win32 heap self-test PASS"), log)
         XCTAssertTrue(log.contains("reuse_ok=1"), log)
-        XCTAssertTrue(log.contains("content_ok=1"), log)
+        XCTAssertTrue(log.contains("zero_ok=1"), log)
         XCTAssertTrue(log.contains("double_free_ok=1"), log)
         XCTAssertTrue(log.contains("size_ok=1"), log)
         XCTAssertTrue(log.contains("avail_ok=1"), log)
+        XCTAssertTrue(log.contains("decommit_ok=1"), log)
+        XCTAssertTrue(log.contains("release_ok=1"), log)
     }
 }

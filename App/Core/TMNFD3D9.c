@@ -465,6 +465,7 @@ static int g_d3d9_shader_set_logs = 0;
 static uint8_t g_d3d9_draw_index_logged[64];
 static int g_d3d9_menu_table_logged = 0;
 static int g_d3d9_clear_logs = 0;
+static int g_d3d9_retire_logs = 0;
 static int g_d3d9_last_ds_valid = 0;
 static uint32_t g_d3d9_last_ds_vs = 0u, g_d3d9_last_ds_ps = 0u;
 static uint32_t g_d3d9_last_ds_tex = 0u, g_d3d9_last_ds_fmt = 0u;
@@ -724,6 +725,7 @@ static void d3d9_free_resources(void) {
     g_d3d9_shader_set_logs = 0;
     g_d3d9_menu_table_logged = 0;
     g_d3d9_clear_logs = 0;
+    g_d3d9_retire_logs = 0;
     memset(g_d3d9_draw_index_logged, 0, sizeof(g_d3d9_draw_index_logged));
     g_d3d9_last_ds_valid = 0;
     g_d3d9_last_ds_vs = 0u;
@@ -988,6 +990,12 @@ static void d3d9_sweep_retired_objects(void) {
         }
         /* 0.16.16: return the texture's guest memory (all mip levels) to the
          * guest heap so later menu textures can be allocated. */
+        if (g_d3d9_retire_logs < 32) {
+            g_d3d9_retire_logs++;
+            log_line("D3D9 retire texture 0x%08X \"%s\" %ux%u fmt=%u levels=%u heap_free=0x%08X\n",
+                     t->obj, t->name[0] ? t->name : "-", t->width, t->height, t->format,
+                     t->levels, tmnf_win32_heap_available());
+        }
         for (uint32_t l = 0u; l < t->levels && l < D3D9_MAX_LEVELS; l++) {
             if (t->level_data[l]) {
                 tmnf_win32_heap_free(t->level_data[l]);
@@ -1003,6 +1011,11 @@ static void d3d9_sweep_retired_objects(void) {
         int bound = 0;
         for (int s = 0; s < 16; s++) if (g_d3d9_dev.stream_vb[s] == b->obj) { bound = 1; break; }
         if (!bound) {
+            if (g_d3d9_retire_logs < 32 && b->data_ptr) {
+                g_d3d9_retire_logs++;
+                log_line("D3D9 retire vertex buffer 0x%08X %u bytes heap_free=0x%08X\n",
+                         b->obj, b->length, tmnf_win32_heap_available());
+            }
             if (b->data_ptr) tmnf_win32_heap_free(b->data_ptr);
             memset(b, 0, sizeof(*b));
         }
@@ -1011,6 +1024,11 @@ static void d3d9_sweep_retired_objects(void) {
         D3D9Buffer *b = &g_d3d9_ib[i];
         if (!b->used || !b->retired || b->refs > 0) continue;
         if (g_d3d9_dev.ib_obj != b->obj) {
+            if (g_d3d9_retire_logs < 32 && b->data_ptr) {
+                g_d3d9_retire_logs++;
+                log_line("D3D9 retire index buffer 0x%08X %u bytes heap_free=0x%08X\n",
+                         b->obj, b->length, tmnf_win32_heap_available());
+            }
             if (b->data_ptr) tmnf_win32_heap_free(b->data_ptr);
             memset(b, 0, sizeof(*b));
         }
