@@ -1364,11 +1364,15 @@ static uint32_t fs_file_attributes(const char *winpath) {
 }
 static int win_get_file_attributes_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
-    return win_ret(c, 1u, fs_file_attributes(name));
+    uint32_t attr = fs_file_attributes(name);
+    log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u\n", name, attr, g_last_error);
+    return win_ret(c, 1u, attr);
 }
 static int win_get_file_attributes_a(CpuState *c) {
     char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
-    return win_ret(c, 1u, fs_file_attributes(name));
+    uint32_t attr = fs_file_attributes(name);
+    log_append("[diag] GetFileAttributesA \"%s\" -> 0x%08X err=%u\n", name, attr, g_last_error);
+    return win_ret(c, 1u, attr);
 }
 static int win_create_directory_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
