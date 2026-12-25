@@ -308,6 +308,7 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                     "    out.uv = float4(0.0);\n    out.uv1 = float4(0.0);\n"
                     "    out.color = float4(1.0);\n    out.fog = float4(0.0, 0.0, 0.0, 1.0);\n"
                     "    out.pts = float4(0.0, 0.0, 0.0, 1.0);\n");
+        for (int i = 0; i < 16; i++) append_text(out_msl, out_cap, &used, "    float4 r%d = float4(0.0);\n", i);
     } else {
         append_text(out_msl, out_cap, &used,
                     "struct PSIn {\n    float4 position [[position]];\n    float4 uv;\n"

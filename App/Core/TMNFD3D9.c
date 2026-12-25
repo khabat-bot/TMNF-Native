@@ -3877,9 +3877,9 @@ static int d3d9_shader_test_case(int menu_case, char *log, size_t log_cap) {
     stage = "VertexData";
     uint32_t vbuf = 0x00321000u;
     static const float verts[3][4] = {
-        { -1.0f, -1.0f, 0.25f, 0.25f },
-        {  3.0f, -1.0f, 0.25f, 0.25f },
-        { -1.0f,  3.0f, 0.25f, 0.25f },
+        { -0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.0f,  0.5f, 0.25f, 0.25f },
     };
     for (int v = 0; v < 3; v++) {
         for (int k = 0; k < 4; k++) gwf32(vbuf + (uint32_t)(v * 4 + k) * 4u, verts[v][k]);
