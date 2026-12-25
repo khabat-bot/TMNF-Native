@@ -672,6 +672,8 @@ int tmnf_dinput8_self_test(char *log, size_t log_cap) {
 
     /* 0.16.24: buffered GetDeviceData returns the key and mouse events in
      * order and a PEEK read leaves them queued. */
+    float saved_pointer_x = g_di_pointer_x;
+    float saved_pointer_y = g_di_pointer_y;
     tmnf_dinput8_reset();
     tmnf_dinput8_set_key(0x1Eu, 1);
     tmnf_dinput8_set_key(0x1Eu, 0);
@@ -763,8 +765,8 @@ int tmnf_dinput8_self_test(char *log, size_t log_cap) {
                 mb0 == 0x80u && mb1 == 0x00u && mb2 == 0x80u && mb3 == 0x00u &&
                 lx1 == 12 && ly1 == -5 && lz1 == 0 &&
                 lx2 == 0 && ly2 == 0 && mb0b == 0x80u &&
-                g_di_pointer_x > 0.2499f && g_di_pointer_x < 0.2501f &&
-                g_di_pointer_y > 0.7499f && g_di_pointer_y < 0.7501f &&
+                saved_pointer_x > 0.2499f && saved_pointer_x < 0.2501f &&
+                saved_pointer_y > 0.7499f && saved_pointer_y < 0.7501f &&
                 rel_a == 0x00u && rel_btn == 0x00u && lx3 == 0 && vtable_ok &&
                 data_ok && enum_ok && objinfo_ok) ? 1 : 0;
 
@@ -780,7 +782,7 @@ int tmnf_dinput8_self_test(char *log, size_t log_cap) {
                  (unsigned)dik_a, (unsigned)dik_w, (unsigned)dik_esc, (unsigned)dik_none,
                  (unsigned)mb0, (unsigned)mb1, (unsigned)mb2,
                  (int)lx1, (int)ly1, (int)lx2, (int)ly2,
-                 (double)g_di_pointer_x, (double)g_di_pointer_y,
+                 (double)saved_pointer_x, (double)saved_pointer_y,
                  (unsigned)rel_a, (unsigned)rel_btn,
                  vtable_ok ? "ok" : "bad", data_ok, enum_ok, objinfo_ok);
     }

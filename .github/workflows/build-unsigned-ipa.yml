@@ -52,7 +52,7 @@ jobs:
           set -e
           if [ "$status" -ne 0 ]; then
             echo "===== self-test failure details ====="
-            grep -n -E "JITTEST|JIT self-test|JIT bench|JitArm64Tests|Restarting after|Failing tests|failed \\(|error:|Fatal error|Crash|crashed|EXC_|SIGABRT|SIGSEGV|SIGBUS|SIGILL|Assertion" build-sim/self-test.log | head -n 70 || true
+            grep -n -E "failed \(|Failing tests|error:|Fatal error|Crash|crashed|EXC_|SIGABRT|SIGSEGV|SIGBUS|SIGILL|Assertion|Restarting after|XCTAssert" build-sim/self-test.log | tail -n 80 || true
             echo "===== end failure details ====="
           fi
           exit "$status"
