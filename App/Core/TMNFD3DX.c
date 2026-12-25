@@ -8711,7 +8711,7 @@ int tmnf_d3dx_self_test_texture(char *log, size_t log_cap) {
     uint32_t def_levels = 0u;
     {
         uint32_t pp2 = tmnf_win32_heap_alloc(4u, 1);
-        gzero(pp2, 4u);
+        d3dx_gw32(pp2, 0u);
         memset(a, 0, sizeof(a));
         a[0] = 0x000A1440u; a[1] = bmp; a[2] = bmp_size;
         a[3] = D3DX_DEFAULT_DIM; a[4] = D3DX_DEFAULT_DIM;
@@ -8723,7 +8723,7 @@ int tmnf_d3dx_self_test_texture(char *log, size_t log_cap) {
         if (dhr == 0u && def_tex) {
             def_levels = d3dx_d3d9_call(def_tex, 13u, NULL, 0);
             uint32_t desc = tmnf_win32_heap_alloc(32u, 1);
-            gzero(desc, 32u);
+            for (uint32_t i = 0u; i < 8u; i++) d3dx_gw32(desc + i * 4u, 0u);
             memset(a, 0, sizeof(a));
             a[0] = 0u; a[1] = desc;
             uint32_t dhr2 = d3dx_d3d9_call(def_tex, 17u, a, 2);
