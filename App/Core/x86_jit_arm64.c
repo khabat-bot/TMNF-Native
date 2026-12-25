@@ -209,7 +209,7 @@ static void *x86_jit26_writable_alias(void *rx, size_t len) {
     kern_return_t kr = mach_vm_remap(mach_task_self(), &alias,
                                      (mach_vm_size_t)len, 0,
                                      VM_FLAGS_ANYWHERE, mach_task_self(),
-                                     (mach_vm_address_t)(uintptr_t)rx, TRUE,
+                                     (mach_vm_address_t)(uintptr_t)rx, FALSE,
                                      &cur, &max, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS || alias == 0) return NULL;
     return (void *)(uintptr_t)alias;
