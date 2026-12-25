@@ -383,6 +383,19 @@ static struct {
 } J;
 
 static int g_user_enabled = 1; /* persisted user toggle (diagnostics) */
+static uint32_t g_jit_skip_lo = 0u, g_jit_skip_hi = 0u; /* host bisect: don't JIT eips in [lo,hi) */
+static int g_jit_skip_init = 0;
+static void jit_skip_init_once(void) {
+#ifndef X86_JIT_HOST_FREESTANDING
+    if (g_jit_skip_init) return;
+    g_jit_skip_init = 1;
+    const char *lo = getenv("JIT_SKIP_LO"), *hi = getenv("JIT_SKIP_HI");
+    if (lo && hi) {
+        g_jit_skip_lo = (uint32_t)strtoul(lo, NULL, 16);
+        g_jit_skip_hi = (uint32_t)strtoul(hi, NULL, 16);
+    }
+#endif
+}
 
 /* Optional trace hook (set from the app) so a frozen run's saved log shows
  * the last JIT step reached. Capped so it never floods the log. The most
@@ -2974,6 +2987,8 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (eip == stop_eip) break;
         if (eip >= THUNK_BASE_ADDR && eip < THUNK_END_ADDR) break;
         if (eip == HOST_RETURN_ADDR) break;
+        jit_skip_init_once();
+        if (eip >= g_jit_skip_lo && eip < g_jit_skip_hi) break;
         JitBlock *b = jit_lookup(eip);
         if (!b) {
             if (!jit_hot_hit(eip, threshold)) break;
@@ -3909,7 +3924,7 @@ static int fuzz_gen(uint8_t *p, int cap) {
     int n = 0;
     int cnt = 8 + (int)(fz() % 24u);
     for (int i = 0; i < cnt && n + 40 < cap; i++) {
-        uint32_t k = fz() % 55u;
+        uint32_t k = fz() % 69u;
         int a = fzr(), b = fzr();
         uint8_t modrm = (uint8_t)(0xC0 | (b << 3) | a);
         uint32_t imm = fz();
@@ -4024,6 +4039,26 @@ static int fuzz_gen(uint8_t *p, int cap) {
             case 54: if (fz() & 1u) { p[n++] = 0xFF; p[n++] = 0x74; }
                      else { p[n++] = 0x8F; p[n++] = 0x44; }
                      p[n++] = 0x24; p[n++] = disp; break;                        /* push/pop [esp+disp] */
+            case 55: p[n++] = 0x0F; p[n++] = (uint8_t)(0xC8 + a); break;        /* bswap r32 */
+            case 56: p[n++] = 0x0F; p[n++] = (uint8_t)((fz() & 1u) ? 0xBC : 0xBD);
+                     p[n++] = modrm; break;                                      /* bsf/bsr */
+            case 57: { static const uint8_t bt[4] = { 0xA3, 0xAB, 0xB3, 0xBB };
+                     p[n++] = 0x0F; p[n++] = bt[fz() % 4u]; p[n++] = modrm; break; } /* bt group r,r */
+            case 58: p[n++] = 0x0F; p[n++] = 0xBA;
+                     p[n++] = (uint8_t)(0xC0 | ((4u + (fz() % 4u)) << 3) | (uint32_t)a);
+                     p[n++] = (uint8_t)fz(); break;                              /* bt group r,imm */
+            case 59: p[n++] = 0x0F; p[n++] = (uint8_t)((fz() & 1u) ? 0xA4 : 0xAC);
+                     p[n++] = modrm; p[n++] = (uint8_t)fz(); break;              /* shld/shrd imm8 */
+            case 60: p[n++] = 0x0F; p[n++] = 0xC1; p[n++] = modrm; break;       /* xadd */
+            case 61: p[n++] = 0x0F; p[n++] = 0xB1; p[n++] = modrm; break;       /* cmpxchg */
+            case 62: p[n++] = 0xC0; p[n++] = (uint8_t)(0xC0 | ((4u + (fz() % 4u)) << 3) | (uint32_t)a);
+                     p[n++] = (uint8_t)fz(); break;                              /* 8-bit shift imm */
+            case 63: p[n++] = 0xD2; p[n++] = (uint8_t)(0xC0 | ((4u + (fz() % 4u)) << 3) | (uint32_t)a); break;
+            case 64: p[n++] = (uint8_t)((fz() & 1u) ? 0x9E : 0x9F); break;      /* sahf / lahf */
+            case 65: p[n++] = (uint8_t)((fz() & 1u) ? 0x9C : 0x9D); break;      /* pushfd / popfd */
+            case 66: p[n++] = 0x98; break;                                      /* cwde */
+            case 67: p[n++] = (uint8_t)(0x90 + a); break;                       /* xchg eax, r */
+            case 68: p[n++] = 0xE8; p[n++] = 0; p[n++] = 0; p[n++] = 0; p[n++] = 0; break; /* call +0 */
         }
     }
     p[n++] = 0xF4;
