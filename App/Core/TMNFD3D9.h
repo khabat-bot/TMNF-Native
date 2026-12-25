@@ -31,6 +31,9 @@ int tmnf_d3d9_surface_rgba_override(uint32_t surf_obj, const uint8_t **rgba,
 void tmnf_d3d9_set_texture_name(uint32_t tex_obj, const char *name);
 void tmnf_d3d9_set_surface_name(uint32_t surf_obj, const char *name);
 int tmnf_d3d9_draw_texture_self_test(char *log, size_t log_cap);
+/* 0.16.12: full D3DCAPS9 values, all bound texture stages applied by the
+ * fixed-function pixel stage, and the TSS/per-draw log lines. */
+int tmnf_d3d9_multistage_self_test(char *log, size_t log_cap);
 void tmnf_d3d9_log_missing_summary(void);
 /* FPS cap for D3D9 Present pacing: 0 = uncapped. Set from tmnf.display.fpsCap. */
 void tmnf_d3d9_set_fps_cap(uint32_t fps);

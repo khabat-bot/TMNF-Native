@@ -97,6 +97,7 @@ static char g_fault_calls[WIN32_FAULT_CALLS][160];
 static int g_fault_call_count = 0;
 static int g_fault_call_next = 0;
 static uint32_t g_last_error = 0;
+static char g_last_read_image[128];
 static uint8_t g_tls_used[64];
 static uint32_t g_tls[64];
 static uint8_t g_fls_used[1024];
@@ -1288,6 +1289,29 @@ static void resolve_game_path(const char *winpath, char *out, size_t out_cap) {
     }
 }
 
+static int win_is_image_path(const char *p) {
+    if (!p) return 0;
+    const char *dot = strrchr(p, '.');
+    if (!dot) return 0;
+    return strcasecmp(dot, ".dds") == 0 || strcasecmp(dot, ".tga") == 0 ||
+           strcasecmp(dot, ".bmp") == 0 || strcasecmp(dot, ".png") == 0 ||
+           strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0;
+}
+
+static void win_note_read_image(const char *rel, const char *path) {
+    const char *src = (rel && rel[0]) ? rel : path;
+    if (!win_is_image_path(src)) return;
+    const char *base = src;
+    for (const char *q = src; *q; q++) {
+        if (*q == '/' || *q == '\\') base = q + 1;
+    }
+    snprintf(g_last_read_image, sizeof(g_last_read_image), "%s", base);
+}
+
+const char *tmnf_win32_last_read_image(void) {
+    return g_last_read_image;
+}
+
 static uint32_t file_open_handle(const char *winpath, uint32_t access, uint32_t creation) {
     char path[1400], rel[768];
     int writable = (access & 0x40000000u) != 0u;
@@ -1319,6 +1343,7 @@ static uint32_t file_open_handle(const char *winpath, uint32_t access, uint32_t 
         if (!g_files[i]) {
             g_files[i] = fp;
             g_file_readonly[i] = readonly;
+            if (!writable) win_note_read_image(rel, path);
             if (rel[0]) log_append("file open: Game/%s (%s%s)\n", rel, mode, readonly ? ", read-only" : "");
             else log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
             return 0x100u + (uint32_t)i;
@@ -6590,6 +6615,7 @@ void tmnf_win32_reset(const char *game_root) {
     memset(g_fault_calls, 0, sizeof(g_fault_calls));
     g_fault_call_count = 0; g_fault_call_next = 0;
     g_last_error = 0;
+    g_last_read_image[0] = '\0';
     memset(g_tls_used, 0, sizeof(g_tls_used));
     memset(g_tls, 0, sizeof(g_tls));
     memset(g_fls_used, 0, sizeof(g_fls_used));

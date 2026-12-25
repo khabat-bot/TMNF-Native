@@ -6837,6 +6837,10 @@ static uint32_t d3dx_guest_surface_from_file_mem(const uint32_t *args, int nargs
     uint32_t hr = d3dx_surface_store_rect(surf, rgba, w, h, sl, st, sr, sb,
                                           dst_rect, color_key, log, log_cap, "surface");
     free(rgba);
+    if (hr == 0u) {
+        const char *recent = tmnf_win32_last_read_image();
+        if (recent && recent[0]) tmnf_d3d9_set_surface_name(surf, recent);
+    }
     if (log && log_cap) d3dx_log_append(log, log_cap, " -> %s", hr == 0u ? "S_OK" : "D3DERR_INVALIDCALL");
     return hr;
 }
@@ -6889,6 +6893,10 @@ static uint32_t d3dx_guest_surface_from_mem(const uint32_t *args, int nargs,
     uint32_t hr = d3dx_surface_store_rect(surf, rgba, sw, sh, 0, 0, (int32_t)sw, (int32_t)sh,
                                           dst_rect, color_key, log, log_cap, "surface");
     free(rgba);
+    if (hr == 0u) {
+        const char *recent = tmnf_win32_last_read_image();
+        if (recent && recent[0]) tmnf_d3d9_set_surface_name(surf, recent);
+    }
     if (log && log_cap) d3dx_log_append(log, log_cap, " -> %s", hr == 0u ? "S_OK" : "D3DERR_INVALIDCALL");
     return hr;
 }

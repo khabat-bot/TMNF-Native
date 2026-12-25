@@ -255,4 +255,33 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(captured.contains("United_00.dds"), captured)
         XCTAssertTrue(captured.contains("D3D9 SetTexture stage=0"), captured)
     }
+
+    func testCapsAndAllBoundTextureStagesAreApplied() {
+        // 0.16.12: the device caps report real multi-texture / shader limits,
+        // and the fixed pixel stage applies all bound texture stages even when
+        // only stage 0 has explicit TSS. Also checks the TSS and per-draw logs.
+        var capBuf = [CChar](repeating: 0, count: 65536)
+        var ok: Int32 = 0
+        var runLog = ""
+        var captured = ""
+        capBuf.withUnsafeMutableBufferPointer { logPtr in
+            tmnf_win32_set_log(logPtr.baseAddress, logPtr.count)
+            var buf = [CChar](repeating: 0, count: 2048)
+            ok = buf.withUnsafeMutableBufferPointer { ptr in
+                tmnf_d3d9_multistage_self_test(ptr.baseAddress, ptr.count)
+            }
+            runLog = String(cString: buf)
+            captured = String(cString: logPtr.baseAddress!)
+            tmnf_win32_set_log(nil, 0)
+        }
+        XCTAssertEqual(ok, 1, runLog)
+        XCTAssertTrue(runLog.contains("D3D9 multistage self-test PASS"), runLog)
+        XCTAssertTrue(runLog.contains("setup_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("caps_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("stage_count_ok=1"), runLog)
+        XCTAssertTrue(runLog.contains("pixel_ok=1"), runLog)
+        XCTAssertTrue(captured.contains("D3D9 SetTextureStageState stage=0"), captured)
+        XCTAssertTrue(captured.contains("D3D9 draw #0:"), captured)
+        XCTAssertTrue(captured.contains("stages=3"), captured)
+    }
 }

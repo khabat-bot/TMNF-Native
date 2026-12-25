@@ -175,21 +175,75 @@ static void d3d9_create_device(CpuState *c) {
     d3d9_create_device_impl(c);
 }
 
+static void gwf32(uint32_t a, float v);
+
 static void d3d9_fill_caps(uint32_t p) {
     if (!guest_ok(p, 304u)) return;
     gzero(p, 304u);
     gw32(p + 0u, 1u);          // DeviceType = HAL
-    gw32(p + 8u, 0x00020000u); // Caps
-    gw32(p + 28u, 0x001BBEF0u);
-    gw32(p + 32u, 0x000FCCF2u);
-    gw32(p + 36u, 0x07732191u);
-    gw32(p + 88u, 4096u);
-    gw32(p + 92u, 4096u);
-    gw32(p + 108u, 16u);
-    gw32(p + 196u, 0xFFFE0200u); // VS 2.0
-    gw32(p + 200u, 256u);
-    gw32(p + 204u, 0xFFFF0200u); // PS 2.0
-    gw32(p + 228u, 1u);          // NumSimultaneousRTs
+    gw32(p + 4u, 0u);          // AdapterOrdinal
+    gw32(p + 8u, 0x00020000u); // Caps = READ_SCANLINE
+    gw32(p + 12u, 0x60020000u);// Caps2
+    gw32(p + 16u, 0x000003A0u);// Caps3
+    gw32(p + 20u, 0x80000001u);// PresentationIntervals
+    gw32(p + 24u, 1u);         // CursorCaps
+    gw32(p + 28u, 0x001BBEF0u);// DevCaps
+    gw32(p + 32u, 0x000FCCF2u);// PrimitiveMiscCaps
+    gw32(p + 36u, 0x07732191u);// RasterCaps
+    gw32(p + 40u, 0x000000FFu);// ZCmpCaps
+    gw32(p + 44u, 0x00003FFFu);// SrcBlendCaps
+    gw32(p + 48u, 0x00003FFFu);// DestBlendCaps
+    gw32(p + 52u, 0x000000FFu);// AlphaCmpCaps
+    gw32(p + 56u, 0x00084208u);// ShadeCaps
+    gw32(p + 60u, 0x00014CC5u);// TextureCaps
+    gw32(p + 64u, 0x03030700u);// TextureFilterCaps
+    gw32(p + 68u, 0x03030700u);// CubeTextureFilterCaps
+    gw32(p + 72u, 0x03030700u);// VolumeTextureFilterCaps
+    gw32(p + 76u, 0x0000003Fu);// TextureAddressCaps
+    gw32(p + 80u, 0x0000003Fu);// VolumeTextureAddressCaps
+    gw32(p + 84u, 0x0000001Fu);// LineCaps
+    gw32(p + 88u, 4096u);      // MaxTextureWidth
+    gw32(p + 92u, 4096u);      // MaxTextureHeight
+    gw32(p + 96u, 512u);       // MaxVolumeExtent
+    gw32(p + 100u, 8192u);     // MaxTextureRepeat
+    gw32(p + 104u, 4096u);     // MaxTextureAspectRatio
+    gw32(p + 108u, 16u);       // MaxAnisotropy
+    gwf32(p + 112u, 1e10f);    // MaxVertexW
+    gwf32(p + 116u, -8192.0f); // GuardBandLeft
+    gwf32(p + 120u, -8192.0f); // GuardBandTop
+    gwf32(p + 124u, 8192.0f);  // GuardBandRight
+    gwf32(p + 128u, 8192.0f);  // GuardBandBottom
+    gwf32(p + 132u, 0.0f);     // ExtentsAdjust
+    gw32(p + 136u, 0x000001FFu);// StencilCaps
+    gw32(p + 140u, 0x00180008u);// FVFCaps (8 texcoords)
+    gw32(p + 144u, 0x03FFFFFFu);// TextureOpCaps
+    gw32(p + 148u, 8u);        // MaxTextureBlendStages
+    gw32(p + 152u, 8u);        // MaxSimultaneousTextures
+    gw32(p + 156u, 0x0000013Fu);// VertexProcessingCaps
+    gw32(p + 160u, 8u);        // MaxActiveLights
+    gw32(p + 164u, 6u);        // MaxUserClipPlanes
+    gw32(p + 168u, 4u);        // MaxVertexBlendMatrices
+    gw32(p + 172u, 256u);      // MaxVertexBlendMatrixIndex
+    gwf32(p + 176u, 64.0f);    // MaxPointSize
+    gw32(p + 180u, 1048576u);  // MaxPrimitiveCount
+    gw32(p + 184u, 1048576u);  // MaxVertexIndex
+    gw32(p + 188u, 16u);       // MaxStreams
+    gw32(p + 192u, 256u);      // MaxStreamStride
+    gw32(p + 196u, 0xFFFE0200u);// VertexShaderVersion (vs_2_0)
+    gw32(p + 200u, 256u);      // MaxVertexShaderConst
+    gw32(p + 204u, 0xFFFF0200u);// PixelShaderVersion (ps_2_0)
+    gwf32(p + 208u, 65535.0f); // PixelShader1xMaxValue
+    gw32(p + 212u, 0x00000051u);// DevCaps2
+    gwf32(p + 216u, 1.0f);
+    gwf32(p + 220u, 1.0f);
+    gw32(p + 228u, 1u);        // NumSimultaneousRTs
+    gw32(p + 232u, 0x03000300u);// StretchRectFilterCaps
+    gw32(p + 236u, 1u); gw32(p + 240u, 24u); gw32(p + 244u, 32u); gw32(p + 248u, 4u); // VS20Caps
+    gw32(p + 252u, 0x1Fu); gw32(p + 256u, 24u); gw32(p + 260u, 32u); gw32(p + 264u, 512u); // PS20Caps
+    gw32(p + 272u, 512u);      // MaxVShaderInstructionsExecuted
+    gw32(p + 276u, 512u);      // MaxPShaderInstructionsExecuted
+    gw32(p + 280u, 512u);      // MaxVertexShader30InstructionSlots
+    gw32(p + 284u, 512u);      // MaxPixelShader30InstructionSlots
 }
 
 static int d3d9_dispatch_impl(CpuState *c, uint32_t this_ptr, uint32_t slot);
@@ -442,6 +496,9 @@ static int g_d3d9_shader_draw_warned = 0;
 static int g_d3d9_draw_state_logs = 0;
 static int g_d3d9_tex_set_logs = 0;
 static int g_d3d9_surface_load_logs = 0;
+static int g_d3d9_tss_logs = 0;
+static int g_d3d9_shader_set_logs = 0;
+static uint8_t g_d3d9_draw_index_logged[64];
 static int g_d3d9_last_ds_valid = 0;
 static uint32_t g_d3d9_last_ds_vs = 0u, g_d3d9_last_ds_ps = 0u;
 static uint32_t g_d3d9_last_ds_tex = 0u, g_d3d9_last_ds_fmt = 0u;
@@ -697,6 +754,9 @@ static void d3d9_free_resources(void) {
     g_d3d9_draw_state_logs = 0;
     g_d3d9_tex_set_logs = 0;
     g_d3d9_surface_load_logs = 0;
+    g_d3d9_tss_logs = 0;
+    g_d3d9_shader_set_logs = 0;
+    memset(g_d3d9_draw_index_logged, 0, sizeof(g_d3d9_draw_index_logged));
     g_d3d9_last_ds_valid = 0;
     g_d3d9_last_ds_vs = 0u;
     g_d3d9_last_ds_ps = 0u;
@@ -2015,6 +2075,7 @@ typedef struct {
     uint32_t stage_sampler_state[16];
     uint32_t vs_sampler_mask;
     uint32_t ps_sampler_mask;
+    uint32_t vs_obj, ps_obj;
     TmnfMetalFixedPixel fixed_pixel;
     /* 0.16.10: render state parity for the Metal pass. */
     float fog_color[4];
@@ -2161,9 +2222,20 @@ static void d3d9_build_fixed_pixel(const D3D9DeviceState *d,
     for (uint32_t i = 0u; i < TMNF_FIXED_MAX_STAGES; i++) {
         int has_tex = (stage_tex && stage_tex[i] != 0u) ? 1 : 0;
         uint32_t raw_cop = d3d9_tss_get(d, i, 1u);
-        uint32_t def_cop = (i == 0u) ? (has_tex ? 4u : 2u) : 1u;
-        uint32_t cop = (raw_cop != 0xFFFFFFFFu) ? raw_cop : def_cop;
-        if (cop == 1u) break;
+        if (raw_cop == 1u) break; /* explicit D3DTOP_DISABLE */
+        int unset_cop = (raw_cop == 0xFFFFFFFFu) ? 1 : 0;
+        if (unset_cop && i > 0u && !has_tex) {
+            int later_tex = 0;
+            for (uint32_t j = i + 1u; j < TMNF_FIXED_MAX_STAGES; j++) {
+                if (stage_tex && stage_tex[j] != 0u) { later_tex = 1; break; }
+            }
+            if (!later_tex) break;
+        }
+        uint32_t cop;
+        if (!unset_cop) cop = raw_cop;
+        else if (i == 0u) cop = has_tex ? 4u : 2u;
+        else if (has_tex) cop = 4u;
+        else cop = 2u;
         uint32_t raw_ca1 = d3d9_tss_get(d, i, 2u);
         uint32_t raw_ca2 = d3d9_tss_get(d, i, 3u);
         uint32_t raw_aop = d3d9_tss_get(d, i, 4u);
@@ -2173,11 +2245,19 @@ static void d3d9_build_fixed_pixel(const D3D9DeviceState *d,
         TmnfMetalFixedStage *st = &out->stages[i];
         st->has_texture = (uint32_t)has_tex;
         st->color_op = cop;
-        st->color_arg1 = (raw_ca1 != 0xFFFFFFFFu) ? raw_ca1 : (has_tex ? 2u : 0u);
-        st->color_arg2 = (raw_ca2 != 0xFFFFFFFFu) ? raw_ca2 : 1u;
-        st->alpha_op = (raw_aop != 0xFFFFFFFFu) ? raw_aop : (i == 0u ? (has_tex ? 2u : 3u) : 1u);
-        st->alpha_arg1 = (raw_aa1 != 0xFFFFFFFFu) ? raw_aa1 : (has_tex ? 2u : 0u);
-        st->alpha_arg2 = (raw_aa2 != 0xFFFFFFFFu) ? raw_aa2 : 1u;
+        if (unset_cop && i > 0u && !has_tex) {
+            st->color_arg1 = 1u; /* CURRENT: pass-through */
+            st->color_arg2 = 1u;
+            st->alpha_op = 1u;
+            st->alpha_arg1 = 1u;
+            st->alpha_arg2 = 1u;
+        } else {
+            st->color_arg1 = (raw_ca1 != 0xFFFFFFFFu) ? raw_ca1 : (has_tex ? 2u : 0u);
+            st->color_arg2 = (raw_ca2 != 0xFFFFFFFFu) ? raw_ca2 : 1u;
+            st->alpha_op = (raw_aop != 0xFFFFFFFFu) ? raw_aop : (i == 0u ? (has_tex ? 2u : 3u) : 1u);
+            st->alpha_arg1 = (raw_aa1 != 0xFFFFFFFFu) ? raw_aa1 : (has_tex ? 2u : 0u);
+            st->alpha_arg2 = (raw_aa2 != 0xFFFFFFFFu) ? raw_aa2 : 1u;
+        }
         st->tci = (raw_tci != 0xFFFFFFFFu) ? (raw_tci & 7u) : i;
         count = i + 1u;
     }
@@ -2187,6 +2267,8 @@ static void d3d9_build_fixed_pixel(const D3D9DeviceState *d,
 static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
                               int use_up, uint32_t up_data, uint32_t up_stride) {
     memset(ctx, 0, sizeof(*ctx));
+    ctx->vs_obj = d->vs_obj;
+    ctx->ps_obj = d->ps_obj;
     D3D9Buffer *vb = d3d9_vb_from_obj(d->stream_vb[0]);
     uint32_t stride = use_up ? up_stride : d->stream_stride[0];
     if (stride == 0u && !vb && !use_up) stride = 0u;
@@ -2693,6 +2775,33 @@ static int d3d9_fetch_index(const D3D9IndexSource *is, uint32_t i, uint32_t *out
     return 1;
 }
 
+static void d3d9_log_draw_index(const D3D9DrawCtx *ctx, uint32_t idx, uint32_t verts) {
+    if (!ctx || idx >= 64u || g_d3d9_draw_index_logged[idx]) return;
+    g_d3d9_draw_index_logged[idx] = 1u;
+    char line[480];
+    int n = snprintf(line, sizeof(line),
+                     "D3D9 draw #%u: vs=0x%08X ps=0x%08X verts=%u stages=%u blend=0x%X",
+                     idx, ctx->vs_obj, ctx->ps_obj, verts,
+                     ctx->fixed_pixel.stage_count, ctx->blend_state);
+    for (uint32_t k = 0u; k < 3u && n > 0 && (size_t)n < sizeof(line) - 110u; k++) {
+        D3D9Texture *t = d3d9_tex_from_obj(ctx->stage_tex_obj[k]);
+        const char *nm = t && t->name[0] ? t->name : "-";
+        uint32_t w = t ? t->width : 0u, h = t ? t->height : 0u, fmt = t ? t->format : 0u;
+        if (k < ctx->fixed_pixel.stage_count) {
+            const TmnfMetalFixedStage *st = &ctx->fixed_pixel.stages[k];
+            n += snprintf(line + n, sizeof(line) - (size_t)n,
+                          " s%u=0x%08X \"%s\" %ux%u fmt=%u tss=(cop=%u ca1=0x%X ca2=0x%X aop=%u)",
+                          k, ctx->stage_tex_obj[k], nm, w, h, fmt,
+                          st->color_op, st->color_arg1, st->color_arg2, st->alpha_op);
+        } else {
+            n += snprintf(line + n, sizeof(line) - (size_t)n,
+                          " s%u=0x%08X \"%s\" %ux%u fmt=%u tss=off",
+                          k, ctx->stage_tex_obj[k], nm, w, h, fmt);
+        }
+    }
+    log_line("%s\n", line);
+}
+
 static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
                                 uint32_t prim_count, uint32_t start_vertex,
                                 int use_indices, const D3D9IndexSource *is,
@@ -2764,7 +2873,11 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
         emitted += 3u;
     }
     if (emitted > 0u) {
+        uint32_t draw_idx = g_d3d9_frame_draw_count;
         d3d9_append_frame_draw(&ctx, d, first, emitted, first_shader_float);
+        if (draw_idx < 64u && !g_d3d9_draw_index_logged[draw_idx]) {
+            d3d9_log_draw_index(&ctx, draw_idx, emitted);
+        }
         g_d3d9_draw_calls_total++;
         g_d3d9_vertices_total += emitted;
         if (ctx.use_shader) {
@@ -3230,6 +3343,10 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t usage = com_arg(c, 3), fmt = com_arg(c, 4), pool = com_arg(c, 5);
             uint32_t out = com_arg(c, 6);
             uint32_t obj = d3d9_create_texture_resource(w, h, lvls, usage, fmt, pool);
+            if (obj) {
+                const char *recent = tmnf_win32_last_read_image();
+                if (recent && recent[0]) tmnf_d3d9_set_texture_name(obj, recent);
+            }
             if (out) gw32(out, obj);
             if (obj && g_d3d9_textures_created <= 8u) {
                 log_line("D3D9 CreateTexture(%ux%u fmt=%u levels=%u) -> 0x%08X\n",
@@ -3577,7 +3694,12 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
         }
         case 67u: {
             uint32_t st = com_arg(c, 0), ty = com_arg(c, 1), val = com_arg(c, 2);
+            uint32_t old = (st < 8u && ty < 32u) ? d->tex_stage_state[st][ty] : 0xFFFFFFFFu;
             if (st < 8u && ty < 32u) d->tex_stage_state[st][ty] = val;
+            if (st <= 2u && old != val && g_d3d9_tss_logs < 64) {
+                g_d3d9_tss_logs++;
+                log_line("D3D9 SetTextureStageState stage=%u type=%u val=0x%X\n", st, ty, val);
+            }
             com_ret(c, 3u, 0u);
             return 1;
         }
@@ -3749,7 +3871,16 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             com_ret(c, 2u, obj ? 0u : 0x8007000Eu);
             return 1;
         }
-        case 92u: d->vs_obj = com_arg(c, 0); com_ret(c, 1u, 0u); return 1;
+        case 92u: {
+            uint32_t old = d->vs_obj;
+            d->vs_obj = com_arg(c, 0);
+            if (old != d->vs_obj && g_d3d9_shader_set_logs < 32) {
+                g_d3d9_shader_set_logs++;
+                log_line("D3D9 SetVertexShader vs=0x%08X\n", d->vs_obj);
+            }
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
         case 93u: { uint32_t out = com_arg(c, 0); if (out) gw32(out, d->vs_obj); com_ret(c, 1u, 0u); return 1; }
         case 94u: {
             uint32_t start = com_arg(c, 0), ptr = com_arg(c, 1), cnt = com_arg(c, 2);
@@ -3826,7 +3957,16 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
         }
         case 104u: d->ib_obj = com_arg(c, 0); com_ret(c, 1u, 0u); return 1;
         case 105u: { uint32_t out = com_arg(c, 0); if (out) gw32(out, d->ib_obj); com_ret(c, 1u, 0u); return 1; }
-        case 107u: d->ps_obj = com_arg(c, 0); com_ret(c, 1u, 0u); return 1;
+        case 107u: {
+            uint32_t old = d->ps_obj;
+            d->ps_obj = com_arg(c, 0);
+            if (old != d->ps_obj && g_d3d9_shader_set_logs < 32) {
+                g_d3d9_shader_set_logs++;
+                log_line("D3D9 SetPixelShader ps=0x%08X\n", d->ps_obj);
+            }
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
         case 108u: { uint32_t out = com_arg(c, 0); if (out) gw32(out, d->ps_obj); com_ret(c, 1u, 0u); return 1; }
         case 109u: {
             uint32_t start = com_arg(c, 0), ptr = com_arg(c, 1), cnt = com_arg(c, 2);
@@ -5331,6 +5471,174 @@ done:
                  p_bg[0], p_bg[1], p_bg[2], p_bg[3],
                  p_font[0], p_font[1], p_font[2], p_font[3],
                  p_tss[0], p_tss[1], p_tss[2], p_tss[3], stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.16.12: D3DCAPS9 parity and multi-stage fixed pixel self-test. Checks
+ * MaxTextureBlendStages/MaxSimultaneousTextures/TextureOpCaps, then binds three
+ * textures (stages 0..2) with only stage 0's TSS set and requires the draw to
+ * combine all three (white * gray * gray = 64). Also exercises the TSS and
+ * per-draw log lines (checked by the XCTest log capture). */
+int tmnf_d3d9_multistage_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 multistage self-test FAIL: no guest memory");
+        return 0;
+    }
+    int setup_ok = 0, caps_ok = 0, stage_count_ok = 0, pixel_ok = 0, pass = 0;
+    uint8_t p_center[4] = {0,0,0,0};
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[16];
+    uint32_t outDev = 0x00310000u, pp = 0x00311000u;
+    uint32_t outTex = 0x00310050u, lockedRect = 0x00310060u;
+    uint32_t outVDecl = 0x00310010u, outShader = 0x00310020u;
+    uint32_t caps = 0x00330000u;
+    gzero(0x00310000u, 0x800u);
+    gzero(caps, 304u);
+    gw32(pp + 0u, 64u);
+    gw32(pp + 4u, 64u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    stage = "Caps";
+    memset(a, 0, sizeof(a)); a[0] = caps;
+    (void)d3d9_st_call(dev, 7u, a, 1);
+    caps_ok = (gr32(caps + 144u) != 0u && gr32(caps + 148u) == 8u &&
+               gr32(caps + 152u) == 8u && gr32(caps + 196u) == 0xFFFE0200u &&
+               gr32(caps + 204u) == 0xFFFF0200u) ? 1 : 0;
+
+    uint32_t tex[3] = { 0u, 0u, 0u };
+    uint32_t fill[3] = { 0xFFFFFFFFu, 0xFF808080u, 0xFF808080u };
+    for (int i = 0; i < 3; i++) {
+        stage = "CreateTexture";
+        memset(a, 0, sizeof(a));
+        a[0] = 2u; a[1] = 2u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = outTex; a[7] = 0u;
+        (void)d3d9_st_call(dev, 23u, a, 8);
+        tex[i] = gr32(outTex);
+        if (!tex[i]) goto done;
+        memset(a, 0, sizeof(a));
+        a[0] = 0u; a[1] = lockedRect; a[2] = 0u; a[3] = 0u;
+        (void)d3d9_st_call(tex[i], 19u, a, 4);
+        uint32_t bits = gr32(lockedRect + 4u);
+        if (!bits) goto done;
+        for (uint32_t k = 0u; k < 4u; k++) gw32(bits + k * 4u, fill[i]);
+        a[0] = 0u; (void)d3d9_st_call(tex[i], 20u, a, 1);
+    }
+
+    stage = "VertexDeclaration";
+    uint32_t pe = 0x00320000u;
+    gzero(pe, 24u);
+    gw8(pe + 2u, 0u); gw8(pe + 4u, 1u); gw8(pe + 5u, 0u); gw8(pe + 6u, 0u); gw8(pe + 7u, 0u);
+    gw8(pe + 10u, 8u); gw8(pe + 12u, 1u); gw8(pe + 13u, 0u); gw8(pe + 14u, 5u); gw8(pe + 15u, 0u);
+    gw8(pe + 16u, 0xFFu); gw8(pe + 20u, 17u);
+    memset(a, 0, sizeof(a)); a[0] = pe; a[1] = outVDecl;
+    (void)d3d9_st_call(dev, 86u, a, 2);
+    uint32_t vdecl = gr32(outVDecl);
+    if (vdecl) {
+        memset(a, 0, sizeof(a)); a[0] = vdecl;
+        (void)d3d9_st_call(dev, 87u, a, 1);
+    }
+
+    stage = "Shader";
+    static uint32_t host_tokens[8192];
+    uint32_t ntok = 0u;
+    char elog[256];
+    elog[0] = '\0';
+    static const char vs_asm[] =
+        "vs_2_0\n"
+        "dcl_position v0\n"
+        "dcl_texcoord0 v1\n"
+        "mov oPos, v0\n"
+        "mov oT0, v1\n";
+    int compile_ok = tmnf_d3dx_assemble_shader(vs_asm, (uint32_t)strlen(vs_asm),
+                                               host_tokens, 8192u, &ntok, elog, sizeof(elog));
+    uint32_t tok_ptr = 0x00322000u;
+    gw32(outShader, 0u);
+    if (!compile_ok || ntok == 0u || !guest_ok(tok_ptr, ntok * 4u)) goto done;
+    for (uint32_t i = 0u; i < ntok; i++) gw32(tok_ptr + i * 4u, host_tokens[i]);
+    memset(a, 0, sizeof(a)); a[0] = tok_ptr; a[1] = outShader;
+    (void)d3d9_st_call(dev, 91u, a, 2);
+    uint32_t vs_obj = gr32(outShader);
+    if (!vs_obj) goto done;
+    memset(a, 0, sizeof(a)); a[0] = vs_obj;
+    (void)d3d9_st_call(dev, 92u, a, 1);
+    setup_ok = 1;
+
+    stage = "TextureState";
+    for (uint32_t st = 0u; st < 3u; st++) {
+        static const struct { uint32_t type, value; } kSamp[] = {
+            { 1u, 3u }, { 2u, 3u }, { 5u, 1u }, { 6u, 1u },
+        };
+        for (size_t i = 0u; i < sizeof(kSamp) / sizeof(kSamp[0]); i++) {
+            memset(a, 0, sizeof(a));
+            a[0] = st; a[1] = kSamp[i].type; a[2] = kSamp[i].value;
+            (void)d3d9_st_call(dev, 69u, a, 3);
+        }
+    }
+    /* Stage 0 TSS only: stages 1 and 2 rely on the bound-texture default. */
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 1u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 2u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 4u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 5u; a[2] = 2u; (void)d3d9_st_call(dev, 67u, a, 3);
+    for (uint32_t st = 0u; st < 3u; st++) {
+        memset(a, 0, sizeof(a)); a[0] = st; a[1] = tex[st];
+        (void)d3d9_st_call(dev, 65u, a, 2);
+    }
+
+    stage = "Geometry";
+    uint32_t vbuf = 0x00321000u;
+    static const float verts[3][4] = {
+        { -0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.5f, -0.5f, 0.25f, 0.25f },
+        {  0.0f,  0.5f, 0.25f, 0.25f },
+    };
+    for (int v = 0; v < 3; v++)
+        for (int k = 0; k < 4; k++) gwf32(vbuf + (uint32_t)(v * 4 + k) * 4u, verts[v][k]);
+    uint32_t vp = 0x00310200u;
+    gzero(vp, 24u);
+    gw32(vp + 0u, 0u); gw32(vp + 4u, 0u);
+    gw32(vp + 8u, 64u); gw32(vp + 12u, 64u);
+    gwf32(vp + 16u, 0.0f); gwf32(vp + 20u, 1.0f);
+    memset(a, 0, sizeof(a)); a[0] = vp; (void)d3d9_st_call(dev, 47u, a, 1);
+    memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);
+
+    stage = "Draw";
+    d3d9_draw_up_colour(dev, vbuf, 16u, 0xFFFFFFFFu);
+    stage_count_ok = (g_d3d9_frame_draw_count > 0u &&
+                      g_d3d9_frame_draws[0].fixed_pixel.stage_count == 3u) ? 1 : 0;
+    if (!d3d9_present_capture_center(dev, p_center)) goto done;
+    pixel_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 64, 64, 64, 255) ? 1 : 0;
+    pass = (setup_ok && caps_ok && stage_count_ok && pixel_ok) ? 1 : 0;
+done:
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 multistage self-test %s: setup_ok=%d caps_ok=%d stage_count_ok=%d "
+                 "pixel_ok=%d center=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, caps_ok, stage_count_ok, pixel_ok,
+                 p_center[0], p_center[1], p_center[2], p_center[3], stage);
     }
     d3d9_reset_state();
     if (temp) {

@@ -12,6 +12,10 @@ typedef struct TmnfWin32Stats {
 } TmnfWin32Stats;
 
 void tmnf_win32_reset(const char *game_root);
+/* 0.16.12: basename of the last image file (.tga/.dds/.bmp/.png/.jpg) the
+ * game opened for reading, used to name textures created through D3DX from
+ * memory so draw logs show the file each texture came from. */
+const char *tmnf_win32_last_read_image(void);
 void tmnf_win32_set_image_base(uint32_t image_base);
 void tmnf_win32_set_log(char *buf, size_t cap);
 /* Recomputed log length after TMNFCore writes the startup log directly. */
