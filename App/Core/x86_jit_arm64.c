@@ -382,6 +382,8 @@ static struct {
     TmnfJitArm64Stats stats;
 } J;
 
+static int g_user_enabled = 1; /* persisted user toggle (diagnostics) */
+
 /* Optional trace hook (set from the app) so a frozen run's saved log shows
  * the last JIT step reached. Capped so it never floods the log. The most
  * recent lines always stay in a ring so a bad exit can dump them. */
@@ -541,7 +543,7 @@ static int jit_init(void) {
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
-    J.enabled = 1;
+    J.enabled = g_user_enabled;
     J.cur_chunk = -1;
 #if X86_JIT_IOS_TRUE_DEVICE
     /* iOS 26 TXM/SPTM (AetherPS4/MeloNX flow): the debugger allocates and
@@ -611,7 +613,7 @@ static int jit_init(void) {
 }
 
 int x86_jit_arm64_available(void) { return J.available && !J.force_unavailable; }
-void x86_jit_arm64_set_enabled(int enabled) { J.enabled = enabled ? 1 : 0; }
+void x86_jit_arm64_set_enabled(int enabled) { g_user_enabled = enabled ? 1 : 0; J.enabled = g_user_enabled; }
 int x86_jit_arm64_enabled(void) { return J.enabled && x86_jit_arm64_available(); }
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out) { if (out) *out = J.stats; }
 void x86_jit_arm64_flush(void) { jit_flush_internal(); }
