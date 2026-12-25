@@ -225,7 +225,7 @@ static int x86_jit_os_allows_exec(void) { return 1; }
 
 static void *x86_jit_os_alloc(size_t len) {
     g_os_mapjit = 0;
-    if (!x86_jit_os_allows_exec()) return NULL;
+    if (!x86_jit_os_allows_exec()) { jit_trace("init no debugger", 0, 0); return NULL; }
 
 #if X86_JIT_APPLE_WRITE_PROTECT && defined(__arm64__) && defined(MAP_JIT)
     if (pthread_jit_write_protect_supported_np()) {
@@ -440,10 +440,19 @@ static int jit_chunk_seal(void) {
 }
 
 static int jit_init(void) {
-    if (J.inited) return J.available;
+    if (J.inited) {
+        if (J.available) return 1;
+        /* The first attempt (for example before the user attached the JIT
+         * script) failed: allow a later x86_init to retry. */
+        J.inited = 0;
+        J.nchunks = 0;
+        J.cur_chunk = -1;
+        J.chunk_used = 0;
+        J.chunk_rx = 0;
+    }
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 5, 0); /* 5 = StikJIT iOS 26 prepare protocol */
+    jit_trace("init build", 6, 0); /* 6 = StikJIT prepare + retryable init */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
