@@ -6796,7 +6796,7 @@ int tmnf_d3d9_midframe_clear_self_test(char *log, size_t log_cap) {
     if (dev != D3D9_DEV_OBJ) goto done;
 
     stage = "States";
-    memset(a, 0, sizeof(a)); a[0] = 89u; a[1] = 0x042u; (void)d3d9_st_call(dev, 57u, a, 2); /* SetFVF XYZ|DIFFUSE */
+    memset(a, 0, sizeof(a)); a[0] = 0x042u; (void)d3d9_st_call(dev, 89u, a, 1); /* SetFVF XYZ|DIFFUSE */
     memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);   /* CULLNONE */
     memset(a, 0, sizeof(a)); a[0] = 7u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);    /* ZENABLE */
     memset(a, 0, sizeof(a)); a[0] = 14u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);   /* ZWRITE */
