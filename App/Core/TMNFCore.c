@@ -6,6 +6,7 @@
 #include "TMNFWin32.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
+#include "x86_jit_arm64.h"
 #include "x86_mem.h"
 
 #include <math.h>
@@ -566,6 +567,12 @@ static void startup_log_stop(const CpuState *c, uint64_t start_insn, uint32_t st
     } else {
         startup_log_append("[game] stop: stop=%u eip=0x%08X instructions=%llu\n",
                            stop, c->eip, (unsigned long long)(c->insn_count - start_insn));
+        if (stop == STOP_UNIMPL) {
+            startup_log_append("[game] unimpl opcode=0x%X prefix=%u last_eip=0x%08X\n",
+                               c->unimpl_opcode, c->unimpl_prefix, c->last_eip);
+            startup_log_append_code(c->eip);
+            x86_jit_arm64_trace_bad_fetch(c->eip, c->last_eip);
+        }
     }
 }
 

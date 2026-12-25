@@ -3872,7 +3872,7 @@ static int fuzz_gen(uint8_t *p, int cap) {
     int n = 0;
     int cnt = 8 + (int)(fz() % 24u);
     for (int i = 0; i < cnt && n + 40 < cap; i++) {
-        uint32_t k = fz() % 30u;
+        uint32_t k = fz() % 32u;
         int a = fzr(), b = fzr();
         uint8_t modrm = (uint8_t)(0xC0 | (b << 3) | a);
         uint32_t imm = fz();
@@ -3911,6 +3911,9 @@ static int fuzz_gen(uint8_t *p, int cap) {
             case 27: p[n++] = 0xF7; p[n++] = (uint8_t)(0xC0 | ((2u + (fz() % 2u)) << 3) | (uint32_t)a); break;
             case 28: p[n++] = (uint8_t)(0xB0 + a); p[n++] = (uint8_t)fz(); break;
             case 29: p[n++] = 0x99; break; /* cdq */
+            case 30: p[n++] = (uint8_t)(0x70 + (fz() % 16u)); p[n++] = 0x00; break; /* jcc +0 */
+            case 31: p[n++] = 0x0F; p[n++] = (uint8_t)(0x80 + (fz() % 16u));
+                     p[n++] = 0; p[n++] = 0; p[n++] = 0; p[n++] = 0; break;      /* jcc rel32 +0 */
         }
     }
     p[n++] = 0xF4;
