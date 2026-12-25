@@ -4438,17 +4438,21 @@ static int d3d9_present_capture_center(uint32_t dev, uint8_t out[4]) {
     return 1;
 }
 
-static int d3d9_fixed_pixel_test_once(uint32_t dev, uint32_t vbuf, uint32_t outColor) {
+static int d3d9_draw_up_colour(uint32_t dev, uint32_t vbuf, uint32_t stride, uint32_t outColor) {
     uint32_t a[8];
     memset(a, 0, sizeof(a));
     a[0] = 1u; a[1] = 0u; a[2] = 1u; a[3] = outColor; a[4] = 0x3F800000u; a[5] = 0u;
     (void)d3d9_st_call(dev, 43u, a, 6);
     (void)d3d9_st_call(dev, 41u, NULL, 0);
     memset(a, 0, sizeof(a));
-    a[0] = 4u; a[1] = 1u; a[2] = vbuf; a[3] = 16u;
+    a[0] = 4u; a[1] = 1u; a[2] = vbuf; a[3] = stride;
     (void)d3d9_st_call(dev, 83u, a, 4);
     (void)d3d9_st_call(dev, 42u, NULL, 0);
     return 1;
+}
+
+static int d3d9_fixed_pixel_test_once(uint32_t dev, uint32_t vbuf, uint32_t outColor) {
+    return d3d9_draw_up_colour(dev, vbuf, 16u, outColor);
 }
 
 int tmnf_d3d9_fixed_pixel_self_test(char *log, size_t log_cap) {
@@ -5071,7 +5075,7 @@ int tmnf_d3d9_pixel_shader_self_test(char *log, size_t log_cap) {
     memset(a, 0, sizeof(a)); a[0] = ps_sample; (void)d3d9_st_call(dev, 107u, a, 1);
     memset(a, 0, sizeof(a)); a[0] = 15u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);
     memset(a, 0, sizeof(a)); a[0] = 28u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);
-    d3d9_fixed_pixel_test_once(dev, vbuf, 0xFF000000u);
+    d3d9_draw_up_colour(dev, vbuf, 24u, 0xFF000000u);
     setup_ok = 1;
     if (!d3d9_present_capture_center(dev, p_uv1)) goto done;
     uv1_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 0, 255, 255) ? 1 : 0;
@@ -5079,7 +5083,7 @@ int tmnf_d3d9_pixel_shader_self_test(char *log, size_t log_cap) {
     stage = "DrawFog";
     memset(a, 0, sizeof(a)); a[0] = 28u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);
     memset(a, 0, sizeof(a)); a[0] = 34u; a[1] = 0xFFFF0000u; (void)d3d9_st_call(dev, 57u, a, 2);
-    d3d9_fixed_pixel_test_once(dev, vbuf, 0xFF000000u);
+    d3d9_draw_up_colour(dev, vbuf, 24u, 0xFF000000u);
     if (!d3d9_present_capture_center(dev, p_fog)) goto done;
     fog_ok = (p_fog[0] >= 183u && p_fog[0] <= 199u && p_fog[1] <= 16u &&
               p_fog[2] >= 56u && p_fog[2] <= 72u && p_fog[3] >= 240u) ? 1 : 0;
@@ -5090,13 +5094,13 @@ int tmnf_d3d9_pixel_shader_self_test(char *log, size_t log_cap) {
     memset(a, 0, sizeof(a)); a[0] = 15u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);
     memset(a, 0, sizeof(a)); a[0] = 24u; a[1] = 128u; (void)d3d9_st_call(dev, 57u, a, 2);
     memset(a, 0, sizeof(a)); a[0] = 25u; a[1] = 5u; (void)d3d9_st_call(dev, 57u, a, 2);
-    d3d9_fixed_pixel_test_once(dev, vbuf, 0xFF000000u);
+    d3d9_draw_up_colour(dev, vbuf, 24u, 0xFF000000u);
     if (!d3d9_present_capture_center(dev, p_discard)) goto done;
     discard_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 0, 0, 255) ? 1 : 0;
 
     stage = "DrawAlphaPass";
     memset(a, 0, sizeof(a)); a[0] = 25u; a[1] = 2u; (void)d3d9_st_call(dev, 57u, a, 2);
-    d3d9_fixed_pixel_test_once(dev, vbuf, 0xFF000000u);
+    d3d9_draw_up_colour(dev, vbuf, 24u, 0xFF000000u);
     if (!d3d9_present_capture_center(dev, p_pass)) goto done;
     alpha_pass_ok = (p_pass[0] >= 240u && p_pass[1] <= 16u && p_pass[2] <= 16u &&
                      p_pass[3] >= 56u && p_pass[3] <= 72u) ? 1 : 0;
