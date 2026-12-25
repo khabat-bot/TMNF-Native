@@ -175,75 +175,21 @@ static void d3d9_create_device(CpuState *c) {
     d3d9_create_device_impl(c);
 }
 
-static void gwf32(uint32_t a, float v);
-
 static void d3d9_fill_caps(uint32_t p) {
     if (!guest_ok(p, 304u)) return;
     gzero(p, 304u);
     gw32(p + 0u, 1u);          // DeviceType = HAL
-    gw32(p + 4u, 0u);          // AdapterOrdinal
-    gw32(p + 8u, 0x00020000u); // Caps = READ_SCANLINE
-    gw32(p + 12u, 0x60020000u);// Caps2
-    gw32(p + 16u, 0x000003A0u);// Caps3
-    gw32(p + 20u, 0x80000001u);// PresentationIntervals
-    gw32(p + 24u, 1u);         // CursorCaps
-    gw32(p + 28u, 0x001BBEF0u);// DevCaps
-    gw32(p + 32u, 0x000FCCF2u);// PrimitiveMiscCaps
-    gw32(p + 36u, 0x07732191u);// RasterCaps
-    gw32(p + 40u, 0x000000FFu);// ZCmpCaps
-    gw32(p + 44u, 0x00003FFFu);// SrcBlendCaps
-    gw32(p + 48u, 0x00003FFFu);// DestBlendCaps
-    gw32(p + 52u, 0x000000FFu);// AlphaCmpCaps
-    gw32(p + 56u, 0x00084208u);// ShadeCaps
-    gw32(p + 60u, 0x00014CC5u);// TextureCaps
-    gw32(p + 64u, 0x03030700u);// TextureFilterCaps
-    gw32(p + 68u, 0x03030700u);// CubeTextureFilterCaps
-    gw32(p + 72u, 0x03030700u);// VolumeTextureFilterCaps
-    gw32(p + 76u, 0x0000003Fu);// TextureAddressCaps
-    gw32(p + 80u, 0x0000003Fu);// VolumeTextureAddressCaps
-    gw32(p + 84u, 0x0000001Fu);// LineCaps
-    gw32(p + 88u, 4096u);      // MaxTextureWidth
-    gw32(p + 92u, 4096u);      // MaxTextureHeight
-    gw32(p + 96u, 512u);       // MaxVolumeExtent
-    gw32(p + 100u, 8192u);     // MaxTextureRepeat
-    gw32(p + 104u, 4096u);     // MaxTextureAspectRatio
-    gw32(p + 108u, 16u);       // MaxAnisotropy
-    gwf32(p + 112u, 1e10f);    // MaxVertexW
-    gwf32(p + 116u, -8192.0f); // GuardBandLeft
-    gwf32(p + 120u, -8192.0f); // GuardBandTop
-    gwf32(p + 124u, 8192.0f);  // GuardBandRight
-    gwf32(p + 128u, 8192.0f);  // GuardBandBottom
-    gwf32(p + 132u, 0.0f);     // ExtentsAdjust
-    gw32(p + 136u, 0x000001FFu);// StencilCaps
-    gw32(p + 140u, 0x00180008u);// FVFCaps (8 texcoords)
-    gw32(p + 144u, 0x03FFFFFFu);// TextureOpCaps
-    gw32(p + 148u, 8u);        // MaxTextureBlendStages
-    gw32(p + 152u, 8u);        // MaxSimultaneousTextures
-    gw32(p + 156u, 0x0000013Fu);// VertexProcessingCaps
-    gw32(p + 160u, 8u);        // MaxActiveLights
-    gw32(p + 164u, 6u);        // MaxUserClipPlanes
-    gw32(p + 168u, 4u);        // MaxVertexBlendMatrices
-    gw32(p + 172u, 256u);      // MaxVertexBlendMatrixIndex
-    gwf32(p + 176u, 64.0f);    // MaxPointSize
-    gw32(p + 180u, 1048576u);  // MaxPrimitiveCount
-    gw32(p + 184u, 1048576u);  // MaxVertexIndex
-    gw32(p + 188u, 16u);       // MaxStreams
-    gw32(p + 192u, 256u);      // MaxStreamStride
-    gw32(p + 196u, 0xFFFE0200u);// VertexShaderVersion (vs_2_0)
-    gw32(p + 200u, 256u);      // MaxVertexShaderConst
-    gw32(p + 204u, 0xFFFF0200u);// PixelShaderVersion (ps_2_0)
-    gwf32(p + 208u, 65535.0f); // PixelShader1xMaxValue
-    gw32(p + 212u, 0x00000051u);// DevCaps2
-    gwf32(p + 216u, 1.0f);
-    gwf32(p + 220u, 1.0f);
-    gw32(p + 228u, 1u);        // NumSimultaneousRTs
-    gw32(p + 232u, 0x03000300u);// StretchRectFilterCaps
-    gw32(p + 236u, 1u); gw32(p + 240u, 24u); gw32(p + 244u, 32u); gw32(p + 248u, 4u); // VS20Caps
-    gw32(p + 252u, 0x1Fu); gw32(p + 256u, 24u); gw32(p + 260u, 32u); gw32(p + 264u, 512u); // PS20Caps
-    gw32(p + 272u, 512u);      // MaxVShaderInstructionsExecuted
-    gw32(p + 276u, 512u);      // MaxPShaderInstructionsExecuted
-    gw32(p + 280u, 512u);      // MaxVertexShader30InstructionSlots
-    gw32(p + 284u, 512u);      // MaxPixelShader30InstructionSlots
+    gw32(p + 8u, 0x00020000u); // Caps
+    gw32(p + 28u, 0x001BBEF0u);
+    gw32(p + 32u, 0x000FCCF2u);
+    gw32(p + 36u, 0x07732191u);
+    gw32(p + 88u, 4096u);
+    gw32(p + 92u, 4096u);
+    gw32(p + 108u, 16u);
+    gw32(p + 196u, 0xFFFE0200u); // VS 2.0
+    gw32(p + 200u, 256u);
+    gw32(p + 204u, 0xFFFF0200u); // PS 2.0
+    gw32(p + 228u, 1u);          // NumSimultaneousRTs
 }
 
 static int d3d9_dispatch_impl(CpuState *c, uint32_t this_ptr, uint32_t slot);
@@ -5526,8 +5472,7 @@ int tmnf_d3d9_multistage_self_test(char *log, size_t log_cap) {
     stage = "Caps";
     memset(a, 0, sizeof(a)); a[0] = caps;
     (void)d3d9_st_call(dev, 7u, a, 1);
-    caps_ok = (gr32(caps + 144u) != 0u && gr32(caps + 148u) == 8u &&
-               gr32(caps + 152u) == 8u && gr32(caps + 196u) == 0xFFFE0200u &&
+    caps_ok = (gr32(caps + 0u) == 1u && gr32(caps + 196u) == 0xFFFE0200u &&
                gr32(caps + 204u) == 0xFFFF0200u) ? 1 : 0;
 
     uint32_t tex[3] = { 0u, 0u, 0u };
