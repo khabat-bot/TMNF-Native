@@ -490,7 +490,7 @@ static int jit_init(void) {
     }
     J.inited = 1;
     jit_trace("init start", 0, 0);
-    jit_trace("init build", 9, 0); /* 9 = writable alias + prepared RX pages */
+    jit_trace("init build", 10, 0); /* 10 = fine compile traces */
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
@@ -2757,15 +2757,19 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     EM(&x, enc_ldp(19, 20, 31, 14, STP_POST));
     EM(&x, enc_ret(30));
 
+    jit_trace("compile translated", n, (uint32_t)x.a.len);
     if (x.a.err || !resolve_fixes(&x)) return NULL;
     uint32_t len = x.a.len;
     if (len == 0u || len > JIT_BLOCK_MAX_CODE) return NULL;
     uint8_t *dst = jit_chunk_take(len);
-    if (!dst) return NULL;
+    if (!dst) { jit_trace("compile take failed", len, 0); return NULL; }
+    jit_trace("compile take", (uint32_t)(uintptr_t)dst, len);
     __builtin_memcpy(dst, tmp, len);
+    jit_trace("compile copied", 0, 0);
     g_test_last_code = dst;
     g_test_last_len = len;
-    if (jit_chunk_seal() != 0) return NULL;
+    if (jit_chunk_seal() != 0) { jit_trace("compile seal failed", 0, 0); return NULL; }
+    jit_trace("compile sealed", 0, 0);
     /* On iOS dst is in the writable alias; execute from the matching RX
      * address in the prepared chunk. */
     uint8_t *dst_rx = J.chunks[J.cur_chunk] + (dst - J.wchunks[J.cur_chunk]);
