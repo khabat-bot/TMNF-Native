@@ -22,7 +22,7 @@ uint32_t x86_run(uint32_t max_steps);
 
 #define TMNF_SELF_TEST_CODE_ADDR  0x00401000u
 #define TMNF_SELF_TEST_STACK_TOP  0x003FF000u
-#define TMNF_SELF_TEST_MEMORY     (256u * 1024u * 1024u)
+#define TMNF_SELF_TEST_MEMORY     (512u * 1024u * 1024u)
 #define TMNF_PE_TEST_LOAD_BASE    0x00500000u
 
 uint8_t *g_tmnf_guest_base = NULL;
@@ -76,13 +76,18 @@ uint64_t tmnf_core_elapsed_ms(void) {
 
 static uint8_t *ensure_test_memory(void) {
     if (!g_test_memory) {
-        const uint32_t sizes[4] = {
+        /* 0.16.33: the browser port gives the guest 1 GB and the phone log
+         * showed frame 0 already spending 223 MB of the guest heap on the
+         * skin/resource scan. Use a 512 MB guest (479 MB heap window); fall
+         * back to 256 MB if the device cannot allocate it. */
+        const uint32_t sizes[5] = {
             TMNF_SELF_TEST_MEMORY,
+            256u * 1024u * 1024u,
             128u * 1024u * 1024u,
             64u * 1024u * 1024u,
             32u * 1024u * 1024u
         };
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             uint8_t *p = (uint8_t *)calloc(1u, sizes[i]);
             if (p) {
                 g_test_memory = p;

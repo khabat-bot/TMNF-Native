@@ -373,7 +373,7 @@ typedef struct JitBlock {
 #define JIT_BLOCK_SLOTS       8192
 #define JIT_TABLE_SIZE        4096u
 #define JIT_HOT_SLOTS         2048u
-#define JIT_MAX_GUEST_PAGES   65538u   /* 256 MB guest / 4 KB + 2 */
+#define JIT_MAX_GUEST_PAGES   131074u  /* 512 MB guest / 4 KB + 2 */
 #define JIT_BLOCK_MAX_CODE    4096u
 #define JIT_BLOCK_MAX_INSNS   64u
 #define JIT_FRAME_SIZE        112u

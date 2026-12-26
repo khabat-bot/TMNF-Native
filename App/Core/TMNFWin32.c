@@ -30,13 +30,13 @@
 #define WIN32_MAX_MODULES 32
 /* 0.16.32: the browser port reserves 0x02000000..0x06000000 for its HLE
  * small-object slab; the native core never executes those slab handlers, so
- * the guest heap starts there instead. Ending one MB below the guest memory
- * top (matching the browser port's HEAP_END) gives the 256 MB guest a 223 MB
- * heap window instead of 144 MB: the phone's frame-0 skin scan reached
- * 0x0EFF64C0 with freeblocks=1 (live memory, not fragmentation) and
- * OnProgramMemoryDepletion fired at 0x0090C064. */
+ * the guest heap starts there instead. 0.16.33: the phone log with a 223 MB
+ * window still filled it completely during frame 0 (cursor 0x0FEF7F00,
+ * freeblocks=1) and faulted at 0x0090C064. The guest memory is now 512 MB
+ * (matching the browser port's larger budget) and the heap ends one MB below
+ * the guest memory top, giving a 479 MB heap window. */
 #define WIN32_HEAP_START 0x02000000u
-#define WIN32_HEAP_END   0x0FF00000u
+#define WIN32_HEAP_END   0x1FF00000u
 /* 0.16.32: read-only installed game files report this fixed 2008-04-16
  * FILETIME, the same value the browser port returns, so the game's
  * Config\checksum.txt cache stays valid when the files were copied or
@@ -136,6 +136,9 @@ static WinHeapFreeBlock *g_heap_free = NULL;
 static int g_heap_free_count = 0;
 static int g_heap_free_cap = 0;
 static int g_heap_fail_logs = 0;
+static uint64_t g_heap_allocs = 0u, g_heap_frees = 0u;
+static uint64_t g_heap_alloc_bytes = 0u, g_heap_free_bytes = 0u;
+static uint64_t g_heap_read_bytes = 0u;
 /* 0.16.17: heap blocks are zeroed on every allocation, even without
  * HEAP_ZERO_MEMORY. The old bump arena always handed out zeroed memory (guest
  * memory is cleared at run start and never reused); reusing a freed block
@@ -607,7 +610,7 @@ static int win_global_memory_status(CpuState *c) {
     uint32_t p = arg(c, 0);
     gzero(p, 32u);
     uint32_t total = g_tmnf_guest_size;
-    uint32_t avail = g_tmnf_guest_size > WIN32_HEAP_START ? g_tmnf_guest_size - g_heap_next : 0u;
+    uint32_t avail = tmnf_win32_heap_available();
     if (avail < 16u * 1024u * 1024u) avail = 16u * 1024u * 1024u;
     gw32(p + 0u, 32u); gw32(p + 4u, 1u);
     gw32(p + 8u, total); gw32(p + 12u, avail);
@@ -620,7 +623,7 @@ static int win_global_memory_status_ex(CpuState *c) {
     if (!gw_valid(p, 64u)) return win_ret(c, 1u, 0u);
     gzero(p, 64u);
     uint64_t total = (uint64_t)g_tmnf_guest_size;
-    uint64_t avail = g_tmnf_guest_size > WIN32_HEAP_START ? (uint64_t)(g_tmnf_guest_size - g_heap_next) : 0u;
+    uint64_t avail = (uint64_t)tmnf_win32_heap_available();
     if (avail < 16ULL * 1024ULL * 1024ULL) avail = 16ULL * 1024ULL * 1024ULL;
     gw32(p + 0u, 64u); gw32(p + 4u, 1u);
     gw64(p + 8u, total); gw64(p + 16u, avail);
@@ -677,6 +680,28 @@ static void heap_log_full(uint32_t size, uint32_t limit) {
     for (int i = 0; i < g_heap_free_count; i++) avail += g_heap_free[i].total;
     log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d maxfree=%u avail=%u\n",
                size, g_heap_next, limit, g_heap_free_count, maxfree, avail);
+    /* 0.16.33: also report what the heap holds so a phone log says whether
+     * frame 0 is retaining many blocks or one huge buffer. */
+    uint32_t hdr = WIN32_HEAP_START;
+    uint32_t liveblocks = 0u, livebytes = 0u, largest = 0u;
+    while (hdr + 16u <= g_heap_next) {
+        uint32_t total = gr32(hdr + 8u);
+        if (total < 32u || total > g_heap_next - hdr) break;
+        if (gr32(hdr + 4u) == WIN32_HEAP_MAGIC) {
+            uint32_t req = gr32(hdr);
+            liveblocks++;
+            livebytes += req;
+            if (req > largest) largest = req;
+        }
+        hdr += total;
+    }
+    log_append("Win32 heap stats: liveblocks=%u live=%u largest=%u allocs=%llu frees=%llu "
+               "allocMB=%llu freeMB=%llu readMB=%llu\n",
+               liveblocks, livebytes, largest, (unsigned long long)g_heap_allocs,
+               (unsigned long long)g_heap_frees,
+               (unsigned long long)(g_heap_alloc_bytes >> 20),
+               (unsigned long long)(g_heap_free_bytes >> 20),
+               (unsigned long long)(g_heap_read_bytes >> 20));
 }
 
 static uint32_t heap_alloc_size(uint32_t size, int zero) {
@@ -726,6 +751,8 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
     gw32(hdr + 4u, WIN32_HEAP_MAGIC);
     gw32(hdr + 8u, block_total);
     uint32_t ptr = hdr + 16u;
+    g_heap_allocs++;
+    g_heap_alloc_bytes += block_total;
     (void)zero;
     gzero(ptr, total);
     return ptr;
@@ -744,6 +771,8 @@ static void heap_free_block(uint32_t ptr) {
     if (gr32(hdr + 4u) != WIN32_HEAP_MAGIC) return;
     uint32_t block_total = gr32(hdr + 8u);
     if (block_total < 32u || hdr + block_total > limit) return;
+    g_heap_frees++;
+    g_heap_free_bytes += block_total;
     uint32_t prev_total = gr32(hdr + 12u);
     gw32(hdr + 4u, 0u);
     if (prev_total >= 32u && prev_total <= hdr - WIN32_HEAP_START) {
@@ -1828,6 +1857,7 @@ static int win_read_file(CpuState *c) {
         }
     }
     if (read_ptr) gw32(read_ptr, (uint32_t)got);
+    g_heap_read_bytes += (uint64_t)got;
     if (ferror(fp)) { g_last_error = 5u; clearerr(fp); return win_ret(c, 5u, 0u); }
     return win_ret(c, 5u, 1u);
 }
@@ -7394,6 +7424,9 @@ void tmnf_win32_reset(const char *game_root) {
     g_heap_next = WIN32_HEAP_START;
     heap_freelist_reset();
     g_heap_fail_logs = 0;
+    g_heap_allocs = 0u; g_heap_frees = 0u;
+    g_heap_alloc_bytes = 0u; g_heap_free_bytes = 0u;
+    g_heap_read_bytes = 0u;
     g_map_view_count = 0;
     g_va_logs = 0;
     g_vf_logs = 0;
