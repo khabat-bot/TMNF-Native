@@ -261,6 +261,7 @@ static WinMapView g_map_views[WIN32_MAX_MAP_VIEWS];
 static int g_map_view_count = 0;
 static int g_va_logs = 0, g_vf_logs = 0, g_map_view_logs = 0, g_unmap_view_logs = 0;
 static int g_gfattr_diag_logs = 0;
+static int g_find_long_logs = 0;
 static FILE *g_files[WIN32_MAX_FILES];
 static int g_file_readonly[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
@@ -1685,25 +1686,43 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
     if (isalpha((unsigned char)drive[0]) && drive[1] == ':') drive += 2;
     while (*drive == '/') drive++;
     const char *r = drive;
+    /* 0.16.35: once a known root prefix (the game folder, the install folder or
+     * the app's Documents\TmForever) is stripped, keep the rest of the path as
+     * it is. The marker search and the module_base_name fallback below used to
+     * run on it too, so Documents\TmForever\Scores\*.* resolved to "*.*" (the
+     * game folder itself), and any folder under the game folder whose name is
+     * not one of the markers aliased back to the game folder again. The game's
+     * CSystemFids::Browse then recursed Scores\Scores\Scores\... composing ever
+     * longer paths (CFastStringInt::InternalSetCompose hot, up to 1 MB blocks)
+     * and keeping every new fid until the 479 MB heap ran out at 0x0090C064. */
+    int anchored = 0;
     for (int pass = 0; pass < 4; pass++) {
         const char *p;
         if ((p = find_case(r, "TMNFNative/Game/")) != NULL) {
             r = p + strlen("TMNFNative/Game/");
+            anchored = 1;
             continue;
         }
         if ((p = find_case(r, "TrackMania Nations Forever/")) != NULL) {
             r = p + strlen("TrackMania Nations Forever/");
+            anchored = 1;
             continue;
         }
         if ((p = find_case(r, "Users/Player/Documents/")) != NULL) {
             const char *q = p + strlen("Users/Player/Documents/");
-            if (strncasecmp(q, "TmForever/", 10u) == 0) q += 10;
-            else if (strcasecmp(q, "TmForever") == 0) q += strlen(q);
+            if (strncasecmp(q, "TmForever/", 10u) == 0) {
+                q += 10;
+                anchored = 1;
+            } else if (strcasecmp(q, "TmForever") == 0) {
+                q += strlen(q);
+                anchored = 1;
+            }
             r = q;
             continue;
         }
         if ((p = find_case(r, "TrackMania/")) != NULL) {
             r = p + strlen("TrackMania/");
+            anchored = 1;
             continue;
         }
         /* iOS app container path (a host path or an old saved one):
@@ -1715,32 +1734,36 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
                 q = slash + 1;
                 if (strncasecmp(q, "Library/Application Support/", 28u) == 0) q += 28;
                 else if (strncasecmp(q, "Documents/", 10u) == 0) q += 10;
+                else { r = q; continue; }
                 r = q;
+                anchored = 1;
                 continue;
             }
         }
         break;
     }
-    if (strcasecmp(r, "TrackMania Nations Forever") == 0 ||
-        strcasecmp(r, "TrackMania") == 0 ||
-        strcasecmp(r, "Users/Player/Documents") == 0 ||
-        strcasecmp(r, "Users/Player/Documents/TmForever") == 0 ||
-        strcasecmp(r, "TmForever") == 0 ||
-        strcasecmp(r, "TMNFNative/Game") == 0 || r[0] == '\0') {
-        r += strlen(r);
-    } else {
-        int has_marker = 0;
-        static const char *const markers[] = {
-            "GameData/", "Packs/", "Skins/", "Videos/", "Config/", "Temp/",
-            "Profiles/", "Profile/", "Saves/", "Save/", "Tracks/", "Replays/",
-            "Screenshots/", "Logs/", "Cache/", "UserData/", "Players/", NULL
-        };
-        for (int i = 0; markers[i]; i++) {
-            const char *p = find_case(r, markers[i]);
-            if (p) { r = p; has_marker = 1; break; }
-        }
-        if (!has_marker && (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':'))) {
-            r = module_base_name(r);
+    if (!anchored) {
+        if (strcasecmp(r, "TrackMania Nations Forever") == 0 ||
+            strcasecmp(r, "TrackMania") == 0 ||
+            strcasecmp(r, "Users/Player/Documents") == 0 ||
+            strcasecmp(r, "Users/Player/Documents/TmForever") == 0 ||
+            strcasecmp(r, "TmForever") == 0 ||
+            strcasecmp(r, "TMNFNative/Game") == 0 || r[0] == '\0') {
+            r += strlen(r);
+        } else {
+            int has_marker = 0;
+            static const char *const markers[] = {
+                "GameData/", "Packs/", "Skins/", "Videos/", "Config/", "Temp/",
+                "Profiles/", "Profile/", "Saves/", "Save/", "Tracks/", "Replays/",
+                "Screenshots/", "Logs/", "Cache/", "UserData/", "Players/", NULL
+            };
+            for (int i = 0; markers[i]; i++) {
+                const char *p = find_case(r, markers[i]);
+                if (p) { r = p; has_marker = 1; break; }
+            }
+            if (!has_marker && (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':'))) {
+                r = module_base_name(r);
+            }
         }
     }
     char comps[32][128];
@@ -2891,6 +2914,15 @@ static uint32_t find_open_pattern(const char *winpat, int wide_out, uint32_t out
 
 static int win_find_first_file_w(CpuState *c) {
     char pat[512]; guest_wstr(arg(c, 0), pat, sizeof(pat));
+    /* 0.16.35: a runaway fid browse composes ever longer paths (the 0.16.34
+     * phone log spun in CSystemFids::BrowsePath + CFastStringInt::InternalSetCompose);
+     * log the first few long lookups so the phone log names the path. */
+    if (g_find_long_logs < 24 && strlen(pat) >= 180u) {
+        size_t L = strlen(pat);
+        const char *tail = L > 80u ? pat + L - 80u : pat;
+        g_find_long_logs++;
+        log_append("[find] long path len=%u head=%.80s tail=%s\n", (unsigned)L, pat, tail);
+    }
     uint32_t h = find_open_pattern(pat, 1, arg(c, 1));
     return win_ret(c, 2u, h);
 }
@@ -7567,6 +7599,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_map_view_logs = 0;
     g_unmap_view_logs = 0;
     g_gfattr_diag_logs = 0;
+    g_find_long_logs = 0;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
         g_file_readonly[i] = 0;
@@ -8269,6 +8302,11 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         fwrite("DDS ", 1u, 4u, avatar_setup);
         fclose(avatar_setup);
     }
+    /* 0.16.35: the user's Documents\TmForever\Scores folder is a real folder
+     * under the game root, not an alias of the game root itself. */
+    char scores_dir[1400];
+    snprintf(scores_dir, sizeof(scores_dir), "%s/Scores", game_root);
+    mkdir(scores_dir, 0755);
 
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
@@ -8321,6 +8359,8 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t p_wild_avatars = 0x00097000u;
     uint32_t p_wild_flags = 0x00097200u;
     uint32_t p_ftime = 0x00097400u;
+    uint32_t p_scores_dir = 0x00097600u;
+    uint32_t p_scores_alias = 0x00097800u;
     const char *payload = "SavedConfigData-123";
 
     guest_write_wstr(p_gamedata, "C:\\TrackMania\\GAMEDATA\\SKINS\\demo case file.gbx", 260u);
@@ -8338,6 +8378,9 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     guest_write_wstr(p_docs_dir, "C:\\Users\\Player\\Documents", 260u);
     guest_write_wstr(p_wild_avatars, "C:\\TrackMania\\GameData\\Skins\\Avatars\\*.*", 260u);
     guest_write_wstr(p_wild_flags, "C:\\TrackMania\\GameData\\Skins\\Avatars\\Flags\\*.*", 260u);
+    guest_write_wstr(p_scores_dir, "C:\\Users\\Player\\Documents\\TmForever\\Scores", 260u);
+    guest_write_wstr(p_scores_alias,
+                     "C:\\Users\\Player\\Documents\\TmForever\\Scores\\GameData\\Skins\\Demo Case File.gbx", 260u);
 
     CpuState c;
     uint32_t args[8];
@@ -8545,22 +8588,33 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t docs_attr = win_self_call(&c, th_attr_w, args, 1);
     int docs_dir = ((docs_attr & 0x10u) != 0u) ? 1 : 0;
 
+    /* 0.16.35: Documents\TmForever\Scores is <root>/Scores (a folder), and a
+     * path below it must not collapse onto the game root's GameData. */
+    args[0] = p_scores_dir;
+    uint32_t scores_attr = win_self_call(&c, th_attr_w, args, 1);
+    int scores_dir_ok = ((scores_attr & 0x10u) != 0u) ? 1 : 0;
+    args[0] = p_scores_alias;
+    uint32_t scores_alias_attr = win_self_call(&c, th_attr_w, args, 1);
+    int scores_alias_ok = (scores_alias_attr == 0xFFFFFFFFu) ? 1 : 0;
+
     int pass = (ci_open && data_match && size_val == 16u && seek_val == 0u &&
                 filetime_ok && readonly_ok && ro_blocked && config_roundtrip &&
                 config_time_ok && case_open && dir_ok && find_ok && wildcard_dir &&
                 wildcard_dds && temp_ok && current_ok && module_ok &&
-                nadeo_read && doubled_read && docs_dir) ? 1 : 0;
+                nadeo_read && doubled_read && docs_dir && scores_dir_ok &&
+                scores_alias_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 fs self-test %s: game_data_read=%d bytes=%u size=%u ci_open=%d "
                  "filetime_ok=%d readonly=0x%02X ro_write_blocked=%d case_open=%d "
                  "config_roundtrip=%u config_time_ok=%d dir=%d find=%d find_name=\"%s\" "
                  "wildcard_dir=%d wildcard_dds=%d temp_file=%d current_ok=%d "
-                 "module_ok=%d nadeo=%d doubled=%d docs_dir=%d",
+                 "module_ok=%d nadeo=%d doubled=%d docs_dir=%d scores_dir=%d scores_alias=%d",
                  pass ? "PASS" : "FAIL", data_match, read_bytes, size_val, ci_open,
                  filetime_ok, gattr, ro_blocked, case_open, cfg_bytes, config_time_ok,
                  dir_ok, find_ok, found, wildcard_dir, wildcard_dds, temp_ok,
-                 current_ok, module_ok, nadeo_read, doubled_read, docs_dir);
+                 current_ok, module_ok, nadeo_read, doubled_read, docs_dir,
+                 scores_dir_ok, scores_alias_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
