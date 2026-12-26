@@ -83,16 +83,21 @@ struct GameOverlayView: View {
             .overlay {
                 GameTopBar(model: model, inputModel: inputModel, chrome: chrome)
             }
-            .overlay(alignment: .top) {
+            .overlay {
                 if inputModel.showsKeyboardPanel {
-                    OnScreenKeyboardPanel(
-                        text: $inputModel.keyboardText,
-                        router: model.router,
-                        onDismiss: { inputModel.closeKeyboard() }
-                    )
-                    .frame(maxWidth: 720)
-                    .padding(.horizontal, 8)
-                    .padding(.top, 58)
+                    // 0.16.26: the keyboard panel sits between the game top bar
+                    // and the bottom control bar, so it never covers either.
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 56)
+                        OnScreenKeyboardPanel(
+                            text: $inputModel.keyboardText,
+                            router: model.router,
+                            onDismiss: { inputModel.closeKeyboard() }
+                        )
+                        .frame(maxWidth: 720)
+                        .padding(.horizontal, 8)
+                        Spacer(minLength: 60)
+                    }
                 }
             }
             .overlay(alignment: .bottom) {

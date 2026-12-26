@@ -229,7 +229,7 @@ final class ControlPadView: UIView {
             let point = touch.location(in: self)
             guard let hit = spec(at: point, margin: TouchControlLimits.touchSlop),
                   let key = hit.key else { continue }
-            if hit.tapOnly {
+            if hit.tapOnly || !router.isHoldable(key) {
                 router.tap(key)
                 continue
             }

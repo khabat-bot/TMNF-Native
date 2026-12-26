@@ -1,7 +1,19 @@
 import CoreGraphics
 import Foundation
+import UIKit
 
 // MARK: - Key model
+
+/// What a catalog key does when pressed. Game keys send their scan code and
+/// virtual key to the game; the keyboard action keys act on the on-screen
+/// input layer instead.
+enum TmnfKeyAction: Hashable {
+    case gameKey
+    /// Paste the clipboard text into the game (the keyboard's Paste key).
+    case paste
+    /// Close the on-screen keyboard (the keyboard's Done key).
+    case done
+}
 
 /// A keyboard key that the on-screen controls can press.
 ///
@@ -19,6 +31,14 @@ struct TmnfKey: Hashable {
     let scanCode: UInt8
     /// True when the scan code needs the E0 prefix (arrows, Insert, Delete, ...).
     let extended: Bool
+    /// Game key or keyboard action (Paste, Done).
+    var action: TmnfKeyAction = .gameKey
+}
+
+extension Notification.Name {
+    /// Posted when the keyboard's Done key (catalog or panel) is pressed, so
+    /// the on-screen keyboard closes.
+    static let onScreenKeyboardDone = Notification.Name("tmnf.input.keyboard.done")
 }
 
 /// Mouse buttons reported by cursor mode.
@@ -99,6 +119,12 @@ enum TmnfKeyCatalog {
     static let backspace = k("Backspace", "⌫", 0x08, 0x0E)
     static let delete = k("Delete", "Del", 0x2E, 0x53, true)
     static let f2 = k("F2", "F2", 0x71, 0x3C)
+    /// The on-screen keyboard's Paste key: pastes the clipboard text.
+    static let paste = TmnfKey(name: "Paste", label: "Paste", virtualKey: 0, scanCode: 0,
+                               extended: false, action: .paste)
+    /// The on-screen keyboard's Done key: closes the keyboard.
+    static let done = TmnfKey(name: "Done", label: "Done", virtualKey: 0, scanCode: 0,
+                              extended: false, action: .done)
 
     static let all: [TmnfKey] = {
         var keys: [TmnfKey] = [
@@ -178,6 +204,11 @@ enum TmnfKeyCatalog {
         for item in numpad {
             keys.append(k(item.0, item.1, item.2, item.3, item.4))
         }
+
+        // On-screen keyboard actions are in the catalog too, so they can be
+        // added as custom on-screen buttons from the controls menu / key
+        // picker (Tab, Enter and Backspace are already listed above).
+        keys.append(contentsOf: [paste, done])
         return keys
     }()
 
@@ -207,6 +238,8 @@ enum TmnfKeyCatalog {
         "space": "Space", "spacebar": "Space",
         "tab": "Tab",
         "backspace": "Backspace", "bksp": "Backspace",
+        "paste": "Paste",
+        "done": "Done",
         "delete": "Delete", "del": "Delete",
         "insert": "Insert", "ins": "Insert",
         "home": "Home", "end": "End",
@@ -321,12 +354,36 @@ final class GameInputRouter {
     // MARK: Keys
 
     func keyDown(_ key: TmnfKey) {
+        switch key.action {
+        case .paste:
+            pasteClipboard()
+            return
+        case .done:
+            NotificationCenter.default.post(name: .onScreenKeyboardDone, object: nil)
+            return
+        case .gameKey:
+            break
+        }
         let count = holdCounts[key, default: 0]
         holdCounts[key] = count + 1
         guard count == 0 else { return }
         heldKeys.insert(key)
         delegate?.inputKeyDown(key)
         onKeyDown?(key)
+    }
+
+    /// True when the key holds its state while a finger stays on the button
+    /// (game keys); keyboard action keys (Paste, Done) act once on press.
+    func isHoldable(_ key: TmnfKey) -> Bool {
+        key.action == .gameKey
+    }
+
+    private func pasteClipboard() {
+        guard let pasted = UIPasteboard.general.string, !pasted.isEmpty else { return }
+        let singleLine = pasted
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
+        sendText(singleLine)
     }
 
     func keyUp(_ key: TmnfKey) {
