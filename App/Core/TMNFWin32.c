@@ -299,6 +299,7 @@ static int g_oa_str_count = 0;
 static int32_t g_cursor_x = 400;
 static int32_t g_cursor_y = 300;
 static int g_cursor_show = 0;
+static int32_t g_cursor_display_count = 0;
 /* 0.16.24: input state fed by the touch overlay. The game reads it through
  * GetAsyncKeyState / GetKeyState / GetKeyboardState, GetCursorPos and its
  * window message loop (WM_KEY*, WM_CHAR, WM_MOUSE*). */
@@ -3807,6 +3808,19 @@ static int win_cursor_pos(CpuState *c) {
     }
     return win_ret(c, 1u, 1u);
 }
+/* 0.16.38: Windows ShowCursor keeps a display count: TRUE adds 1, FALSE
+ * subtracts 1, and the call returns the new count (negative = hidden). The
+ * game's cursor setup at 0x008FAE40 loops ShowCursor(want) until
+ * (result >= 0) == want; the old always-0 stub made ShowCursor(FALSE) spin
+ * forever (5.8 million calls) as soon as a profile was selected. */
+static int win_show_cursor(CpuState *c) {
+    if (arg(c, 0)) {
+        if (g_cursor_display_count < 32767) g_cursor_display_count++;
+    } else {
+        if (g_cursor_display_count > -32768) g_cursor_display_count--;
+    }
+    return win_ret(c, 1u, (uint32_t)g_cursor_display_count);
+}
 static int win_set_cursor_pos(CpuState *c) {
     int32_t x = (int32_t)arg(c, 0), y = (int32_t)arg(c, 1);
     tmnf_win32_set_cursor_client(x, y);
@@ -6506,7 +6520,7 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("IsIconic", 1, 0u),
     U_SIMPLE("GetDC", 1, 0x00200001u),
     U_SIMPLE("ReleaseDC", 2, 1u),
-    U_SIMPLE("ShowCursor", 1, 0u),
+    U_FN("ShowCursor", 1, win_show_cursor),
     U_FN("SetCursorPos", 2, win_set_cursor_pos),
     U_SIMPLE("GetCursor", 0, 0x00300001u),
     U_SIMPLE("LoadCursorW", 2, 0x00300001u),
@@ -7747,6 +7761,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_cursor_x = 400;
     g_cursor_y = 300;
     g_cursor_show = 0;
+    g_cursor_display_count = 0;
     memset(g_key_state, 0, sizeof(g_key_state));
     g_input_msg_head = 0;
     g_input_msg_count = 0;
@@ -9051,6 +9066,7 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
     uint32_t th_end = tmnf_win32_register_import("winmm.dll", "timeEndPeriod");
     uint32_t th_dd_ex = tmnf_win32_register_import("ddraw.dll", "DirectDrawCreateEx");
     uint32_t th_dd = tmnf_win32_register_import("ddraw.dll", "DirectDrawCreate");
+    uint32_t th_show_cursor = tmnf_win32_register_import("user32.dll", "ShowCursor");
     CpuState c;
     uint32_t args[8];
     uint32_t p_caps = 0x00090000u;
@@ -9070,17 +9086,33 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
     args[0] = 0u; args[1] = p_out; args[2] = 0u;
     uint32_t dd = win_self_call(&c, th_dd, args, 3);
     uint32_t out_dd = gr32(p_out);
+    /* 0.16.38: ShowCursor returns the display counter it changes; the menu
+     * hides the cursor by looping until the result is negative. */
+    args[0] = 1u;
+    int32_t sc_show = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 0u;
+    int32_t sc_hide0 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 0u;
+    int32_t sc_hide1 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 0u;
+    int32_t sc_hide2 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 1u;
+    int32_t sc_back1 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 1u;
+    int32_t sc_back2 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    int show_cursor_ok = (sc_show == 1 && sc_hide0 == 0 && sc_hide1 == -1 &&
+                          sc_hide2 == -2 && sc_back1 == -1 && sc_back2 == 0) ? 1 : 0;
     int pass = (caps_ret == 0u && caps_min == 1u && caps_max == 1000000u &&
                 begin_ret == 0u && end_ret == 0u &&
                 ddex == 0x80004005u && out_ex == 0u &&
-                dd == 0x80004005u && out_dd == 0u) ? 1 : 0;
+                dd == 0x80004005u && out_dd == 0u && show_cursor_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 compat self-test %s: timeGetDevCaps=%u/%u/%u timeBeginPeriod=%u "
                  "timeEndPeriod=%u DirectDrawCreateEx=0x%08X out_ex=%u "
-                 "DirectDrawCreate=0x%08X out_dd=%u",
+                 "DirectDrawCreate=0x%08X out_dd=%u show_cursor=%d",
                  pass ? "PASS" : "FAIL", caps_ret, caps_min, caps_max, begin_ret,
-                 end_ret, ddex, out_ex, dd, out_dd);
+                 end_ret, ddex, out_ex, dd, out_dd, show_cursor_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;

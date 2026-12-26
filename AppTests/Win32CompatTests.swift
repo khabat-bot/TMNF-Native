@@ -15,6 +15,7 @@ final class Win32CompatTests: XCTestCase {
         XCTAssertTrue(log.contains("timeEndPeriod=0"), log)
         XCTAssertTrue(log.contains("DirectDrawCreateEx=0x80004005 out_ex=0"), log)
         XCTAssertTrue(log.contains("DirectDrawCreate=0x80004005 out_dd=0"), log)
+        XCTAssertTrue(log.contains("show_cursor=1"), log)
         print(log)
     }
 
