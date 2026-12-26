@@ -139,6 +139,117 @@ static int g_heap_fail_logs = 0;
 static uint64_t g_heap_allocs = 0u, g_heap_frees = 0u;
 static uint64_t g_heap_alloc_bytes = 0u, g_heap_free_bytes = 0u;
 static uint64_t g_heap_read_bytes = 0u;
+/* 0.16.34: the phone log for 0.16.33 showed frame 0 allocating 1.39 GB and
+ * keeping 496 MB live (232,494 blocks of about 2 KB) until the heap ran out at
+ * 0x0090C064. Track what allocates it: the win32 thunk records the call in
+ * progress (its guest return address and the import name) and every
+ * heap_alloc_size counts the block under that site for the current report
+ * window, while every Win32 call counts up per import. The frame runner asks
+ * for a report every few seconds of a long frame and the heap-full log asks
+ * for one too, so a phone log shows the loop that holds the memory. */
+#define WIN32_ALLOC_SITE_SLOTS 32
+typedef struct {
+    uint32_t eip;
+    const char *api;
+    uint32_t count;
+    uint64_t bytes;
+    uint32_t max_req;
+} WinAllocSite;
+static WinAllocSite g_alloc_sites[WIN32_ALLOC_SITE_SLOTS];
+static int g_alloc_site_n = 0;
+static uint32_t g_alloc_call_eip = 0u;
+static const char *g_alloc_call_api = NULL;
+static int g_alloc_in_win32_call = 0;
+static uint32_t g_epoch_calls[WIN32_MAX_IMPORTS];
+static void alloc_site_note(uint32_t req, uint32_t total) {
+    uint32_t eip = g_alloc_in_win32_call ? g_alloc_call_eip : 0u;
+    const char *api = g_alloc_in_win32_call
+                          ? (g_alloc_call_api ? g_alloc_call_api : "?")
+                          : "internal";
+    int found = -1;
+    for (int i = 0; i < g_alloc_site_n; i++) {
+        if (g_alloc_sites[i].eip == eip && g_alloc_sites[i].api == api) { found = i; break; }
+    }
+    if (found < 0) {
+        if (g_alloc_site_n >= WIN32_ALLOC_SITE_SLOTS) {
+            /* Replace the smallest site so a new hot site still gets in. */
+            int small = 0;
+            for (int i = 1; i < g_alloc_site_n; i++) {
+                if (g_alloc_sites[i].bytes < g_alloc_sites[small].bytes) small = i;
+            }
+            if (g_alloc_sites[small].bytes > (uint64_t)total) return;
+            found = small;
+        } else {
+            found = g_alloc_site_n++;
+        }
+        g_alloc_sites[found].eip = eip;
+        g_alloc_sites[found].api = api;
+        g_alloc_sites[found].count = 0u;
+        g_alloc_sites[found].bytes = 0u;
+        g_alloc_sites[found].max_req = 0u;
+    }
+    g_alloc_sites[found].count++;
+    g_alloc_sites[found].bytes += (uint64_t)total;
+    if (req > g_alloc_sites[found].max_req) g_alloc_sites[found].max_req = req;
+}
+/* Appends the biggest allocation sites of this window and clears them, so the
+ * next report shows only what was allocated since. */
+static void alloc_sites_report(char *out, size_t cap, int max_sites) {
+    size_t used = 0u;
+    if (out && cap) out[0] = '\0';
+    for (int k = 0; k < max_sites; k++) {
+        int best = -1;
+        for (int i = 0; i < g_alloc_site_n; i++) {
+            if (g_alloc_sites[i].count == 0u) continue;
+            if (best < 0 || g_alloc_sites[i].bytes > g_alloc_sites[best].bytes) best = i;
+        }
+        if (best < 0) break;
+        int n = snprintf(out + used, used < cap ? cap - used : 0u,
+                         "%s eip=0x%08X api=%s n=%u kb=%llu max=%u",
+                         k ? ";" : "", g_alloc_sites[best].eip, g_alloc_sites[best].api,
+                         g_alloc_sites[best].count,
+                         (unsigned long long)(g_alloc_sites[best].bytes >> 10),
+                         g_alloc_sites[best].max_req);
+        if (n < 0) break;
+        used += (size_t)n;
+        g_alloc_sites[best].count = 0u;
+        g_alloc_sites[best].bytes = 0u;
+        if (used + 1u >= cap) break;
+    }
+    if (out && cap) out[used < cap ? used : cap - 1u] = '\0';
+}
+static void epoch_calls_report(char *out, size_t cap, int max_calls) {
+    size_t used = 0u;
+    if (out && cap) out[0] = '\0';
+    for (int k = 0; k < max_calls; k++) {
+        int best = -1;
+        for (int i = 0; i < g_import_count && i < WIN32_MAX_IMPORTS; i++) {
+            if (g_epoch_calls[i] == 0u) continue;
+            if (best < 0 || g_epoch_calls[i] > g_epoch_calls[best]) best = i;
+        }
+        if (best < 0) break;
+        int n = snprintf(out + used, used < cap ? cap - used : 0u, "%s%s!%s(%u)",
+                         k ? "," : "", g_imports[best].dll, g_imports[best].name,
+                         g_epoch_calls[best]);
+        if (n < 0) break;
+        used += (size_t)n;
+        g_epoch_calls[best] = 0u;
+        if (used + 1u >= cap) break;
+    }
+    if (out && cap) out[used < cap ? used : cap - 1u] = '\0';
+}
+/* One report line body for the frame runner: the Win32 calls of this window
+ * and the allocation sites of this window. The window is cleared afterwards. */
+int tmnf_win32_heap_report(char *out, size_t cap) {
+    char calls[192], sites[384];
+    calls[0] = '\0';
+    sites[0] = '\0';
+    epoch_calls_report(calls, sizeof(calls), 4);
+    alloc_sites_report(sites, sizeof(sites), 3);
+    int n = snprintf(out, cap, "calls=%s allocs=[%s]",
+                     calls[0] ? calls : "none", sites);
+    return n < 0 ? 0 : n;
+}
 /* 0.16.17: heap blocks are zeroed on every allocation, even without
  * HEAP_ZERO_MEMORY. The old bump arena always handed out zeroed memory (guest
  * memory is cleared at run start and never reused); reusing a freed block
@@ -702,6 +813,12 @@ static void heap_log_full(uint32_t size, uint32_t limit) {
                (unsigned long long)(g_heap_alloc_bytes >> 20),
                (unsigned long long)(g_heap_free_bytes >> 20),
                (unsigned long long)(g_heap_read_bytes >> 20));
+    /* 0.16.34: the allocation sites of this window, so the log names the code
+     * that kept the blocks. */
+    char sites[420];
+    sites[0] = '\0';
+    alloc_sites_report(sites, sizeof(sites), 6);
+    log_append("Win32 heap top alloc: %s\n", sites[0] ? sites : "none");
 }
 
 static uint32_t heap_alloc_size(uint32_t size, int zero) {
@@ -755,6 +872,7 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
     g_heap_alloc_bytes += block_total;
     (void)zero;
     gzero(ptr, total);
+    alloc_site_note(size, block_total);
     return ptr;
 }
 
@@ -7427,6 +7545,11 @@ void tmnf_win32_reset(const char *game_root) {
     g_heap_allocs = 0u; g_heap_frees = 0u;
     g_heap_alloc_bytes = 0u; g_heap_free_bytes = 0u;
     g_heap_read_bytes = 0u;
+    g_alloc_site_n = 0;
+    g_alloc_call_eip = 0u;
+    g_alloc_call_api = NULL;
+    g_alloc_in_win32_call = 0;
+    memset(g_epoch_calls, 0, sizeof(g_epoch_calls));
     g_map_view_count = 0;
     g_va_logs = 0;
     g_vf_logs = 0;
@@ -7720,6 +7843,14 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     }
     uint32_t in_eax = c->gpr[REG_EAX];
     int handled = 1;
+    /* 0.16.34: the allocation-site report attributes every heap block made by
+     * this call to the guest return address and the import name. */
+    uint32_t saved_call_eip = g_alloc_call_eip;
+    const char *saved_call_api = g_alloc_call_api;
+    g_alloc_call_eip = caller_ret;
+    g_alloc_call_api = imp->name;
+    g_alloc_in_win32_call++;
+    if (thunk_id < WIN32_MAX_IMPORTS) g_epoch_calls[thunk_id]++;
 
     if (imp->def && strcasecmp(imp->dll, "OpenAL32.dll") == 0) {
         handled = (int)win_openal_dispatch(c, imp->name);
@@ -7746,6 +7877,9 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         handled = win_ret(c, imp->def->nargs, imp->def->ret);
     }
     uint32_t ret_val = c->gpr[REG_EAX];
+    g_alloc_in_win32_call--;
+    g_alloc_call_eip = saved_call_eip;
+    g_alloc_call_api = saved_call_api;
     char last_line[384];
     snprintf(last_line, sizeof(last_line), "%s ret=0x%08X", line, ret_val);
     remember_call(last_line);

@@ -56,6 +56,7 @@ static int (*g_frame_thunk_fn)(void *, void *, uint32_t) = NULL;
 
 static void frame_runner_reset_state(void);
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c);
+static void frame_report_reset(const CpuState *c);
 
 void tmnf_core_request_frame_stop(void) { g_frame_stop_requested = 1; }
 void tmnf_core_clear_frame_stop(void) { g_frame_stop_requested = 0; }
@@ -833,6 +834,7 @@ static void frame_runner_reset_state(void) {
     g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
     g_frame_last_stop = 0u;
     g_frame_last_eip = 0u;
+    frame_report_reset(NULL);
 }
 
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c) {
@@ -847,6 +849,7 @@ static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, co
     g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
     g_frame_last_stop = 0u;
     g_frame_last_eip = c ? c->eip : 0u;
+    frame_report_reset(c);
 }
 
 int tmnf_game_frame_ready(void) { return g_frame_ready; }
@@ -877,6 +880,77 @@ static void frame_runner_log_stop(const char *reason, uint32_t stop, const CpuSt
     tmnf_win32_log_summary();
 }
 
+/* 0.16.34: a frame that runs long reports where it is. The 0.16.33 phone log
+ * showed frame 0 taking 4.95 billion instructions and filling the guest heap
+ * (496 MB live in 232,494 blocks) before it faulted, with no line saying what
+ * the game was doing. Every 5 seconds of wall time or 200M instructions the
+ * frame runner logs a few sampled guest eips, the Win32 calls of the window and
+ * the heap allocation sites of the window, so the log names the loop. */
+#define FRAME_REPORT_EIP_SLOTS 12
+static double g_frame_report_seconds = 0.0;
+static uint64_t g_frame_report_insn = 0u;
+static uint32_t g_frame_report_eips[FRAME_REPORT_EIP_SLOTS];
+static uint32_t g_frame_report_counts[FRAME_REPORT_EIP_SLOTS];
+static int g_frame_report_eip_n = 0;
+
+static void frame_report_reset(const CpuState *c) {
+    g_frame_report_seconds = core_now_seconds();
+    g_frame_report_insn = c ? c->insn_count : 0u;
+    g_frame_report_eip_n = 0;
+    memset(g_frame_report_counts, 0, sizeof(g_frame_report_counts));
+}
+
+static void frame_report_sample(uint32_t eip) {
+    for (int i = 0; i < g_frame_report_eip_n; i++) {
+        if (g_frame_report_eips[i] == eip) { g_frame_report_counts[i]++; return; }
+    }
+    if (g_frame_report_eip_n < FRAME_REPORT_EIP_SLOTS) {
+        int i = g_frame_report_eip_n++;
+        g_frame_report_eips[i] = eip;
+        g_frame_report_counts[i] = 1u;
+        return;
+    }
+    int small = 0;
+    for (int i = 1; i < g_frame_report_eip_n; i++) {
+        if (g_frame_report_counts[i] < g_frame_report_counts[small]) small = i;
+    }
+    if (g_frame_report_counts[small] <= 1u) {
+        g_frame_report_eips[small] = eip;
+        g_frame_report_counts[small] = 1u;
+    }
+}
+
+static void frame_report_log(const CpuState *c, uint32_t stop) {
+    TmnfD3D9FrameStats fs;
+    memset(&fs, 0, sizeof(fs));
+    tmnf_d3d9_get_frame_stats(&fs);
+    uint64_t insns = 0u;
+    if (c && c->insn_count >= g_frame_start_insn) insns = c->insn_count - g_frame_start_insn;
+    char hot[96];
+    size_t used = 0u;
+    hot[0] = '\0';
+    for (int k = 0; k < 3; k++) {
+        int best = -1;
+        for (int i = 0; i < g_frame_report_eip_n; i++) {
+            if (g_frame_report_counts[i] == 0u) continue;
+            if (best < 0 || g_frame_report_counts[i] > g_frame_report_counts[best]) best = i;
+        }
+        if (best < 0) break;
+        int n = snprintf(hot + used, sizeof(hot) - used, "%s0x%08X(%u)",
+                         k ? "," : "", g_frame_report_eips[best], g_frame_report_counts[best]);
+        if (n < 0 || (size_t)n >= sizeof(hot) - used) break;
+        used += (size_t)n;
+        g_frame_report_counts[best] = 0u;
+    }
+    char rep[640];
+    rep[0] = '\0';
+    (void)tmnf_win32_heap_report(rep, sizeof(rep));
+    startup_log_append("[game] frame running long: frames=%llu presents=%u eip=0x%08X stop=%u insns=%llu heap_avail=%u hot=%s %s\n",
+                       (unsigned long long)g_frame_frames, fs.present_count,
+                       c ? c->eip : g_frame_last_eip, stop, (unsigned long long)insns,
+                       tmnf_win32_heap_available(), hot[0] ? hot : "none", rep);
+}
+
 int tmnf_game_frame_start(void) {
     if (!g_frame_ready || g_frame_running || !g_tmnf_guest_base) return 0;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
@@ -896,6 +970,7 @@ int tmnf_game_frame_start(void) {
     startup_log_append("[game] frame loop start: eip=0x%08X presents=%u draws=%u triangles=%u elapsed_ms=%llu\n",
                        c->eip, fs.present_count, fs.frame_draws, fs.frame_triangles,
                        (unsigned long long)tmnf_core_elapsed_ms());
+    frame_report_reset(c);
     return 1;
 }
 
@@ -962,6 +1037,7 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
     if (result == TMNF_FRAME_RESULT_PRESENT) {
         g_frame_frames++;
         tmnf_core_clear_frame_stop();
+        frame_report_reset(c);
         TmnfD3D9FrameStats fs;
         memset(&fs, 0, sizeof(fs));
         tmnf_d3d9_get_frame_stats(&fs);
@@ -994,6 +1070,17 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         g_frame_ready = 0;
         g_frame_abort = 0;
         return TMNF_FRAME_RESULT_STOPPED;
+    }
+    /* The frame is not done (another budget step follows): report where the
+     * guest is when this frame has run long. */
+    if (g_frame_report_seconds <= 0.0) frame_report_reset(c);
+    frame_report_sample(c->eip);
+    double report_now = core_now_seconds();
+    if (report_now - g_frame_report_seconds >= 5.0 ||
+        (c->insn_count >= g_frame_report_insn &&
+         c->insn_count - g_frame_report_insn >= 200000000ULL)) {
+        frame_report_log(c, stop);
+        frame_report_reset(c);
     }
     return TMNF_FRAME_RESULT_BUDGET;
 }
