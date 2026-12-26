@@ -232,6 +232,9 @@ int tmnf_audio_queue_finish_self_test(char *log, size_t log_cap) {
         TmnfAudioSource *s = tmnf_audio_find_source(source);
         if (s) {
             uint32_t gen = s->generation;
+            /* The silent-mode start marks every queued buffer processed; the
+             * backend path starts at 0 and reports completions one by one. */
+            s->processed = 0;
             /* First buffer done while the second is still queued: the stream
              * must stay playing. */
             tmnf_audio_on_backend_buffer_done(source, gen);
