@@ -159,4 +159,60 @@ final class KeyboardPanelTests: XCTestCase {
         XCTAssertEqual(model.keyboardPanelCenter, KeyboardPanelPosition(x: 0, y: 1))
         XCTAssertEqual(saved.last, KeyboardPanelPosition(x: 0, y: 1))
     }
+
+    // MARK: 0.16.28: no sideways scroll and a smooth, jump-free panel drag
+
+    func testKeyboardPanelHasNoHorizontalScrollAndEveryKeyFits() {
+        XCTAssertFalse(KeyboardPanelLayout.keyRowScrollsSideways,
+                       "the keyboard key row must not scroll sideways")
+        XCTAssertEqual(KeyboardPanelLayout.keyCount, 5)
+        for total in [CGFloat(280), 400, 544] {
+            let width = KeyboardPanelLayout.keyWidth(totalWidth: total)
+            XCTAssertGreaterThan(width, 0)
+            let needed = width * CGFloat(KeyboardPanelLayout.keyCount)
+                + KeyboardPanelLayout.keySpacing * CGFloat(KeyboardPanelLayout.keyCount - 1)
+            XCTAssertLessThanOrEqual(needed, total + 0.001,
+                                     "all keys must fit in \(total) pt without scrolling")
+        }
+        XCTAssertGreaterThan(KeyboardPanelLayout.keyWidth(totalWidth: 544), 80)
+    }
+
+    func testDragMovesThePanelWithoutAnOffsetJump() {
+        let start = KeyboardPanelPosition(x: 0.5, y: 0.1)
+        // Finger down with no movement: the panel stays exactly where it is.
+        let atTouchDown = KeyboardPanelDrag.moved(
+            from: start, translation: .zero, xRange: 280, yRange: 160)
+        XCTAssertEqual(atTouchDown, start, "the panel must not jump when the drag starts")
+
+        let moved = KeyboardPanelDrag.moved(
+            from: start, translation: CGSize(width: 28, height: 16), xRange: 280, yRange: 160)
+        XCTAssertEqual(moved.x, 0.6, accuracy: 0.0001)
+        XCTAssertEqual(moved.y, 0.2, accuracy: 0.0001)
+
+        // Moving back to the start point returns to the start, clamped.
+        let back = KeyboardPanelDrag.moved(
+            from: start, translation: .zero, xRange: 280, yRange: 160)
+        XCTAssertEqual(back, start)
+        let clamped = KeyboardPanelDrag.moved(
+            from: start, translation: CGSize(width: 9999, height: -9999), xRange: 280, yRange: 160)
+        XCTAssertEqual(clamped, KeyboardPanelPosition(x: 1, y: 0))
+    }
+
+    @MainActor
+    func testLiveDragMoveDoesNotSaveUntilTheDragEnds() {
+        var saved: [KeyboardPanelPosition] = []
+        let model = InputOverlayModel(
+            specs: [],
+            persist: { _ in },
+            keyboardPanelCenter: .defaultPosition,
+            persistKeyboardPanel: { saved.append($0) }
+        )
+        model.setKeyboardPanelCenter(KeyboardPanelPosition(x: 0.6, y: 0.4))
+        model.setKeyboardPanelCenter(KeyboardPanelPosition(x: 0.7, y: 0.5))
+        XCTAssertEqual(model.keyboardPanelCenter, KeyboardPanelPosition(x: 0.7, y: 0.5))
+        XCTAssertTrue(saved.isEmpty, "dragging must not write storage on every touch move")
+
+        model.saveKeyboardPanelCenter()
+        XCTAssertEqual(saved, [KeyboardPanelPosition(x: 0.7, y: 0.5)])
+    }
 }

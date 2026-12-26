@@ -26,6 +26,7 @@ struct OnScreenKeyboardPanel: View {
     let xRange: CGFloat
     let yRange: CGFloat
     let onMove: (KeyboardPanelPosition) -> Void
+    let onMoveEnd: () -> Void
     let onDismiss: () -> Void
 
     @FocusState private var fieldFocused: Bool
@@ -40,6 +41,7 @@ struct OnScreenKeyboardPanel: View {
         xRange: CGFloat = 1,
         yRange: CGFloat = 1,
         onMove: @escaping (KeyboardPanelPosition) -> Void = { _ in },
+        onMoveEnd: @escaping () -> Void = {},
         onDismiss: @escaping () -> Void
     ) {
         self._text = text
@@ -48,6 +50,7 @@ struct OnScreenKeyboardPanel: View {
         self.xRange = xRange
         self.yRange = yRange
         self.onMove = onMove
+        self.onMoveEnd = onMoveEnd
         self.onDismiss = onDismiss
     }
 
@@ -60,16 +63,23 @@ struct OnScreenKeyboardPanel: View {
                     .frame(width: 28, height: TMNFTheme.minTap)
                     .contentShape(Rectangle())
                     .gesture(
-                        DragGesture(minimumDistance: 0)
+                        // Global coordinates stay fixed while the panel moves,
+                        // and the live move does not write to storage, so the
+                        // drag follows the finger without jitter.
+                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
                             .onChanged { value in
                                 let start = dragStart ?? position
                                 if dragStart == nil { dragStart = start }
-                                let nx = start.x + value.translation.width / max(1, xRange)
-                                let ny = start.y + value.translation.height / max(1, yRange)
-                                onMove(KeyboardPanelPosition(x: nx, y: ny).clamped())
+                                onMove(KeyboardPanelDrag.moved(
+                                    from: start,
+                                    translation: value.translation,
+                                    xRange: xRange,
+                                    yRange: yRange
+                                ))
                             }
                             .onEnded { _ in
                                 dragStart = nil
+                                onMoveEnd()
                             }
                     )
                     .accessibilityLabel("Move keyboard")
@@ -124,17 +134,16 @@ struct OnScreenKeyboardPanel: View {
                 .accessibilityLabel("Close keyboard")
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    keyButton(TmnfKeyCatalog.paste.label, systemImage: "doc.on.clipboard") { paste() }
-                    keyButton(TmnfKeyCatalog.tab.label) { router.tap(TmnfKeyCatalog.tab) }
-                    keyButton(TmnfKeyCatalog.enter.label) { sendEnter() }
-                    keyButton(TmnfKeyCatalog.backspace.label) { backspace() }
-                    keyButton(TmnfKeyCatalog.done.label, systemImage: "checkmark", emphasized: true) { close() }
-                }
-                .padding(.vertical, 1)
+            // No sideways scrolling: all five keys share the row width and are
+            // visible and reachable at once.
+            HStack(spacing: KeyboardPanelLayout.keySpacing) {
+                keyButton(TmnfKeyCatalog.paste.label) { paste() }
+                keyButton(TmnfKeyCatalog.tab.label) { router.tap(TmnfKeyCatalog.tab) }
+                keyButton(TmnfKeyCatalog.enter.label) { sendEnter() }
+                keyButton(TmnfKeyCatalog.backspace.label) { backspace() }
+                keyButton(TmnfKeyCatalog.done.label, emphasized: true) { close() }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
         .padding(8)
         .background(
@@ -162,36 +171,31 @@ struct OnScreenKeyboardPanel: View {
     // MARK: Key visuals
 
     /// One keyboard key, styled like the other on-screen controls: the same
-    /// theme colours, corners, semibold font and 44 pt touch target.
+    /// theme colours, corners, semibold font and 44 pt touch target. The
+    /// label shrinks to fit so every key is visible with no sideways scroll.
     @ViewBuilder
     private func keyButton(
         _ title: String,
-        systemImage: String? = nil,
         emphasized: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                if let systemImage = systemImage {
-                    Image(systemName: systemImage)
-                        .font(.subheadline.weight(.semibold))
-                }
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .frame(minWidth: 56, minHeight: TMNFTheme.minTap)
-            .background(
-                RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                    .fill(emphasized ? TMNFTheme.success.opacity(0.8) : TMNFTheme.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                    .stroke(emphasized ? TMNFTheme.success.opacity(0.9) : TMNFTheme.strokeStrong,
-                            lineWidth: 1)
-            )
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, minHeight: TMNFTheme.minTap)
+                .background(
+                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                        .fill(emphasized ? TMNFTheme.success.opacity(0.8) : TMNFTheme.surface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                        .stroke(emphasized ? TMNFTheme.success.opacity(0.9) : TMNFTheme.strokeStrong,
+                                lineWidth: 1)
+                )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)

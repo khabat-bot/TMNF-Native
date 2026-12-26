@@ -133,7 +133,8 @@ struct GameOverlayView: View {
             position: center,
             xRange: xRange,
             yRange: yRange,
-            onMove: { inputModel.moveKeyboardPanel(to: $0) },
+            onMove: { inputModel.setKeyboardPanelCenter($0) },
+            onMoveEnd: { inputModel.saveKeyboardPanelCenter() },
             onDismiss: { inputModel.closeKeyboard() }
         )
         .frame(width: width)
