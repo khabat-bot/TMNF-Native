@@ -21,6 +21,7 @@ final class Win32FsTests: XCTestCase {
         XCTAssertTrue(log.contains("game_data_read=1"), log)
         XCTAssertTrue(log.contains("bytes=16"), log)
         XCTAssertTrue(log.contains("ci_open=1"), log)
+        XCTAssertTrue(log.contains("filetime_ok=1"), log)
         XCTAssertTrue(log.contains("readonly=0x81"), log)
         XCTAssertTrue(log.contains("ro_write_blocked=1"), log)
         XCTAssertTrue(log.contains("case_open=1"), log)
