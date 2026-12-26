@@ -65,6 +65,7 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap);
 int tmnf_win32_winmm_self_test(const char *game_root, char *log, size_t log_cap);
 int tmnf_win32_ws2_self_test(char *log, size_t log_cap);
 int tmnf_win32_rpc_self_test(char *log, size_t log_cap);
+int tmnf_win32_netapi_self_test(char *log, size_t log_cap);
 int tmnf_win32_bink_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_assemble_self_test(char *log, size_t log_cap);

@@ -5731,6 +5731,65 @@ static int wininet_set_option_a(CpuState *c) {
     return win_ret(c, 4u, 1u);
 }
 
+/* 0.16.36: OpenSSL's RAND_poll (called by the game when it creates a profile)
+ * resolves NETAPI32.DLL!NetStatisticsGet and NetApiBufferFree. Real Win32:
+ * NET_API_STATUS NetStatisticsGet(LPCWSTR servername, LPCWSTR service,
+ * DWORD level, DWORD options, LPBYTE *bufptr) is stdcall with 5 args, and
+ * RAND_poll hashes sizeof(STAT_WORKSTATION_0) (216) bytes of the returned
+ * buffer (68 for STAT_SERVER_0), then frees it with NetApiBufferFree.
+ * The missing-import stub popped 4 args (stack off by 4) and returned
+ * NERR_Success without writing the out pointer, so OpenSSL hashed NULL
+ * (stop=4 in _memcpy from _SHA1_Update). */
+static int win_net_statistics_get(CpuState *c) {
+    uint32_t service_ptr = arg(c, 1);
+    uint32_t level = arg(c, 2);
+    uint32_t bufptr = arg(c, 4);
+    char service[64];
+    service[0] = '\0';
+    if (service_ptr && gw_valid(service_ptr, 2u)) guest_wstr(service_ptr, service, sizeof(service));
+    uint32_t buf = heap_alloc_size(512u, 1u);
+    static uint32_t logs = 0u;
+    if (buf && bufptr && gw_valid(bufptr, 4u)) {
+        gw32(bufptr, buf);
+        if (logs < 4u) {
+            logs++;
+            log_append("NETAPI32 NetStatisticsGet(service=\"%s\", level=%u) -> 0 (buf=0x%08X, 512 bytes, nargs=5)\n",
+                       service, level, buf);
+        }
+        return win_ret(c, 5u, 0u);
+    }
+    if (buf) heap_free_block(buf);
+    if (logs < 4u) {
+        logs++;
+        log_append("NETAPI32 NetStatisticsGet(service=\"%s\", level=%u) -> 8 (no buffer, nargs=5)\n",
+                   service, level);
+    }
+    return win_ret(c, 5u, 8u); /* ERROR_NOT_ENOUGH_MEMORY */
+}
+static int win_net_api_buffer_free(CpuState *c) {
+    uint32_t buf = arg(c, 0);
+    heap_free_block(buf);
+    static uint32_t logs = 0u;
+    if (logs < 4u) {
+        logs++;
+        log_append("NETAPI32 NetApiBufferFree(0x%08X) -> 0 (nargs=1)\n", buf);
+    }
+    return win_ret(c, 1u, 0u);
+}
+/* RAND_poll resolves this from user32.dll and calls it with one argument
+ * (CURSORINFO *); the old missing stub popped 4 args and corrupted the
+ * stack. Leave cbSize as the caller set it and report no cursor. */
+static int win_get_cursor_info(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p && gw_valid(p, 20u)) {
+        gw32(p + 4u, 0u);
+        gw32(p + 8u, 0u);
+        gw32(p + 12u, 0u);
+        gw32(p + 16u, 0u);
+    }
+    return win_ret(c, 1u, 1u);
+}
+
 #define K_SIMPLE(name, nargs, ret) { "kernel32.dll", name, nargs, ret, NULL }
 #define K_FN(name, nargs, fn) { "kernel32.dll", name, nargs, 0u, fn }
 #define U_SIMPLE(name, nargs, ret) { "user32.dll", name, nargs, ret, NULL }
@@ -5746,6 +5805,7 @@ static int wininet_set_option_a(CpuState *c) {
 #define R_FN(name, nargs, fn) { "rpcrt4.dll", name, nargs, 0u, fn }
 #define WI_SIMPLE(name, nargs, ret) { "wininet.dll", name, nargs, ret, NULL }
 #define WI_FN(name, nargs, fn) { "wininet.dll", name, nargs, 0u, fn }
+#define N_FN(name, nargs, fn) { "netapi32.dll", name, nargs, 0u, fn }
 /* binkw32 exports are stdcall-decorated: the game imports them with and
  * without the leading underscore. */
 #define B_FN(name, nargs, fn) \
@@ -5938,6 +5998,7 @@ static const Win32Def g_defs[] = {
     U_FN("SetRectEmpty", 1, win_rect_empty),
     U_FN("CopyRect", 2, win_rect_copy),
     U_FN("GetCursorPos", 1, win_cursor_pos),
+    U_FN("GetCursorInfo", 1, win_get_cursor_info),
     U_FN("GetKeyboardState", 1, win_get_keyboard_state),
     U_FN("SetKeyboardState", 1, win_set_keyboard_state),
     U_FN("GetKeyState", 1, win_get_key_state),
@@ -6581,6 +6642,10 @@ static const Win32Def g_defs[] = {
     WI_SIMPLE("HttpEndRequestW", 4, 0u),
     WI_SIMPLE("HttpAddRequestHeadersA", 4, 0u),
     WI_SIMPLE("HttpAddRequestHeadersW", 4, 0u),
+    /* NETAPI32 (0.16.36): OpenSSL's RAND_poll resolves these two when it
+     * seeds its PRNG at profile creation. */
+    N_FN("NetStatisticsGet", 5, win_net_statistics_get),
+    N_FN("NetApiBufferFree", 1, win_net_api_buffer_free),
     /* d3dx9_30.dll (0.15.4): real stdcall handlers for the calls that
      * stopped the game (D3DXCheckVersion, D3DXGetVertexShaderProfile,
      * D3DXGetPixelShaderProfile) and, in 0.15.5, D3DXGetDriverLevel. Other
@@ -9373,6 +9438,89 @@ int tmnf_win32_rpc_self_test(char *log, size_t log_cap) {
                  "UuidFromStringA=%u bytes=%d UuidCreate=%u version=0x%02X variant=0x%02X esp_ok=%d",
                  pass ? "PASS" : "FAIL", to_ret, got, free_ret, ptr_after_free == 0u ? 1 : 0,
                  from_ret, from_ok, create_ret, ver, variant, esp_ok);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+/* 0.16.36: OpenSSL's RAND_poll seeds its PRNG with NetStatisticsGet; the
+ * out buffer must be a real, zeroed guest block of at least
+ * sizeof(STAT_WORKSTATION_0) (216), NetApiBufferFree must give it back, and
+ * both calls (5 and 1 stdcall args) must leave esp balanced. GetCursorInfo
+ * is also resolved by RAND_poll and called with one argument. */
+int tmnf_win32_netapi_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 128u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "NETAPI32 self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 128u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    uint32_t th_stats = tmnf_win32_register_import("NETAPI32.DLL", "NetStatisticsGet");
+    uint32_t th_free = tmnf_win32_register_import("NETAPI32.DLL", "NetApiBufferFree");
+    uint32_t th_size = tmnf_win32_register_import("kernel32.dll", "HeapSize");
+    uint32_t th_cursor_info = tmnf_win32_register_import("user32.dll", "GetCursorInfo");
+    CpuState c;
+    uint32_t args[8];
+    uint32_t svc = 0x00090000u, out_ptr = 0x00090400u, ci = 0x00090500u;
+    guest_write_wstr(svc, "LanmanWorkstation", 32u);
+    gw32(out_ptr, 0xDEADBEEFu);
+    memset(args, 0, sizeof(args));
+    args[0] = 0u; args[1] = svc; args[2] = 0u; args[3] = 0u; args[4] = out_ptr;
+    uint32_t stats_ret = win_self_call(&c, th_stats, args, 5);
+    uint32_t stats_esp = c.gpr[REG_ESP];
+    uint32_t buf = gr32(out_ptr);
+    uint32_t zero_sum = 0u;
+    if (buf) {
+        for (uint32_t i = 0u; i < 216u; i++) zero_sum += gr8(buf + i);
+    }
+    memset(args, 0, sizeof(args));
+    args[2] = buf;
+    uint32_t size_before = win_self_call(&c, th_size, args, 3);
+    args[0] = buf;
+    uint32_t free_ret = win_self_call(&c, th_free, args, 1);
+    uint32_t free_esp = c.gpr[REG_ESP];
+    memset(args, 0, sizeof(args));
+    args[2] = buf;
+    uint32_t size_after = win_self_call(&c, th_size, args, 3);
+    /* The second RAND_poll call uses LanmanServer and a different block. */
+    guest_write_wstr(svc, "LanmanServer", 32u);
+    gw32(out_ptr, 0xDEADBEEFu);
+    memset(args, 0, sizeof(args));
+    args[0] = 0u; args[1] = svc; args[2] = 0u; args[3] = 0u; args[4] = out_ptr;
+    uint32_t stats2_ret = win_self_call(&c, th_stats, args, 5);
+    uint32_t buf2 = gr32(out_ptr);
+    args[0] = buf2;
+    (void)win_self_call(&c, th_free, args, 1);
+    gw32(ci, 20u);
+    gw32(ci + 8u, 0xCAFEBABEu);
+    args[0] = ci;
+    uint32_t ci_ret = win_self_call(&c, th_cursor_info, args, 1);
+    uint32_t ci_esp = c.gpr[REG_ESP];
+    int cursor_ok = (ci_ret == 1u && ci_esp == 0x00100000u + (1u + 1u) * 4u &&
+                     gr32(ci) == 20u && gr32(ci + 8u) == 0u) ? 1 : 0;
+    int esp_ok = (stats_esp == 0x00100000u + (5u + 1u) * 4u &&
+                  free_esp == 0x00100000u + (1u + 1u) * 4u) ? 1 : 0;
+    int pass = (stats_ret == 0u && buf != 0u && buf != 0xDEADBEEFu &&
+                zero_sum == 0u && size_before == 512u &&
+                free_ret == 0u && size_after == 0u &&
+                stats2_ret == 0u && buf2 != 0u && buf2 != buf &&
+                esp_ok && cursor_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "NETAPI32 self-test %s: NetStatisticsGet=%u buf=%d zero=%d size=%u "
+                 "NetApiBufferFree=%u freed=%d server=%d esp_ok=%d cursor_info=%d",
+                 pass ? "PASS" : "FAIL", stats_ret, buf != 0u ? 1 : 0,
+                 zero_sum == 0u ? 1 : 0, size_before, free_ret,
+                 size_after == 0u ? 1 : 0, (stats2_ret == 0u && buf2 != 0u) ? 1 : 0,
+                 esp_ok, cursor_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
