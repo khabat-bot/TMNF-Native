@@ -22,7 +22,7 @@ uint32_t x86_run(uint32_t max_steps);
 
 #define TMNF_SELF_TEST_CODE_ADDR  0x00401000u
 #define TMNF_SELF_TEST_STACK_TOP  0x003FF000u
-#define TMNF_SELF_TEST_MEMORY     (256u * 1024u * 1024u)
+#define TMNF_SELF_TEST_MEMORY     (512u * 1024u * 1024u)
 #define TMNF_PE_TEST_LOAD_BASE    0x00500000u
 
 uint8_t *g_tmnf_guest_base = NULL;
@@ -33,7 +33,9 @@ static uint8_t *g_test_memory = NULL;
 static uint32_t g_test_memory_size = 0u;
 static char g_pe_log[2048];
 static TmnfPeSelfTestResult g_pe_result;
-static char g_startup_log[1048576];
+/* 0.16.34: 2 MB so a long frame's diagnostics still fit after the startup log
+ * and the skin-scan trace (1 MB was close to full on the phone). */
+static char g_startup_log[2u * 1024u * 1024u];
 static TmnfStartupResult g_startup_result;
 static int g_frame_stop_requested = 0;
 
@@ -56,6 +58,7 @@ static int (*g_frame_thunk_fn)(void *, void *, uint32_t) = NULL;
 
 static void frame_runner_reset_state(void);
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c);
+static void frame_report_reset(const CpuState *c);
 
 void tmnf_core_request_frame_stop(void) { g_frame_stop_requested = 1; }
 void tmnf_core_clear_frame_stop(void) { g_frame_stop_requested = 0; }
@@ -76,13 +79,18 @@ uint64_t tmnf_core_elapsed_ms(void) {
 
 static uint8_t *ensure_test_memory(void) {
     if (!g_test_memory) {
-        const uint32_t sizes[4] = {
+        /* 0.16.33: the browser port gives the guest 1 GB and the phone log
+         * showed frame 0 already spending 223 MB of the guest heap on the
+         * skin/resource scan. Use a 512 MB guest (479 MB heap window); fall
+         * back to 256 MB if the device cannot allocate it. */
+        const uint32_t sizes[5] = {
             TMNF_SELF_TEST_MEMORY,
+            256u * 1024u * 1024u,
             128u * 1024u * 1024u,
             64u * 1024u * 1024u,
             32u * 1024u * 1024u
         };
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             uint8_t *p = (uint8_t *)calloc(1u, sizes[i]);
             if (p) {
                 g_test_memory = p;
@@ -828,6 +836,7 @@ static void frame_runner_reset_state(void) {
     g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
     g_frame_last_stop = 0u;
     g_frame_last_eip = 0u;
+    frame_report_reset(NULL);
 }
 
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c) {
@@ -842,6 +851,7 @@ static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, co
     g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
     g_frame_last_stop = 0u;
     g_frame_last_eip = c ? c->eip : 0u;
+    frame_report_reset(c);
 }
 
 int tmnf_game_frame_ready(void) { return g_frame_ready; }
@@ -872,6 +882,98 @@ static void frame_runner_log_stop(const char *reason, uint32_t stop, const CpuSt
     tmnf_win32_log_summary();
 }
 
+/* 0.16.34: a frame that runs long reports where it is. The 0.16.33 phone log
+ * showed frame 0 taking 4.95 billion instructions and filling the guest heap
+ * (496 MB live in 232,494 blocks) before it faulted, with no line saying what
+ * the game was doing. Every 5 seconds of wall time or 200M instructions the
+ * frame runner logs a few sampled guest eips, the Win32 calls of the window and
+ * the heap allocation sites of the window, so the log names the loop. */
+#define FRAME_REPORT_EIP_SLOTS 12
+static double g_frame_report_seconds = 0.0;
+static uint64_t g_frame_report_insn = 0u;
+static uint32_t g_frame_report_eips[FRAME_REPORT_EIP_SLOTS];
+static uint32_t g_frame_report_counts[FRAME_REPORT_EIP_SLOTS];
+static int g_frame_report_eip_n = 0;
+
+static void frame_report_reset(const CpuState *c) {
+    g_frame_report_seconds = core_now_seconds();
+    g_frame_report_insn = c ? c->insn_count : 0u;
+    g_frame_report_eip_n = 0;
+    memset(g_frame_report_counts, 0, sizeof(g_frame_report_counts));
+}
+
+static void frame_report_sample(uint32_t eip) {
+    for (int i = 0; i < g_frame_report_eip_n; i++) {
+        if (g_frame_report_eips[i] == eip) { g_frame_report_counts[i]++; return; }
+    }
+    if (g_frame_report_eip_n < FRAME_REPORT_EIP_SLOTS) {
+        int i = g_frame_report_eip_n++;
+        g_frame_report_eips[i] = eip;
+        g_frame_report_counts[i] = 1u;
+        return;
+    }
+    int small = 0;
+    for (int i = 1; i < g_frame_report_eip_n; i++) {
+        if (g_frame_report_counts[i] < g_frame_report_counts[small]) small = i;
+    }
+    if (g_frame_report_counts[small] <= 1u) {
+        g_frame_report_eips[small] = eip;
+        g_frame_report_counts[small] = 1u;
+    }
+}
+
+static void frame_report_log(const CpuState *c, uint32_t stop) {
+    TmnfD3D9FrameStats fs;
+    memset(&fs, 0, sizeof(fs));
+    tmnf_d3d9_get_frame_stats(&fs);
+    uint64_t insns = 0u;
+    if (c && c->insn_count >= g_frame_start_insn) insns = c->insn_count - g_frame_start_insn;
+    char hot[96];
+    size_t used = 0u;
+    hot[0] = '\0';
+    for (int k = 0; k < 3; k++) {
+        int best = -1;
+        for (int i = 0; i < g_frame_report_eip_n; i++) {
+            if (g_frame_report_counts[i] == 0u) continue;
+            if (best < 0 || g_frame_report_counts[i] > g_frame_report_counts[best]) best = i;
+        }
+        if (best < 0) break;
+        int n = snprintf(hot + used, sizeof(hot) - used, "%s0x%08X(%u)",
+                         k ? "," : "", g_frame_report_eips[best], g_frame_report_counts[best]);
+        if (n < 0 || (size_t)n >= sizeof(hot) - used) break;
+        used += (size_t)n;
+        g_frame_report_counts[best] = 0u;
+    }
+    char rep[640];
+    rep[0] = '\0';
+    (void)tmnf_win32_heap_report(rep, sizeof(rep));
+    /* 0.16.34: a few code addresses from the guest stack (a crashed-scan
+     * backtrace): the sampled eip names the loop body, the stack names its
+     * callers when the frames kept return addresses. */
+    char stk[160];
+    size_t su = 0u;
+    stk[0] = '\0';
+    if (c && g_frame_image_size > 0u) {
+        uint32_t esp = c->gpr[REG_ESP];
+        int found = 0;
+        for (uint32_t i = 0u; i < 160u && found < 8; i++) {
+            uint32_t v = 0u;
+            if (!startup_guest_read32(esp + i * 4u, &v)) break;
+            if (v < g_frame_image_base) continue;
+            if (v - g_frame_image_base >= g_frame_image_size) continue;
+            int n = snprintf(stk + su, sizeof(stk) - su, "%s0x%08X", found ? "," : "", v);
+            if (n < 0 || (size_t)n >= sizeof(stk) - su) break;
+            su += (size_t)n;
+            found++;
+        }
+    }
+    if (su == 0u) snprintf(stk, sizeof(stk), "none");
+    startup_log_append("[game] frame running long: frames=%llu presents=%u eip=0x%08X stop=%u insns=%llu heap_avail=%u hot=%s stk=%s %s\n",
+                       (unsigned long long)g_frame_frames, fs.present_count,
+                       c ? c->eip : g_frame_last_eip, stop, (unsigned long long)insns,
+                       tmnf_win32_heap_available(), hot[0] ? hot : "none", stk, rep);
+}
+
 int tmnf_game_frame_start(void) {
     if (!g_frame_ready || g_frame_running || !g_tmnf_guest_base) return 0;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
@@ -891,6 +993,7 @@ int tmnf_game_frame_start(void) {
     startup_log_append("[game] frame loop start: eip=0x%08X presents=%u draws=%u triangles=%u elapsed_ms=%llu\n",
                        c->eip, fs.present_count, fs.frame_draws, fs.frame_triangles,
                        (unsigned long long)tmnf_core_elapsed_ms());
+    frame_report_reset(c);
     return 1;
 }
 
@@ -957,6 +1060,7 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
     if (result == TMNF_FRAME_RESULT_PRESENT) {
         g_frame_frames++;
         tmnf_core_clear_frame_stop();
+        frame_report_reset(c);
         TmnfD3D9FrameStats fs;
         memset(&fs, 0, sizeof(fs));
         tmnf_d3d9_get_frame_stats(&fs);
@@ -989,6 +1093,17 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         g_frame_ready = 0;
         g_frame_abort = 0;
         return TMNF_FRAME_RESULT_STOPPED;
+    }
+    /* The frame is not done (another budget step follows): report where the
+     * guest is when this frame has run long. */
+    if (g_frame_report_seconds <= 0.0) frame_report_reset(c);
+    frame_report_sample(c->eip);
+    double report_now = core_now_seconds();
+    if (report_now - g_frame_report_seconds >= 5.0 ||
+        (c->insn_count >= g_frame_report_insn &&
+         c->insn_count - g_frame_report_insn >= 200000000ULL)) {
+        frame_report_log(c, stop);
+        frame_report_reset(c);
     }
     return TMNF_FRAME_RESULT_BUDGET;
 }

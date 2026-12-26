@@ -26,6 +26,9 @@ final class Win32Ws2Tests: XCTestCase {
         XCTAssertTrue(log.contains("accept=0xFFFFFFFF"), log)
         XCTAssertTrue(log.contains("accept_err=10035"), log)
         XCTAssertTrue(log.contains("htons=0x3412 htonl=0x78563412"), log)
+        XCTAssertTrue(log.contains("offline_dns_ok=1"), log)
+        XCTAssertTrue(log.contains("offline_connect_ok=1"), log)
+        XCTAssertTrue(log.contains("offline_connect_err=10051"), log)
         print(log)
     }
 

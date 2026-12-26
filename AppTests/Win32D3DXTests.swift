@@ -20,6 +20,9 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("vs=\"vs_2_0\""), log)
         XCTAssertTrue(log.contains("ps=\"ps_2_0\""), log)
         XCTAssertTrue(log.contains("driver=900"), log)
+        // 0.16.39: D3DXLoadSurfaceFromFileInMemory is stdcall with 9 args (@36),
+        // not 8: its pop must return esp to 0x100000 + 10*4.
+        XCTAssertTrue(log.contains("surffilemem_esp=0x100028"), log)
         XCTAssertTrue(log.contains("stack_ok=1"), log)
         XCTAssertTrue(log.contains("arg_counts=1"), log)
     }
@@ -58,6 +61,7 @@ final class Win32D3DXTests: XCTestCase {
         var logBuf = [CChar](repeating: 0, count: 8192)
         let names = [
             "D3DXGetDriverLevel", "D3DXFilterTexture", "D3DXLoadSurfaceFromMemory",
+            "D3DXLoadSurfaceFromFileInMemory",
             "D3DXLoadSurfaceFromSurface", "D3DXVec3Project", "D3DXVec3Unproject",
             "D3DXAssembleShader", "D3DXAssembleShaderFromFileA", "D3DXCompileShader",
             "D3DXQuaternionSquad", "D3DXQuaternionBaryCentric", "D3DXPlaneFromPoints",
@@ -77,6 +81,7 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(out.contains("D3DXGetDriverLevel(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXFilterTexture(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXLoadSurfaceFromMemory(implemented)"), out)
+        XCTAssertTrue(out.contains("D3DXLoadSurfaceFromFileInMemory(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXLoadSurfaceFromSurface(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXCreateTextureFromFileInMemoryEx(implemented)"), out)
         XCTAssertTrue(out.contains("D3DXVec3Project(arg-count stub)"), out)

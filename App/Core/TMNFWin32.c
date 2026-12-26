@@ -26,15 +26,31 @@
 #define WIN32_MAX_FILES 32
 #define WIN32_MAX_FINDS 8
 #define WIN32_MAX_MAPPINGS 8
+/* 0.16.40: Packs\stadium.pak is larger than the old 64 MB cap, so
+ * CreateFileMappingW fell back to a zeroed 64 KB mapping and the campaign
+ * 3D scene loaded with no geometry data. */
+#define WIN32_MAX_MAPPING_BYTES (256L * 1024L * 1024L)
 #define WIN32_MAX_MISSING 96
 #define WIN32_MAX_MODULES 32
-#define WIN32_HEAP_START 0x06000000u
-#define WIN32_HEAP_END   0x0F000000u
+/* 0.16.32: the browser port reserves 0x02000000..0x06000000 for its HLE
+ * small-object slab; the native core never executes those slab handlers, so
+ * the guest heap starts there instead. 0.16.33: the phone log with a 223 MB
+ * window still filled it completely during frame 0 (cursor 0x0FEF7F00,
+ * freeblocks=1) and faulted at 0x0090C064. The guest memory is now 512 MB
+ * (matching the browser port's larger budget) and the heap ends one MB below
+ * the guest memory top, giving a 479 MB heap window. */
+#define WIN32_HEAP_START 0x02000000u
+#define WIN32_HEAP_END   0x1FF00000u
+/* 0.16.32: read-only installed game files report this fixed 2008-04-16
+ * FILETIME, the same value the browser port returns, so the game's
+ * Config\checksum.txt cache stays valid when the files were copied or
+ * extracted at a different time. */
+#define WIN32_ASSET_FILETIME 128528000000000000ULL
 
 static uint32_t heap_end(void) {
     uint32_t lim = WIN32_HEAP_END;
-    if (g_tmnf_guest_size > 0x01000000u) {
-        uint32_t safe = g_tmnf_guest_size - 0x01000000u;
+    if (g_tmnf_guest_size > 0x00100000u) {
+        uint32_t safe = g_tmnf_guest_size - 0x00100000u;
         if (lim > safe) lim = safe;
     }
     if (lim <= WIN32_HEAP_START) lim = WIN32_HEAP_START + 0x01000000u;
@@ -68,6 +84,7 @@ typedef struct {
 typedef struct {
     DIR *dir;
     char dirpath[1024];
+    char relpath[768];
     char pattern[260];
     int used;
 } WinFind;
@@ -105,16 +122,138 @@ static uint32_t g_fls[1024];
 static uint32_t g_heap_next = WIN32_HEAP_START;
 /* 0.16.16: the guest heap is a bump arena, but the game frees its own
  * allocations (HeapFree/LocalFree/GlobalFree/VirtualFree), unmaps file views and
- * releases D3D9 resources constantly. Reuse freed blocks so the 144 MB heap
- * window (0x06000000..0x0F000000) does not run out during startup; when it ran
- * out, later menu textures (background, fonts) failed to load and the old
- * texture stayed on screen. */
+ * releases D3D9 resources constantly. Reuse freed blocks so the heap window
+ * does not run out during startup; when it ran out, later menu textures
+ * (background, fonts) failed to load and the old texture stayed on screen. */
 #define WIN32_HEAP_MAGIC 0x48454150u
-#define WIN32_HEAP_FREELIST_MAX 4096
+/* 0.16.31: the frame-0 skin/avatar scan does hundreds of thousands of small
+ * allocations and frees. Keep a FREE marker in the block header and the
+ * previous block size at hdr+12 so a freed block merges with free neighbors,
+ * grows the free list on the host heap instead of dropping entries past a
+ * fixed cap, and hands a freed top block back to the bump cursor. Without
+ * this the free list filled with tiny 0x80 fragments and later frees were
+ * dropped, so the cursor reached 0x0F000000 and OnProgramMemoryDepletion
+ * fired at 0x0090C064. */
+#define WIN32_HEAP_FREE_MAGIC 0x46524545u
 typedef struct { uint32_t addr; uint32_t total; } WinHeapFreeBlock;
-static WinHeapFreeBlock g_heap_free[WIN32_HEAP_FREELIST_MAX];
+static WinHeapFreeBlock *g_heap_free = NULL;
 static int g_heap_free_count = 0;
+static int g_heap_free_cap = 0;
 static int g_heap_fail_logs = 0;
+static uint64_t g_heap_allocs = 0u, g_heap_frees = 0u;
+static uint64_t g_heap_alloc_bytes = 0u, g_heap_free_bytes = 0u;
+static uint64_t g_heap_read_bytes = 0u;
+/* 0.16.34: the phone log for 0.16.33 showed frame 0 allocating 1.39 GB and
+ * keeping 496 MB live (232,494 blocks of about 2 KB) until the heap ran out at
+ * 0x0090C064. Track what allocates it: the win32 thunk records the call in
+ * progress (its guest return address and the import name) and every
+ * heap_alloc_size counts the block under that site for the current report
+ * window, while every Win32 call counts up per import. The frame runner asks
+ * for a report every few seconds of a long frame and the heap-full log asks
+ * for one too, so a phone log shows the loop that holds the memory. */
+#define WIN32_ALLOC_SITE_SLOTS 32
+typedef struct {
+    uint32_t eip;
+    const char *api;
+    uint32_t count;
+    uint64_t bytes;
+    uint32_t max_req;
+} WinAllocSite;
+static WinAllocSite g_alloc_sites[WIN32_ALLOC_SITE_SLOTS];
+static int g_alloc_site_n = 0;
+static uint32_t g_alloc_call_eip = 0u;
+static const char *g_alloc_call_api = NULL;
+static int g_alloc_in_win32_call = 0;
+static uint32_t g_epoch_calls[WIN32_MAX_IMPORTS];
+static void alloc_site_note(uint32_t req, uint32_t total) {
+    uint32_t eip = g_alloc_in_win32_call ? g_alloc_call_eip : 0u;
+    const char *api = g_alloc_in_win32_call
+                          ? (g_alloc_call_api ? g_alloc_call_api : "?")
+                          : "internal";
+    int found = -1;
+    for (int i = 0; i < g_alloc_site_n; i++) {
+        if (g_alloc_sites[i].eip == eip && g_alloc_sites[i].api == api) { found = i; break; }
+    }
+    if (found < 0) {
+        if (g_alloc_site_n >= WIN32_ALLOC_SITE_SLOTS) {
+            /* Replace the smallest site so a new hot site still gets in. */
+            int small = 0;
+            for (int i = 1; i < g_alloc_site_n; i++) {
+                if (g_alloc_sites[i].bytes < g_alloc_sites[small].bytes) small = i;
+            }
+            if (g_alloc_sites[small].bytes > (uint64_t)total) return;
+            found = small;
+        } else {
+            found = g_alloc_site_n++;
+        }
+        g_alloc_sites[found].eip = eip;
+        g_alloc_sites[found].api = api;
+        g_alloc_sites[found].count = 0u;
+        g_alloc_sites[found].bytes = 0u;
+        g_alloc_sites[found].max_req = 0u;
+    }
+    g_alloc_sites[found].count++;
+    g_alloc_sites[found].bytes += (uint64_t)total;
+    if (req > g_alloc_sites[found].max_req) g_alloc_sites[found].max_req = req;
+}
+/* Appends the biggest allocation sites of this window and clears them, so the
+ * next report shows only what was allocated since. */
+static void alloc_sites_report(char *out, size_t cap, int max_sites) {
+    size_t used = 0u;
+    if (out && cap) out[0] = '\0';
+    for (int k = 0; k < max_sites; k++) {
+        int best = -1;
+        for (int i = 0; i < g_alloc_site_n; i++) {
+            if (g_alloc_sites[i].count == 0u) continue;
+            if (best < 0 || g_alloc_sites[i].bytes > g_alloc_sites[best].bytes) best = i;
+        }
+        if (best < 0) break;
+        int n = snprintf(out + used, used < cap ? cap - used : 0u,
+                         "%s eip=0x%08X api=%s n=%u kb=%llu max=%u",
+                         k ? ";" : "", g_alloc_sites[best].eip, g_alloc_sites[best].api,
+                         g_alloc_sites[best].count,
+                         (unsigned long long)(g_alloc_sites[best].bytes >> 10),
+                         g_alloc_sites[best].max_req);
+        if (n < 0) break;
+        used += (size_t)n;
+        g_alloc_sites[best].count = 0u;
+        g_alloc_sites[best].bytes = 0u;
+        if (used + 1u >= cap) break;
+    }
+    if (out && cap) out[used < cap ? used : cap - 1u] = '\0';
+}
+static void epoch_calls_report(char *out, size_t cap, int max_calls) {
+    size_t used = 0u;
+    if (out && cap) out[0] = '\0';
+    for (int k = 0; k < max_calls; k++) {
+        int best = -1;
+        for (int i = 0; i < g_import_count && i < WIN32_MAX_IMPORTS; i++) {
+            if (g_epoch_calls[i] == 0u) continue;
+            if (best < 0 || g_epoch_calls[i] > g_epoch_calls[best]) best = i;
+        }
+        if (best < 0) break;
+        int n = snprintf(out + used, used < cap ? cap - used : 0u, "%s%s!%s(%u)",
+                         k ? "," : "", g_imports[best].dll, g_imports[best].name,
+                         g_epoch_calls[best]);
+        if (n < 0) break;
+        used += (size_t)n;
+        g_epoch_calls[best] = 0u;
+        if (used + 1u >= cap) break;
+    }
+    if (out && cap) out[used < cap ? used : cap - 1u] = '\0';
+}
+/* One report line body for the frame runner: the Win32 calls of this window
+ * and the allocation sites of this window. The window is cleared afterwards. */
+int tmnf_win32_heap_report(char *out, size_t cap) {
+    char calls[192], sites[384];
+    calls[0] = '\0';
+    sites[0] = '\0';
+    epoch_calls_report(calls, sizeof(calls), 4);
+    alloc_sites_report(sites, sizeof(sites), 3);
+    int n = snprintf(out, cap, "calls=%s allocs=[%s]",
+                     calls[0] ? calls : "none", sites);
+    return n < 0 ? 0 : n;
+}
 /* 0.16.17: heap blocks are zeroed on every allocation, even without
  * HEAP_ZERO_MEMORY. The old bump arena always handed out zeroed memory (guest
  * memory is cleared at run start and never reused); reusing a freed block
@@ -125,6 +264,8 @@ typedef struct { uint32_t base; uint32_t len; } WinMapView;
 static WinMapView g_map_views[WIN32_MAX_MAP_VIEWS];
 static int g_map_view_count = 0;
 static int g_va_logs = 0, g_vf_logs = 0, g_map_view_logs = 0, g_unmap_view_logs = 0;
+static int g_gfattr_diag_logs = 0;
+static int g_find_long_logs = 0;
 static FILE *g_files[WIN32_MAX_FILES];
 static int g_file_readonly[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
@@ -162,6 +303,7 @@ static int g_oa_str_count = 0;
 static int32_t g_cursor_x = 400;
 static int32_t g_cursor_y = 300;
 static int g_cursor_show = 0;
+static int32_t g_cursor_display_count = 0;
 /* 0.16.24: input state fed by the touch overlay. The game reads it through
  * GetAsyncKeyState / GetKeyState / GetKeyboardState, GetCursorPos and its
  * window message loop (WM_KEY*, WM_CHAR, WM_MOUSE*). */
@@ -586,7 +728,7 @@ static int win_global_memory_status(CpuState *c) {
     uint32_t p = arg(c, 0);
     gzero(p, 32u);
     uint32_t total = g_tmnf_guest_size;
-    uint32_t avail = g_tmnf_guest_size > WIN32_HEAP_START ? g_tmnf_guest_size - g_heap_next : 0u;
+    uint32_t avail = tmnf_win32_heap_available();
     if (avail < 16u * 1024u * 1024u) avail = 16u * 1024u * 1024u;
     gw32(p + 0u, 32u); gw32(p + 4u, 1u);
     gw32(p + 8u, total); gw32(p + 12u, avail);
@@ -599,7 +741,7 @@ static int win_global_memory_status_ex(CpuState *c) {
     if (!gw_valid(p, 64u)) return win_ret(c, 1u, 0u);
     gzero(p, 64u);
     uint64_t total = (uint64_t)g_tmnf_guest_size;
-    uint64_t avail = g_tmnf_guest_size > WIN32_HEAP_START ? (uint64_t)(g_tmnf_guest_size - g_heap_next) : 0u;
+    uint64_t avail = (uint64_t)tmnf_win32_heap_available();
     if (avail < 16ULL * 1024ULL * 1024ULL) avail = 16ULL * 1024ULL * 1024ULL;
     gw32(p + 0u, 64u); gw32(p + 4u, 1u);
     gw64(p + 8u, total); gw64(p + 16u, avail);
@@ -613,12 +755,86 @@ static void heap_freelist_reset(void) {
     g_heap_free_count = 0;
 }
 
+static int heap_free_add(uint32_t addr, uint32_t total) {
+    if (g_heap_free_count >= g_heap_free_cap) {
+        int cap = g_heap_free_cap ? g_heap_free_cap * 2 : 256;
+        if (cap < g_heap_free_cap) return 0;
+        WinHeapFreeBlock *nf = (WinHeapFreeBlock *)realloc(g_heap_free, (size_t)cap * sizeof(*nf));
+        if (!nf) return 0;
+        g_heap_free = nf;
+        g_heap_free_cap = cap;
+    }
+    g_heap_free[g_heap_free_count].addr = addr;
+    g_heap_free[g_heap_free_count].total = total;
+    g_heap_free_count++;
+    return 1;
+}
+
+static int heap_free_remove_addr(uint32_t addr) {
+    for (int i = 0; i < g_heap_free_count; i++) {
+        if (g_heap_free[i].addr == addr) {
+            g_heap_free[i] = g_heap_free[--g_heap_free_count];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Store the size of the block ending at `end` in the next block header's
+ * prev_total slot, so a later free can find its previous physical block. */
+static void heap_set_next_prev(uint32_t end, uint32_t total, uint32_t limit) {
+    if (end >= WIN32_HEAP_START && end < limit && limit - end >= 16u)
+        gw32(end + 12u, total);
+}
+
+static void heap_log_full(uint32_t size, uint32_t limit) {
+    if (g_heap_fail_logs >= 8) return;
+    g_heap_fail_logs++;
+    uint32_t maxfree = 0u;
+    for (int i = 0; i < g_heap_free_count; i++) {
+        if (g_heap_free[i].total > maxfree) maxfree = g_heap_free[i].total;
+    }
+    uint32_t avail = limit > g_heap_next ? limit - g_heap_next : 0u;
+    for (int i = 0; i < g_heap_free_count; i++) avail += g_heap_free[i].total;
+    log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d maxfree=%u avail=%u\n",
+               size, g_heap_next, limit, g_heap_free_count, maxfree, avail);
+    /* 0.16.33: also report what the heap holds so a phone log says whether
+     * frame 0 is retaining many blocks or one huge buffer. */
+    uint32_t hdr = WIN32_HEAP_START;
+    uint32_t liveblocks = 0u, livebytes = 0u, largest = 0u;
+    while (hdr + 16u <= g_heap_next) {
+        uint32_t total = gr32(hdr + 8u);
+        if (total < 32u || total > g_heap_next - hdr) break;
+        if (gr32(hdr + 4u) == WIN32_HEAP_MAGIC) {
+            uint32_t req = gr32(hdr);
+            liveblocks++;
+            livebytes += req;
+            if (req > largest) largest = req;
+        }
+        hdr += total;
+    }
+    log_append("Win32 heap stats: liveblocks=%u live=%u largest=%u allocs=%llu frees=%llu "
+               "allocMB=%llu freeMB=%llu readMB=%llu\n",
+               liveblocks, livebytes, largest, (unsigned long long)g_heap_allocs,
+               (unsigned long long)g_heap_frees,
+               (unsigned long long)(g_heap_alloc_bytes >> 20),
+               (unsigned long long)(g_heap_free_bytes >> 20),
+               (unsigned long long)(g_heap_read_bytes >> 20));
+    /* 0.16.34: the allocation sites of this window, so the log names the code
+     * that kept the blocks. */
+    char sites[420];
+    sites[0] = '\0';
+    alloc_sites_report(sites, sizeof(sites), 6);
+    log_append("Win32 heap top alloc: %s\n", sites[0] ? sites : "none");
+}
+
 static uint32_t heap_alloc_size(uint32_t size, int zero) {
     if (size == 0u) size = 16u;
     uint32_t total = (size + 15u) & ~15u;
     if (total < size) return 0u;
     uint32_t limit = heap_end();
     uint32_t block_total = 16u + total;
+    if (block_total < total) return 0u;
     int best = -1;
     for (int i = 0; i < g_heap_free_count; i++) {
         if (g_heap_free[i].total < block_total) continue;
@@ -629,8 +845,13 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
         uint32_t base = g_heap_free[best].addr;
         uint32_t avail = g_heap_free[best].total;
         if (avail - block_total >= 32u) {
+            uint32_t rem = avail - block_total;
             g_heap_free[best].addr = base + block_total;
-            g_heap_free[best].total = avail - block_total;
+            g_heap_free[best].total = rem;
+            gw32(base + block_total + 4u, WIN32_HEAP_FREE_MAGIC);
+            gw32(base + block_total + 8u, rem);
+            gw32(base + block_total + 12u, block_total);
+            heap_set_next_prev(base + avail, rem, limit);
         } else {
             block_total = avail;
             g_heap_free[best] = g_heap_free[--g_heap_free_count];
@@ -638,36 +859,34 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
         hdr = base;
     } else {
         if (g_heap_next >= limit) {
-            if (g_heap_fail_logs < 8) {
-                g_heap_fail_logs++;
-                log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d\n",
-                           size, g_heap_next, limit, g_heap_free_count);
-            }
+            heap_log_full(size, limit);
             return 0u;
         }
         hdr = (g_heap_next + 15u) & ~15u;
         if (hdr >= limit || limit - hdr < block_total) {
-            if (g_heap_fail_logs < 8) {
-                g_heap_fail_logs++;
-                log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d\n",
-                           size, g_heap_next, limit, g_heap_free_count);
-            }
+            heap_log_full(size, limit);
             return 0u;
         }
+        if (hdr == WIN32_HEAP_START || hdr != g_heap_next) gw32(hdr + 12u, 0u);
         g_heap_next = hdr + block_total;
+        heap_set_next_prev(g_heap_next, block_total, limit);
     }
     gw32(hdr, size);
     gw32(hdr + 4u, WIN32_HEAP_MAGIC);
     gw32(hdr + 8u, block_total);
     uint32_t ptr = hdr + 16u;
+    g_heap_allocs++;
+    g_heap_alloc_bytes += block_total;
     (void)zero;
     gzero(ptr, total);
+    alloc_site_note(size, block_total);
     return ptr;
 }
 
-/* Returns a heap block to the free list. Fast and safe against double frees,
- * foreign pointers and pointers into memory that was swapped out: the header
- * magic must match a block inside the current heap window. */
+/* Returns a heap block to the free list, merging it with free neighbors and
+ * giving a top block back to the bump cursor. Fast and safe against double
+ * frees, foreign pointers and pointers into memory that was swapped out: the
+ * header magic must match a live block inside the current heap window. */
 static void heap_free_block(uint32_t ptr) {
     if (!ptr) return;
     uint32_t limit = heap_end();
@@ -677,12 +896,43 @@ static void heap_free_block(uint32_t ptr) {
     if (gr32(hdr + 4u) != WIN32_HEAP_MAGIC) return;
     uint32_t block_total = gr32(hdr + 8u);
     if (block_total < 32u || hdr + block_total > limit) return;
+    g_heap_frees++;
+    g_heap_free_bytes += block_total;
+    uint32_t prev_total = gr32(hdr + 12u);
     gw32(hdr + 4u, 0u);
-    if (g_heap_free_count < WIN32_HEAP_FREELIST_MAX) {
-        g_heap_free[g_heap_free_count].addr = hdr;
-        g_heap_free[g_heap_free_count].total = block_total;
-        g_heap_free_count++;
+    if (prev_total >= 32u && prev_total <= hdr - WIN32_HEAP_START) {
+        uint32_t prev_hdr = hdr - prev_total;
+        if (prev_hdr >= WIN32_HEAP_START && (prev_hdr & 15u) == 0u &&
+            gr32(prev_hdr + 4u) == WIN32_HEAP_FREE_MAGIC &&
+            gr32(prev_hdr + 8u) == prev_total &&
+            heap_free_remove_addr(prev_hdr)) {
+            hdr = prev_hdr;
+            block_total += prev_total;
+            prev_total = gr32(hdr + 12u);
+        }
     }
+    uint32_t next_hdr = hdr + block_total;
+    while (next_hdr >= WIN32_HEAP_START && next_hdr < g_heap_next &&
+           next_hdr < limit && limit - next_hdr >= 16u &&
+           gr32(next_hdr + 4u) == WIN32_HEAP_FREE_MAGIC) {
+        uint32_t next_total = gr32(next_hdr + 8u);
+        if (next_total < 32u || next_hdr + next_total > g_heap_next) break;
+        if (!heap_free_remove_addr(next_hdr)) break;
+        block_total += next_total;
+        next_hdr = hdr + block_total;
+    }
+    if (hdr + block_total == g_heap_next) {
+        /* The top block becomes bump space again; hdr+12 keeps prev_total for
+         * the next allocation at this address. */
+        g_heap_next = hdr;
+        gw32(hdr + 4u, 0u);
+        return;
+    }
+    gw32(hdr + 4u, WIN32_HEAP_FREE_MAGIC);
+    gw32(hdr + 8u, block_total);
+    gw32(hdr + 12u, prev_total);
+    heap_set_next_prev(hdr + block_total, block_total, limit);
+    (void)heap_free_add(hdr, block_total);
 }
 
 /* Guest heap space left in the bump window plus free-list reuse, for logs. */
@@ -695,7 +945,7 @@ uint32_t tmnf_win32_heap_available(void) {
 
 /* A self-test that swaps in its own guest memory must also rewind this heap
  * cursor: the game's startup run leaves g_heap_next wherever it spent the
- * heap, and the 128 MB D3D9 self-test memory only has 16 MB of heap window. */
+ * heap, and the 128 MB D3D9 self-test memory only has a 95 MB heap window. */
 uint32_t tmnf_win32_heap_mark(void) {
     return g_heap_next;
 }
@@ -1303,20 +1553,89 @@ static int win_get_cp_info(CpuState *c) {
     gzero(p, 20u); gw32(p, 1u); gw8(p + 4u, '?');
     return win_ret(c, 2u, 1u);
 }
-static int win_locale_info_a(CpuState *c) {
-    uint32_t buf = arg(c, 2), cap = arg(c, 3);
-    const char *val = "en-US";
-    if (cap == 0u) return win_ret(c, 4u, (uint32_t)strlen(val) + 1u);
-    guest_write_cstr(buf, val, cap);
-    return win_ret(c, 4u, (uint32_t)strlen(val) + 1u);
+/* 0.16.29: the game asks Windows for its locale strings when it creates the
+ * local profile and picks the country flag avatar (Skins\Avatars\Flags\
+ * <ISO 3166-1 alpha-3>.dds, for example USA.dds). Every LCTYPE returned
+ * "en-US" before, so the flag lookup failed and CGameAvatar::GetName ran on
+ * a null avatar. Return the real en-US values for the common LCTYPEs. */
+static int g_locale_info_logs = 0;
+static const char *win_locale_en_us(uint32_t lctype) {
+    static const char *const day_names[7] = {
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+    };
+    static const char *const abbrev_day_names[7] = {
+        "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
+    };
+    static const char *const month_names[12] = {
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+    };
+    static const char *const abbrev_month_names[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    lctype &= ~(0x20000000u | 0x40000000u | 0x80000000u);
+    if (lctype >= 0x2Au && lctype < 0x2Au + 7u) return day_names[lctype - 0x2Au];
+    if (lctype >= 0x31u && lctype < 0x31u + 7u) return abbrev_day_names[lctype - 0x31u];
+    if (lctype >= 0x38u && lctype < 0x38u + 12u) return month_names[lctype - 0x38u];
+    if (lctype >= 0x44u && lctype < 0x44u + 12u) return abbrev_month_names[lctype - 0x44u];
+    switch (lctype) {
+        case 0x0001u: return "0409"; /* LOCALE_ILANGUAGE */
+        case 0x0002u: return "English (United States)"; /* LOCALE_SLANGUAGE */
+        case 0x0003u: return "ENU"; /* LOCALE_SABBREVLANGNAME */
+        case 0x0004u: return "English"; /* LOCALE_SNATIVELANGNAME */
+        case 0x0005u: return "1"; /* LOCALE_ICOUNTRY */
+        case 0x0006u: return "United States"; /* LOCALE_SCOUNTRY */
+        case 0x0007u: return "USA"; /* LOCALE_SABBREVCTRYNAME */
+        case 0x0008u: return "United States"; /* LOCALE_SNATIVECTRYNAME */
+        case 0x0009u: return "0409"; /* LOCALE_IDEFAULTLANGUAGE */
+        case 0x000Au: return "1"; /* LOCALE_IDEFAULTCOUNTRY */
+        case 0x000Bu: return "437"; /* LOCALE_IDEFAULTCODEPAGE */
+        case 0x000Cu: return ","; /* LOCALE_SLIST */
+        case 0x000Du: return "0"; /* LOCALE_IMEASURE */
+        case 0x000Eu: return "."; /* LOCALE_SDECIMAL */
+        case 0x000Fu: return ","; /* LOCALE_STHOUSAND */
+        case 0x0010u: return "3;0"; /* LOCALE_SGROUPING */
+        case 0x0011u: return "2"; /* LOCALE_IDIGITS */
+        case 0x0012u: return "1"; /* LOCALE_ILZERO */
+        case 0x0014u: return "$"; /* LOCALE_SCURRENCY */
+        case 0x0015u: return "USD"; /* LOCALE_SINTLSYMBOL */
+        case 0x0017u: return ","; /* LOCALE_SMONDTHOUS */
+        case 0x0018u: return "."; /* LOCALE_SMONDDECIMALSEP */
+        case 0x001Fu: return "M/d/yyyy"; /* LOCALE_SSHORTDATE */
+        case 0x0020u: return "dddd, MMMM d, yyyy"; /* LOCALE_SLONGDATE */
+        case 0x0028u: return "AM"; /* LOCALE_S1159 */
+        case 0x0029u: return "PM"; /* LOCALE_S2359 */
+        case 0x0050u: return ""; /* LOCALE_SPOSITIVESIGN */
+        case 0x0051u: return "-"; /* LOCALE_SNEGATIVESIGN */
+        case 0x0059u: return "en"; /* LOCALE_SISO639LANGNAME */
+        case 0x005Au: return "US"; /* LOCALE_SISO3166CTRYNAME */
+        case 0x1001u: return "English"; /* LOCALE_SENGLANGUAGE */
+        case 0x1002u: return "United States"; /* LOCALE_SENGCOUNTRY */
+        case 0x1003u: return "h:mm:ss tt"; /* LOCALE_STIMEFORMAT */
+        case 0x1004u: return "1252"; /* LOCALE_IDEFAULTANSICODEPAGE */
+        case 0x1010u: return "1"; /* LOCALE_INEGNUMBER */
+        case 0x1011u: return "10000"; /* LOCALE_IDEFAULTMACCODEPAGE */
+        default: return "";
+    }
 }
-static int win_locale_info_w(CpuState *c) {
-    uint32_t buf = arg(c, 2), cap = arg(c, 3);
-    const char *val = "en-US";
-    if (cap == 0u) return win_ret(c, 4u, (uint32_t)strlen(val) + 1u);
-    guest_write_wstr(buf, val, cap);
-    return win_ret(c, 4u, (uint32_t)strlen(val) + 1u);
+static int win_locale_info(CpuState *c, int wide) {
+    uint32_t lcid = arg(c, 0), lctype = arg(c, 1), buf = arg(c, 2), cap = arg(c, 3);
+    (void)lcid;
+    const char *val = win_locale_en_us(lctype);
+    uint32_t needed = (uint32_t)strlen(val) + 1u;
+    if (cap == 0u) return win_ret(c, 4u, needed);
+    if (wide) guest_write_wstr(buf, val, cap);
+    else guest_write_cstr(buf, val, cap);
+    if (g_locale_info_logs < 8) {
+        g_locale_info_logs++;
+        log_append("LOCALE GetLocaleInfo%s(lctype=0x%04X) -> \"%s\"\n",
+                   wide ? "W" : "A", lctype & 0xFFFFu, val);
+    }
+    return win_ret(c, 4u, needed);
 }
+static int win_locale_info_a(CpuState *c) { return win_locale_info(c, 0); }
+static int win_locale_info_w(CpuState *c) { return win_locale_info(c, 1); }
 static int win_mb_to_wc(CpuState *c) {
     uint32_t src = arg(c, 2), cb = (uint32_t)(int32_t)arg(c, 3), dst = arg(c, 4), cch = (uint32_t)(int32_t)arg(c, 5);
     char s[512]; size_t n = 0u;
@@ -1360,6 +1679,7 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
     rel[0] = '\0';
     if (!winpath || !*winpath) return;
     char norm[1024];
+    char fallback[300];
     size_t n = 0u;
     for (size_t i = 0u; winpath[i] && n + 1u < sizeof(norm); i++) {
         char ch = winpath[i];
@@ -1372,25 +1692,55 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
     if (isalpha((unsigned char)drive[0]) && drive[1] == ':') drive += 2;
     while (*drive == '/') drive++;
     const char *r = drive;
+    /* 0.16.35: once a known root prefix (the game folder, the install folder or
+     * the app's Documents\TmForever) is stripped, keep the rest of the path as
+     * it is. The marker search and the module_base_name fallback below used to
+     * run on it too, so Documents\TmForever\Scores\*.* resolved to "*.*" (the
+     * game folder itself), and any folder under the game folder whose name is
+     * not one of the markers aliased back to the game folder again. The game's
+     * CSystemFids::Browse then recursed Scores\Scores\Scores\... composing ever
+     * longer paths (CFastStringInt::InternalSetCompose hot, up to 1 MB blocks)
+     * and keeping every new fid until the 479 MB heap ran out at 0x0090C064. */
+    int anchored = 0;
     for (int pass = 0; pass < 4; pass++) {
         const char *p;
         if ((p = find_case(r, "TMNFNative/Game/")) != NULL) {
             r = p + strlen("TMNFNative/Game/");
+            anchored = 1;
             continue;
         }
         if ((p = find_case(r, "TrackMania Nations Forever/")) != NULL) {
             r = p + strlen("TrackMania Nations Forever/");
+            anchored = 1;
             continue;
         }
         if ((p = find_case(r, "Users/Player/Documents/")) != NULL) {
             const char *q = p + strlen("Users/Player/Documents/");
-            if (strncasecmp(q, "TmForever/", 10u) == 0) q += 10;
-            else if (strcasecmp(q, "TmForever") == 0) q += strlen(q);
+            if (strncasecmp(q, "TmForever/", 10u) == 0) {
+                q += 10;
+                anchored = 1;
+            } else if (strcasecmp(q, "TmForever") == 0) {
+                q += strlen(q);
+                anchored = 1;
+            }
             r = q;
+            continue;
+        }
+        /* 0.16.37: ProgramData\TmForever is the shared data root the game
+         * builds from CSIDL_COMMON_APPDATA (Manialinks\ChallengeMusics,
+         * Cache\ManiaCode). Without anchoring, a browse of
+         * ProgramData\TmForever\Manialinks\ChallengeMusics\*.* fell through
+         * to module_base_name and listed the game root, so a root folder
+         * named ChallengeMusics made CSystemFids::Browse recurse
+         * ChallengeMusics\ChallengeMusics\... until the heap ran out. */
+        if ((p = find_case(r, "ProgramData/TmForever/")) != NULL) {
+            r = p + strlen("ProgramData/TmForever/");
+            anchored = 1;
             continue;
         }
         if ((p = find_case(r, "TrackMania/")) != NULL) {
             r = p + strlen("TrackMania/");
+            anchored = 1;
             continue;
         }
         /* iOS app container path (a host path or an old saved one):
@@ -1402,32 +1752,68 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
                 q = slash + 1;
                 if (strncasecmp(q, "Library/Application Support/", 28u) == 0) q += 28;
                 else if (strncasecmp(q, "Documents/", 10u) == 0) q += 10;
+                else { r = q; continue; }
                 r = q;
+                anchored = 1;
                 continue;
             }
         }
         break;
     }
-    if (strcasecmp(r, "TrackMania Nations Forever") == 0 ||
-        strcasecmp(r, "TrackMania") == 0 ||
-        strcasecmp(r, "Users/Player/Documents") == 0 ||
-        strcasecmp(r, "Users/Player/Documents/TmForever") == 0 ||
-        strcasecmp(r, "TmForever") == 0 ||
-        strcasecmp(r, "TMNFNative/Game") == 0 || r[0] == '\0') {
-        r += strlen(r);
-    } else {
-        int has_marker = 0;
-        static const char *const markers[] = {
-            "GameData/", "Packs/", "Skins/", "Videos/", "Config/", "Temp/",
-            "Profiles/", "Profile/", "Saves/", "Save/", "Tracks/", "Replays/",
-            "Screenshots/", "Logs/", "Cache/", "UserData/", "Players/", NULL
-        };
-        for (int i = 0; markers[i]; i++) {
-            const char *p = find_case(r, markers[i]);
-            if (p) { r = p; has_marker = 1; break; }
-        }
-        if (!has_marker && (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':'))) {
-            r = module_base_name(r);
+    if (!anchored) {
+        if (strcasecmp(r, "TrackMania Nations Forever") == 0 ||
+            strcasecmp(r, "TrackMania") == 0 ||
+            strcasecmp(r, "Users/Player/Documents") == 0 ||
+            strcasecmp(r, "Users/Player/Documents/TmForever") == 0 ||
+            strcasecmp(r, "ProgramData/TmForever") == 0 ||
+            strcasecmp(r, "TmForever") == 0 ||
+            strcasecmp(r, "TMNFNative/Game") == 0 || r[0] == '\0') {
+            r += strlen(r);
+        } else {
+            int has_marker = 0;
+            static const char *const markers[] = {
+                "GameData/", "Packs/", "Skins/", "Videos/", "Config/", "Temp/",
+                "Profiles/", "Profile/", "Saves/", "Save/", "Tracks/", "Replays/",
+                "Screenshots/", "Logs/", "Cache/", "UserData/", "Players/", NULL
+            };
+            for (int i = 0; markers[i]; i++) {
+                const char *p = find_case(r, markers[i]);
+                if (p) { r = p; has_marker = 1; break; }
+            }
+            if (!has_marker && (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':'))) {
+                /* 0.16.37: a folder browse arrives as <dir>\*.*; the basename
+                 * of the whole path was "*.*" (the game root), so any folder
+                 * outside the anchored roots listed the game root. Name the
+                 * parent folder of the wildcard and keep the wildcard leaf
+                 * (C:\*.* stays the root). */
+                const char *last_slash = strrchr(r, '/');
+                const char *leaf = last_slash ? last_slash + 1 : r;
+                if (strchr(leaf, '*') || strchr(leaf, '?')) {
+                    const char *end = last_slash;
+                    while (end && end > r && end[-1] == '/') end--;
+                    if (!end || end == r) {
+                        r = leaf;
+                    } else {
+                        const char *start = end;
+                        while (start > r && start[-1] != '/') start--;
+                        size_t plen = (size_t)(end - start);
+                        if (plen > 127u) plen = 127u;
+                        size_t llen = strlen(leaf);
+                        if (llen > 127u) llen = 127u;
+                        if (plen + 1u + llen < sizeof(fallback)) {
+                            memcpy(fallback, start, plen);
+                            fallback[plen] = '/';
+                            memcpy(fallback + plen + 1u, leaf, llen);
+                            fallback[plen + 1u + llen] = '\0';
+                            r = fallback;
+                        } else {
+                            r = leaf;
+                        }
+                    }
+                } else {
+                    r = module_base_name(r);
+                }
+            }
         }
     }
     char comps[32][128];
@@ -1663,6 +2049,7 @@ static int win_read_file(CpuState *c) {
         }
     }
     if (read_ptr) gw32(read_ptr, (uint32_t)got);
+    g_heap_read_bytes += (uint64_t)got;
     if (ferror(fp)) { g_last_error = 5u; clearerr(fp); return win_ret(c, 5u, 0u); }
     return win_ret(c, 5u, 1u);
 }
@@ -1767,24 +2154,34 @@ static int win_get_file_attributes_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
     uint32_t attr = fs_file_attributes(name);
     uint32_t caller = gr32(c->gpr[REG_ESP]);
-    log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u caller=0x%08X\n", name, attr, g_last_error, caller);
-    if (g_tmnf_guest_base && caller >= 16u && (uint64_t)caller + 24u <= (uint64_t)g_tmnf_guest_size) {
-        char b[160];
-        int o = 0;
-        static const char hx[] = "0123456789ABCDEF";
-        for (int i = -16; i < 24; i++) {
-            uint8_t v = g_tmnf_guest_base[caller + (uint32_t)i];
-            b[o++] = hx[v >> 4]; b[o++] = hx[v & 15]; b[o++] = ' ';
+    /* 0.16.34: bounded: the skin scan calls this thousands of times and the
+     * line plus its code dump filled the 1 MB startup log, which would push the
+     * slow-frame and heap diagnostics out of the phone log. */
+    if (g_gfattr_diag_logs < 200) {
+        g_gfattr_diag_logs++;
+        log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u caller=0x%08X\n", name, attr, g_last_error, caller);
+        if (g_gfattr_diag_logs <= 24 && g_tmnf_guest_base && caller >= 16u &&
+            (uint64_t)caller + 24u <= (uint64_t)g_tmnf_guest_size) {
+            char b[160];
+            int o = 0;
+            static const char hx[] = "0123456789ABCDEF";
+            for (int i = -16; i < 24; i++) {
+                uint8_t v = g_tmnf_guest_base[caller + (uint32_t)i];
+                b[o++] = hx[v >> 4]; b[o++] = hx[v & 15]; b[o++] = ' ';
+            }
+            b[o] = '\0';
+            log_append("[diag] GFAttr caller code: %s\n", b);
         }
-        b[o] = '\0';
-        log_append("[diag] GFAttr caller code: %s\n", b);
     }
     return win_ret(c, 1u, attr);
 }
 static int win_get_file_attributes_a(CpuState *c) {
     char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
     uint32_t attr = fs_file_attributes(name);
-    log_append("[diag] GetFileAttributesA \"%s\" -> 0x%08X err=%u\n", name, attr, g_last_error);
+    if (g_gfattr_diag_logs < 200) {
+        g_gfattr_diag_logs++;
+        log_append("[diag] GetFileAttributesA \"%s\" -> 0x%08X err=%u\n", name, attr, g_last_error);
+    }
     return win_ret(c, 1u, attr);
 }
 static int win_create_directory_w(CpuState *c) {
@@ -1818,8 +2215,29 @@ static int win_delete_file_a(CpuState *c) {
     return win_ret(c, 1u, 1u);
 }
 static int win_get_file_time(CpuState *c) {
-    uint32_t p = arg(c, 1);
-    if (p) { gw64(p, 0u); gw64(p + 8u, 0u); gw64(p + 16u, 0u); }
+    /* 0.16.31: the game's CSystemManagerFile::GetTimeWrite calls
+     * GetFileTime(h, NULL, NULL, &filetime) for the checksum cache timestamp.
+     * The old handler wrote 24 bytes at lpCreationTime only, so this call
+     * left the last-write FILETIME uninitialized and the game kept recomputing
+     * file props/checksums. Write each requested FILETIME from the file's mtime.
+     * 0.16.32: read-only installed assets use the same fixed 2008-04-16
+     * FILETIME as the browser port so the checksum cache stays valid even when
+     * the game files were copied or extracted later. */
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h);
+    uint64_t ft = 0u;
+    uint32_t slot = h - 0x100u;
+    if (fp && slot < WIN32_MAX_FILES && g_file_readonly[slot]) {
+        ft = WIN32_ASSET_FILETIME;
+    } else if (fp) {
+        struct stat st;
+        if (fstat(fileno(fp), &st) == 0)
+            ft = ((uint64_t)st.st_mtime + 11644473600ULL) * 10000000ULL;
+    }
+    for (int i = 1; i <= 3; i++) {
+        uint32_t p = arg(c, (uint32_t)i);
+        if (p) gw64(p, ft);
+    }
     return win_ret(c, 4u, 1u);
 }
 static int win_set_file_time(CpuState *c) { return win_ret(c, 4u, 1u); }
@@ -2130,9 +2548,9 @@ DX_IMPL_FN(D3DXCreateTextureFromFileW, 3)
 DX_IMPL_FN(D3DXCreateTextureFromFileExA, 14)
 DX_IMPL_FN(D3DXCreateTextureFromFileExW, 14)
 DX_IMPL_FN(D3DXLoadSurfaceFromMemory, 10)
-DX_IMPL_FN(D3DXLoadSurfaceFromFileInMemory, 8)
-DX_IMPL_FN(D3DXLoadSurfaceFromFileA, 7)
-DX_IMPL_FN(D3DXLoadSurfaceFromFileW, 7)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileInMemory, 9)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileA, 8)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileW, 8)
 DX_IMPL_FN(D3DXLoadSurfaceFromSurface, 8)
 DX_IMPL_FN(D3DXSaveSurfaceToFileInMemory, 5)
 DX_IMPL_FN(D3DXSaveSurfaceToFileA, 5)
@@ -2378,7 +2796,7 @@ static void write_win32_file_attributes(uint32_t p, const struct stat *st, int o
     uint32_t attr = S_ISDIR(st->st_mode) ? 0x10u : 0x80u;
     if (readonly) attr |= 0x01u;
     gw32(p + 0u, attr);
-    uint64_t ft = filetime_from_time(st->st_mtime);
+    uint64_t ft = readonly ? WIN32_ASSET_FILETIME : filetime_from_time(st->st_mtime);
     gw64(p + 4u, ft); gw64(p + 12u, ft); gw64(p + 20u, ft);
     gw32(p + 28u, (uint32_t)((uint64_t)st->st_size >> 32));
     gw32(p + 32u, (uint32_t)st->st_size);
@@ -2401,6 +2819,20 @@ static int win_get_file_attributes_ex_w(CpuState *c) { return win_file_attribute
 static int win_get_file_attributes_ex_a(CpuState *c) { return win_file_attributes_ex(c, 0); }
 
 static int wildcard_ci(const char *pat, const char *name) {
+    /* 0.16.30: Windows FindFirstFileW matches a trailing ".*" against a name
+     * without a dot too, so "*.*" matches dotless directories such as
+     * Skins\Avatars\Flags. The game browses Skins\Avatars with s_WildcardAny
+     * ("*.*") to find the avatars; without this the Flags folder was skipped,
+     * ScanDiskForAvatars installed no avatars and CGameAvatar::GetName ran on
+     * the null avatar at 0x005D8060. */
+    size_t pat_len = strlen(pat);
+    if (name && strchr(name, '.') == NULL && pat_len >= 2u &&
+        pat[pat_len - 2u] == '.' && pat[pat_len - 1u] == '*' && pat_len <= 259u) {
+        char base[260];
+        memcpy(base, pat, pat_len - 2u);
+        base[pat_len - 2u] = '\0';
+        if (wildcard_ci(base, name)) return 1;
+    }
     while (*pat) {
         if (*pat == '*') {
             while (*pat == '*') pat++;
@@ -2416,7 +2848,7 @@ static int wildcard_ci(const char *pat, const char *name) {
 }
 
 static int read_find_entry(WinFind *f, char *name_out, size_t name_cap,
-                           int *is_dir, uint64_t *size, time_t *mtime) {
+                           int *is_dir, uint64_t *size, uint64_t *filetime) {
     if (!f || !f->dir) return 0;
     struct dirent *de;
     while ((de = readdir(f->dir)) != NULL) {
@@ -2429,28 +2861,30 @@ static int read_find_entry(WinFind *f, char *name_out, size_t name_cap,
         snprintf(name_out, name_cap, "%s", de->d_name);
         *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
         *size = (uint64_t)st.st_size;
-        *mtime = st.st_mtime;
+        char rel[1024];
+        if (f->relpath[0]) snprintf(rel, sizeof(rel), "%s/%s", f->relpath, de->d_name);
+        else snprintf(rel, sizeof(rel), "%s", de->d_name);
+        int readonly = fs_path_readonly(rel, 1, *is_dir);
+        *filetime = readonly ? WIN32_ASSET_FILETIME : filetime_from_time(st.st_mtime);
         return 1;
     }
     return 0;
 }
 
-static void write_find_data_w(uint32_t ptr, const char *name, int is_dir, uint64_t size, time_t mtime) {
+static void write_find_data_w(uint32_t ptr, const char *name, int is_dir, uint64_t size, uint64_t ft) {
     if (!gw_valid(ptr, 592u)) return;
     memset(g_tmnf_guest_base + ptr, 0, 592u);
     gw32(ptr + 0u, is_dir ? 0x10u : 0x80u);
-    uint64_t ft = filetime_from_time(mtime);
     gw64(ptr + 4u, ft); gw64(ptr + 12u, ft); gw64(ptr + 20u, ft);
     gw32(ptr + 28u, (uint32_t)(size >> 32));
     gw32(ptr + 32u, (uint32_t)size);
     guest_write_wstr(ptr + 44u, name, 260u);
 }
 
-static void write_find_data_a(uint32_t ptr, const char *name, int is_dir, uint64_t size, time_t mtime) {
+static void write_find_data_a(uint32_t ptr, const char *name, int is_dir, uint64_t size, uint64_t ft) {
     if (!gw_valid(ptr, 320u)) return;
     memset(g_tmnf_guest_base + ptr, 0, 320u);
     gw32(ptr + 0u, is_dir ? 0x10u : 0x80u);
-    uint64_t ft = filetime_from_time(mtime);
     gw64(ptr + 4u, ft); gw64(ptr + 12u, ft); gw64(ptr + 20u, ft);
     gw32(ptr + 28u, (uint32_t)(size >> 32));
     gw32(ptr + 32u, (uint32_t)size);
@@ -2505,7 +2939,6 @@ static uint32_t find_open_pattern(const char *winpat, int wide_out, uint32_t out
         g_last_error = 3u;
         return 0xFFFFFFFFu;
     }
-    (void)rel_dir;
     if (!dirpath[0]) snprintf(dirpath, sizeof(dirpath), ".");
     int slot = -1;
     for (int i = 0; i < WIN32_MAX_FINDS; i++) if (!g_finds[i].used) { slot = i; break; }
@@ -2516,20 +2949,30 @@ static uint32_t find_open_pattern(const char *winpat, int wide_out, uint32_t out
     memset(f, 0, sizeof(*f));
     f->dir = d; f->used = 1;
     snprintf(f->dirpath, sizeof(f->dirpath), "%s", dirpath);
+    snprintf(f->relpath, sizeof(f->relpath), "%s", rel_dir);
     snprintf(f->pattern, sizeof(f->pattern), "%s", pattern);
-    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
-    if (!read_find_entry(f, name, sizeof(name), &is_dir, &size, &mtime)) {
+    char name[260]; int is_dir = 0; uint64_t size = 0; uint64_t ft = 0u;
+    if (!read_find_entry(f, name, sizeof(name), &is_dir, &size, &ft)) {
         closedir(d); memset(f, 0, sizeof(*f));
         g_last_error = 2u;
         return 0xFFFFFFFFu;
     }
-    if (wide_out) write_find_data_w(out_ptr, name, is_dir, size, mtime);
-    else write_find_data_a(out_ptr, name, is_dir, size, mtime);
+    if (wide_out) write_find_data_w(out_ptr, name, is_dir, size, ft);
+    else write_find_data_a(out_ptr, name, is_dir, size, ft);
     return 0x500u + (uint32_t)slot;
 }
 
 static int win_find_first_file_w(CpuState *c) {
     char pat[512]; guest_wstr(arg(c, 0), pat, sizeof(pat));
+    /* 0.16.35: a runaway fid browse composes ever longer paths (the 0.16.34
+     * phone log spun in CSystemFids::BrowsePath + CFastStringInt::InternalSetCompose);
+     * log the first few long lookups so the phone log names the path. */
+    if (g_find_long_logs < 24 && strlen(pat) >= 180u) {
+        size_t L = strlen(pat);
+        const char *tail = L > 80u ? pat + L - 80u : pat;
+        g_find_long_logs++;
+        log_append("[find] long path len=%u head=%.80s tail=%s\n", (unsigned)L, pat, tail);
+    }
     uint32_t h = find_open_pattern(pat, 1, arg(c, 1));
     return win_ret(c, 2u, h);
 }
@@ -2541,21 +2984,21 @@ static int win_find_first_file_a(CpuState *c) {
 static int win_find_next_file_w(CpuState *c) {
     int slot = find_slot_for_handle(arg(c, 0));
     if (slot < 0 || !g_finds[slot].used) { g_last_error = 18u; return win_ret(c, 2u, 0u); }
-    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
-    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &mtime)) {
+    char name[260]; int is_dir = 0; uint64_t size = 0; uint64_t ft = 0u;
+    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &ft)) {
         g_last_error = 18u; return win_ret(c, 2u, 0u);
     }
-    write_find_data_w(arg(c, 1), name, is_dir, size, mtime);
+    write_find_data_w(arg(c, 1), name, is_dir, size, ft);
     return win_ret(c, 2u, 1u);
 }
 static int win_find_next_file_a(CpuState *c) {
     int slot = find_slot_for_handle(arg(c, 0));
     if (slot < 0 || !g_finds[slot].used) { g_last_error = 18u; return win_ret(c, 2u, 0u); }
-    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
-    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &mtime)) {
+    char name[260]; int is_dir = 0; uint64_t size = 0; uint64_t ft = 0u;
+    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &ft)) {
         g_last_error = 18u; return win_ret(c, 2u, 0u);
     }
-    write_find_data_a(arg(c, 1), name, is_dir, size, mtime);
+    write_find_data_a(arg(c, 1), name, is_dir, size, ft);
     return win_ret(c, 2u, 1u);
 }
 static void close_find_slot(int slot) {
@@ -2721,10 +3164,11 @@ static int win_get_private_profile_string_a(CpuState *c) {
     guest_cstr(arg(c, 2), def, sizeof(def));
     guest_cstr(arg(c, 5), file, sizeof(file));
     char val[512]; snprintf(val, sizeof(val), "%s", def);
+    char top_val[512]; int have_top = 0;
     char host[1024]; resolve_game_path(file, host, sizeof(host));
     FILE *fp = fopen(host, "rb");
     if (fp) {
-        char line[512]; int in_sec = 0;
+        char line[512]; int in_sec = 0; int seen_section = 0; int found = 0;
         while (fgets(line, sizeof(line), fp)) {
             char *s = line;
             while (*s == ' ' || *s == '\t') s++;
@@ -2733,20 +3177,22 @@ static int win_get_private_profile_string_a(CpuState *c) {
             if (!*s || *s == ';') continue;
             if (*s == '[' && n > 1 && s[n - 1] == ']') {
                 s[n - 1] = 0;
+                seen_section = 1;
                 in_sec = (strcasecmp(s + 1, sec) == 0);
                 continue;
             }
-            if (in_sec) {
-                char *eq = strchr(s, '=');
-                if (eq) {
-                    *eq = 0;
-                    char *k = s; size_t kn = strlen(k);
-                    while (kn > 0 && (k[kn - 1] == ' ' || k[kn - 1] == '\t')) k[--kn] = 0;
-                    char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
-                    if (strcasecmp(k, key) == 0) { snprintf(val, sizeof(val), "%s", v); break; }
-                }
-            }
+            char *eq = strchr(s, '=');
+            if (!eq) continue;
+            *eq = 0;
+            char *k = s; size_t kn = strlen(k);
+            while (kn > 0 && (k[kn - 1] == ' ' || k[kn - 1] == '\t')) k[--kn] = 0;
+            char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+            if (strcasecmp(k, key) != 0) continue;
+            /* 0.16.29: Nadeo.ini has top-level keys with no [section] header. */
+            if (in_sec || sec[0] == '\0') { snprintf(val, sizeof(val), "%s", v); found = 1; break; }
+            if (!seen_section && !have_top) { snprintf(top_val, sizeof(top_val), "%s", v); have_top = 1; }
         }
+        if (!found && have_top) snprintf(val, sizeof(val), "%s", top_val);
         fclose(fp);
     }
     guest_write_cstr(arg(c, 3), val, arg(c, 4));
@@ -2785,7 +3231,7 @@ static int win_create_file_mapping(CpuState *c) {
     if (fp) {
         long cur = ftell(fp);
         fseek(fp, 0, SEEK_END); long end = ftell(fp); fseek(fp, cur, SEEK_SET);
-        if (end > 0 && end < 64L * 1024L * 1024L) {
+        if (end > 0 && end <= WIN32_MAX_MAPPING_BYTES) {
             size = (size_t)end;
             data = (uint8_t *)calloc(1u, size);
             if (data) { fseek(fp, 0, SEEK_SET); (void)fread(data, 1u, size, fp); fseek(fp, cur, SEEK_SET); }
@@ -2794,7 +3240,7 @@ static int win_create_file_mapping(CpuState *c) {
     if (!data) {
         uint32_t sz = arg(c, 4);
         if (sz == 0u) sz = 65536u;
-        if (sz > 64u * 1024u * 1024u) sz = 64u * 1024u * 1024u;
+        if (sz > (uint32_t)WIN32_MAX_MAPPING_BYTES) sz = (uint32_t)WIN32_MAX_MAPPING_BYTES;
         size = sz;
         data = (uint8_t *)calloc(1u, size);
     }
@@ -2871,14 +3317,17 @@ static int win_set_file_pointer_ex(CpuState *c) {
     return win_ret(c, 5u, 1u);
 }
 static int win_get_file_information_by_handle(CpuState *c) {
-    FILE *fp = file_for_handle(arg(c, 0));
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h);
     uint32_t p = arg(c, 1);
     if (!fp || !gw_valid(p, 52u)) return win_ret(c, 2u, 0u);
     memset(g_tmnf_guest_base + p, 0, 52u);
     struct stat st;
     if (fstat(fileno(fp), &st) == 0) {
+        uint32_t slot = h - 0x100u;
+        int readonly = (slot < WIN32_MAX_FILES && g_file_readonly[slot]) ? 1 : 0;
         gw32(p + 0u, S_ISDIR(st.st_mode) ? 0x10u : 0x80u);
-        uint64_t ft = filetime_from_time(st.st_mtime);
+        uint64_t ft = readonly ? WIN32_ASSET_FILETIME : filetime_from_time(st.st_mtime);
         gw64(p + 4u, ft); gw64(p + 12u, ft); gw64(p + 20u, ft);
         gw32(p + 28u, 0x12345678u);
         gw32(p + 32u, (uint32_t)((uint64_t)st.st_size >> 32));
@@ -3363,6 +3812,19 @@ static int win_cursor_pos(CpuState *c) {
     }
     return win_ret(c, 1u, 1u);
 }
+/* 0.16.38: Windows ShowCursor keeps a display count: TRUE adds 1, FALSE
+ * subtracts 1, and the call returns the new count (negative = hidden). The
+ * game's cursor setup at 0x008FAE40 loops ShowCursor(want) until
+ * (result >= 0) == want; the old always-0 stub made ShowCursor(FALSE) spin
+ * forever (5.8 million calls) as soon as a profile was selected. */
+static int win_show_cursor(CpuState *c) {
+    if (arg(c, 0)) {
+        if (g_cursor_display_count < 32767) g_cursor_display_count++;
+    } else {
+        if (g_cursor_display_count > -32768) g_cursor_display_count--;
+    }
+    return win_ret(c, 1u, (uint32_t)g_cursor_display_count);
+}
 static int win_set_cursor_pos(CpuState *c) {
     int32_t x = (int32_t)arg(c, 0), y = (int32_t)arg(c, 1);
     tmnf_win32_set_cursor_client(x, y);
@@ -3492,12 +3954,33 @@ static int win_event_write(CpuState *c) { return win_ret(c, 4u, 0u); }
 static int win_event_unregister(CpuState *c) { return win_ret(c, 1u, 0u); }
 
 /* SHELL32 / SHFOLDER */
+/* 0.16.29: return the right folder for each CSIDL. The TMNF user data root
+ * lives under Documents (CGameCtnApp::GetWritableDir), so CSIDL_PERSONAL must
+ * be C:\Users\Player\Documents; returning AppData\Roaming for every CSIDL
+ * made the game look for its profile and avatar folders in the wrong place. */
+static const char *win_shell_folder_path(uint32_t csidl) {
+    switch (csidl & 0xFFu) {
+        case 0x05u: case 0x0Cu: return "C:\\Users\\Player\\Documents"; /* PERSONAL/MYDOCUMENTS */
+        case 0x1Au: return "C:\\Users\\Player\\AppData\\Roaming"; /* APPDATA */
+        case 0x1Cu: return "C:\\Users\\Player\\AppData\\Local"; /* LOCAL_APPDATA */
+        case 0x28u: return "C:\\Users\\Player"; /* PROFILE */
+        case 0x23u: return "C:\\ProgramData"; /* COMMON_APPDATA */
+        case 0x24u: return "C:\\Windows"; /* WINDOWS */
+        case 0x25u: return "C:\\Windows\\System32"; /* SYSTEM */
+        case 0x26u: return "C:\\Program Files"; /* PROGRAM_FILES */
+        case 0x27u: return "C:\\Users\\Player\\Pictures"; /* MYPICTURES */
+        case 0x10u: return "C:\\Users\\Player\\Desktop"; /* DESKTOPDIRECTORY */
+        case 0x15u: return "C:\\Users\\Player\\AppData\\Roaming\\Microsoft\\Windows\\Templates";
+        case 0x2Eu: return "C:\\Users\\Public\\Documents"; /* COMMON_DOCUMENTS */
+        default: return "C:\\Users\\Player\\AppData\\Roaming";
+    }
+}
 static int win_sh_get_folder_path_w(CpuState *c) {
-    guest_write_wstr(arg(c, 4), "C:\\Users\\Player\\AppData\\Roaming", 260u);
+    guest_write_wstr(arg(c, 4), win_shell_folder_path(arg(c, 1)), 260u);
     return win_ret(c, 5u, 0u);
 }
 static int win_sh_get_folder_path_a(CpuState *c) {
-    guest_write_cstr(arg(c, 4), "C:\\Users\\Player\\AppData\\Roaming", 260u);
+    guest_write_cstr(arg(c, 4), win_shell_folder_path(arg(c, 1)), 260u);
     return win_ret(c, 5u, 0u);
 }
 static int win_command_line_to_argv_w(CpuState *c) {
@@ -4480,9 +4963,9 @@ static int win_wsa_connect(CpuState *c) {
                    ip & 0xFFu, (unsigned)port);
         return win_ret(c, 3u, 0u);
     }
-    /* Offline: fail immediately with a clean connection-refused result. */
-    g_wsa_last_error = WS2_WSAECONNREFUSED;
-    log_append("WS2_32 connect(s=0x%08X, tcp %u.%u.%u.%u:%u) -> SOCKET_ERROR (WSAECONNREFUSED 10061, nargs=3)\n",
+    /* Offline: fail immediately with a clean no-route result. */
+    g_wsa_last_error = WS2_WSAENETUNREACH;
+    log_append("WS2_32 connect(s=0x%08X, tcp %u.%u.%u.%u:%u) -> SOCKET_ERROR (WSAENETUNREACH 10051, nargs=3)\n",
                s->handle, (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu,
                ip & 0xFFu, (unsigned)port);
     return win_ret(c, 3u, WS2_SOCKET_ERROR);
@@ -4605,12 +5088,24 @@ static int win_wsa_select(CpuState *c) {
     }
     return win_ret(c, 5u, 0u);
 }
+static int ws2_host_is_local(const char *name) {
+    if (!name || !name[0]) return 1;
+    return strcasecmp(name, "localhost") == 0 || strcasecmp(name, "tmnf") == 0 ||
+           strcasecmp(name, "tmnf-wasm") == 0 || strcmp(name, "127.0.0.1") == 0;
+}
 static int win_wsa_gethostbyname(CpuState *c) {
     uint32_t p = arg(c, 0);
     char name[256];
     name[0] = '\0';
     if (p && gw_valid(p, 1u)) guest_cstr(p, name, sizeof(name));
     if (!name[0]) snprintf(name, sizeof(name), "tmnf");
+    /* 0.16.29: offline DNS resolves only the phone itself. Answering 127.0.0.1
+     * for every name let the game think nadeo.com was reachable. */
+    if (!ws2_host_is_local(name)) {
+        g_wsa_last_error = WS2_WSAHOST_NOT_FOUND;
+        log_append("WS2_32 gethostbyname(\"%s\") -> NULL (offline, WSAHOST_NOT_FOUND 11001, nargs=1)\n", name);
+        return win_ret(c, 1u, 0u);
+    }
     uint32_t he = ws2_hostent(name, WIN32_WS2_LOCAL_IP);
     if (!he) {
         g_wsa_last_error = WS2_WSAHOST_NOT_FOUND;
@@ -5119,9 +5614,14 @@ static int wininet_get_connected_state_ex_w(CpuState *c) {
 static int wininet_attempt_connect(CpuState *c) {
     uint32_t reserved = arg(c, 0);
     wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    log_append("WININET InternetAttemptConnect(reserved=0x%X) -> 1 (no connection, err=%u)\n",
+    log_append("WININET InternetAttemptConnect(reserved=0x%X) -> %u (ERROR_INTERNET_CANNOT_CONNECT, nargs=1)\n",
                reserved, WININET_ERROR_CANNOT_CONNECT);
-    return win_ret(c, 1u, 1u);
+    return win_ret(c, 1u, WININET_ERROR_CANNOT_CONNECT);
+}
+static int wininet_log_budget(uint32_t *counter) {
+    if (*counter >= 4u) return 0;
+    (*counter)++;
+    return 1;
 }
 static int wininet_open_a(CpuState *c) {
     char agent[128];
@@ -5169,6 +5669,97 @@ static int wininet_close_handle(CpuState *c) {
     log_append("WININET InternetCloseHandle(0x%08X) -> TRUE (nargs=1)\n", h);
     return win_ret(c, 1u, 1u);
 }
+/* 0.16.29: every offline WinINet call answers the same way: NULL/FALSE with
+ * ERROR_INTERNET_CANNOT_CONNECT (12029) in the TEB last-error slot, so the
+ * game never mistakes the phone for an online machine. */
+static int wininet_connect_common(CpuState *c, int wide) {
+    char host[256];
+    host[0] = '\0';
+    if (arg(c, 1)) {
+        if (wide) guest_wstr(arg(c, 1), host, sizeof(host));
+        else guest_cstr(arg(c, 1), host, sizeof(host));
+    }
+    uint32_t port = arg(c, 2) & 0xFFFFu;
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET InternetConnect%s(server=\"%s\", port=%u) -> NULL (no connection, err=%u, nargs=8)\n",
+                   wide ? "W" : "A", host, port, WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 8u, 0u);
+}
+static int wininet_connect_a(CpuState *c) { return wininet_connect_common(c, 0); }
+static int wininet_connect_w(CpuState *c) { return wininet_connect_common(c, 1); }
+static int wininet_http_open_request_common(CpuState *c, int wide) {
+    char verb[32], object[256];
+    verb[0] = '\0';
+    object[0] = '\0';
+    if (arg(c, 1)) {
+        if (wide) guest_wstr(arg(c, 1), verb, sizeof(verb));
+        else guest_cstr(arg(c, 1), verb, sizeof(verb));
+    }
+    if (arg(c, 2)) {
+        if (wide) guest_wstr(arg(c, 2), object, sizeof(object));
+        else guest_cstr(arg(c, 2), object, sizeof(object));
+    }
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET HttpOpenRequest%s(verb=\"%s\", object=\"%s\") -> NULL (no connection, err=%u, nargs=8)\n",
+                   wide ? "W" : "A", verb, object, WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 8u, 0u);
+}
+static int wininet_http_open_request_a(CpuState *c) { return wininet_http_open_request_common(c, 0); }
+static int wininet_http_open_request_w(CpuState *c) { return wininet_http_open_request_common(c, 1); }
+static int wininet_http_send_request_common(CpuState *c, int wide) {
+    (void)wide;
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET HttpSendRequest%s(handle=0x%08X) -> FALSE (no connection, err=%u, nargs=5)\n",
+                   wide ? "W" : "A", arg(c, 0), WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 5u, 0u);
+}
+static int wininet_http_send_request_a(CpuState *c) { return wininet_http_send_request_common(c, 0); }
+static int wininet_http_send_request_w(CpuState *c) { return wininet_http_send_request_common(c, 1); }
+static int wininet_http_query_info_common(CpuState *c, int wide) {
+    (void)wide;
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET HttpQueryInfo%s(handle=0x%08X, level=%u) -> FALSE (no connection, err=%u, nargs=5)\n",
+                   wide ? "W" : "A", arg(c, 0), arg(c, 1), WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 5u, 0u);
+}
+static int wininet_http_query_info_a(CpuState *c) { return wininet_http_query_info_common(c, 0); }
+static int wininet_http_query_info_w(CpuState *c) { return wininet_http_query_info_common(c, 1); }
+static int wininet_query_data_available(CpuState *c) {
+    uint32_t out = arg(c, 1);
+    if (out && gw_valid(out, 4u)) gw32(out, 0u);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET InternetQueryDataAvailable(handle=0x%08X) -> FALSE (no connection, err=%u, nargs=4)\n",
+                   arg(c, 0), WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 4u, 0u);
+}
+static int wininet_read_file_ex_common(CpuState *c, int wide) {
+    (void)wide;
+    uint32_t buffers = arg(c, 1);
+    if (buffers && gw_valid(buffers, 40u)) gw32(buffers + 24u, 0u);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    return win_ret(c, 4u, 0u);
+}
+static int wininet_read_file_ex_a(CpuState *c) { return wininet_read_file_ex_common(c, 0); }
+static int wininet_read_file_ex_w(CpuState *c) { return wininet_read_file_ex_common(c, 1); }
+static int wininet_set_status_callback(CpuState *c) {
+    wininet_set_last_error(0u);
+    return win_ret(c, 2u, 0u);
+}
 static int wininet_read_file(CpuState *c) {
     uint32_t h = arg(c, 0), buf = arg(c, 1), want = arg(c, 2), out_read = arg(c, 3);
     if (out_read && gw_valid(out_read, 4u)) gw32(out_read, 0u);
@@ -5203,6 +5794,65 @@ static int wininet_set_option_a(CpuState *c) {
     return win_ret(c, 4u, 1u);
 }
 
+/* 0.16.36: OpenSSL's RAND_poll (called by the game when it creates a profile)
+ * resolves NETAPI32.DLL!NetStatisticsGet and NetApiBufferFree. Real Win32:
+ * NET_API_STATUS NetStatisticsGet(LPCWSTR servername, LPCWSTR service,
+ * DWORD level, DWORD options, LPBYTE *bufptr) is stdcall with 5 args, and
+ * RAND_poll hashes sizeof(STAT_WORKSTATION_0) (216) bytes of the returned
+ * buffer (68 for STAT_SERVER_0), then frees it with NetApiBufferFree.
+ * The missing-import stub popped 4 args (stack off by 4) and returned
+ * NERR_Success without writing the out pointer, so OpenSSL hashed NULL
+ * (stop=4 in _memcpy from _SHA1_Update). */
+static int win_net_statistics_get(CpuState *c) {
+    uint32_t service_ptr = arg(c, 1);
+    uint32_t level = arg(c, 2);
+    uint32_t bufptr = arg(c, 4);
+    char service[64];
+    service[0] = '\0';
+    if (service_ptr && gw_valid(service_ptr, 2u)) guest_wstr(service_ptr, service, sizeof(service));
+    uint32_t buf = heap_alloc_size(512u, 1u);
+    static uint32_t logs = 0u;
+    if (buf && bufptr && gw_valid(bufptr, 4u)) {
+        gw32(bufptr, buf);
+        if (logs < 4u) {
+            logs++;
+            log_append("NETAPI32 NetStatisticsGet(service=\"%s\", level=%u) -> 0 (buf=0x%08X, 512 bytes, nargs=5)\n",
+                       service, level, buf);
+        }
+        return win_ret(c, 5u, 0u);
+    }
+    if (buf) heap_free_block(buf);
+    if (logs < 4u) {
+        logs++;
+        log_append("NETAPI32 NetStatisticsGet(service=\"%s\", level=%u) -> 8 (no buffer, nargs=5)\n",
+                   service, level);
+    }
+    return win_ret(c, 5u, 8u); /* ERROR_NOT_ENOUGH_MEMORY */
+}
+static int win_net_api_buffer_free(CpuState *c) {
+    uint32_t buf = arg(c, 0);
+    heap_free_block(buf);
+    static uint32_t logs = 0u;
+    if (logs < 4u) {
+        logs++;
+        log_append("NETAPI32 NetApiBufferFree(0x%08X) -> 0 (nargs=1)\n", buf);
+    }
+    return win_ret(c, 1u, 0u);
+}
+/* RAND_poll resolves this from user32.dll and calls it with one argument
+ * (CURSORINFO *); the old missing stub popped 4 args and corrupted the
+ * stack. Leave cbSize as the caller set it and report no cursor. */
+static int win_get_cursor_info(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p && gw_valid(p, 20u)) {
+        gw32(p + 4u, 0u);
+        gw32(p + 8u, 0u);
+        gw32(p + 12u, 0u);
+        gw32(p + 16u, 0u);
+    }
+    return win_ret(c, 1u, 1u);
+}
+
 #define K_SIMPLE(name, nargs, ret) { "kernel32.dll", name, nargs, ret, NULL }
 #define K_FN(name, nargs, fn) { "kernel32.dll", name, nargs, 0u, fn }
 #define U_SIMPLE(name, nargs, ret) { "user32.dll", name, nargs, ret, NULL }
@@ -5218,6 +5868,7 @@ static int wininet_set_option_a(CpuState *c) {
 #define R_FN(name, nargs, fn) { "rpcrt4.dll", name, nargs, 0u, fn }
 #define WI_SIMPLE(name, nargs, ret) { "wininet.dll", name, nargs, ret, NULL }
 #define WI_FN(name, nargs, fn) { "wininet.dll", name, nargs, 0u, fn }
+#define N_FN(name, nargs, fn) { "netapi32.dll", name, nargs, 0u, fn }
 /* binkw32 exports are stdcall-decorated: the game imports them with and
  * without the leading underscore. */
 #define B_FN(name, nargs, fn) \
@@ -5410,6 +6061,7 @@ static const Win32Def g_defs[] = {
     U_FN("SetRectEmpty", 1, win_rect_empty),
     U_FN("CopyRect", 2, win_rect_copy),
     U_FN("GetCursorPos", 1, win_cursor_pos),
+    U_FN("GetCursorInfo", 1, win_get_cursor_info),
     U_FN("GetKeyboardState", 1, win_get_keyboard_state),
     U_FN("SetKeyboardState", 1, win_set_keyboard_state),
     U_FN("GetKeyState", 1, win_get_key_state),
@@ -5872,7 +6524,7 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("IsIconic", 1, 0u),
     U_SIMPLE("GetDC", 1, 0x00200001u),
     U_SIMPLE("ReleaseDC", 2, 1u),
-    U_SIMPLE("ShowCursor", 1, 0u),
+    U_FN("ShowCursor", 1, win_show_cursor),
     U_FN("SetCursorPos", 2, win_set_cursor_pos),
     U_SIMPLE("GetCursor", 0, 0x00300001u),
     U_SIMPLE("LoadCursorW", 2, 0x00300001u),
@@ -6010,18 +6662,18 @@ static const Win32Def g_defs[] = {
     WI_FN("InternetQueryOptionW", 4, wininet_query_option_a),
     WI_FN("InternetSetOptionA", 4, wininet_set_option_a),
     WI_FN("InternetSetOptionW", 4, wininet_set_option_a),
-    WI_SIMPLE("InternetQueryDataAvailable", 4, 0u),
-    WI_SIMPLE("InternetSetStatusCallback", 2, 0u),
-    WI_SIMPLE("InternetConnectA", 8, 0u),
-    WI_SIMPLE("InternetConnectW", 8, 0u),
-    WI_SIMPLE("HttpOpenRequestA", 8, 0u),
-    WI_SIMPLE("HttpOpenRequestW", 8, 0u),
-    WI_SIMPLE("HttpSendRequestA", 5, 0u),
-    WI_SIMPLE("HttpSendRequestW", 5, 0u),
-    WI_SIMPLE("HttpQueryInfoA", 5, 0u),
-    WI_SIMPLE("HttpQueryInfoW", 5, 0u),
-    WI_SIMPLE("InternetReadFileExA", 4, 0u),
-    WI_SIMPLE("InternetReadFileExW", 4, 0u),
+    WI_FN("InternetQueryDataAvailable", 4, wininet_query_data_available),
+    WI_FN("InternetSetStatusCallback", 2, wininet_set_status_callback),
+    WI_FN("InternetConnectA", 8, wininet_connect_a),
+    WI_FN("InternetConnectW", 8, wininet_connect_w),
+    WI_FN("HttpOpenRequestA", 8, wininet_http_open_request_a),
+    WI_FN("HttpOpenRequestW", 8, wininet_http_open_request_w),
+    WI_FN("HttpSendRequestA", 5, wininet_http_send_request_a),
+    WI_FN("HttpSendRequestW", 5, wininet_http_send_request_w),
+    WI_FN("HttpQueryInfoA", 5, wininet_http_query_info_a),
+    WI_FN("HttpQueryInfoW", 5, wininet_http_query_info_w),
+    WI_FN("InternetReadFileExA", 4, wininet_read_file_ex_a),
+    WI_FN("InternetReadFileExW", 4, wininet_read_file_ex_w),
     WI_SIMPLE("InternetSetFilePointer", 5, 0u),
     WI_SIMPLE("InternetWriteFile", 4, 0u),
     WI_SIMPLE("InternetFindNextFileA", 2, 0u),
@@ -6053,6 +6705,10 @@ static const Win32Def g_defs[] = {
     WI_SIMPLE("HttpEndRequestW", 4, 0u),
     WI_SIMPLE("HttpAddRequestHeadersA", 4, 0u),
     WI_SIMPLE("HttpAddRequestHeadersW", 4, 0u),
+    /* NETAPI32 (0.16.36): OpenSSL's RAND_poll resolves these two when it
+     * seeds its PRNG at profile creation. */
+    N_FN("NetStatisticsGet", 5, win_net_statistics_get),
+    N_FN("NetApiBufferFree", 1, win_net_api_buffer_free),
     /* d3dx9_30.dll (0.15.4): real stdcall handlers for the calls that
      * stopped the game (D3DXCheckVersion, D3DXGetVertexShaderProfile,
      * D3DXGetPixelShaderProfile) and, in 0.15.5, D3DXGetDriverLevel. Other
@@ -6084,9 +6740,9 @@ static const Win32Def g_defs[] = {
     DX_FN("D3DXCreateTextureFromFileExA", 14, win_d3dx_real_D3DXCreateTextureFromFileExA),
     DX_FN("D3DXCreateTextureFromFileExW", 14, win_d3dx_real_D3DXCreateTextureFromFileExW),
     DX_FN("D3DXLoadSurfaceFromMemory", 10, win_d3dx_real_D3DXLoadSurfaceFromMemory),
-    DX_FN("D3DXLoadSurfaceFromFileInMemory", 8, win_d3dx_real_D3DXLoadSurfaceFromFileInMemory),
-    DX_FN("D3DXLoadSurfaceFromFileA", 7, win_d3dx_real_D3DXLoadSurfaceFromFileA),
-    DX_FN("D3DXLoadSurfaceFromFileW", 7, win_d3dx_real_D3DXLoadSurfaceFromFileW),
+    DX_FN("D3DXLoadSurfaceFromFileInMemory", 9, win_d3dx_real_D3DXLoadSurfaceFromFileInMemory),
+    DX_FN("D3DXLoadSurfaceFromFileA", 8, win_d3dx_real_D3DXLoadSurfaceFromFileA),
+    DX_FN("D3DXLoadSurfaceFromFileW", 8, win_d3dx_real_D3DXLoadSurfaceFromFileW),
     DX_FN("D3DXLoadSurfaceFromSurface", 8, win_d3dx_real_D3DXLoadSurfaceFromSurface),
     DX_FN("D3DXSaveSurfaceToFileInMemory", 5, win_d3dx_real_D3DXSaveSurfaceToFileInMemory),
     DX_FN("D3DXSaveSurfaceToFileA", 5, win_d3dx_real_D3DXSaveSurfaceToFileA),
@@ -7057,11 +7713,21 @@ void tmnf_win32_reset(const char *game_root) {
     g_heap_next = WIN32_HEAP_START;
     heap_freelist_reset();
     g_heap_fail_logs = 0;
+    g_heap_allocs = 0u; g_heap_frees = 0u;
+    g_heap_alloc_bytes = 0u; g_heap_free_bytes = 0u;
+    g_heap_read_bytes = 0u;
+    g_alloc_site_n = 0;
+    g_alloc_call_eip = 0u;
+    g_alloc_call_api = NULL;
+    g_alloc_in_win32_call = 0;
+    memset(g_epoch_calls, 0, sizeof(g_epoch_calls));
     g_map_view_count = 0;
     g_va_logs = 0;
     g_vf_logs = 0;
     g_map_view_logs = 0;
     g_unmap_view_logs = 0;
+    g_gfattr_diag_logs = 0;
+    g_find_long_logs = 0;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
         g_file_readonly[i] = 0;
@@ -7099,6 +7765,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_cursor_x = 400;
     g_cursor_y = 300;
     g_cursor_show = 0;
+    g_cursor_display_count = 0;
     memset(g_key_state, 0, sizeof(g_key_state));
     g_input_msg_head = 0;
     g_input_msg_count = 0;
@@ -7129,6 +7796,7 @@ void tmnf_win32_reset(const char *game_root) {
     memset(g_gpa_counts, 0, sizeof(g_gpa_counts));
     memset(g_gpa_eips, 0, sizeof(g_gpa_eips));
     memset(g_name_addr_logged, 0, sizeof(g_name_addr_logged));
+    g_locale_info_logs = 0;
     g_pointer_cookie = (uint32_t)(now_ms() * 1000.0) ^ 0x9E3779B9u;
     if (g_pointer_cookie == 0u) g_pointer_cookie = 0x6D2B79F5u;
     memset(g_missing_names, 0, sizeof(g_missing_names));
@@ -7349,6 +8017,14 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     }
     uint32_t in_eax = c->gpr[REG_EAX];
     int handled = 1;
+    /* 0.16.34: the allocation-site report attributes every heap block made by
+     * this call to the guest return address and the import name. */
+    uint32_t saved_call_eip = g_alloc_call_eip;
+    const char *saved_call_api = g_alloc_call_api;
+    g_alloc_call_eip = caller_ret;
+    g_alloc_call_api = imp->name;
+    g_alloc_in_win32_call++;
+    if (thunk_id < WIN32_MAX_IMPORTS) g_epoch_calls[thunk_id]++;
 
     if (imp->def && strcasecmp(imp->dll, "OpenAL32.dll") == 0) {
         handled = (int)win_openal_dispatch(c, imp->name);
@@ -7375,6 +8051,9 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         handled = win_ret(c, imp->def->nargs, imp->def->ret);
     }
     uint32_t ret_val = c->gpr[REG_EAX];
+    g_alloc_in_win32_call--;
+    g_alloc_call_eip = saved_call_eip;
+    g_alloc_call_api = saved_call_api;
     char last_line[384];
     snprintf(last_line, sizeof(last_line), "%s ret=0x%08X", line, ret_val);
     remember_call(last_line);
@@ -7739,6 +8418,50 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         fwrite("NadeoIniData", 1u, 12u, nsetup);
         fclose(nsetup);
     }
+    /* 0.16.30: Skins\Avatars\Flags is a dotless folder, the one the game's
+     * "*.*" browse must find to install the flag avatars. */
+    char avatars_dir[1400], flags_dir[1400], avatar_file[1500];
+    snprintf(avatars_dir, sizeof(avatars_dir), "%s/GameData/Skins/Avatars", game_root);
+    snprintf(flags_dir, sizeof(flags_dir), "%s/GameData/Skins/Avatars/Flags", game_root);
+    mkdir(avatars_dir, 0755);
+    mkdir(flags_dir, 0755);
+    snprintf(avatar_file, sizeof(avatar_file), "%s/GameData/Skins/Avatars/Flags/USA.dds", game_root);
+    FILE *avatar_setup = fopen(avatar_file, "wb");
+    if (avatar_setup) {
+        fwrite("DDS ", 1u, 4u, avatar_setup);
+        fclose(avatar_setup);
+    }
+    /* 0.16.35: the user's Documents\TmForever\Scores folder is a real folder
+     * under the game root, not an alias of the game root itself. */
+    char scores_dir[1400];
+    snprintf(scores_dir, sizeof(scores_dir), "%s/Scores", game_root);
+    mkdir(scores_dir, 0755);
+    /* 0.16.37: the shared ProgramData\TmForever tree lives below the game root
+     * as Manialinks\ChallengeMusics (the menu browses it after profile
+     * creation). An unanchored path aliased that browse onto the game root,
+     * where a folder of the same name made Browse recurse on itself. */
+    char manialinks_dir[1400], chmusics_dir[1500], chmusic_file[1600];
+    snprintf(manialinks_dir, sizeof(manialinks_dir), "%s/Manialinks", game_root);
+    snprintf(chmusics_dir, sizeof(chmusics_dir), "%s/ChallengeMusics", manialinks_dir);
+    mkdir(manialinks_dir, 0755);
+    mkdir(chmusics_dir, 0755);
+    snprintf(chmusic_file, sizeof(chmusic_file), "%s/deep.gbx", chmusics_dir);
+    FILE *music_setup = fopen(chmusic_file, "wb");
+    if (music_setup) {
+        fwrite("MusicCache", 1u, 10u, music_setup);
+        fclose(music_setup);
+    }
+    /* A folder outside any known root: its "*.*" browse names the folder
+     * itself (parent of the wildcard), not the game root. */
+    char extra_dir[1400], extra_file[1500];
+    snprintf(extra_dir, sizeof(extra_dir), "%s/ExtraMusic", game_root);
+    mkdir(extra_dir, 0755);
+    snprintf(extra_file, sizeof(extra_file), "%s/list.gbx", extra_dir);
+    FILE *extra_setup = fopen(extra_file, "wb");
+    if (extra_setup) {
+        fwrite("ExtraMusic", 1u, 10u, extra_setup);
+        fclose(extra_setup);
+    }
 
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
@@ -7757,10 +8480,12 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t th_write = tmnf_win32_register_import("kernel32.dll", "WriteFile");
     uint32_t th_size = tmnf_win32_register_import("kernel32.dll", "GetFileSize");
     uint32_t th_seek = tmnf_win32_register_import("kernel32.dll", "SetFilePointer");
+    uint32_t th_ftime = tmnf_win32_register_import("kernel32.dll", "GetFileTime");
     uint32_t th_attr_w = tmnf_win32_register_import("kernel32.dll", "GetFileAttributesW");
     uint32_t th_close = tmnf_win32_register_import("kernel32.dll", "CloseHandle");
     uint32_t th_mkdir_w = tmnf_win32_register_import("kernel32.dll", "CreateDirectoryW");
     uint32_t th_find_w = tmnf_win32_register_import("kernel32.dll", "FindFirstFileW");
+    uint32_t th_findnext_w = tmnf_win32_register_import("kernel32.dll", "FindNextFileW");
     uint32_t th_find_close = tmnf_win32_register_import("kernel32.dll", "FindClose");
     uint32_t th_temp_w = tmnf_win32_register_import("kernel32.dll", "GetTempFileNameW");
     uint32_t th_curdir_w = tmnf_win32_register_import("kernel32.dll", "GetCurrentDirectoryW");
@@ -7786,6 +8511,15 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t p_nadeo_doubled = 0x00095400u;
     uint32_t p_docs_dir = 0x00095800u;
     uint32_t p_buf3 = 0x00096000u;
+    uint32_t p_wild_avatars = 0x00097000u;
+    uint32_t p_wild_flags = 0x00097200u;
+    uint32_t p_ftime = 0x00097400u;
+    uint32_t p_scores_dir = 0x00097600u;
+    uint32_t p_scores_alias = 0x00097800u;
+    uint32_t p_pdata_dir = 0x00097C00u;
+    uint32_t p_pdata_alias = 0x00098000u;
+    uint32_t p_pdata_wild = 0x00098400u;
+    uint32_t p_extra_wild = 0x00098800u;
     const char *payload = "SavedConfigData-123";
 
     guest_write_wstr(p_gamedata, "C:\\TrackMania\\GAMEDATA\\SKINS\\demo case file.gbx", 260u);
@@ -7801,6 +8535,16 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
                      "C:\\var\\mobile\\Containers\\Data\\Application\\abc\\Documents\\Data\\Application\\def\\"
                      "Library\\Application Support\\TMNFNative\\Game\\TrackMania\\Nadeo.ini", 260u);
     guest_write_wstr(p_docs_dir, "C:\\Users\\Player\\Documents", 260u);
+    guest_write_wstr(p_wild_avatars, "C:\\TrackMania\\GameData\\Skins\\Avatars\\*.*", 260u);
+    guest_write_wstr(p_wild_flags, "C:\\TrackMania\\GameData\\Skins\\Avatars\\Flags\\*.*", 260u);
+    guest_write_wstr(p_scores_dir, "C:\\Users\\Player\\Documents\\TmForever\\Scores", 260u);
+    guest_write_wstr(p_scores_alias,
+                     "C:\\Users\\Player\\Documents\\TmForever\\Scores\\GameData\\Skins\\Demo Case File.gbx", 260u);
+    guest_write_wstr(p_pdata_dir, "C:\\ProgramData\\TmForever\\Manialinks\\ChallengeMusics", 260u);
+    guest_write_wstr(p_pdata_alias,
+                     "C:\\ProgramData\\TmForever\\Manialinks\\ChallengeMusics\\GameData\\Skins\\Demo Case File.gbx", 260u);
+    guest_write_wstr(p_pdata_wild, "C:\\ProgramData\\TmForever\\Manialinks\\ChallengeMusics\\*.*", 260u);
+    guest_write_wstr(p_extra_wild, "C:\\Anything\\ExtraMusic\\*.*", 260u);
 
     CpuState c;
     uint32_t args[8];
@@ -7809,6 +8553,8 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t gh = win_self_call(&c, th_cf_w, args, 7);
     int ci_open = (gh != 0xFFFFFFFFu && gh != 0u) ? 1 : 0;
     uint32_t read_ret = 0u, read_bytes = 0u, size_val = 0u, seek_val = 0xFFFFFFFFu;
+    int filetime_ok = 0;
+    uint32_t ft_ret = 0u;
     if (ci_open) {
         args[0] = gh; args[1] = p_buf1; args[2] = 64u; args[3] = p_read; args[4] = 0u;
         read_ret = win_self_call(&c, th_read, args, 5);
@@ -7817,6 +8563,16 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         size_val = win_self_call(&c, th_size, args, 2);
         args[0] = gh; args[1] = 0u; args[2] = 0u; args[3] = 0u;
         seek_val = win_self_call(&c, th_seek, args, 4);
+        /* 0.16.31: CSystemManagerFile::GetTimeWrite asks for only the
+         * last-write FILETIME: GetFileTime(h, NULL, NULL, &out).
+         * 0.16.32: the read-only GameData asset reports the browser port's
+         * fixed asset FILETIME so the checksum cache stays valid. */
+        gw32(p_ftime, 0u);
+        gw32(p_ftime + 4u, 0u);
+        args[0] = gh; args[1] = 0u; args[2] = 0u; args[3] = p_ftime;
+        ft_ret = win_self_call(&c, th_ftime, args, 4);
+        uint64_t got_ft = (uint64_t)gr32(p_ftime) | ((uint64_t)gr32(p_ftime + 4u) << 32);
+        filetime_ok = (ft_ret == 1u && got_ft == WIN32_ASSET_FILETIME) ? 1 : 0;
         args[0] = gh;
         (void)win_self_call(&c, th_close, args, 1);
     }
@@ -7858,6 +8614,7 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
     uint32_t ch2 = win_self_call(&c, th_cf_a, args, 7);
     int case_open = (ch2 != 0xFFFFFFFFu && ch2 != 0u) ? 1 : 0;
+    int config_time_ok = 0;
     uint32_t cfg_read = 0u, cfg_bytes = 0u, cfg_size = 0u, cfg_seek = 0xFFFFFFFFu;
     if (case_open) {
         args[0] = ch2; args[1] = p_buf2; args[2] = 64u; args[3] = p_read; args[4] = 0u;
@@ -7867,6 +8624,18 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         cfg_size = win_self_call(&c, th_size, args, 2);
         args[0] = ch2; args[1] = 0u; args[2] = 0u; args[3] = 0u;
         cfg_seek = win_self_call(&c, th_seek, args, 4);
+        gw32(p_ftime, 0u);
+        gw32(p_ftime + 4u, 0u);
+        args[0] = ch2; args[1] = 0u; args[2] = 0u; args[3] = p_ftime;
+        uint32_t cft_ret = win_self_call(&c, th_ftime, args, 4);
+        char cfg_host[1400];
+        snprintf(cfg_host, sizeof(cfg_host), "%s/Config/Default.Input.Gbx", game_root);
+        struct stat cst;
+        uint64_t want_cft = 0u;
+        if (stat(cfg_host, &cst) == 0)
+            want_cft = ((uint64_t)cst.st_mtime + 11644473600ULL) * 10000000ULL;
+        uint64_t got_cft = (uint64_t)gr32(p_ftime) | ((uint64_t)gr32(p_ftime + 4u) << 32);
+        config_time_ok = (cft_ret == 1u && want_cft != 0u && got_cft == want_cft) ? 1 : 0;
         args[0] = ch2;
         (void)win_self_call(&c, th_close, args, 1);
     }
@@ -7890,6 +8659,47 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         guest_wstr(p_findout + 44u, found, sizeof(found));
         find_ok = (strcasecmp(found, "Default.Input.Gbx") == 0) ? 1 : 0;
         args[0] = fh;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+
+    /* 0.16.30: "*.*" must find the dotless Flags folder (and USA.dds in it),
+     * as the game's ScanDiskForAvatars browse does at Skins\Avatars. */
+    int wildcard_dir = 0;
+    args[0] = p_wild_avatars; args[1] = p_findout;
+    uint32_t wfh = win_self_call(&c, th_find_w, args, 2);
+    if (wfh != 0xFFFFFFFFu && wfh != 0u) {
+        for (int i = 0; i < 32; i++) {
+            char name[260];
+            name[0] = '\0';
+            guest_wstr(p_findout + 44u, name, sizeof(name));
+            uint32_t attr = gr32(p_findout);
+            if (strcasecmp(name, "Flags") == 0 && (attr & 0x10u) != 0u) {
+                wildcard_dir = 1;
+                break;
+            }
+            args[0] = wfh; args[1] = p_findout;
+            if (win_self_call(&c, th_findnext_w, args, 2) == 0u) break;
+        }
+        args[0] = wfh;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+    int wildcard_dds = 0;
+    args[0] = p_wild_flags; args[1] = p_findout;
+    uint32_t wfh2 = win_self_call(&c, th_find_w, args, 2);
+    if (wfh2 != 0xFFFFFFFFu && wfh2 != 0u) {
+        for (int i = 0; i < 32; i++) {
+            char name[260];
+            name[0] = '\0';
+            guest_wstr(p_findout + 44u, name, sizeof(name));
+            uint32_t attr = gr32(p_findout);
+            if (strcasecmp(name, "USA.dds") == 0 && (attr & 0x10u) == 0u) {
+                wildcard_dds = 1;
+                break;
+            }
+            args[0] = wfh2; args[1] = p_findout;
+            if (win_self_call(&c, th_findnext_w, args, 2) == 0u) break;
+        }
+        args[0] = wfh2;
         (void)win_self_call(&c, th_find_close, args, 1);
     }
 
@@ -7942,24 +8752,187 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t docs_attr = win_self_call(&c, th_attr_w, args, 1);
     int docs_dir = ((docs_attr & 0x10u) != 0u) ? 1 : 0;
 
+    /* 0.16.35: Documents\TmForever\Scores is <root>/Scores (a folder), and a
+     * path below it must not collapse onto the game root's GameData. */
+    args[0] = p_scores_dir;
+    uint32_t scores_attr = win_self_call(&c, th_attr_w, args, 1);
+    int scores_dir_ok = ((scores_attr & 0x10u) != 0u) ? 1 : 0;
+    args[0] = p_scores_alias;
+    uint32_t scores_alias_attr = win_self_call(&c, th_attr_w, args, 1);
+    int scores_alias_ok = (scores_alias_attr == 0xFFFFFFFFu) ? 1 : 0;
+
+    /* 0.16.37: ProgramData\TmForever is anchored like Documents\TmForever:
+     * Manialinks\ChallengeMusics is a real folder under the game root, a path
+     * below it does not alias onto the root's GameData, and its "*.*" browse
+     * lists that folder instead of the game root. */
+    args[0] = p_pdata_dir;
+    uint32_t pdata_attr = win_self_call(&c, th_attr_w, args, 1);
+    int pdata_dir_ok = ((pdata_attr & 0x10u) != 0u) ? 1 : 0;
+    args[0] = p_pdata_alias;
+    uint32_t pdata_alias_attr = win_self_call(&c, th_attr_w, args, 1);
+    int pdata_alias_ok = (pdata_alias_attr == 0xFFFFFFFFu) ? 1 : 0;
+    int pdata_wild_ok = 0;
+    args[0] = p_pdata_wild; args[1] = p_findout;
+    uint32_t pfh = win_self_call(&c, th_find_w, args, 2);
+    if (pfh != 0xFFFFFFFFu && pfh != 0u) {
+        for (int i = 0; i < 32; i++) {
+            char name[260];
+            name[0] = '\0';
+            guest_wstr(p_findout + 44u, name, sizeof(name));
+            uint32_t attr = gr32(p_findout);
+            if (strcasecmp(name, "deep.gbx") == 0 && (attr & 0x10u) == 0u) {
+                pdata_wild_ok = 1;
+                break;
+            }
+            args[0] = pfh; args[1] = p_findout;
+            if (win_self_call(&c, th_findnext_w, args, 2) == 0u) break;
+        }
+        args[0] = pfh;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+    int extra_wild_ok = 0;
+    args[0] = p_extra_wild; args[1] = p_findout;
+    uint32_t efh = win_self_call(&c, th_find_w, args, 2);
+    if (efh != 0xFFFFFFFFu && efh != 0u) {
+        for (int i = 0; i < 32; i++) {
+            char name[260];
+            name[0] = '\0';
+            guest_wstr(p_findout + 44u, name, sizeof(name));
+            if (strcasecmp(name, "list.gbx") == 0) {
+                extra_wild_ok = 1;
+                break;
+            }
+            args[0] = efh; args[1] = p_findout;
+            if (win_self_call(&c, th_findnext_w, args, 2) == 0u) break;
+        }
+        args[0] = efh;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+
     int pass = (ci_open && data_match && size_val == 16u && seek_val == 0u &&
-                readonly_ok && ro_blocked && config_roundtrip && case_open &&
-                dir_ok && find_ok && temp_ok && current_ok && module_ok &&
-                nadeo_read && doubled_read && docs_dir) ? 1 : 0;
+                filetime_ok && readonly_ok && ro_blocked && config_roundtrip &&
+                config_time_ok && case_open && dir_ok && find_ok && wildcard_dir &&
+                wildcard_dds && temp_ok && current_ok && module_ok &&
+                nadeo_read && doubled_read && docs_dir && scores_dir_ok &&
+                scores_alias_ok && pdata_dir_ok && pdata_alias_ok &&
+                pdata_wild_ok && extra_wild_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 fs self-test %s: game_data_read=%d bytes=%u size=%u ci_open=%d "
-                 "readonly=0x%02X ro_write_blocked=%d case_open=%d config_roundtrip=%u "
-                 "dir=%d find=%d find_name=\"%s\" temp_file=%d current_ok=%d module_ok=%d "
-                 "nadeo=%d doubled=%d docs_dir=%d",
+                 "filetime_ok=%d readonly=0x%02X ro_write_blocked=%d case_open=%d "
+                 "config_roundtrip=%u config_time_ok=%d dir=%d find=%d find_name=\"%s\" "
+                 "wildcard_dir=%d wildcard_dds=%d temp_file=%d current_ok=%d "
+                 "module_ok=%d nadeo=%d doubled=%d docs_dir=%d scores_dir=%d scores_alias=%d "
+                 "pdata_dir=%d pdata_alias=%d pdata_wild=%d extra_wild=%d",
                  pass ? "PASS" : "FAIL", data_match, read_bytes, size_val, ci_open,
-                 gattr, ro_blocked, case_open, cfg_bytes, dir_ok, find_ok, found,
-                 temp_ok, current_ok, module_ok, nadeo_read, doubled_read, docs_dir);
+                 filetime_ok, gattr, ro_blocked, case_open, cfg_bytes, config_time_ok,
+                 dir_ok, find_ok, found, wildcard_dir, wildcard_dds, temp_ok,
+                 current_ok, module_ok, nadeo_read, doubled_read, docs_dir,
+                 scores_dir_ok, scores_alias_ok, pdata_dir_ok, pdata_alias_ok,
+                 pdata_wild_ok, extra_wild_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
     g_tmnf_guest_size = saved_size;
     free(temp);
+    return pass;
+}
+
+/* 0.16.40: a pack file larger than 64 MB (Packs\stadium.pak) must map its
+ * whole contents, not fall back to a zeroed 64 KB mapping. */
+int tmnf_win32_mapping_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char root[900], gamedata[1000], file[1100];
+    snprintf(root, sizeof(root), "%s/tmnf-map-test-%d", tmp, (int)getpid());
+    snprintf(gamedata, sizeof(gamedata), "%s/GameData", root);
+    snprintf(file, sizeof(file), "%s/BigMapTest.bin", gamedata);
+    mkdir(root, 0755);
+    mkdir(gamedata, 0755);
+    const uint32_t file_size = 65u * 1024u * 1024u + 123u;
+    const uint8_t head[8] = { 'T', 'M', 'N', 'F', 'M', 'A', 'P', '1' };
+    const uint8_t tail[8] = { 'M', 'A', 'P', 'E', 'N', 'D', '!', '!' };
+    FILE *fp = fopen(file, "wb");
+    int file_ok = 0;
+    if (fp) {
+        if (fwrite(head, 1u, 8u, fp) == 8u &&
+            fseek(fp, (long)(file_size - 8u), SEEK_SET) == 0 &&
+            fwrite(tail, 1u, 8u, fp) == 8u) file_ok = 1;
+        fclose(fp);
+    }
+    if (!file_ok) {
+        remove(file);
+        rmdir(gamedata);
+        rmdir(root);
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 mapping self-test FAIL: cannot create test file");
+        return 0;
+    }
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 160u * 1024u * 1024u);
+    if (!temp) {
+        remove(file);
+        rmdir(gamedata);
+        rmdir(root);
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 mapping self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 160u * 1024u * 1024u;
+    tmnf_win32_reset(root);
+    uint32_t th_cf = tmnf_win32_register_import("kernel32.dll", "CreateFileW");
+    uint32_t th_map = tmnf_win32_register_import("kernel32.dll", "CreateFileMappingW");
+    uint32_t th_view = tmnf_win32_register_import("kernel32.dll", "MapViewOfFile");
+    uint32_t th_unmap = tmnf_win32_register_import("kernel32.dll", "UnmapViewOfFile");
+    uint32_t th_close = tmnf_win32_register_import("kernel32.dll", "CloseHandle");
+    uint32_t p_path = 0x00090000u;
+    guest_write_wstr(p_path, "C:\\TrackMania\\GameData\\BigMapTest.bin", 260u);
+    CpuState c;
+    uint32_t args[8];
+    memset(args, 0, sizeof(args));
+    args[0] = p_path; args[1] = 0x80000000u; args[2] = 1u; args[3] = 0u;
+    args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
+    uint32_t fh = win_self_call(&c, th_cf, args, 7);
+    int open_ok = (fh != 0u && fh != 0xFFFFFFFFu) ? 1 : 0;
+    int map_ok = 0, head_ok = 0, tail_ok = 0;
+    uint32_t view = 0u;
+    if (open_ok) {
+        memset(args, 0, sizeof(args));
+        args[0] = fh; args[1] = 0u; args[2] = 2u; args[3] = 0u; args[4] = 0u; args[5] = 0u;
+        uint32_t mh = win_self_call(&c, th_map, args, 6);
+        map_ok = mh ? 1 : 0;
+        if (map_ok) {
+            memset(args, 0, sizeof(args));
+            args[0] = mh; args[1] = 4u; args[2] = 0u; args[3] = 0u; args[4] = 0u;
+            view = win_self_call(&c, th_view, args, 5);
+            if (view && gw_valid(view, file_size)) {
+                head_ok = memcmp(temp + view, head, 8u) == 0 ? 1 : 0;
+                tail_ok = memcmp(temp + view + file_size - 8u, tail, 8u) == 0 ? 1 : 0;
+            }
+            if (view) {
+                args[0] = view;
+                (void)win_self_call(&c, th_unmap, args, 1);
+            }
+            args[0] = mh;
+            (void)win_self_call(&c, th_close, args, 1);
+        }
+        args[0] = fh;
+        (void)win_self_call(&c, th_close, args, 1);
+    }
+    int pass = (open_ok && map_ok && view && head_ok && tail_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Win32 mapping self-test %s: open=%d map=%d view=%u bytes=%u head=%d tail=%d",
+                 pass ? "PASS" : "FAIL", open_ok, map_ok, view, file_size, head_ok, tail_ok);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    remove(file);
+    rmdir(gamedata);
+    rmdir(root);
     return pass;
 }
 
@@ -8195,6 +9168,7 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
     uint32_t th_end = tmnf_win32_register_import("winmm.dll", "timeEndPeriod");
     uint32_t th_dd_ex = tmnf_win32_register_import("ddraw.dll", "DirectDrawCreateEx");
     uint32_t th_dd = tmnf_win32_register_import("ddraw.dll", "DirectDrawCreate");
+    uint32_t th_show_cursor = tmnf_win32_register_import("user32.dll", "ShowCursor");
     CpuState c;
     uint32_t args[8];
     uint32_t p_caps = 0x00090000u;
@@ -8214,17 +9188,33 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
     args[0] = 0u; args[1] = p_out; args[2] = 0u;
     uint32_t dd = win_self_call(&c, th_dd, args, 3);
     uint32_t out_dd = gr32(p_out);
+    /* 0.16.38: ShowCursor returns the display counter it changes; the menu
+     * hides the cursor by looping until the result is negative. */
+    args[0] = 1u;
+    int32_t sc_show = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 0u;
+    int32_t sc_hide0 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 0u;
+    int32_t sc_hide1 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 0u;
+    int32_t sc_hide2 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 1u;
+    int32_t sc_back1 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    args[0] = 1u;
+    int32_t sc_back2 = (int32_t)win_self_call(&c, th_show_cursor, args, 1);
+    int show_cursor_ok = (sc_show == 1 && sc_hide0 == 0 && sc_hide1 == -1 &&
+                          sc_hide2 == -2 && sc_back1 == -1 && sc_back2 == 0) ? 1 : 0;
     int pass = (caps_ret == 0u && caps_min == 1u && caps_max == 1000000u &&
                 begin_ret == 0u && end_ret == 0u &&
                 ddex == 0x80004005u && out_ex == 0u &&
-                dd == 0x80004005u && out_dd == 0u) ? 1 : 0;
+                dd == 0x80004005u && out_dd == 0u && show_cursor_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 compat self-test %s: timeGetDevCaps=%u/%u/%u timeBeginPeriod=%u "
                  "timeEndPeriod=%u DirectDrawCreateEx=0x%08X out_ex=%u "
-                 "DirectDrawCreate=0x%08X out_dd=%u",
+                 "DirectDrawCreate=0x%08X out_dd=%u show_cursor=%d",
                  pass ? "PASS" : "FAIL", caps_ret, caps_min, caps_max, begin_ret,
-                 end_ret, ddex, out_ex, dd, out_dd);
+                 end_ret, ddex, out_ex, dd, out_dd, show_cursor_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -8521,6 +9511,7 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     uint32_t th_listen = tmnf_win32_register_import("WS2_32.dll", "#13");
     uint32_t th_accept = tmnf_win32_register_import("WS2_32.dll", "#1");
     uint32_t th_close = tmnf_win32_register_import("WS2_32.dll", "#3");
+    uint32_t th_connect = tmnf_win32_register_import("WS2_32.dll", "#4");
     uint32_t th_gethost = tmnf_win32_register_import("WS2_32.dll", "#52");
     uint32_t th_hostname = tmnf_win32_register_import("WS2_32.dll", "#57");
     uint32_t th_last_error = tmnf_win32_register_import("WS2_32.dll", "#111");
@@ -8592,6 +9583,23 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     }
     args[0] = sock;
     uint32_t close_ret = win_self_call(&c, th_close, args, 1);
+    /* 0.16.29: a non-local name must not resolve and a TCP connect must fail
+     * with WSAENETUNREACH, so the game sees a consistent offline phone. */
+    uint32_t pname2 = 0x00090500u;
+    guest_write_cstr(pname2, "test.nadeo.com", 64u);
+    args[0] = pname2;
+    uint32_t off_host = win_self_call(&c, th_gethost, args, 1);
+    uint32_t off_host_err = win_self_call(&c, th_last_error, NULL, 0);
+    int offline_dns_ok = (off_host == 0u && off_host_err == 11001u) ? 1 : 0;
+    args[0] = 2u; args[1] = 1u; args[2] = 0u;
+    uint32_t tcp_sock = win_self_call(&c, th_socket, args, 3);
+    args[0] = tcp_sock; args[1] = sa; args[2] = 16u;
+    uint32_t connect_ret = win_self_call(&c, th_connect, args, 3);
+    uint32_t connect_err = win_self_call(&c, th_last_error, NULL, 0);
+    int offline_connect_ok = (tcp_sock != 0u && tcp_sock != 0xFFFFFFFFu &&
+                              connect_ret == 0xFFFFFFFFu && connect_err == 10051u) ? 1 : 0;
+    args[0] = tcp_sock;
+    (void)win_self_call(&c, th_close, args, 1);
     args[0] = 0x1234u;
     uint32_t htons_ret = win_self_call(&c, th_htons, args, 1);
     args[0] = 0x12345678u;
@@ -8608,6 +9616,7 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
                 bind_ret == 0u && close_ret == 0u &&
                 listen_ret == 0u && accept_ret == 0xFFFFFFFFu && accept_err == 10035u &&
                 host_ret != 0u && hostent_ok && hostname_ok &&
+                offline_dns_ok && offline_connect_ok &&
                 htons_ret == 0x3412u &&
                 htonl_ret == 0x78563412u) ? 1 : 0;
     if (log && log_cap > 0u) {
@@ -8615,11 +9624,13 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
                  "WS2 self-test %s: WSAStartup=%u v=%04X/%04X desc=\"%s\" status=\"%s\" "
                  "maxSockets=%u maxUdp=%u vendor=%u cleared=%d WSACleanup=%u again=0x%08X "
                  "esp_ok=%d socket=0x%08X lastError=%u bind=%u close=%u gethostbyname=0x%08X "
-                 "hostent_ok=%d hostname_ok=%d htons=0x%04X htonl=0x%08X listen=%u accept=0x%08X accept_err=%u",
+                 "hostent_ok=%d hostname_ok=%d htons=0x%04X htonl=0x%08X listen=%u accept=0x%08X accept_err=%u "
+                 "offline_dns_ok=%d offline_connect_ok=%d offline_connect_err=%u",
                  pass ? "PASS" : "FAIL", startup_ret, wVersion, wHigh, desc, status,
                  maxSockets, maxUdp, vendor, cleared, cleanup_ret, cleanup_again,
                  esp_ok, sock, last_err, bind_ret, close_ret, host_ret, hostent_ok,
-                 hostname_ok, htons_ret, htonl_ret, listen_ret, accept_ret, accept_err);
+                 hostname_ok, htons_ret, htonl_ret, listen_ret, accept_ret, accept_err,
+                 offline_dns_ok, offline_connect_ok, connect_err);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -8633,7 +9644,7 @@ int tmnf_win32_rpc_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
-    /* 128 MB: the guest heap starts at WIN32_HEAP_START (0x06000000), so the
+    /* 128 MB: the guest heap starts at WIN32_HEAP_START (0x02000000), so the
      * test memory must cover it for the UuidToStringA string block. */
     uint8_t *temp = (uint8_t *)calloc(1u, 128u * 1024u * 1024u);
     if (!temp) {
@@ -8692,6 +9703,94 @@ int tmnf_win32_rpc_self_test(char *log, size_t log_cap) {
                  "UuidFromStringA=%u bytes=%d UuidCreate=%u version=0x%02X variant=0x%02X esp_ok=%d",
                  pass ? "PASS" : "FAIL", to_ret, got, free_ret, ptr_after_free == 0u ? 1 : 0,
                  from_ret, from_ok, create_ret, ver, variant, esp_ok);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    return pass;
+}
+
+/* 0.16.36: OpenSSL's RAND_poll seeds its PRNG with NetStatisticsGet; the
+ * out buffer must be a real, zeroed guest block of at least
+ * sizeof(STAT_WORKSTATION_0) (216), NetApiBufferFree must give it back, and
+ * both calls (5 and 1 stdcall args) must leave esp balanced. GetCursorInfo
+ * is also resolved by RAND_poll and called with one argument. */
+int tmnf_win32_netapi_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 128u * 1024u * 1024u);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "NETAPI32 self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 128u * 1024u * 1024u;
+    tmnf_win32_reset(NULL);
+    uint32_t th_stats = tmnf_win32_register_import("NETAPI32.DLL", "NetStatisticsGet");
+    uint32_t th_free = tmnf_win32_register_import("NETAPI32.DLL", "NetApiBufferFree");
+    uint32_t th_size = tmnf_win32_register_import("kernel32.dll", "HeapSize");
+    uint32_t th_cursor_info = tmnf_win32_register_import("user32.dll", "GetCursorInfo");
+    CpuState c;
+    uint32_t args[8];
+    uint32_t svc = 0x00090000u, out_ptr = 0x00090400u, ci = 0x00090500u;
+    guest_write_wstr(svc, "LanmanWorkstation", 32u);
+    gw32(out_ptr, 0xDEADBEEFu);
+    memset(args, 0, sizeof(args));
+    args[0] = 0u; args[1] = svc; args[2] = 0u; args[3] = 0u; args[4] = out_ptr;
+    uint32_t stats_ret = win_self_call(&c, th_stats, args, 5);
+    uint32_t stats_esp = c.gpr[REG_ESP];
+    uint32_t buf = gr32(out_ptr);
+    uint32_t zero_sum = 0u;
+    if (buf) {
+        for (uint32_t i = 0u; i < 216u; i++) zero_sum += gr8(buf + i);
+    }
+    memset(args, 0, sizeof(args));
+    args[2] = buf;
+    uint32_t size_before = win_self_call(&c, th_size, args, 3);
+    args[0] = buf;
+    uint32_t free_ret = win_self_call(&c, th_free, args, 1);
+    uint32_t free_esp = c.gpr[REG_ESP];
+    memset(args, 0, sizeof(args));
+    args[2] = buf;
+    uint32_t size_after = win_self_call(&c, th_size, args, 3);
+    /* The second RAND_poll call uses LanmanServer; it also gets a block and
+     * frees it (the free list may hand back the same address). */
+    guest_write_wstr(svc, "LanmanServer", 32u);
+    gw32(out_ptr, 0xDEADBEEFu);
+    memset(args, 0, sizeof(args));
+    args[0] = 0u; args[1] = svc; args[2] = 0u; args[3] = 0u; args[4] = out_ptr;
+    uint32_t stats2_ret = win_self_call(&c, th_stats, args, 5);
+    uint32_t buf2 = gr32(out_ptr);
+    args[0] = buf2;
+    (void)win_self_call(&c, th_free, args, 1);
+    memset(args, 0, sizeof(args));
+    args[2] = buf2;
+    uint32_t size_after2 = win_self_call(&c, th_size, args, 3);
+    gw32(ci, 20u);
+    gw32(ci + 8u, 0xCAFEBABEu);
+    args[0] = ci;
+    uint32_t ci_ret = win_self_call(&c, th_cursor_info, args, 1);
+    uint32_t ci_esp = c.gpr[REG_ESP];
+    int cursor_ok = (ci_ret == 1u && ci_esp == 0x00100000u + (1u + 1u) * 4u &&
+                     gr32(ci) == 20u && gr32(ci + 8u) == 0u) ? 1 : 0;
+    int esp_ok = (stats_esp == 0x00100000u + (5u + 1u) * 4u &&
+                  free_esp == 0x00100000u + (1u + 1u) * 4u) ? 1 : 0;
+    int pass = (stats_ret == 0u && buf != 0u && buf != 0xDEADBEEFu &&
+                zero_sum == 0u && size_before == 512u &&
+                free_ret == 0u && size_after == 0u &&
+                stats2_ret == 0u && buf2 != 0u && size_after2 == 0u &&
+                esp_ok && cursor_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "NETAPI32 self-test %s: NetStatisticsGet=%u buf=%d zero=%d size=%u "
+                 "NetApiBufferFree=%u freed=%d server=%d esp_ok=%d cursor_info=%d",
+                 pass ? "PASS" : "FAIL", stats_ret, buf != 0u ? 1 : 0,
+                 zero_sum == 0u ? 1 : 0, size_before, free_ret,
+                 size_after == 0u ? 1 : 0,
+                 (stats2_ret == 0u && buf2 != 0u && size_after2 == 0u) ? 1 : 0,
+                 esp_ok, cursor_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -8761,7 +9860,7 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
-    /* The guest heap starts at WIN32_HEAP_START (0x06000000), so the test
+    /* The guest heap starts at WIN32_HEAP_START (0x02000000), so the test
      * memory must cover it for the shader profile string. */
     uint8_t *temp = (uint8_t *)calloc(1u, 128u * 1024u * 1024u);
     if (!temp) {
@@ -8779,6 +9878,7 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     uint32_t th_texex = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCreateTextureFromFileExA");
     uint32_t th_filter = tmnf_win32_register_import("d3dx9_30.dll", "D3DXFilterTexture");
     uint32_t th_surfmem = tmnf_win32_register_import("d3dx9_30.dll", "D3DXLoadSurfaceFromMemory");
+    uint32_t th_surffilemem = tmnf_win32_register_import("d3dx9_30.dll", "D3DXLoadSurfaceFromFileInMemory");
     uint32_t th_vecproj = tmnf_win32_register_import("d3dx9_30.dll", "D3DXVec3Project");
     uint32_t th_assemble = tmnf_win32_register_import("d3dx9_30.dll", "D3DXAssembleShader");
     uint32_t th_font = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCreateFontA");
@@ -8811,6 +9911,8 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     uint32_t filter_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_surfmem, args, 10);
     uint32_t surfmem_esp = c.gpr[REG_ESP];
+    (void)win_self_call(&c, th_surffilemem, args, 9);
+    uint32_t surffilemem_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_vecproj, args, 6);
     uint32_t vecproj_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_assemble, args, 7);
@@ -8821,6 +9923,7 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     uint32_t u_esp = c.gpr[REG_ESP];
     int arg_counts_ok = (filter_esp == 0x00100000u + 5u * 4u &&
                          surfmem_esp == 0x00100000u + 11u * 4u &&
+                         surffilemem_esp == 0x00100000u + 10u * 4u &&
                          vecproj_esp == 0x00100000u + 7u * 4u &&
                          assemble_esp == 0x00100000u + 8u * 4u &&
                          font_esp == 0x00100000u + 13u * 4u) ? 1 : 0;
@@ -8833,6 +9936,7 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
                     tex_esp == 0x00100000u + 15u * 4u &&
                     filter_esp == 0x00100000u + 5u * 4u &&
                     surfmem_esp == 0x00100000u + 11u * 4u &&
+                    surffilemem_esp == 0x00100000u + 10u * 4u &&
                     vecproj_esp == 0x00100000u + 7u * 4u &&
                     assemble_esp == 0x00100000u + 8u * 4u &&
                     font_esp == 0x00100000u + 13u * 4u &&
@@ -8846,11 +9950,11 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
         snprintf(log, log_cap,
                  "D3DX self-test %s: D3DXCheckVersion(32,30)=0x%08X esp=0x%X (32,29)=0x%08X esp=0x%X "
                  "vs=\"%s\" esp=0x%X ps=\"%s\" esp=0x%X driver=%u esp=0x%X matrix_esp=0x%X "
-                 "tex_ex_esp=0x%X filter_esp=0x%X surfmem_esp=0x%X vecproj_esp=0x%X "
+                 "tex_ex_esp=0x%X filter_esp=0x%X surfmem_esp=0x%X surffilemem_esp=0x%X vecproj_esp=0x%X "
                  "assemble_esp=0x%X font_esp=0x%X unknown_esp=0x%X stack_ok=%d arg_counts=%d",
                  pass ? "PASS" : "FAIL", check_ok, check_ok_esp, check_bad, check_bad_esp,
                  vs, vs_esp, ps, ps_esp, driver_level, driver_esp, m_esp, tex_esp,
-                 filter_esp, surfmem_esp, vecproj_esp, assemble_esp, font_esp, u_esp,
+                 filter_esp, surfmem_esp, surffilemem_esp, vecproj_esp, assemble_esp, font_esp, u_esp,
                  stack_ok, arg_counts_ok);
     }
     tmnf_win32_reset(NULL);
@@ -11137,6 +12241,11 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     uint32_t th_open_url = tmnf_win32_register_import("WININET.dll", "InternetOpenUrlA");
     uint32_t th_close = tmnf_win32_register_import("WININET.dll", "InternetCloseHandle");
     uint32_t th_read = tmnf_win32_register_import("WININET.dll", "InternetReadFile");
+    uint32_t th_attempt = tmnf_win32_register_import("WININET.dll", "InternetAttemptConnect");
+    uint32_t th_connect = tmnf_win32_register_import("WININET.dll", "InternetConnectA");
+    uint32_t th_http_open = tmnf_win32_register_import("WININET.dll", "HttpOpenRequestA");
+    uint32_t th_http_send = tmnf_win32_register_import("WININET.dll", "HttpSendRequestA");
+    uint32_t th_query = tmnf_win32_register_import("WININET.dll", "InternetQueryDataAvailable");
     const uint32_t url_ptr = 0x00350000u, flags_ptr = 0x00350100u, read_ptr = 0x00350104u;
     const uint32_t buf_ptr = 0x00350200u;
     t_d3dx_puts(url_ptr, "http://www.trackmania.com/");
@@ -11222,16 +12331,223 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     close_ok = (c.gpr[REG_EAX] == 1u && c.gpr[REG_ESP] == base_esp + 8u &&
                 gr32(base_esp + 8u) == 0xCAFEBABEu) ? 1 : 0;
 
+    /* 0.16.29: InternetAttemptConnect returns the Win32 error code 12029 (not
+     * 1) and every offline WinINet handle call is NULL/FALSE with 12029. */
+    int attempt_ok = 0, connect_ok = 0, httpopen_ok = 0, send_ok = 0, query_ok = 0;
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    gw32(base_esp + 4u, 0u);
+    gw32(base_esp + 8u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_attempt - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    attempt_ok = (c.gpr[REG_EAX] == 12029u && c.gpr[REG_ESP] == base_esp + 8u &&
+                  gr32(base_esp + 8u) == 0xCAFEBABEu &&
+                  gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
+    memset(a, 0, sizeof(a));
+    a[0] = handle; a[1] = url_ptr; a[2] = 80u; a[6] = 3u;
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 8; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 8u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_connect - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    connect_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 36u &&
+                  gr32(base_esp + 36u) == 0xCAFEBABEu &&
+                  gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
+    memset(a, 0, sizeof(a));
+    a[1] = url_ptr; a[2] = url_ptr;
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 8; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 8u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_http_open - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    httpopen_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 36u &&
+                   gr32(base_esp + 36u) == 0xCAFEBABEu &&
+                   gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, 0u);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_http_send - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    send_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+               gr32(base_esp + 24u) == 0xCAFEBABEu &&
+               gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
+    gw32(flags_ptr, 0xDEADBEEFu);
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    gw32(base_esp + 4u, 0u);
+    gw32(base_esp + 8u, flags_ptr);
+    gw32(base_esp + 12u, 0u);
+    gw32(base_esp + 16u, 0u);
+    gw32(base_esp + 20u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_query - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    query_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 20u &&
+                gr32(flags_ptr) == 0u && gr32(base_esp + 20u) == 0xCAFEBABEu &&
+                gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
     int log_ok = (strstr(wlog, "WININET InternetCheckConnectionA") != NULL &&
-                  strstr(wlog, "nargs=3") != NULL) ? 1 : 0;
+                  strstr(wlog, "nargs=3") != NULL &&
+                  strstr(wlog, "InternetAttemptConnect") != NULL &&
+                  strstr(wlog, "-> 12029 (ERROR_INTERNET_CANNOT_CONNECT") != NULL) ? 1 : 0;
     int pass = (check_ok && state_ok && open_ok && openurl_ok && read_ok &&
-                close_ok && log_ok) ? 1 : 0;
+                close_ok && attempt_ok && connect_ok && httpopen_ok && send_ok &&
+                query_ok && log_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "WININET self-test %s: check3_ok=%d stack=0x%X eax=0x%X eip=0x%X canary=0x%X "
-                 "state_ok=%d open_ok=%d openurl_ok=%d read_ok=%d close_ok=%d log_ok=%d",
+                 "state_ok=%d open_ok=%d openurl_ok=%d read_ok=%d close_ok=%d "
+                 "attempt_ok=%d connect_ok=%d httpopen_ok=%d send_ok=%d query_ok=%d log_ok=%d",
                  pass ? "PASS" : "FAIL", check_ok, esp, eax, eip, canary,
-                 state_ok, open_ok, openurl_ok, read_ok, close_ok, log_ok);
+                 state_ok, open_ok, openurl_ok, read_ok, close_ok,
+                 attempt_ok, connect_ok, httpopen_ok, send_ok, query_ok, log_ok);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+/* 0.16.29: the local profile picks the country flag avatar from the Windows
+ * locale (Skins\Avatars\Flags\<ISO 3166-1 alpha-3>.dds). GetLocaleInfoW must
+ * return "USA" for LOCALE_SABBREVCTRYNAME, "US" for LOCALE_SISO3166CTRYNAME
+ * and "en" for LOCALE_SISO639LANGNAME, and SHGetFolderPath must return the
+ * Documents folder for CSIDL_PERSONAL so the profile and avatar folders are
+ * found. */
+int tmnf_win32_locale_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Locale self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    uint32_t th_w = tmnf_win32_register_import("kernel32.dll", "GetLocaleInfoW");
+    uint32_t th_a = tmnf_win32_register_import("kernel32.dll", "GetLocaleInfoA");
+    uint32_t th_folder_w = tmnf_win32_register_import("shell32.dll", "SHGetFolderPathW");
+    uint32_t th_folder_a = tmnf_win32_register_import("shell32.dll", "SHGetFolderPathA");
+    const uint32_t buf_ptr = 0x00350000u, folder_ptr = 0x00350200u;
+    const uint32_t base_esp = 0x00100000u;
+    CpuState c;
+    uint32_t a[8];
+    char got[128];
+
+    /* GetLocaleInfoW(0x0400, LOCALE_SABBREVCTRYNAME, buf, 32) -> "USA", pops 4. */
+    memset(a, 0, sizeof(a));
+    a[0] = 0x0400u; a[1] = 0x07u; a[2] = buf_ptr; a[3] = 32u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 4; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 4u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(buf_ptr, got, sizeof(got));
+    int country3_ok = (c.gpr[REG_EAX] == 4u && c.gpr[REG_ESP] == base_esp + 20u &&
+                       gr32(base_esp + 20u) == 0xCAFEBABEu && strcmp(got, "USA") == 0) ? 1 : 0;
+
+    /* GetLocaleInfoW(..., LOCALE_SISO3166CTRYNAME, buf, 32) -> "US". */
+    memset(a, 0, sizeof(a));
+    a[0] = 0x0400u; a[1] = 0x5Au; a[2] = buf_ptr; a[3] = 32u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 4; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 4u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(buf_ptr, got, sizeof(got));
+    int country2_ok = (c.gpr[REG_EAX] == 3u && c.gpr[REG_ESP] == base_esp + 20u &&
+                       gr32(base_esp + 20u) == 0xCAFEBABEu && strcmp(got, "US") == 0) ? 1 : 0;
+
+    /* GetLocaleInfoW(..., LOCALE_SISO639LANGNAME, buf, 32) -> "en". */
+    a[1] = 0x59u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 4; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 4u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(buf_ptr, got, sizeof(got));
+    int lang_ok = (c.gpr[REG_EAX] == 3u && c.gpr[REG_ESP] == base_esp + 20u &&
+                   gr32(base_esp + 20u) == 0xCAFEBABEu && strcmp(got, "en") == 0) ? 1 : 0;
+
+    /* GetLocaleInfoA(..., LOCALE_SABBREVCTRYNAME, buf, 32) -> "USA". */
+    a[1] = 0x07u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 4; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 4u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_a - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_cstr(buf_ptr, got, sizeof(got));
+    int country3_a_ok = (c.gpr[REG_EAX] == 4u && c.gpr[REG_ESP] == base_esp + 20u &&
+                         gr32(base_esp + 20u) == 0xCAFEBABEu && strcmp(got, "USA") == 0) ? 1 : 0;
+
+    /* SHGetFolderPathW(0, CSIDL_PERSONAL=5, 0, 0, buf) -> Documents, pops 5. */
+    memset(a, 0, sizeof(a));
+    a[1] = 5u; a[4] = folder_ptr;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_folder_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(folder_ptr, got, sizeof(got));
+    int docs_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+                   gr32(base_esp + 24u) == 0xCAFEBABEu &&
+                   strcmp(got, "C:\\Users\\Player\\Documents") == 0) ? 1 : 0;
+
+    /* SHGetFolderPathW(0, CSIDL_APPDATA=0x1A, 0, 0, buf) -> AppData\Roaming. */
+    a[1] = 0x1Au;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_folder_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(folder_ptr, got, sizeof(got));
+    int appdata_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+                      gr32(base_esp + 24u) == 0xCAFEBABEu &&
+                      strcmp(got, "C:\\Users\\Player\\AppData\\Roaming") == 0) ? 1 : 0;
+
+    /* SHGetFolderPathA(0, CSIDL_PERSONAL=5, 0, 0, buf) -> Documents. */
+    a[1] = 5u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_folder_a - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_cstr(folder_ptr, got, sizeof(got));
+    int docs_a_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+                     gr32(base_esp + 24u) == 0xCAFEBABEu &&
+                     strcmp(got, "C:\\Users\\Player\\Documents") == 0) ? 1 : 0;
+
+    int pass = (country3_ok && country2_ok && lang_ok && country3_a_ok &&
+                docs_ok && appdata_ok && docs_a_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Locale self-test %s: country3_ok=%d country2_ok=%d lang_ok=%d "
+                 "country3_a_ok=%d docs_ok=%d appdata_ok=%d docs_a_ok=%d",
+                 pass ? "PASS" : "FAIL", country3_ok, country2_ok, lang_ok,
+                 country3_a_ok, docs_ok, appdata_ok, docs_a_ok);
     }
     tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);
@@ -11592,7 +12908,7 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
     tmnf_win32_reset(NULL);
     tmnf_win32_heap_rewind(0u);
     int reuse_ok = 0, zero_ok = 0, double_free_ok = 0, size_ok = 0, avail_ok = 0;
-    int decommit_ok = 0, release_ok = 0;
+    int decommit_ok = 0, release_ok = 0, coalesce_ok = 0, nocap_ok = 0, window_ok = 0;
     uint32_t a = tmnf_win32_heap_alloc(64u, 1);
     uint32_t b = tmnf_win32_heap_alloc(256u, 1);
     if (a && b && a != b) {
@@ -11636,14 +12952,77 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
             if (r) tmnf_win32_heap_free(r);
         }
     }
+    {
+        /* 0.16.31: free neighbors merge and a larger request reuses the merged
+         * block instead of bumping past it. */
+        tmnf_win32_heap_rewind(0u);
+        uint32_t x = tmnf_win32_heap_alloc(64u, 1);
+        uint32_t y = tmnf_win32_heap_alloc(64u, 1);
+        uint32_t z = tmnf_win32_heap_alloc(64u, 1);
+        uint32_t guard = tmnf_win32_heap_alloc(64u, 1);
+        if (x && y && z && guard) {
+            tmnf_win32_heap_free(x);
+            tmnf_win32_heap_free(y);
+            tmnf_win32_heap_free(z);
+            uint32_t big = tmnf_win32_heap_alloc(160u, 1);
+            coalesce_ok = (big == x) ? 1 : 0;
+            if (big) tmnf_win32_heap_free(big);
+            tmnf_win32_heap_free(guard);
+        }
+    }
+    {
+        /* 0.16.31: more than 4096 disjoint free blocks must all stay tracked
+         * (the old fixed free list dropped frees past 4096), and freeing the
+         * rest must coalesce back into one top block. */
+        enum { NOCAP_BLOCKS = 8200 };
+        static uint32_t blocks[NOCAP_BLOCKS];
+        tmnf_win32_heap_rewind(0u);
+        uint32_t base_avail = tmnf_win32_heap_available();
+        uint32_t guard = tmnf_win32_heap_alloc(64u, 1);
+        int all = guard ? 1 : 0;
+        for (int i = 0; i < NOCAP_BLOCKS; i++) {
+            blocks[i] = 0u;
+            if (!all) continue;
+            blocks[i] = tmnf_win32_heap_alloc(64u, 1);
+            if (!blocks[i]) all = 0;
+        }
+        if (all) {
+            for (int i = 0; i < NOCAP_BLOCKS; i += 2) tmnf_win32_heap_free(blocks[i]);
+            uint32_t after_evens = tmnf_win32_heap_available();
+            uint64_t live_after_evens = (uint64_t)(NOCAP_BLOCKS / 2) * 80ULL + 80ULL;
+            int evens_ok = ((uint64_t)base_avail - live_after_evens == after_evens) ? 1 : 0;
+            for (int i = 1; i < NOCAP_BLOCKS; i += 2) tmnf_win32_heap_free(blocks[i]);
+            uint32_t after_all = tmnf_win32_heap_available();
+            int all_ok = (after_all == base_avail - 80u) ? 1 : 0;
+            nocap_ok = (evens_ok && all_ok) ? 1 : 0;
+            tmnf_win32_heap_free(guard);
+        }
+    }
+    {
+        /* 0.16.32: the 128 MB self-test guest must have a 95 MB heap window
+         * (0x02000000..0x07F00000), not the old 16 MB, so one 32 MB request
+         * fits and freeing it restores the whole window. */
+        tmnf_win32_heap_rewind(0u);
+        uint32_t base_avail = tmnf_win32_heap_available();
+        uint32_t big = tmnf_win32_heap_alloc(32u * 1024u * 1024u, 1);
+        if (big) {
+            uint32_t after_alloc = tmnf_win32_heap_available();
+            tmnf_win32_heap_free(big);
+            uint32_t after_free = tmnf_win32_heap_available();
+            window_ok = (base_avail >= 32u * 1024u * 1024u &&
+                         after_alloc <= base_avail - 32u * 1024u * 1024u &&
+                         after_free == base_avail) ? 1 : 0;
+        }
+    }
     int pass = (reuse_ok && zero_ok && double_free_ok && size_ok && avail_ok &&
-                decommit_ok && release_ok) ? 1 : 0;
+                decommit_ok && release_ok && coalesce_ok && nocap_ok && window_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 heap self-test %s: reuse_ok=%d zero_ok=%d double_free_ok=%d "
-                 "size_ok=%d avail_ok=%d decommit_ok=%d release_ok=%d",
+                 "size_ok=%d avail_ok=%d decommit_ok=%d release_ok=%d "
+                 "coalesce_ok=%d nocap_ok=%d window_ok=%d",
                  pass ? "PASS" : "FAIL", reuse_ok, zero_ok, double_free_ok, size_ok,
-                 avail_ok, decommit_ok, release_ok);
+                 avail_ok, decommit_ok, release_ok, coalesce_ok, nocap_ok, window_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
