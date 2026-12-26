@@ -14,6 +14,10 @@ final class InputOverlayModel: ObservableObject {
     /// In the layout editor, collapses the header and edit bar so a control
     /// sitting under them can be picked and dragged.
     @Published var editorChromeCollapsed = false
+    /// 0.16.25: hides the control toolbar toggles, the on-screen keys and the
+    /// pointer dot with one tap. The hide/show control itself stays visible so
+    /// one tap restores them; hidden layers leave the view tree.
+    @Published var controlsHidden = false
 
     private let persist: ([TouchButtonSpec]) -> Void
     /// The layout as it was when the editor opened; Cancel restores it.
@@ -81,6 +85,27 @@ final class InputOverlayModel: ObservableObject {
     /// outside the text bar).
     func closeKeyboard() {
         keyboardOpen = false
+    }
+
+    /// Shows or hides the whole control overlay (toolbar toggles, on-screen
+    /// keys and pointer dot) with one tap. Hiding closes the keyboard and
+    /// leaves the hide/show control on screen to restore everything.
+    func toggleControls() {
+        controlsHidden.toggle()
+        if controlsHidden {
+            keyboardOpen = false
+        }
+    }
+
+    /// True when the on-screen keys belong in the view tree. Hidden controls
+    /// are removed so they take no touches and taps reach the game.
+    var showsControlPad: Bool {
+        !controlsHidden && buttonsVisible && !keyboardOpen && !editing
+    }
+
+    /// True when the cursor touchpad layer and its pointer dot should show.
+    var showsCursorLayer: Bool {
+        !controlsHidden && cursorMode && !editing && !keyboardOpen
     }
 
     func selectedSizePoints(height: CGFloat) -> Double {
@@ -201,12 +226,12 @@ struct InputOverlayView: View {
         GeometryReader { geo in
             ZStack {
                 // Cursor mode layer at the back, so the buttons still work on top of it.
-                if model.cursorMode && !model.editing && !model.keyboardOpen {
+                if model.showsCursorLayer {
                     CursorTouchRepresentable(router: router)
                 }
 
                 // Touch control buttons.
-                if model.buttonsVisible && !model.keyboardOpen {
+                if model.showsControlPad {
                     ControlPadRepresentable(model: model, router: router)
                 }
 
@@ -435,5 +460,97 @@ struct KeyPickerView: View {
                 }
             }
         }
+    }
+}
+
+
+
+/// Compact play-mode controls for the game screen: cursor mode (laptop-style
+/// touchpad), the on-screen keyboard, and one quick control that hides the
+/// whole control overlay with a single tap. The hide/show control stays on
+/// screen while the controls are hidden so the same tap brings them back.
+struct InputControlsBar: View {
+    @ObservedObject var model: InputOverlayModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if !model.controlsHidden {
+                barButton(
+                    title: "Cursor",
+                    systemImage: "cursorarrow",
+                    active: model.cursorMode,
+                    label: model.cursorMode ? "Cursor mode on" : "Cursor mode off"
+                ) {
+                    model.cursorMode.toggle()
+                    if model.cursorMode {
+                        model.closeKeyboard()
+                    }
+                }
+                .accessibilityIdentifier("input.cursorToggle")
+                barButton(
+                    title: "Type",
+                    systemImage: "keyboard",
+                    active: model.keyboardOpen,
+                    label: model.keyboardOpen ? "Close keyboard" : "Open keyboard"
+                ) {
+                    if model.keyboardOpen {
+                        model.closeKeyboard()
+                    } else {
+                        model.keyboardOpen = true
+                    }
+                }
+                .accessibilityIdentifier("input.typeToggle")
+            }
+            barButton(
+                title: model.controlsHidden ? "Show" : "Hide",
+                systemImage: model.controlsHidden ? "eye" : "eye.slash",
+                active: false,
+                label: model.controlsHidden ? "Show controls" : "Hide controls"
+            ) {
+                model.toggleControls()
+            }
+            .accessibilityIdentifier("input.hideControls")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color.black.opacity(0.55))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(Color.white.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    private func barButton(
+        title: String,
+        systemImage: String,
+        active: Bool,
+        label: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 40)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(active ? Color.green.opacity(0.55) : Color.black.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.white.opacity(0.3), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
