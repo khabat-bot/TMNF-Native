@@ -17,6 +17,9 @@ enum GamePlayChrome {
     }
 
     enum MenuAction: String, CaseIterable, Equatable {
+        case cursorMode
+        case typeKeyboard
+        case hideControls
         case editControls
         case frameRate
         case gameFiles
@@ -35,9 +38,19 @@ enum GamePlayChrome {
 
     /// Everything that is never drawn on the play area; it lives in the menu.
     static let menuActions: [MenuAction] = [
+        .cursorMode, .typeKeyboard, .hideControls,
         .editControls, .frameRate, .gameFiles, .steam,
         .log, .diagnostics, .sound, .toggleTopBar
     ]
+
+    /// 0.16.27: the play screen has no fixed bottom input bar. Cursor, Type
+    /// and Hide live in the Menu and can be added as normal on-screen keys.
+    static let bottomInputBarVisible = false
+
+    /// The labels of the Cursor, Type and Hide entries in the play Menu.
+    static func inputMenuTitles(controlsHidden: Bool) -> [String] {
+        ["Cursor", "Type", controlsHidden ? "Show controls" : "Hide controls"]
+    }
 }
 
 /// Normalized center (0...1 of the play area, origin top-left).

@@ -88,13 +88,6 @@ struct GameOverlayView: View {
                     keyboardPanel(in: geo.size)
                 }
             }
-            .overlay(alignment: .bottom) {
-                // 0.16.25: compact Cursor / Type toggles and the one-tap
-                // hide/show control for the whole control overlay. The
-                // hide/show button stays so the same tap restores it.
-                InputControlsBar(model: inputModel)
-                    .padding(.bottom, 6)
-            }
             .overlay(alignment: .topTrailing) {
                 if model.showLog {
                     InAppLogPanel(

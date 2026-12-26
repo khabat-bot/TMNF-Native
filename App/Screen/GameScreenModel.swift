@@ -191,6 +191,7 @@ final class GameScreenModel: ObservableObject {
         )
         self.inputBridge = bridge
         self.router.delegate = bridge
+        self.router.onActionKey = inputModel.makeActionKeyHandler()
         self.commands = GameScreenCommands(
             start: { [weak self] in
                 Task { @MainActor in self?.requestStart() }

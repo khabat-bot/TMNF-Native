@@ -139,6 +139,36 @@ final class InputOverlayModel: ObservableObject {
         }
     }
 
+    /// Applies an input action key (Cursor, Type, Hide) to this model.
+    /// Returns true when the key belongs to the input layer actions.
+    @discardableResult
+    func applyActionKey(_ key: TmnfKey) -> Bool {
+        switch key.action {
+        case .cursorMode:
+            cursorMode.toggle()
+            if cursorMode {
+                keyboardOpen = false
+            }
+            return true
+        case .typeKeyboard:
+            toggleKeyboard()
+            return true
+        case .hideControls:
+            toggleControls()
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Router closure that applies the Cursor, Type and Hide action keys to
+    /// this model; the game screen installs it on its `GameInputRouter`.
+    func makeActionKeyHandler() -> (TmnfKey) -> Void {
+        { [weak self] key in
+            _ = self?.applyActionKey(key)
+        }
+    }
+
     func selectedSizePoints(height: CGFloat) -> Double {
         guard let index = selectedSpecIndex(), height > 0 else {
             return Double(TouchControlLimits.minSide)
@@ -491,93 +521,5 @@ struct KeyPickerView: View {
                 }
             }
         }
-    }
-}
-
-
-
-/// Compact play-mode controls for the game screen: cursor mode (laptop-style
-/// touchpad), the on-screen keyboard, and one quick control that hides the
-/// whole control overlay with a single tap. The hide/show control stays on
-/// screen while the controls are hidden so the same tap brings them back.
-struct InputControlsBar: View {
-    @ObservedObject var model: InputOverlayModel
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if !model.controlsHidden {
-                barButton(
-                    title: "Cursor",
-                    systemImage: "cursorarrow",
-                    active: model.cursorMode,
-                    label: model.cursorMode ? "Cursor mode on" : "Cursor mode off"
-                ) {
-                    model.cursorMode.toggle()
-                    if model.cursorMode {
-                        model.closeKeyboard()
-                    }
-                }
-                .accessibilityIdentifier("input.cursorToggle")
-                barButton(
-                    title: "Type",
-                    systemImage: "keyboard",
-                    active: model.keyboardOpen,
-                    label: model.keyboardOpen ? "Close keyboard" : "Open keyboard"
-                ) {
-                    model.toggleKeyboard()
-                }
-                .accessibilityIdentifier("input.typeToggle")
-            }
-            barButton(
-                title: model.controlsHidden ? "Show" : "Hide",
-                systemImage: model.controlsHidden ? "eye" : "eye.slash",
-                active: false,
-                label: model.controlsHidden ? "Show controls" : "Hide controls"
-            ) {
-                model.toggleControls()
-            }
-            .accessibilityIdentifier("input.hideControls")
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
-        .background(
-            Capsule(style: .continuous)
-                .fill(Color.black.opacity(0.55))
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(Color.white.opacity(0.25), lineWidth: 1)
-        )
-    }
-
-    private func barButton(
-        title: String,
-        systemImage: String,
-        active: Bool,
-        label: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(.caption.weight(.semibold))
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 40)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(active ? Color.green.opacity(0.55) : Color.black.opacity(0.6))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.white.opacity(0.3), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
     }
 }

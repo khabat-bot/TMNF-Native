@@ -13,6 +13,12 @@ enum TmnfKeyAction: Hashable {
     case paste
     /// Close the on-screen keyboard (the keyboard's Done key).
     case done
+    /// Toggle cursor mode (laptop-style touchpad and pointer dot).
+    case cursorMode
+    /// Open or close the on-screen keyboard.
+    case typeKeyboard
+    /// Hide or show the whole control overlay.
+    case hideControls
 }
 
 /// A keyboard key that the on-screen controls can press.
@@ -125,6 +131,15 @@ enum TmnfKeyCatalog {
     /// The on-screen keyboard's Done key: closes the keyboard.
     static let done = TmnfKey(name: "Done", label: "Done", virtualKey: 0, scanCode: 0,
                               extended: false, action: .done)
+    /// Cursor mode toggle (the Menu's Cursor action, addable as a key).
+    static let cursorMode = TmnfKey(name: "Cursor", label: "Cursor", virtualKey: 0, scanCode: 0,
+                                    extended: false, action: .cursorMode)
+    /// On-screen keyboard toggle (the Menu's Type action, addable as a key).
+    static let typeKey = TmnfKey(name: "Type", label: "Type", virtualKey: 0, scanCode: 0,
+                                 extended: false, action: .typeKeyboard)
+    /// Hide/show the whole control overlay (the Menu's Hide action).
+    static let hideControls = TmnfKey(name: "Hide", label: "Hide", virtualKey: 0, scanCode: 0,
+                                      extended: false, action: .hideControls)
 
     static let all: [TmnfKey] = {
         var keys: [TmnfKey] = [
@@ -205,10 +220,11 @@ enum TmnfKeyCatalog {
             keys.append(k(item.0, item.1, item.2, item.3, item.4))
         }
 
-        // On-screen keyboard actions are in the catalog too, so they can be
-        // added as custom on-screen buttons from the controls menu / key
-        // picker (Tab, Enter and Backspace are already listed above).
-        keys.append(contentsOf: [paste, done])
+        // On-screen keyboard actions and the Cursor / Type / Hide controls are
+        // in the catalog too, so they can be added as custom on-screen buttons
+        // from the controls menu / key picker (Tab, Enter and Backspace are
+        // already listed above).
+        keys.append(contentsOf: [paste, done, cursorMode, typeKey, hideControls])
         return keys
     }()
 
@@ -240,6 +256,9 @@ enum TmnfKeyCatalog {
         "backspace": "Backspace", "bksp": "Backspace",
         "paste": "Paste",
         "done": "Done",
+        "cursor": "Cursor",
+        "type": "Type",
+        "hide": "Hide",
         "delete": "Delete", "del": "Delete",
         "insert": "Insert", "ins": "Insert",
         "home": "Home", "end": "End",
@@ -333,6 +352,8 @@ final class GameInputRouter {
     var onText: ((String) -> Void)?
     var onPointerMove: ((CGPoint) -> Void)?
     var onMouseButton: ((TmnfMouseButton, Bool) -> Void)?
+    /// Action keys that act on the input model (Cursor, Type, Hide).
+    var onActionKey: ((TmnfKey) -> Void)?
 
     private var holdCounts: [TmnfKey: Int] = [:]
     private(set) var heldKeys: Set<TmnfKey> = []
@@ -360,6 +381,9 @@ final class GameInputRouter {
             return
         case .done:
             NotificationCenter.default.post(name: .onScreenKeyboardDone, object: nil)
+            return
+        case .cursorMode, .typeKeyboard, .hideControls:
+            onActionKey?(key)
             return
         case .gameKey:
             break
