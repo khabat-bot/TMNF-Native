@@ -39,6 +39,10 @@ final class Win32FsTests: XCTestCase {
         XCTAssertTrue(log.contains("docs_dir=1"), log)
         XCTAssertTrue(log.contains("scores_dir=1"), log)
         XCTAssertTrue(log.contains("scores_alias=1"), log)
+        XCTAssertTrue(log.contains("pdata_dir=1"), log)
+        XCTAssertTrue(log.contains("pdata_alias=1"), log)
+        XCTAssertTrue(log.contains("pdata_wild=1"), log)
+        XCTAssertTrue(log.contains("extra_wild=1"), log)
         print(log)
     }
 }

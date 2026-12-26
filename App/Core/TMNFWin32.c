@@ -1720,6 +1720,18 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
             r = q;
             continue;
         }
+        /* 0.16.37: ProgramData\TmForever is the shared data root the game
+         * builds from CSIDL_COMMON_APPDATA (Manialinks\ChallengeMusics,
+         * Cache\ManiaCode). Without anchoring, a browse of
+         * ProgramData\TmForever\Manialinks\ChallengeMusics\*.* fell through
+         * to module_base_name and listed the game root, so a root folder
+         * named ChallengeMusics made CSystemFids::Browse recurse
+         * ChallengeMusics\ChallengeMusics\... until the heap ran out. */
+        if ((p = find_case(r, "ProgramData/TmForever/")) != NULL) {
+            r = p + strlen("ProgramData/TmForever/");
+            anchored = 1;
+            continue;
+        }
         if ((p = find_case(r, "TrackMania/")) != NULL) {
             r = p + strlen("TrackMania/");
             anchored = 1;
@@ -1747,6 +1759,7 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
             strcasecmp(r, "TrackMania") == 0 ||
             strcasecmp(r, "Users/Player/Documents") == 0 ||
             strcasecmp(r, "Users/Player/Documents/TmForever") == 0 ||
+            strcasecmp(r, "ProgramData/TmForever") == 0 ||
             strcasecmp(r, "TmForever") == 0 ||
             strcasecmp(r, "TMNFNative/Game") == 0 || r[0] == '\0') {
             r += strlen(r);
@@ -1762,7 +1775,25 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
                 if (p) { r = p; has_marker = 1; break; }
             }
             if (!has_marker && (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':'))) {
-                r = module_base_name(r);
+                /* 0.16.37: a folder browse arrives as <dir>\*.*; the basename
+                 * of the whole path was "*.*" (the game root), so any folder
+                 * outside the anchored roots listed the game root. Name the
+                 * parent folder of the wildcard instead (C:\*.* stays the
+                 * root). */
+                const char *last_slash = strrchr(r, '/');
+                const char *leaf = last_slash ? last_slash + 1 : r;
+                if (strchr(leaf, '*') || strchr(leaf, '?')) {
+                    const char *end = last_slash;
+                    while (end && end > r && end[-1] == '/') end--;
+                    if (!end || end == r) {
+                        r += strlen(r);
+                    } else {
+                        norm[(size_t)(end - norm)] = '\0';
+                        r = module_base_name(r);
+                    }
+                } else {
+                    r = module_base_name(r);
+                }
             }
         }
     }
@@ -8372,6 +8403,32 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     char scores_dir[1400];
     snprintf(scores_dir, sizeof(scores_dir), "%s/Scores", game_root);
     mkdir(scores_dir, 0755);
+    /* 0.16.37: the shared ProgramData\TmForever tree lives below the game root
+     * as Manialinks\ChallengeMusics (the menu browses it after profile
+     * creation). An unanchored path aliased that browse onto the game root,
+     * where a folder of the same name made Browse recurse on itself. */
+    char manialinks_dir[1400], chmusics_dir[1500], chmusic_file[1600];
+    snprintf(manialinks_dir, sizeof(manialinks_dir), "%s/Manialinks", game_root);
+    snprintf(chmusics_dir, sizeof(chmusics_dir), "%s/ChallengeMusics", manialinks_dir);
+    mkdir(manialinks_dir, 0755);
+    mkdir(chmusics_dir, 0755);
+    snprintf(chmusic_file, sizeof(chmusic_file), "%s/deep.gbx", chmusics_dir);
+    FILE *music_setup = fopen(chmusic_file, "wb");
+    if (music_setup) {
+        fwrite("MusicCache", 1u, 10u, music_setup);
+        fclose(music_setup);
+    }
+    /* A folder outside any known root: its "*.*" browse names the folder
+     * itself (parent of the wildcard), not the game root. */
+    char extra_dir[1400], extra_file[1500];
+    snprintf(extra_dir, sizeof(extra_dir), "%s/ExtraMusic", game_root);
+    mkdir(extra_dir, 0755);
+    snprintf(extra_file, sizeof(extra_file), "%s/list.gbx", extra_dir);
+    FILE *extra_setup = fopen(extra_file, "wb");
+    if (extra_setup) {
+        fwrite("ExtraMusic", 1u, 10u, extra_setup);
+        fclose(extra_setup);
+    }
 
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
@@ -8426,6 +8483,10 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t p_ftime = 0x00097400u;
     uint32_t p_scores_dir = 0x00097600u;
     uint32_t p_scores_alias = 0x00097800u;
+    uint32_t p_pdata_dir = 0x00097C00u;
+    uint32_t p_pdata_alias = 0x00098000u;
+    uint32_t p_pdata_wild = 0x00098400u;
+    uint32_t p_extra_wild = 0x00098800u;
     const char *payload = "SavedConfigData-123";
 
     guest_write_wstr(p_gamedata, "C:\\TrackMania\\GAMEDATA\\SKINS\\demo case file.gbx", 260u);
@@ -8446,6 +8507,11 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     guest_write_wstr(p_scores_dir, "C:\\Users\\Player\\Documents\\TmForever\\Scores", 260u);
     guest_write_wstr(p_scores_alias,
                      "C:\\Users\\Player\\Documents\\TmForever\\Scores\\GameData\\Skins\\Demo Case File.gbx", 260u);
+    guest_write_wstr(p_pdata_dir, "C:\\ProgramData\\TmForever\\Manialinks\\ChallengeMusics", 260u);
+    guest_write_wstr(p_pdata_alias,
+                     "C:\\ProgramData\\TmForever\\Manialinks\\ChallengeMusics\\GameData\\Skins\\Demo Case File.gbx", 260u);
+    guest_write_wstr(p_pdata_wild, "C:\\ProgramData\\TmForever\\Manialinks\\ChallengeMusics\\*.*", 260u);
+    guest_write_wstr(p_extra_wild, "C:\\Anything\\ExtraMusic\\*.*", 260u);
 
     CpuState c;
     uint32_t args[8];
@@ -8662,24 +8728,75 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t scores_alias_attr = win_self_call(&c, th_attr_w, args, 1);
     int scores_alias_ok = (scores_alias_attr == 0xFFFFFFFFu) ? 1 : 0;
 
+    /* 0.16.37: ProgramData\TmForever is anchored like Documents\TmForever:
+     * Manialinks\ChallengeMusics is a real folder under the game root, a path
+     * below it does not alias onto the root's GameData, and its "*.*" browse
+     * lists that folder instead of the game root. */
+    args[0] = p_pdata_dir;
+    uint32_t pdata_attr = win_self_call(&c, th_attr_w, args, 1);
+    int pdata_dir_ok = ((pdata_attr & 0x10u) != 0u) ? 1 : 0;
+    args[0] = p_pdata_alias;
+    uint32_t pdata_alias_attr = win_self_call(&c, th_attr_w, args, 1);
+    int pdata_alias_ok = (pdata_alias_attr == 0xFFFFFFFFu) ? 1 : 0;
+    int pdata_wild_ok = 0;
+    args[0] = p_pdata_wild; args[1] = p_findout;
+    uint32_t pfh = win_self_call(&c, th_find_w, args, 2);
+    if (pfh != 0xFFFFFFFFu && pfh != 0u) {
+        for (int i = 0; i < 32; i++) {
+            char name[260];
+            name[0] = '\0';
+            guest_wstr(p_findout + 44u, name, sizeof(name));
+            uint32_t attr = gr32(p_findout);
+            if (strcasecmp(name, "deep.gbx") == 0 && (attr & 0x10u) == 0u) {
+                pdata_wild_ok = 1;
+                break;
+            }
+            args[0] = pfh; args[1] = p_findout;
+            if (win_self_call(&c, th_findnext_w, args, 2) == 0u) break;
+        }
+        args[0] = pfh;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+    int extra_wild_ok = 0;
+    args[0] = p_extra_wild; args[1] = p_findout;
+    uint32_t efh = win_self_call(&c, th_find_w, args, 2);
+    if (efh != 0xFFFFFFFFu && efh != 0u) {
+        for (int i = 0; i < 32; i++) {
+            char name[260];
+            name[0] = '\0';
+            guest_wstr(p_findout + 44u, name, sizeof(name));
+            if (strcasecmp(name, "list.gbx") == 0) {
+                extra_wild_ok = 1;
+                break;
+            }
+            args[0] = efh; args[1] = p_findout;
+            if (win_self_call(&c, th_findnext_w, args, 2) == 0u) break;
+        }
+        args[0] = efh;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+
     int pass = (ci_open && data_match && size_val == 16u && seek_val == 0u &&
                 filetime_ok && readonly_ok && ro_blocked && config_roundtrip &&
                 config_time_ok && case_open && dir_ok && find_ok && wildcard_dir &&
                 wildcard_dds && temp_ok && current_ok && module_ok &&
                 nadeo_read && doubled_read && docs_dir && scores_dir_ok &&
-                scores_alias_ok) ? 1 : 0;
+                scores_alias_ok && pdata_dir_ok && pdata_alias_ok &&
+                pdata_wild_ok && extra_wild_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 fs self-test %s: game_data_read=%d bytes=%u size=%u ci_open=%d "
                  "filetime_ok=%d readonly=0x%02X ro_write_blocked=%d case_open=%d "
                  "config_roundtrip=%u config_time_ok=%d dir=%d find=%d find_name=\"%s\" "
                  "wildcard_dir=%d wildcard_dds=%d temp_file=%d current_ok=%d "
-                 "module_ok=%d nadeo=%d doubled=%d docs_dir=%d scores_dir=%d scores_alias=%d",
+                 "module_ok=%d nadeo=%d doubled=%d docs_dir=%d scores_dir=%d scores_alias=%d "
+                 "pdata_dir=%d pdata_alias=%d pdata_wild=%d extra_wild=%d",
                  pass ? "PASS" : "FAIL", data_match, read_bytes, size_val, ci_open,
                  filetime_ok, gattr, ro_blocked, case_open, cfg_bytes, config_time_ok,
                  dir_ok, find_ok, found, wildcard_dir, wildcard_dds, temp_ok,
                  current_ok, module_ok, nadeo_read, doubled_read, docs_dir,
-                 scores_dir_ok, scores_alias_ok);
+                 scores_dir_ok, scores_alias_ok, pdata_dir_ok, pdata_alias_ok,
+                 pdata_wild_ok, extra_wild_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
