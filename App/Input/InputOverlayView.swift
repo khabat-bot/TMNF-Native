@@ -20,15 +20,30 @@ final class InputOverlayModel: ObservableObject {
     @Published var controlsHidden = false
 
     private let persist: ([TouchButtonSpec]) -> Void
+    private let persistKeyboardPanel: (KeyboardPanelPosition) -> Void
     /// The layout as it was when the editor opened; Cancel restores it.
     private var originalSpecs: [TouchButtonSpec]?
+    /// 0.16.27: where the on-screen keyboard panel sits between the bars.
+    @Published var keyboardPanelCenter: KeyboardPanelPosition
 
     init(
         specs: [TouchButtonSpec] = TouchControlStore.load(),
-        persist: @escaping ([TouchButtonSpec]) -> Void = TouchControlStore.save
+        persist: @escaping ([TouchButtonSpec]) -> Void = TouchControlStore.save,
+        keyboardPanelCenter: KeyboardPanelPosition = KeyboardPanelStore.load(),
+        persistKeyboardPanel: @escaping (KeyboardPanelPosition) -> Void = KeyboardPanelStore.save
     ) {
         self.specs = specs
         self.persist = persist
+        self.persistKeyboardPanel = persistKeyboardPanel
+        self.keyboardPanelCenter = keyboardPanelCenter.clamped()
+    }
+
+    /// Moves the on-screen keyboard panel (clamped so it stays reachable) and
+    /// saves its position for the next time the keyboard opens.
+    func moveKeyboardPanel(to center: KeyboardPanelPosition) {
+        let clamped = center.clamped()
+        keyboardPanelCenter = clamped
+        persistKeyboardPanel(clamped)
     }
 
     func save() {

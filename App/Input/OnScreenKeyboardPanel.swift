@@ -20,15 +20,60 @@ import UIKit
 struct OnScreenKeyboardPanel: View {
     @Binding var text: String
     let router: GameInputRouter
+    /// Current panel position (fractions of the free travel between bars).
+    let position: KeyboardPanelPosition
+    /// Travel in points for x/y = 0...1, for dragging the grip.
+    let xRange: CGFloat
+    let yRange: CGFloat
+    let onMove: (KeyboardPanelPosition) -> Void
     let onDismiss: () -> Void
 
     @FocusState private var fieldFocused: Bool
     /// Text already reported to the router, so only changes are sent.
     @State private var sentText = ""
+    @State private var dragStart: KeyboardPanelPosition?
+
+    init(
+        text: Binding<String>,
+        router: GameInputRouter,
+        position: KeyboardPanelPosition = .defaultPosition,
+        xRange: CGFloat = 1,
+        yRange: CGFloat = 1,
+        onMove: @escaping (KeyboardPanelPosition) -> Void = { _ in },
+        onDismiss: @escaping () -> Void
+    ) {
+        self._text = text
+        self.router = router
+        self.position = position
+        self.xRange = xRange
+        self.yRange = yRange
+        self.onMove = onMove
+        self.onDismiss = onDismiss
+    }
 
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(TMNFTheme.textSecondary)
+                    .frame(width: 28, height: TMNFTheme.minTap)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let start = dragStart ?? position
+                                if dragStart == nil { dragStart = start }
+                                let nx = start.x + value.translation.width / max(1, xRange)
+                                let ny = start.y + value.translation.height / max(1, yRange)
+                                onMove(KeyboardPanelPosition(x: nx, y: ny).clamped())
+                            }
+                            .onEnded { _ in
+                                dragStart = nil
+                            }
+                    )
+                    .accessibilityLabel("Move keyboard")
+
                 Image(systemName: "keyboard")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(TMNFTheme.textSecondary)

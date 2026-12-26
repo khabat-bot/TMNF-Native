@@ -121,4 +121,42 @@ final class KeyboardPanelTests: XCTestCase {
         router.tap(TmnfKeyCatalog.done)
         wait(for: [done], timeout: 1.0)
     }
+
+    // MARK: 0.16.27: movable keyboard panel with a saved position
+
+    func testKeyboardPanelPositionIsSavedAndRestored() {
+        let suite = "com.khabat.tmnf.keyboard.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(KeyboardPanelStore.load(defaults: defaults), KeyboardPanelPosition.defaultPosition)
+        let moved = KeyboardPanelPosition(x: 0.25, y: 0.75)
+        KeyboardPanelStore.save(moved, defaults: defaults)
+        XCTAssertEqual(KeyboardPanelStore.load(defaults: defaults), moved)
+
+        // Out-of-range values clamp so Close and Done stay reachable.
+        KeyboardPanelStore.save(KeyboardPanelPosition(x: 2, y: -1), defaults: defaults)
+        XCTAssertEqual(KeyboardPanelStore.load(defaults: defaults),
+                       KeyboardPanelPosition(x: 1, y: 0))
+    }
+
+    @MainActor
+    func testMovingTheKeyboardPanelPersistsTheClampedPosition() {
+        var saved: [KeyboardPanelPosition] = []
+        let model = InputOverlayModel(
+            specs: [],
+            persist: { _ in },
+            keyboardPanelCenter: .defaultPosition,
+            persistKeyboardPanel: { saved.append($0) }
+        )
+        XCTAssertEqual(model.keyboardPanelCenter, KeyboardPanelPosition.defaultPosition)
+
+        model.moveKeyboardPanel(to: KeyboardPanelPosition(x: 0.3, y: 0.8))
+        XCTAssertEqual(model.keyboardPanelCenter, KeyboardPanelPosition(x: 0.3, y: 0.8))
+        XCTAssertEqual(saved.last, KeyboardPanelPosition(x: 0.3, y: 0.8))
+
+        model.moveKeyboardPanel(to: KeyboardPanelPosition(x: -1, y: 5))
+        XCTAssertEqual(model.keyboardPanelCenter, KeyboardPanelPosition(x: 0, y: 1))
+        XCTAssertEqual(saved.last, KeyboardPanelPosition(x: 0, y: 1))
+    }
 }
