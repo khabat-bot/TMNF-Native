@@ -27,6 +27,8 @@ final class Win32FsTests: XCTestCase {
         XCTAssertTrue(log.contains("config_roundtrip=19"), log)
         XCTAssertTrue(log.contains("dir=1"), log)
         XCTAssertTrue(log.contains("find=1"), log)
+        XCTAssertTrue(log.contains("wildcard_dir=1"), log)
+        XCTAssertTrue(log.contains("wildcard_dds=1"), log)
         XCTAssertTrue(log.contains("temp_file=1"), log)
         XCTAssertTrue(log.contains("current_ok=1"), log)
         XCTAssertTrue(log.contains("module_ok=1"), log)

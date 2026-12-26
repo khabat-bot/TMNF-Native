@@ -2470,6 +2470,20 @@ static int win_get_file_attributes_ex_w(CpuState *c) { return win_file_attribute
 static int win_get_file_attributes_ex_a(CpuState *c) { return win_file_attributes_ex(c, 0); }
 
 static int wildcard_ci(const char *pat, const char *name) {
+    /* 0.16.30: Windows FindFirstFileW matches a trailing ".*" against a name
+     * without a dot too, so "*.*" matches dotless directories such as
+     * Skins\Avatars\Flags. The game browses Skins\Avatars with s_WildcardAny
+     * ("*.*") to find the avatars; without this the Flags folder was skipped,
+     * ScanDiskForAvatars installed no avatars and CGameAvatar::GetName ran on
+     * the null avatar at 0x005D8060. */
+    size_t pat_len = strlen(pat);
+    if (name && strchr(name, '.') == NULL && pat_len >= 2u &&
+        pat[pat_len - 2u] == '.' && pat[pat_len - 1u] == '*' && pat_len <= 259u) {
+        char base[260];
+        memcpy(base, pat, pat_len - 2u);
+        base[pat_len - 2u] = '\0';
+        if (wildcard_ci(base, name)) return 1;
+    }
     while (*pat) {
         if (*pat == '*') {
             while (*pat == '*') pat++;
@@ -7941,6 +7955,19 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         fwrite("NadeoIniData", 1u, 12u, nsetup);
         fclose(nsetup);
     }
+    /* 0.16.30: Skins\Avatars\Flags is a dotless folder, the one the game's
+     * "*.*" browse must find to install the flag avatars. */
+    char avatars_dir[1400], flags_dir[1400], avatar_file[1500];
+    snprintf(avatars_dir, sizeof(avatars_dir), "%s/GameData/Skins/Avatars", game_root);
+    snprintf(flags_dir, sizeof(flags_dir), "%s/GameData/Skins/Avatars/Flags", game_root);
+    mkdir(avatars_dir, 0755);
+    mkdir(flags_dir, 0755);
+    snprintf(avatar_file, sizeof(avatar_file), "%s/GameData/Skins/Avatars/Flags/USA.dds", game_root);
+    FILE *avatar_setup = fopen(avatar_file, "wb");
+    if (avatar_setup) {
+        fwrite("DDS ", 1u, 4u, avatar_setup);
+        fclose(avatar_setup);
+    }
 
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
@@ -7963,6 +7990,7 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t th_close = tmnf_win32_register_import("kernel32.dll", "CloseHandle");
     uint32_t th_mkdir_w = tmnf_win32_register_import("kernel32.dll", "CreateDirectoryW");
     uint32_t th_find_w = tmnf_win32_register_import("kernel32.dll", "FindFirstFileW");
+    uint32_t th_findnext_w = tmnf_win32_register_import("kernel32.dll", "FindNextFileW");
     uint32_t th_find_close = tmnf_win32_register_import("kernel32.dll", "FindClose");
     uint32_t th_temp_w = tmnf_win32_register_import("kernel32.dll", "GetTempFileNameW");
     uint32_t th_curdir_w = tmnf_win32_register_import("kernel32.dll", "GetCurrentDirectoryW");
@@ -7988,6 +8016,8 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t p_nadeo_doubled = 0x00095400u;
     uint32_t p_docs_dir = 0x00095800u;
     uint32_t p_buf3 = 0x00096000u;
+    uint32_t p_wild_avatars = 0x00097000u;
+    uint32_t p_wild_flags = 0x00097200u;
     const char *payload = "SavedConfigData-123";
 
     guest_write_wstr(p_gamedata, "C:\\TrackMania\\GAMEDATA\\SKINS\\demo case file.gbx", 260u);
@@ -8003,6 +8033,8 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
                      "C:\\var\\mobile\\Containers\\Data\\Application\\abc\\Documents\\Data\\Application\\def\\"
                      "Library\\Application Support\\TMNFNative\\Game\\TrackMania\\Nadeo.ini", 260u);
     guest_write_wstr(p_docs_dir, "C:\\Users\\Player\\Documents", 260u);
+    guest_write_wstr(p_wild_avatars, "C:\\TrackMania\\GameData\\Skins\\Avatars\\*.*", 260u);
+    guest_write_wstr(p_wild_flags, "C:\\TrackMania\\GameData\\Skins\\Avatars\\Flags\\*.*", 260u);
 
     CpuState c;
     uint32_t args[8];
@@ -8095,6 +8127,47 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         (void)win_self_call(&c, th_find_close, args, 1);
     }
 
+    /* 0.16.30: "*.*" must find the dotless Flags folder (and USA.dds in it),
+     * as the game's ScanDiskForAvatars browse does at Skins\Avatars. */
+    int wildcard_dir = 0;
+    args[0] = p_wild_avatars; args[1] = p_findout;
+    uint32_t wfh = win_self_call(&c, th_find_w, args, 2);
+    if (wfh != 0xFFFFFFFFu && wfh != 0u) {
+        for (int i = 0; i < 32; i++) {
+            char name[260];
+            name[0] = '\0';
+            guest_wstr(p_findout + 44u, name, sizeof(name));
+            uint32_t attr = gr32(p_findout);
+            if (strcasecmp(name, "Flags") == 0 && (attr & 0x10u) != 0u) {
+                wildcard_dir = 1;
+                break;
+            }
+            args[0] = wfh; args[1] = p_findout;
+            if (win_self_call(&c, th_findnext_w, args, 2) == 0u) break;
+        }
+        args[0] = wfh;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+    int wildcard_dds = 0;
+    args[0] = p_wild_flags; args[1] = p_findout;
+    uint32_t wfh2 = win_self_call(&c, th_find_w, args, 2);
+    if (wfh2 != 0xFFFFFFFFu && wfh2 != 0u) {
+        for (int i = 0; i < 32; i++) {
+            char name[260];
+            name[0] = '\0';
+            guest_wstr(p_findout + 44u, name, sizeof(name));
+            uint32_t attr = gr32(p_findout);
+            if (strcasecmp(name, "USA.dds") == 0 && (attr & 0x10u) == 0u) {
+                wildcard_dds = 1;
+                break;
+            }
+            args[0] = wfh2; args[1] = p_findout;
+            if (win_self_call(&c, th_findnext_w, args, 2) == 0u) break;
+        }
+        args[0] = wfh2;
+        (void)win_self_call(&c, th_find_close, args, 1);
+    }
+
     args[0] = p_tempdir; args[1] = p_prefix; args[2] = 0u; args[3] = p_tempout;
     uint32_t temp_num = win_self_call(&c, th_temp_w, args, 4);
     int temp_ok = 0;
@@ -8146,17 +8219,20 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
 
     int pass = (ci_open && data_match && size_val == 16u && seek_val == 0u &&
                 readonly_ok && ro_blocked && config_roundtrip && case_open &&
-                dir_ok && find_ok && temp_ok && current_ok && module_ok &&
+                dir_ok && find_ok && wildcard_dir && wildcard_dds &&
+                temp_ok && current_ok && module_ok &&
                 nadeo_read && doubled_read && docs_dir) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 fs self-test %s: game_data_read=%d bytes=%u size=%u ci_open=%d "
                  "readonly=0x%02X ro_write_blocked=%d case_open=%d config_roundtrip=%u "
-                 "dir=%d find=%d find_name=\"%s\" temp_file=%d current_ok=%d module_ok=%d "
+                 "dir=%d find=%d find_name=\"%s\" wildcard_dir=%d wildcard_dds=%d "
+                 "temp_file=%d current_ok=%d module_ok=%d "
                  "nadeo=%d doubled=%d docs_dir=%d",
                  pass ? "PASS" : "FAIL", data_match, read_bytes, size_val, ci_open,
                  gattr, ro_blocked, case_open, cfg_bytes, dir_ok, find_ok, found,
-                 temp_ok, current_ok, module_ok, nadeo_read, doubled_read, docs_dir);
+                 wildcard_dir, wildcard_dds, temp_ok, current_ok, module_ok,
+                 nadeo_read, doubled_read, docs_dir);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
