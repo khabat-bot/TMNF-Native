@@ -10,43 +10,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Disassemble DialogCreateProfile
+      - name: Fetch official TmForever.exe
         run: |
           set -uo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq innoextract p7zip-full binutils curl python3
           mkdir -p /tmp/ex
           cd /tmp/ex
+          echo "--- try https ---"
+          curl -sS -L --max-time 180 -w "https_code=%{http_code} size=%{size_download}\n" -o setup_https.exe https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe || echo "https curl failed"
+          ls -l setup_https.exe 2>/dev/null || true
+          echo "--- try http ---"
+          curl -sS -L --max-time 180 -w "http_code=%{http_code} size=%{size_download}\n" -o setup_http.exe http://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe || echo "http curl failed"
+          ls -l setup_http.exe 2>/dev/null || true
+          echo "--- archive.org head ---"
+          curl -sS -I -L --max-time 60 "https://archive.org/download/trackmania-nations-forever/TrackMania%20Nations%20Forever.7z/TmNationsForever_setup.exe" | head -20 || true
+          setup=""
+          for f in setup_https.exe setup_http.exe; do
+            if [ -f "$f" ] && [ "$(stat -c%s "$f")" -gt 50000000 ]; then setup="$f"; break; fi
+          done
+          echo "setup=$setup"
+          if [ -n "$setup" ]; then
+            innoextract -e -d game "$setup" >/dev/null 2>&1 || true
+          fi
           echo "--- update package ---"
-          curl -fL --retry 2 -o update.zip https://archive.org/download/tmnationsforever_update_2010-03-15/tmnationsforever_update_2010-03-15.zip && ls -l update.zip || echo "update download failed"
+          curl -fsSL --max-time 60 -o update.zip https://archive.org/download/tmnationsforever_update_2010-03-15/tmnationsforever_update_2010-03-15.zip || true
           if [ -f update.zip ]; then
             7z x -y update.zip -oupd >/dev/null || true
             for f in upd/*.exe; do innoextract -e -d updext "$f" >/dev/null 2>&1 || true; done
           fi
-          echo "--- official setup ---"
-          curl -fL --retry 2 -o setup.exe https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe && ls -l setup.exe || echo "setup download failed"
-          if [ -f setup.exe ]; then innoextract -e -d game setup.exe >/dev/null 2>&1 || true; fi
-          echo "--- found exes ---"
+          echo "--- exes ---"
           find /tmp/ex -iname 'TmForever.exe' -ls || true
-          echo "--- dump ---"
-          python3 - <<'PY'
-          import glob, subprocess, os
-          exes = glob.glob('/tmp/ex/**/TmForever.exe', recursive=True)
-          print('candidates:', exes)
-          if not exes:
-              raise SystemExit(0)
-          exe = next((e for e in exes if os.path.getsize(e) == 10498048), exes[0])
-          data = open(exe, 'rb').read()
-          print('chosen:', exe, len(data))
-          pat = bytes.fromhex('8b412083ec0c85c07529568b74241439')
-          pos = data.find(pat)
-          delta = (pos - (0x5d8060 - 0x400000)) if pos >= 0 else 0
-          print('pattern file_off', hex(pos), 'delta', hex(delta))
-          def dump(a, b):
-              out = subprocess.check_output(['objdump', '-d', '-M', 'intel', f'--start-address={hex(a)}', f'--stop-address={hex(b)}', exe], text=True, errors='replace')
-              print(out)
-          print('===== DialogCreateProfile =====')
-          dump(0x6f3780 + delta, 0x6f3ad0 + delta)
-          print('===== AvatarGetRandName =====')
-          dump(0x59bdc0 + delta, 0x59be40 + delta)
-          PY
+          echo "--- done ---"
