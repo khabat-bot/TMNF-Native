@@ -777,6 +777,42 @@ static uint32_t enc_ldst_reg(int size, int opc, int rt, int rn, int rm, int opti
 #define OPT_UXTW 2
 #define OPT_SXTW 6
 
+/* -- scalar FP (x87) encoders ------------------------------------------- */
+/* LDR/STR Dt|St, [Xn, #imm] (unsigned offset). */
+static uint32_t enc_fp_ldst(int is_load, int is_double, int rt, int rn, uint32_t off) {
+    return (uint32_t)((is_double ? 0xFD000000u : 0xBD000000u) |
+                      (is_load ? 0x00400000u : 0u) |
+                      (((off >> (is_double ? 3u : 2u)) & 0xFFFu) << 10) |
+                      ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+/* FP two-source arithmetic: FADD/FSUB/FMUL/FDIV/FCMP Dd, Dn, Dm */
+#define FP_FADD 0x1E602800u
+#define FP_FSUB 0x1E603800u
+#define FP_FMUL 0x1E600800u
+#define FP_FDIV 0x1E601800u
+#define FP_FCMP 0x1E602000u
+static uint32_t enc_fp3(uint32_t base, int rd, int rn, int rm) {
+    return base | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static uint32_t enc_fmov_d(int rd, int rn) { return 0x1E604000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fcvt_s_d(int rd, int rn) { return 0x1E624000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fcvt_d_s(int rd, int rn) { return 0x1E22C000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fcvt_d_w(int rd, int rn) { return 0x1E620000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fcvt_d_x(int rd, int rn) { return 0x9E620000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fcvtzs_w_d(int rd, int rn) { return 0x1E780000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fcvtzs_x_d(int rd, int rn) { return 0x9E780000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fsqrt_d(int rd, int rn) { return 0x1E61C000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_frintn_d(int rd, int rn) { return 0x1E644000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_frintm_d(int rd, int rn) { return 0x1E654000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_frintp_d(int rd, int rn) { return 0x1E64C000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_frintz_d(int rd, int rn) { return 0x1E65C000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fmov_s_w(int sd, int wn) { return 0x1E270000u | ((uint32_t)wn << 5) | (uint32_t)sd; }
+static uint32_t enc_fmov_w_s(int wd, int sn) { return 0x1E260000u | ((uint32_t)sn << 5) | (uint32_t)wd; }
+static uint32_t enc_fmov_d_x(int dd, int xn) { return 0x9E670000u | ((uint32_t)xn << 5) | (uint32_t)dd; }
+static uint32_t enc_fmov_x_d(int xd, int dn) { return 0x9E660000u | ((uint32_t)dn << 5) | (uint32_t)xd; }
+static uint32_t enc_fneg_d(int rd, int rn) { return 0x1E614000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static uint32_t enc_fabs_d(int rd, int rn) { return 0x1E60C000u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+
 static uint32_t enc_b(uint32_t off_bytes) { return 0x14000000u | ((off_bytes >> 2) & 0x03FFFFFFu); }
 static uint32_t enc_bcond(int cond, uint32_t off_bytes) {
     return 0x54000000u | ((((uint32_t)off_bytes >> 2) & 0x7FFFFu) << 5) | (uint32_t)(cond & 15);
@@ -1216,15 +1252,10 @@ static void em_load_mem(Ctx *x, uint32_t size, int rd) {
         default: EM(x, enc_ldst_reg(2, 1, rd, C_BASE, TADDR, OPT_UXTW, 2)); break;
     }
 }
-static void em_store_mem(Ctx *x, uint32_t size, int rs) {
-    em_check(x, size);
-    switch (size) {
-        case 1: EM(x, enc_ldst_reg(0, 0, rs, C_BASE, TADDR, OPT_UXTW, 0)); break;
-        case 2: EM(x, enc_ldst_reg(1, 0, rs, C_BASE, TADDR, OPT_UXTW, 0)); break;
-        default: EM(x, enc_ldst_reg(2, 0, rs, C_BASE, TADDR, OPT_UXTW, 2)); break;
-    }
-    /* self-modifying code check: page_bitmap[addr >> 12] != 0 sets w18 = 1;
-     * the block exits with JEXIT_INVALIDATE at the end of the instruction. */
+/* self-modifying code check emitted after every checked guest store:
+ * page_bitmap[addr >> 12] != 0 sets TBL_OFF_INVAL; the block then exits with
+ * JEXIT_INVALIDATE at the end of the instruction. */
+static void em_store_tail(Ctx *x) {
     x->did_store = 1;
     EM(x, enc_ldr64_imm(16, C_TAB, TBL_OFF_BITMAP));
     EM(x, enc_lsr_imm(15, TADDR, 12));
@@ -1232,6 +1263,15 @@ static void em_store_mem(Ctx *x, uint32_t size, int rs) {
     EM(x, enc_cbz(0, 0, 15, 12));           /* skip the two stores if not translated */
     EM(x, enc_movz(0, 15, 1, 0));
     EM(x, enc_str32_imm(15, C_TAB, TBL_OFF_INVAL));
+}
+static void em_store_mem(Ctx *x, uint32_t size, int rs) {
+    em_check(x, size);
+    switch (size) {
+        case 1: EM(x, enc_ldst_reg(0, 0, rs, C_BASE, TADDR, OPT_UXTW, 0)); break;
+        case 2: EM(x, enc_ldst_reg(1, 0, rs, C_BASE, TADDR, OPT_UXTW, 0)); break;
+        default: EM(x, enc_ldst_reg(2, 0, rs, C_BASE, TADDR, OPT_UXTW, 2)); break;
+    }
+    em_store_tail(x);
 }
 
 /* ------------------------------------------------ flag materialisation --- */
@@ -1247,6 +1287,388 @@ static void em_li32(Ctx *x, int opc, int rd, int rn, uint32_t v) {
         em_const32(x, 16, v);
         EM(x, enc_logical_reg(opc, 0, 0, rd, rn, 16, 0, 0));
     }
+}
+
+/* ----------------------------------------------------- x87 FPU emission -- */
+/* The interpreter keeps the x87 stack in double precision: fpu_st[8] with
+ * fpu_top pointing at ST(0). These helpers emit the same updates so a block
+ * holds the whole x87 sequence (the loader's mipmap loop is a per-byte
+ * fild/fmul/fadd/fstp chain that the interpreter ran one instruction at a
+ * time). They use w9..w16, w18 and d0..d7; w17 (TADDR) is preserved. */
+#define OFF_FPU_ST  ((uint32_t)offsetof(CpuState, fpu_st))
+#define OFF_FPU_TOP ((uint32_t)offsetof(CpuState, fpu_top))
+#define OFF_FPU_CW  ((uint32_t)offsetof(CpuState, fpu_cw))
+#define OFF_FPU_SW  ((uint32_t)offsetof(CpuState, fpu_sw))
+
+/* x14 = &c->fpu_st[(top + i) & 7] (byte address) */
+static void em_fpu_slot(Ctx *x, int i) {
+    EM(x, enc_ldr32_imm(14, C_REGS, OFF_FPU_TOP));
+    if (i) EM(x, enc_addsub_imm(0, 0, 0, 14, 14, (uint32_t)i, 0));
+    em_li32(x, 0, 14, 14, 7u);
+    EM(x, enc_lsl_imm(14, 14, 3));
+    EM(x, enc_addsub_reg(0, 0, 1, 14, C_REGS, 14, 0, 0));
+}
+static void em_fpu_get(Ctx *x, int vd, int i) {
+    em_fpu_slot(x, i);
+    EM(x, enc_fp_ldst(1, 1, vd, 14, OFF_FPU_ST));
+}
+static void em_fpu_put(Ctx *x, int i, int vs) {
+    em_fpu_slot(x, i);
+    EM(x, enc_fp_ldst(0, 1, vs, 14, OFF_FPU_ST));
+}
+/* top = (top +/- 1) & 7 */
+static void em_fpu_top_add(Ctx *x, int d) {
+    EM(x, enc_ldr32_imm(14, C_REGS, OFF_FPU_TOP));
+    EM(x, enc_addsub_imm(d < 0 ? 1 : 0, 0, 0, 14, 14, 1, 0));
+    em_li32(x, 0, 14, 14, 7u);
+    EM(x, enc_str32_imm(14, C_REGS, OFF_FPU_TOP));
+}
+static void em_fpu_push(Ctx *x, int vs) {
+    em_fpu_top_add(x, -1);
+    EM(x, enc_ldr32_imm(14, C_REGS, OFF_FPU_TOP));
+    EM(x, enc_lsl_imm(14, 14, 3));
+    EM(x, enc_addsub_reg(0, 0, 1, 14, C_REGS, 14, 0, 0));
+    EM(x, enc_fp_ldst(0, 1, vs, 14, OFF_FPU_ST));
+}
+static void em_fpu_pop(Ctx *x, int vd) {
+    em_fpu_get(x, vd, 0);
+    em_fpu_top_add(x, 1);
+}
+/* memory operand at w17 -> vd (as double) */
+static void em_fpu_ld32(Ctx *x, int vd) {
+    em_check(x, 4);
+    EM(x, enc_ldst_reg(2, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+    EM(x, enc_fmov_s_w(0, 9));
+    EM(x, enc_fcvt_d_s(vd, 0));
+}
+static void em_fpu_st32(Ctx *x, int vs) {
+    em_check(x, 4);
+    EM(x, enc_fcvt_s_d(0, vs));
+    EM(x, enc_fmov_w_s(9, 0));
+    EM(x, enc_ldst_reg(2, 0, 9, C_BASE, TADDR, OPT_UXTW, 0));
+    em_store_tail(x);
+}
+static void em_fpu_ld64(Ctx *x, int vd) {
+    em_check(x, 8);
+    EM(x, enc_ldst_reg(3, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+    EM(x, enc_fmov_d_x(vd, 9));
+}
+static void em_fpu_st64(Ctx *x, int vs) {
+    em_check(x, 8);
+    EM(x, enc_fmov_x_d(9, vs));
+    EM(x, enc_ldst_reg(3, 0, 9, C_BASE, TADDR, OPT_UXTW, 0));
+    em_store_tail(x);
+}
+/* vd = round per fpu_cw bits 10..11 (nearest, floor, ceil, truncate) */
+static void em_fpu_round(Ctx *x, int vd) {
+    int l_lo = new_label(x), l_p = new_label(x), l_n = new_label(x), l_end = new_label(x);
+    EM(x, enc_ldr32_imm(14, C_REGS, OFF_FPU_CW));
+    EM(x, enc_lsr_imm(14, 14, 10));
+    em_li32(x, 0, 14, 14, 3u);          /* w14 = rounding mode 0..3 */
+    em_li32(x, 0, 15, 14, 2u);
+    em_cbz_fix(x, 0, 0, 15, l_lo);      /* bit 1 clear: mode 0 or 1 */
+    em_li32(x, 0, 15, 14, 1u);
+    em_cbz_fix(x, 0, 0, 15, l_p);       /* mode 2 (up) */
+    EM(x, enc_frintz_d(vd, vd));
+    em_b_fix(x, l_end);
+    bind_label(x, l_p);
+    EM(x, enc_frintp_d(vd, vd));
+    em_b_fix(x, l_end);
+    bind_label(x, l_lo);
+    em_li32(x, 0, 15, 14, 1u);
+    em_cbz_fix(x, 0, 0, 15, l_n);       /* mode 0 (nearest even) */
+    EM(x, enc_frintm_d(vd, vd));
+    em_b_fix(x, l_end);
+    bind_label(x, l_n);
+    EM(x, enc_frintn_d(vd, vd));
+    bind_label(x, l_end);
+}
+/* fpu_set_cc(a, b): C0 less, C2 unordered, C3 equal or unordered. */
+static void em_fpu_set_cc(Ctx *x, int va, int vb) {
+    EM(x, enc_fp3(FP_FCMP, 0, va, vb));
+    EM(x, enc_cset(9, COND_MI, 0));     /* a < b */
+    EM(x, enc_cset(10, COND_VS, 0));    /* unordered */
+    EM(x, enc_cset(11, COND_EQ, 0));    /* equal */
+    EM(x, enc_logical_reg(1, 0, 0, 9, 9, 10, 0, 0));
+    EM(x, enc_logical_reg(1, 0, 0, 11, 11, 10, 0, 0));
+    EM(x, enc_lsl_imm(9, 9, 8));        /* C0 = 0x100 */
+    EM(x, enc_lsl_imm(10, 10, 10));     /* C2 = 0x400 */
+    EM(x, enc_lsl_imm(11, 11, 14));     /* C3 = 0x4000 */
+    EM(x, enc_ldr32_imm(12, C_REGS, OFF_FPU_SW));
+    em_li32(x, 0, 15, 12, ~0x4500u & 0xFFFFFFFFu);
+    EM(x, enc_logical_reg(0, 0, 0, 12, 12, 15, 0, 0));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 9, 0, 0));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 10, 0, 0));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 11, 0, 0));
+    EM(x, enc_str32_imm(12, C_REGS, OFF_FPU_SW));
+}
+
+/* Translate one x87 instruction (op 0xD8..0xDF) exactly like exec_fpu() in
+ * x86_fpu.h. Returns 1 when emitted, 0 to leave the instruction to the
+ * interpreter, which ends the block before it. */
+static int translate_x87(Ctx *x, uint8_t op) {
+    JitModRM m = decode_modrm_c(x);
+    if (x->bad) return 0;
+    int reg = m.reg, rm = m.rm;
+
+    /* arithmetic and compare with ST(0) as destination: the memory forms of
+     * D8/DC/DE and the register form of D8. */
+    if (op == 0xD8 || ((op == 0xDC || op == 0xDE) && !m.is_reg)) {
+        if (!m.is_reg) {
+            em_ea(x, &m, x->seg);
+            if (op == 0xD8) {
+                em_fpu_ld32(x, 0);
+            } else if (op == 0xDC) {
+                em_fpu_ld64(x, 0);
+            } else {
+                em_check(x, 2);
+                EM(x, enc_ldst_reg(1, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+                EM(x, enc_sxth(9, 9));
+                EM(x, enc_fcvt_d_w(0, 9));
+            }
+        } else {
+            em_fpu_get(x, 0, rm);
+        }
+        em_fpu_get(x, 1, 0); /* d1 = ST(0) */
+        switch (reg) {
+            case 0: EM(x, enc_fp3(FP_FADD, 0, 1, 0)); break;
+            case 1: EM(x, enc_fp3(FP_FMUL, 0, 1, 0)); break;
+            case 2: em_fpu_set_cc(x, 1, 0); return 1;
+            case 3: em_fpu_set_cc(x, 1, 0); em_fpu_top_add(x, 1); return 1;
+            case 4: EM(x, enc_fp3(FP_FSUB, 0, 1, 0)); break; /* ST(0) - src */
+            case 5: EM(x, enc_fp3(FP_FSUB, 0, 0, 1)); break; /* src - ST(0) */
+            case 6: EM(x, enc_fp3(FP_FDIV, 0, 1, 0)); break;
+            case 7: EM(x, enc_fp3(FP_FDIV, 0, 0, 1)); break;
+        }
+        em_fpu_put(x, 0, 0);
+        return 1;
+    }
+
+    if (op == 0xD9) {
+        if (!m.is_reg) {
+            if (reg == 0 || reg == 2 || reg == 3) {
+                em_ea(x, &m, x->seg);
+                if (reg == 0) { em_fpu_ld32(x, 0); em_fpu_push(x, 0); return 1; } /* FLD m32 */
+                em_fpu_get(x, 0, 0);
+                if (reg == 3) em_fpu_top_add(x, 1);                             /* FSTP m32 */
+                em_fpu_st32(x, 0);                                              /* FST m32 */
+                return 1;
+            }
+            if (reg == 5) { /* FLDCW m16 */
+                em_ea(x, &m, x->seg);
+                em_check(x, 2);
+                EM(x, enc_ldst_reg(1, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+                EM(x, enc_uxth(9, 9));
+                EM(x, enc_str32_imm(9, C_REGS, OFF_FPU_CW));
+                return 1;
+            }
+            if (reg == 7) { /* FNSTCW m16 */
+                em_ea(x, &m, x->seg);
+                em_check(x, 2);
+                EM(x, enc_ldr32_imm(9, C_REGS, OFF_FPU_CW));
+                EM(x, enc_ldst_reg(1, 0, 9, C_BASE, TADDR, OPT_UXTW, 0));
+                em_store_tail(x);
+                return 1;
+            }
+            return 0;
+        }
+        if (reg == 0) { em_fpu_get(x, 0, rm); em_fpu_push(x, 0); return 1; } /* FLD ST(i) */
+        if (reg == 1) { /* FXCH ST(i) */
+            if (rm == 0) return 1;
+            em_fpu_get(x, 0, 0);
+            em_fpu_get(x, 1, rm);
+            em_fpu_put(x, 0, 1);
+            em_fpu_put(x, rm, 0);
+            return 1;
+        }
+        if (reg == 2 && rm == 0) return 1; /* FNOP */
+        if (reg == 4) {
+            if (rm == 0) { em_fpu_get(x, 0, 0); EM(x, enc_fneg_d(0, 0)); em_fpu_put(x, 0, 0); return 1; }
+            if (rm == 1) { em_fpu_get(x, 0, 0); EM(x, enc_fabs_d(0, 0)); em_fpu_put(x, 0, 0); return 1; }
+            return 0;
+        }
+        if (reg == 5) {
+            if (rm == 0) {
+                em_const64(x, 9, 0x3FF0000000000000ull); /* FLD1 */
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 6) {
+                EM(x, enc_fmov_d_x(0, 31));             /* FLDZ */
+            } else {
+                return 0;
+            }
+            em_fpu_push(x, 0);
+            return 1;
+        }
+        if (reg == 7 && rm == 2) { /* FSQRT */
+            em_fpu_get(x, 0, 0);
+            EM(x, enc_fsqrt_d(0, 0));
+            em_fpu_put(x, 0, 0);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (op == 0xDB) {
+        if (m.is_reg) return 0;
+        if (reg <= 3) {
+            em_ea(x, &m, x->seg);
+            if (reg == 0) { /* FILD m32 */
+                em_check(x, 4);
+                EM(x, enc_ldst_reg(2, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+                EM(x, enc_fcvt_d_w(0, 9));
+                em_fpu_push(x, 0);
+                return 1;
+            }
+            /* FISTTP (/1), FIST (/2), FISTP (/3) m32 */
+            if (reg == 3) em_fpu_pop(x, 0); else em_fpu_get(x, 0, 0);
+            if (reg != 1) em_fpu_round(x, 0);
+            EM(x, enc_fcvtzs_w_d(9, 0));
+            em_check(x, 4);
+            EM(x, enc_ldst_reg(2, 0, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            em_store_tail(x);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (op == 0xDC) { /* register form: ST(rm) op= ST(0) */
+        if (!m.is_reg) return 0;
+        if (reg == 2 || reg == 3) return 0;
+        em_fpu_get(x, 0, rm); /* d0 = ST(rm) */
+        em_fpu_get(x, 1, 0);  /* d1 = ST(0) */
+        switch (reg) {
+            case 0: EM(x, enc_fp3(FP_FADD, 0, 0, 1)); break; /* ST(i) + ST(0) */
+            case 1: EM(x, enc_fp3(FP_FMUL, 0, 0, 1)); break;
+            case 4: EM(x, enc_fp3(FP_FSUB, 0, 1, 0)); break; /* ST(0) - ST(i) */
+            case 5: EM(x, enc_fp3(FP_FSUB, 0, 0, 1)); break; /* ST(i) - ST(0) */
+            case 6: EM(x, enc_fp3(FP_FDIV, 0, 1, 0)); break; /* ST(0) / ST(i) */
+            default: EM(x, enc_fp3(FP_FDIV, 0, 0, 1)); break; /* ST(i) / ST(0) */
+        }
+        em_fpu_put(x, rm, 0);
+        return 1;
+    }
+
+    if (op == 0xDD) {
+        if (!m.is_reg) {
+            if (reg == 0) { /* FLD m64 */
+                em_ea(x, &m, x->seg);
+                em_fpu_ld64(x, 0);
+                em_fpu_push(x, 0);
+                return 1;
+            }
+            if (reg == 1) { /* FISTTP m64 */
+                em_ea(x, &m, x->seg);
+                em_fpu_pop(x, 0);
+                EM(x, enc_fcvtzs_x_d(9, 0));
+                em_check(x, 8);
+                EM(x, enc_ldst_reg(3, 0, 9, C_BASE, TADDR, OPT_UXTW, 0));
+                em_store_tail(x);
+                return 1;
+            }
+            if (reg == 2 || reg == 3) { /* FST / FSTP m64 */
+                em_ea(x, &m, x->seg);
+                em_fpu_get(x, 0, 0);
+                if (reg == 3) em_fpu_top_add(x, 1);
+                em_fpu_st64(x, 0);
+                return 1;
+            }
+            return 0;
+        }
+        if (reg == 2) { em_fpu_get(x, 0, 0); em_fpu_put(x, rm, 0); return 1; } /* FST ST(i) */
+        if (reg == 3) { /* FSTP ST(i) */
+            em_fpu_get(x, 0, 0);
+            em_fpu_put(x, rm, 0);
+            em_fpu_top_add(x, 1);
+            return 1;
+        }
+        if (reg == 4 || reg == 5) { /* FUCOM / FUCOMP ST(i) */
+            em_fpu_get(x, 0, rm);
+            em_fpu_get(x, 1, 0);
+            em_fpu_set_cc(x, 1, 0);
+            if (reg == 5) em_fpu_top_add(x, 1);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (op == 0xDE) { /* register form: pop after the operation */
+        if (!m.is_reg) return 0;
+        if (reg == 3) { /* FCOMPP (rm == 1) */
+            if (rm != 1) return 0;
+            em_fpu_get(x, 0, 1);
+            em_fpu_get(x, 1, 0);
+            em_fpu_set_cc(x, 1, 0);
+            em_fpu_top_add(x, 1);
+            em_fpu_top_add(x, 1);
+            return 1;
+        }
+        if (reg == 2) return 0;
+        em_fpu_get(x, 0, rm); /* d0 = ST(rm) */
+        em_fpu_get(x, 1, 0);  /* d1 = ST(0) */
+        switch (reg) {
+            case 0: EM(x, enc_fp3(FP_FADD, 0, 0, 1)); break; /* ST(i) + ST(0) */
+            case 1: EM(x, enc_fp3(FP_FMUL, 0, 0, 1)); break;
+            case 4: EM(x, enc_fp3(FP_FSUB, 0, 1, 0)); break; /* ST(0) - ST(i) */
+            case 5: EM(x, enc_fp3(FP_FSUB, 0, 0, 1)); break; /* ST(i) - ST(0) */
+            case 6: EM(x, enc_fp3(FP_FDIV, 0, 1, 0)); break; /* ST(0) / ST(i) */
+            default: EM(x, enc_fp3(FP_FDIV, 0, 0, 1)); break; /* ST(i) / ST(0) */
+        }
+        em_fpu_put(x, rm, 0);
+        em_fpu_top_add(x, 1);
+        return 1;
+    }
+
+    if (op == 0xDF) {
+        if (m.is_reg) {
+            if (reg == 4 && rm == 0) { /* FNSTSW AX */
+                EM(x, enc_ldr32_imm(9, C_REGS, OFF_FPU_SW));
+                em_li32(x, 0, 9, 9, ~0x3800u & 0xFFFFFFFFu);
+                EM(x, enc_ldr32_imm(10, C_REGS, OFF_FPU_TOP));
+                EM(x, enc_lsl_imm(10, 10, 11));
+                EM(x, enc_uxth(10, 10));
+                EM(x, enc_logical_reg(1, 0, 0, 9, 9, 10, 0, 0));
+                st_r16(x, 0, 9);
+                return 1;
+            }
+            return 0;
+        }
+        em_ea(x, &m, x->seg);
+        if (reg == 0) { /* FILD m16 */
+            em_check(x, 2);
+            EM(x, enc_ldst_reg(1, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            EM(x, enc_sxth(9, 9));
+            EM(x, enc_fcvt_d_w(0, 9));
+            em_fpu_push(x, 0);
+            return 1;
+        }
+        if (reg == 5) { /* FILD m64 */
+            em_check(x, 8);
+            EM(x, enc_ldst_reg(3, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            EM(x, enc_fcvt_d_x(0, 9));
+            em_fpu_push(x, 0);
+            return 1;
+        }
+        if (reg == 1 || reg == 2 || reg == 3) { /* FISTTP/FIST/FISTP m16 */
+            if (reg == 3 || reg == 1) em_fpu_pop(x, 0); else em_fpu_get(x, 0, 0);
+            if (reg != 1) em_fpu_round(x, 0);
+            EM(x, enc_fcvtzs_w_d(9, 0));
+            em_check(x, 2);
+            EM(x, enc_ldst_reg(1, 0, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            em_store_tail(x);
+            return 1;
+        }
+        if (reg == 7) { /* FISTP m64 */
+            em_fpu_pop(x, 0);
+            em_fpu_round(x, 0);
+            EM(x, enc_fcvtzs_x_d(9, 0));
+            em_check(x, 8);
+            EM(x, enc_ldst_reg(3, 0, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            em_store_tail(x);
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
 }
 
 /* Emit x86 flag state from the NZCV of the just-executed arm64 op.
@@ -2746,6 +3168,12 @@ static int translate_one(Ctx *x) {
             break;
         }
 
+        /* ---- 0xD8..0xDF: x87 FPU (the subset the mipmap/loader code uses) ---- */
+        case 0xD8: case 0xD9: case 0xDA: case 0xDB:
+        case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+            if (!translate_x87(x, op)) return 0;
+            break;
+
         default:
             return 0;
     }
@@ -3574,6 +4002,49 @@ static const uint8_t kCodeFpuSse[] = {
 static const JitTestInit kInitFpuSse = {
     { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
 
+/* 0.16.43: the loader's mipmap inner loop: per byte fild/fmul/fadd/fstp in a
+ * loop, plus the fcomp/fnstsw and fstp st(i) around it. Both runs must leave
+ * the same fpu_st/fpu_top/fpu_sw and the same output floats. */
+static const uint8_t kCodeFpuMip[] = {
+    0xB8,0x00,0x80,0x40,0x00,       /* mov eax,0x00408000 */
+    0xBA,0x00,0x81,0x40,0x00,       /* mov edx,0x00408100 */
+    0xB9,0x00,0x00,0x00,0x00,       /* mov ecx,0 */
+    0xD9,0xE8,                      /* L: fld1 */
+    0xD9,0xE8,                      /* fld1 */
+    0xDB,0x04,0x88,                 /* fild dword [eax+ecx*4] */
+    0xD8,0xC9,                      /* fmul st(1) */
+    0xD8,0x04,0x8A,                 /* fadd dword [edx+ecx*4] */
+    0xD9,0x1C,0x8A,                 /* fstp dword [edx+ecx*4] */
+    0xDD,0xD8,                      /* fstp st(0) */
+    0x41,                           /* inc ecx */
+    0x83,0xF9,0x04,                 /* cmp ecx,4 */
+    0x72,0xE9,                      /* jb L */
+    0xD9,0xE8,                      /* fld1 */
+    0xD9,0xE8,                      /* fld1 */
+    0xDE,0xC1,                      /* faddp st(1),st */
+    0xD9,0x12,                      /* fst dword [edx] */
+    0xD9,0xE8,                      /* fld1 */
+    0xD8,0xD1,                      /* fcom st(1) */
+    0x9B,                           /* wait */
+    0xDF,0xE0,                      /* fnstsw ax */
+    0x25,0x00,0x45,0x00,0x00,       /* and eax,0x4500 */
+    0xD9,0x5A,0x04,                 /* fstp dword [edx+4] */
+    0xDD,0xD8,                      /* fstp st(0) */
+    0xD9,0x05,0x20,0x80,0x40,0x00,  /* fld dword [0x00408020] (3.5f) */
+    0xDB,0x5A,0x08,                 /* fistp dword [edx+8] (nearest -> 4) */
+    0xD9,0x2D,0x30,0x80,0x40,0x00,  /* fldcw word [0x00408030] (RC = trunc) */
+    0xD9,0x05,0x20,0x80,0x40,0x00,  /* fld dword [0x00408020] (3.5f) */
+    0xDB,0x5A,0x0C,                 /* fistp dword [edx+12] (trunc -> 3) */
+    0xD9,0xE8,                      /* fld1 */
+    0xDD,0x5A,0x10,                 /* fstp qword [edx+16] */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitFpuMip = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 6,
+    { { 0x00408000u, 3u }, { 0x00408004u, 0xFFFFFFFBu },
+      { 0x00408008u, 1000u }, { 0x0040800Cu, 7u },
+      { 0x00408020u, 0x40600000u }, { 0x00408030u, 0x00000F7Fu } } };
+
 static const uint8_t kCodeHotLoop[] = {
     0xB8,0x00,0x00,0x00,0x00,       /* mov eax,0 */
     0xB9,0x00,0x04,0x00,0x00,       /* mov ecx,1024 */
@@ -3746,6 +4217,7 @@ static const JitTest kTests[] = {
     { "setcc-cmov", kCodeSetcc, sizeof(kCodeSetcc), &kInitSetcc, 64, 1, 0, 0 },
     { "bitops", kCodeBitops, sizeof(kCodeBitops), &kInitBitops, 128, 1, 0, 0 },
     { "fpu-sse-mix", kCodeFpuSse, sizeof(kCodeFpuSse), &kInitFpuSse, 64, 1, 0, 0 },
+    { "x87-mipmap-loop", kCodeFpuMip, sizeof(kCodeFpuMip), &kInitFpuMip, 200, 1, 0, 0 },
     { "hot-loop-hook", kCodeHotLoop, sizeof(kCodeHotLoop), &kInitHotLoop, 100000, 1, 1, 0 },
     { "unsupported-mid", kCodeUnsupported, sizeof(kCodeUnsupported), &kInitUnsupported, 64, 1, 0, 0 },
     { "unsupported-entry", kCodeUnsupportedEntry, sizeof(kCodeUnsupportedEntry), &kInitUnsupportedEntry, 64, 0, 0, 0 },
@@ -4002,7 +4474,7 @@ static int fuzz_gen(uint8_t *p, int cap) {
     int n = 0;
     int cnt = 8 + (int)(fz() % 24u);
     for (int i = 0; i < cnt && n + 40 < cap; i++) {
-        uint32_t k = fz() % 69u;
+        uint32_t k = fz() % 80u;
         int a = fzr(), b = fzr();
         uint8_t modrm = (uint8_t)(0xC0 | (b << 3) | a);
         uint32_t imm = fz();
@@ -4137,6 +4609,18 @@ static int fuzz_gen(uint8_t *p, int cap) {
             case 66: p[n++] = 0x98; break;                                      /* cwde */
             case 67: p[n++] = (uint8_t)(0x90 + a); break;                       /* xchg eax, r */
             case 68: p[n++] = 0xE8; p[n++] = 0; p[n++] = 0; p[n++] = 0; p[n++] = 0; break; /* call +0 */
+            /* 0.16.43: x87 FPU forms handled by translate_x87 */
+            case 69: p[n++] = 0xD9; p[n++] = 0x44; p[n++] = 0x24; p[n++] = disp; break; /* fld m32 */
+            case 70: p[n++] = 0xD9; p[n++] = 0x5C; p[n++] = 0x24; p[n++] = disp; break; /* fstp m32 */
+            case 71: p[n++] = 0xDB; p[n++] = 0x44; p[n++] = 0x24; p[n++] = disp; break; /* fild m32 */
+            case 72: p[n++] = 0xD8; p[n++] = (uint8_t)(0xC0 | ((uint32_t)a << 3) | (uint32_t)b); break;
+            case 73: p[n++] = 0xD9; p[n++] = (uint8_t)(0xC8 + a); break;        /* fxch st(i) */
+            case 74: p[n++] = 0xDD; p[n++] = (uint8_t)(0xD8 + a); break;        /* fstp st(i) */
+            case 75: p[n++] = 0xDF; p[n++] = 0xE0; break;                       /* fnstsw ax */
+            case 76: p[n++] = 0xDC; p[n++] = (uint8_t)(0xC0 | ((uint32_t)a << 3) | (uint32_t)b); break;
+            case 77: p[n++] = 0xDE; p[n++] = (uint8_t)(0xC0 | ((uint32_t)a << 3) | (uint32_t)b); break;
+            case 78: p[n++] = 0xDD; p[n++] = 0x44; p[n++] = 0x24; p[n++] = disp; break; /* fld m64 */
+            case 79: p[n++] = 0xDD; p[n++] = 0x5C; p[n++] = 0x24; p[n++] = disp; break; /* fstp m64 */
         }
     }
     p[n++] = 0xF4;

@@ -136,9 +136,25 @@ static uint32_t g_heap_next = WIN32_HEAP_START;
  * fired at 0x0090C064. */
 #define WIN32_HEAP_FREE_MAGIC 0x46524545u
 typedef struct { uint32_t addr; uint32_t total; } WinHeapFreeBlock;
-static WinHeapFreeBlock *g_heap_free = NULL;
-static int g_heap_free_count = 0;
-static int g_heap_free_cap = 0;
+/* 0.16.43: loading a challenge makes about 2.3 million HeapAlloc calls and as
+ * many HeapFree calls per 200 million guest instructions, and every one of
+ * them scanned the whole free list twice: best fit for the allocation and the
+ * address lookup when a free merged its neighbors. Free blocks now sit in one
+ * list per power-of-two size class, so a best fit only scans the smallest
+ * class that has a fitting block and a removal only scans the class the block
+ * belongs to (its size is in the header). */
+#define WIN32_HEAP_CLASSES 32
+typedef struct {
+    WinHeapFreeBlock *blocks;
+    int count;
+    int cap;
+} WinHeapClass;
+static WinHeapClass g_heap_free_cls[WIN32_HEAP_CLASSES];
+static int heap_free_class_of(uint32_t total) {
+    if (total == 0u) return 0;
+    int c = 31 - __builtin_clz(total);
+    return c < WIN32_HEAP_CLASSES ? c : WIN32_HEAP_CLASSES - 1;
+}
 static int g_heap_fail_logs = 0;
 static uint64_t g_heap_allocs = 0u, g_heap_frees = 0u;
 static uint64_t g_heap_alloc_bytes = 0u, g_heap_free_bytes = 0u;
@@ -165,14 +181,23 @@ static uint32_t g_alloc_call_eip = 0u;
 static const char *g_alloc_call_api = NULL;
 static int g_alloc_in_win32_call = 0;
 static uint32_t g_epoch_calls[WIN32_MAX_IMPORTS];
+static int g_alloc_site_last = -1;
 static void alloc_site_note(uint32_t req, uint32_t total) {
     uint32_t eip = g_alloc_in_win32_call ? g_alloc_call_eip : 0u;
     const char *api = g_alloc_in_win32_call
                           ? (g_alloc_call_api ? g_alloc_call_api : "?")
                           : "internal";
+    /* 0.16.43: a hot site repeats on millions of allocations, so try the last
+     * site found before walking the table. */
     int found = -1;
-    for (int i = 0; i < g_alloc_site_n; i++) {
-        if (g_alloc_sites[i].eip == eip && g_alloc_sites[i].api == api) { found = i; break; }
+    if (g_alloc_site_last >= 0 && g_alloc_site_last < g_alloc_site_n &&
+        g_alloc_sites[g_alloc_site_last].eip == eip &&
+        g_alloc_sites[g_alloc_site_last].api == api) {
+        found = g_alloc_site_last;
+    } else {
+        for (int i = 0; i < g_alloc_site_n; i++) {
+            if (g_alloc_sites[i].eip == eip && g_alloc_sites[i].api == api) { found = i; break; }
+        }
     }
     if (found < 0) {
         if (g_alloc_site_n >= WIN32_ALLOC_SITE_SLOTS) {
@@ -192,6 +217,7 @@ static void alloc_site_note(uint32_t req, uint32_t total) {
         g_alloc_sites[found].bytes = 0u;
         g_alloc_sites[found].max_req = 0u;
     }
+    g_alloc_site_last = found;
     g_alloc_sites[found].count++;
     g_alloc_sites[found].bytes += (uint64_t)total;
     if (req > g_alloc_sites[found].max_req) g_alloc_sites[found].max_req = req;
@@ -294,8 +320,9 @@ static uint32_t g_next_timer_id = 1u;
 #define WIN32_OPENAL_DEVICE_HANDLE  0x7F00A001u
 #define WIN32_OPENAL_CONTEXT_HANDLE 0x7F00A002u
 /* 0.16.42: moved from 0x000C0000 to 0x000CE000 so the D3D9 object tables
- * (vertex buffers up to 2048 slots, ending at 0x000C7C00) have room below the
- * thread stack fallback at 0x000D0000. */
+ * then ended at 0x000C7C00, below the thread stack fallback at 0x000D0000.
+ * 0.16.43: the D3D9 buffer pools moved to 0x00160000, so the string slots
+ * (ending at 0x000CE800) are the only table left below that fallback. */
 #define WIN32_OPENAL_STR_BASE       0x000CE000u
 #define WIN32_OPENAL_STR_SLOT       128u
 #define WIN32_OPENAL_STR_MAX        16
@@ -755,28 +782,34 @@ static int win_global_memory_status_ex(CpuState *c) {
 }
 
 static void heap_freelist_reset(void) {
-    g_heap_free_count = 0;
+    for (int c = 0; c < WIN32_HEAP_CLASSES; c++) g_heap_free_cls[c].count = 0;
 }
 
-static int heap_free_add(uint32_t addr, uint32_t total) {
-    if (g_heap_free_count >= g_heap_free_cap) {
-        int cap = g_heap_free_cap ? g_heap_free_cap * 2 : 256;
-        if (cap < g_heap_free_cap) return 0;
-        WinHeapFreeBlock *nf = (WinHeapFreeBlock *)realloc(g_heap_free, (size_t)cap * sizeof(*nf));
-        if (!nf) return 0;
-        g_heap_free = nf;
-        g_heap_free_cap = cap;
-    }
-    g_heap_free[g_heap_free_count].addr = addr;
-    g_heap_free[g_heap_free_count].total = total;
-    g_heap_free_count++;
+static int heap_free_grow(WinHeapClass *cl) {
+    if (cl->count < cl->cap) return 1;
+    int cap = cl->cap ? cl->cap * 2 : 64;
+    if (cap < cl->cap) return 0;
+    WinHeapFreeBlock *nb = (WinHeapFreeBlock *)realloc(cl->blocks, (size_t)cap * sizeof(*nb));
+    if (!nb) return 0;
+    cl->blocks = nb;
+    cl->cap = cap;
     return 1;
 }
 
-static int heap_free_remove_addr(uint32_t addr) {
-    for (int i = 0; i < g_heap_free_count; i++) {
-        if (g_heap_free[i].addr == addr) {
-            g_heap_free[i] = g_heap_free[--g_heap_free_count];
+static int heap_free_add(uint32_t addr, uint32_t total) {
+    WinHeapClass *cl = &g_heap_free_cls[heap_free_class_of(total)];
+    if (!heap_free_grow(cl)) return 0;
+    cl->blocks[cl->count].addr = addr;
+    cl->blocks[cl->count].total = total;
+    cl->count++;
+    return 1;
+}
+
+static int heap_free_remove_addr(uint32_t addr, uint32_t total) {
+    WinHeapClass *cl = &g_heap_free_cls[heap_free_class_of(total)];
+    for (int i = 0; i < cl->count; i++) {
+        if (cl->blocks[i].addr == addr) {
+            cl->blocks[i] = cl->blocks[--cl->count];
             return 1;
         }
     }
@@ -794,13 +827,19 @@ static void heap_log_full(uint32_t size, uint32_t limit) {
     if (g_heap_fail_logs >= 8) return;
     g_heap_fail_logs++;
     uint32_t maxfree = 0u;
-    for (int i = 0; i < g_heap_free_count; i++) {
-        if (g_heap_free[i].total > maxfree) maxfree = g_heap_free[i].total;
+    int freeblocks = 0;
+    for (int c = 0; c < WIN32_HEAP_CLASSES; c++) {
+        for (int i = 0; i < g_heap_free_cls[c].count; i++) {
+            if (g_heap_free_cls[c].blocks[i].total > maxfree) maxfree = g_heap_free_cls[c].blocks[i].total;
+        }
+        freeblocks += g_heap_free_cls[c].count;
     }
     uint32_t avail = limit > g_heap_next ? limit - g_heap_next : 0u;
-    for (int i = 0; i < g_heap_free_count; i++) avail += g_heap_free[i].total;
+    for (int c = 0; c < WIN32_HEAP_CLASSES; c++) {
+        for (int i = 0; i < g_heap_free_cls[c].count; i++) avail += g_heap_free_cls[c].blocks[i].total;
+    }
     log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d maxfree=%u avail=%u\n",
-               size, g_heap_next, limit, g_heap_free_count, maxfree, avail);
+               size, g_heap_next, limit, freeblocks, maxfree, avail);
     /* 0.16.33: also report what the heap holds so a phone log says whether
      * frame 0 is retaining many blocks or one huge buffer. */
     uint32_t hdr = WIN32_HEAP_START;
@@ -838,29 +877,46 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
     uint32_t limit = heap_end();
     uint32_t block_total = 16u + total;
     if (block_total < total) return 0u;
-    int best = -1;
-    for (int i = 0; i < g_heap_free_count; i++) {
-        if (g_heap_free[i].total < block_total) continue;
-        if (best < 0 || g_heap_free[i].total < g_heap_free[best].total) best = i;
+    int best_cls = -1, best = -1;
+    uint32_t best_total = 0u;
+    for (int c = heap_free_class_of(block_total); c < WIN32_HEAP_CLASSES && best < 0; c++) {
+        WinHeapClass *cl = &g_heap_free_cls[c];
+        for (int i = 0; i < cl->count; i++) {
+            if (cl->blocks[i].total < block_total) continue;
+            if (best < 0 || cl->blocks[i].total < best_total) {
+                best = i;
+                best_cls = c;
+                best_total = cl->blocks[i].total;
+            }
+        }
     }
-    uint32_t hdr;
+    uint32_t hdr = 0u;
     if (best >= 0) {
-        uint32_t base = g_heap_free[best].addr;
-        uint32_t avail = g_heap_free[best].total;
+        WinHeapClass *cl = &g_heap_free_cls[best_cls];
+        uint32_t base = cl->blocks[best].addr;
+        uint32_t avail = cl->blocks[best].total;
         if (avail - block_total >= 32u) {
             uint32_t rem = avail - block_total;
-            g_heap_free[best].addr = base + block_total;
-            g_heap_free[best].total = rem;
-            gw32(base + block_total + 4u, WIN32_HEAP_FREE_MAGIC);
-            gw32(base + block_total + 8u, rem);
-            gw32(base + block_total + 12u, block_total);
-            heap_set_next_prev(base + avail, rem, limit);
+            WinHeapClass *rc = &g_heap_free_cls[heap_free_class_of(rem)];
+            if (rc == cl || heap_free_grow(rc)) {
+                uint32_t rem_hdr = base + block_total;
+                cl->blocks[best] = cl->blocks[--cl->count];
+                gw32(rem_hdr + 4u, WIN32_HEAP_FREE_MAGIC);
+                gw32(rem_hdr + 8u, rem);
+                gw32(rem_hdr + 12u, block_total);
+                heap_set_next_prev(base + avail, rem, limit);
+                rc->blocks[rc->count].addr = rem_hdr;
+                rc->blocks[rc->count].total = rem;
+                rc->count++;
+                hdr = base;
+            }
         } else {
             block_total = avail;
-            g_heap_free[best] = g_heap_free[--g_heap_free_count];
+            cl->blocks[best] = cl->blocks[--cl->count];
+            hdr = base;
         }
-        hdr = base;
-    } else {
+    }
+    if (hdr == 0u) {
         if (g_heap_next >= limit) {
             heap_log_full(size, limit);
             return 0u;
@@ -908,7 +964,7 @@ static void heap_free_block(uint32_t ptr) {
         if (prev_hdr >= WIN32_HEAP_START && (prev_hdr & 15u) == 0u &&
             gr32(prev_hdr + 4u) == WIN32_HEAP_FREE_MAGIC &&
             gr32(prev_hdr + 8u) == prev_total &&
-            heap_free_remove_addr(prev_hdr)) {
+            heap_free_remove_addr(prev_hdr, prev_total)) {
             hdr = prev_hdr;
             block_total += prev_total;
             prev_total = gr32(hdr + 12u);
@@ -920,7 +976,7 @@ static void heap_free_block(uint32_t ptr) {
            gr32(next_hdr + 4u) == WIN32_HEAP_FREE_MAGIC) {
         uint32_t next_total = gr32(next_hdr + 8u);
         if (next_total < 32u || next_hdr + next_total > g_heap_next) break;
-        if (!heap_free_remove_addr(next_hdr)) break;
+        if (!heap_free_remove_addr(next_hdr, next_total)) break;
         block_total += next_total;
         next_hdr = hdr + block_total;
     }
@@ -942,7 +998,9 @@ static void heap_free_block(uint32_t ptr) {
 uint32_t tmnf_win32_heap_available(void) {
     uint32_t limit = heap_end();
     uint32_t avail = limit > g_heap_next ? limit - g_heap_next : 0u;
-    for (int i = 0; i < g_heap_free_count; i++) avail += g_heap_free[i].total;
+    for (int c = 0; c < WIN32_HEAP_CLASSES; c++) {
+        for (int i = 0; i < g_heap_free_cls[c].count; i++) avail += g_heap_free_cls[c].blocks[i].total;
+    }
     return avail;
 }
 

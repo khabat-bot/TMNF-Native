@@ -225,18 +225,26 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
  * E_OUTOFMEMORY and CDx9VisualKeeper::LoadStaticGeometry dereferenced the
  * NULL vertex buffer (0x00978368, [esi + 0x14] == NULL).
  * 0.16.42: loading challenge A01 kept 512 live vertex buffers (512/512 used,
- * 0 retired, 512 refs>0) and asked for a 513th 40-byte buffer. The pool is up
- * to 2048 slots, still inside the low D3D9 object region: with the OpenAL
- * string slots moved to 0x000CE000 the object tables end at 0x000C7C00,
- * before the thread stack fallback at 0x000D0000. */
-#define D3D9_MAX_VB      2048
-#define D3D9_MAX_IB      256
+ * 0 retired, 512 refs>0) and asked for a 513th 40-byte buffer, so the pool
+ * went to 2048 slots inside the low D3D9 object region.
+ * 0.16.43: A01 then filled the 256-slot index buffer pool (256/256 used, 0
+ * retired, 256 refs>0): the 257th CreateIndexBuffer returned E_OUTOFMEMORY
+ * and the stream keeper faulted at 0x0097E40F reading [eax] == NULL. Both
+ * buffer pools are now 8192 slots. They no longer fit between the OpenAL
+ * strings (0x000CE000) and the thread stack fallback (0x000D0000), so the
+ * whole pool table moved up to 0x00160000, above that fallback (eight 64 KB
+ * stacks end at 0x00150000) and below the master stack (top 0x003FF000).
+ * The D3D9 COM objects (0x000A1400 / 0x000A1440) stay where the built-in
+ * game modules address them. With the pools at 8192 slots the table ends at
+ * 0x001F1A00. */
+#define D3D9_MAX_VB      8192
+#define D3D9_MAX_IB      8192
 #define D3D9_MAX_SURF    512
 #define D3D9_MAX_VDECL   64
 #define D3D9_MAX_VS      64
 #define D3D9_MAX_PS      64
 #define D3D9_RES_STRIDE  0x20u
-#define D3D9_TEX_BASE    0x000A4000u
+#define D3D9_TEX_BASE    0x00160000u
 #define D3D9_VB_BASE     (D3D9_TEX_BASE + D3D9_MAX_TEX * D3D9_RES_STRIDE)
 #define D3D9_IB_BASE     (D3D9_VB_BASE + D3D9_MAX_VB * D3D9_RES_STRIDE)
 #define D3D9_SURF_BASE   (D3D9_IB_BASE + D3D9_MAX_IB * D3D9_RES_STRIDE)
