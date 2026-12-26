@@ -33,7 +33,9 @@ static uint8_t *g_test_memory = NULL;
 static uint32_t g_test_memory_size = 0u;
 static char g_pe_log[2048];
 static TmnfPeSelfTestResult g_pe_result;
-static char g_startup_log[1048576];
+/* 0.16.34: 2 MB so a long frame's diagnostics still fit after the startup log
+ * and the skin-scan trace (1 MB was close to full on the phone). */
+static char g_startup_log[2u * 1024u * 1024u];
 static TmnfStartupResult g_startup_result;
 static int g_frame_stop_requested = 0;
 

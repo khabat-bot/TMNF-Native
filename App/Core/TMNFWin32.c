@@ -260,6 +260,7 @@ typedef struct { uint32_t base; uint32_t len; } WinMapView;
 static WinMapView g_map_views[WIN32_MAX_MAP_VIEWS];
 static int g_map_view_count = 0;
 static int g_va_logs = 0, g_vf_logs = 0, g_map_view_logs = 0, g_unmap_view_logs = 0;
+static int g_gfattr_diag_logs = 0;
 static FILE *g_files[WIN32_MAX_FILES];
 static int g_file_readonly[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
@@ -2080,24 +2081,34 @@ static int win_get_file_attributes_w(CpuState *c) {
     char name[512]; guest_wstr(arg(c, 0), name, sizeof(name));
     uint32_t attr = fs_file_attributes(name);
     uint32_t caller = gr32(c->gpr[REG_ESP]);
-    log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u caller=0x%08X\n", name, attr, g_last_error, caller);
-    if (g_tmnf_guest_base && caller >= 16u && (uint64_t)caller + 24u <= (uint64_t)g_tmnf_guest_size) {
-        char b[160];
-        int o = 0;
-        static const char hx[] = "0123456789ABCDEF";
-        for (int i = -16; i < 24; i++) {
-            uint8_t v = g_tmnf_guest_base[caller + (uint32_t)i];
-            b[o++] = hx[v >> 4]; b[o++] = hx[v & 15]; b[o++] = ' ';
+    /* 0.16.34: bounded: the skin scan calls this thousands of times and the
+     * line plus its code dump filled the 1 MB startup log, which would push the
+     * slow-frame and heap diagnostics out of the phone log. */
+    if (g_gfattr_diag_logs < 200) {
+        g_gfattr_diag_logs++;
+        log_append("[diag] GetFileAttributesW \"%s\" -> 0x%08X err=%u caller=0x%08X\n", name, attr, g_last_error, caller);
+        if (g_gfattr_diag_logs <= 24 && g_tmnf_guest_base && caller >= 16u &&
+            (uint64_t)caller + 24u <= (uint64_t)g_tmnf_guest_size) {
+            char b[160];
+            int o = 0;
+            static const char hx[] = "0123456789ABCDEF";
+            for (int i = -16; i < 24; i++) {
+                uint8_t v = g_tmnf_guest_base[caller + (uint32_t)i];
+                b[o++] = hx[v >> 4]; b[o++] = hx[v & 15]; b[o++] = ' ';
+            }
+            b[o] = '\0';
+            log_append("[diag] GFAttr caller code: %s\n", b);
         }
-        b[o] = '\0';
-        log_append("[diag] GFAttr caller code: %s\n", b);
     }
     return win_ret(c, 1u, attr);
 }
 static int win_get_file_attributes_a(CpuState *c) {
     char name[512]; guest_cstr(arg(c, 0), name, sizeof(name));
     uint32_t attr = fs_file_attributes(name);
-    log_append("[diag] GetFileAttributesA \"%s\" -> 0x%08X err=%u\n", name, attr, g_last_error);
+    if (g_gfattr_diag_logs < 200) {
+        g_gfattr_diag_logs++;
+        log_append("[diag] GetFileAttributesA \"%s\" -> 0x%08X err=%u\n", name, attr, g_last_error);
+    }
     return win_ret(c, 1u, attr);
 }
 static int win_create_directory_w(CpuState *c) {
@@ -7555,6 +7566,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_vf_logs = 0;
     g_map_view_logs = 0;
     g_unmap_view_logs = 0;
+    g_gfattr_diag_logs = 0;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
         g_file_readonly[i] = 0;
