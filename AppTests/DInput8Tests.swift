@@ -19,6 +19,9 @@ final class DInput8Tests: XCTestCase {
         XCTAssertTrue(log.contains("second_lX=0"), log)
         XCTAssertTrue(log.contains("pointer=0.25,0.75"), log)
         XCTAssertTrue(log.contains("released_A=0x00"), log)
+        XCTAssertTrue(log.contains("data_ok=1"), log)
+        XCTAssertTrue(log.contains("enum_ok=1"), log)
+        XCTAssertTrue(log.contains("objinfo_ok=1"), log)
         print(log)
     }
 }

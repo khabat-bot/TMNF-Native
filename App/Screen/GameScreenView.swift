@@ -57,8 +57,19 @@ struct GameOverlayView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
+                // 0.16.24: a tap on the game view moves the pointer to the
+                // tapped spot and clicks the left button. The layer covers the
+                // full screen (the game frame is aspect fit in it) and reports
+                // its size so taps map to the 800x600 client.
+                GameTapRepresentable(router: model.router) { size in
+                    model.setInputViewSize(size)
+                }
+                .ignoresSafeArea()
                 if inputModel.cursorMode && !inputModel.editing && !inputModel.keyboardOpen {
-                    CursorTouchRepresentable(router: model.router)
+                    CursorTouchRepresentable(router: model.router) { size in
+                        model.setInputViewSize(size)
+                    }
+                    .ignoresSafeArea()
                 }
                 if inputModel.buttonsVisible && !inputModel.keyboardOpen {
                     ControlPadRepresentable(model: inputModel, router: model.router)
