@@ -10,35 +10,43 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Extract official setup and dump DialogCreateProfile
+      - name: Extract TmForever.exe and dump DialogCreateProfile
         run: |
           set -uo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq innoextract p7zip-full binutils curl python3
+          sudo apt-get install -y -qq binutils curl python3
           mkdir -p /tmp/ex
           cd /tmp/ex
           curl -fsSL --max-time 240 -o setup.exe https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe
-          ls -l setup.exe
-          file setup.exe
-          echo "--- innoextract list ---"
-          innoextract -l setup.exe | head -30 || true
-          echo "--- innoextract extract ---"
-          innoextract -e -d game setup.exe 2>&1 | tail -20 || true
-          echo "--- game files ---"
-          find game -maxdepth 4 -type f -ls 2>/dev/null | head -20 || true
-          echo "--- found exes ---"
-          find /tmp/ex -iname 'TmForever.exe' -ls || true
+          curl -fsSL -o inno_extractor.mjs https://raw.githubusercontent.com/rstreefland/tmnf-wasm/main/src/runtime/inno_extractor.js
+          curl -fsSL -o lzma_dec.wasm https://raw.githubusercontent.com/rstreefland/tmnf-wasm/main/public/wasm/lzma_dec.wasm
+          cat > extract.mjs <<'JS'
+          import fs from 'fs';
+          import { openInnoSetupInstaller } from './inno_extractor.mjs';
+          const fd = fs.openSync('setup.exe', 'r');
+          const size = fs.fstatSync(fd).size;
+          const reader = {
+            size,
+            async readSlice(off, len) {
+              const b = Buffer.alloc(len);
+              fs.readSync(fd, b, 0, len, off);
+              return new Uint8Array(b.buffer, b.byteOffset, len);
+            },
+          };
+          const wasm = fs.readFileSync('lzma_dec.wasm');
+          const inst = await openInnoSetupInstaller(reader, wasm);
+          console.log('version', inst.versionStr, 'files', inst.files.length);
+          const hits = inst.files.filter(f => /tmforever\.exe$/i.test(f.relPath));
+          console.log('hits', hits.map(f => f.relPath + ':' + f.data.fileSize));
+          for (const f of hits) {
+            const bytes = await inst.extractEntry(f);
+            fs.writeFileSync('TmForever.exe', bytes);
+            console.log('wrote', f.relPath, bytes.length);
+          }
+          JS
+          node extract.mjs
+          ls -l TmForever.exe
           echo "--- dump ---"
-          python3 - <<'PY'
-          import glob, subprocess, os
-          exes = glob.glob('/tmp/ex/**/TmForever.exe', recursive=True)
-          print('candidates:', [(e, os.path.getsize(e)) for e in exes])
-          exe = next((e for e in exes if os.path.getsize(e) == 10498048), None)
-          if not exe:
-              print('no map-matching exe; using first and dumping by shifted scan')
-              exe = exes[0] if exes else None
-          if exe:
-              print('chosen:', exe)
-              out = subprocess.check_output(['objdump', '-d', '-M', 'intel', '--start-address=0x6f3780', '--stop-address=0x6f3ad0', exe], text=True, errors='replace')
-              print(out)
-          PY
+          objdump -d -M intel --start-address=0x6f3780 --stop-address=0x6f3ad0 TmForever.exe
+          echo "--- getname ---"
+          objdump -d -M intel --start-address=0x5d8060 --stop-address=0x5d80c0 TmForever.exe
