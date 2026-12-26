@@ -6,11 +6,11 @@ on:
       - .github/workflows/inspect-exe.yml
 
 jobs:
-  scan:
+  dump2:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Dump ScanDiskForAvatars
+      - name: Dump avatar/profile related functions
         run: |
           set -uo pipefail
           mkdir -p /tmp/ex && cd /tmp/ex
@@ -32,65 +32,61 @@ jobs:
           import re, subprocess
           exe = 'TmForever.exe'
           names = {}
-          with open('TmForever.map', errors='ignore') as f:
-              for line in f:
-                  m = re.match(r'\s+0001:([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{8})\s', line)
-                  if m:
-                      a = int(m.group(3), 16)
-                      n = m.group(2)
-                      if a not in names or (names[a].startswith('?') and not n.startswith('?')):
-                          names[a] = n
-          for va in [0x443000, 0x7bcd50, 0x840da0, 0x443250, 0x81af00, 0x904290, 0x69c730, 0x6f6480, 0x5ecbe0]:
-              print('NAME', hex(va), names.get(va))
-          out = subprocess.check_output(['objdump', '-d', '-M', 'intel', '--no-show-raw-insn', '--start-address=0x5f61a0', '--stop-address=0x5f62b0', exe], text=True, errors='replace')
-          for l in out.splitlines():
-              if '\t' in l or l.strip().endswith(':'):
-                  m = re.search(r'call\s+([0-9a-f]+)', l)
-                  if m:
-                      t = int(m.group(1), 16)
-                      if t in names: l += '  ; ' + names[t]
-                  print(l)
-          PY
-  install:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - name: Dump InstallAvatar
-        run: |
-          set -uo pipefail
-          mkdir -p /tmp/ex && cd /tmp/ex
-          curl -fsSL --max-time 240 -o setup.exe https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe
-          curl -fsSL -o inno_extractor.mjs https://raw.githubusercontent.com/rstreefland/tmnf-wasm/main/src/runtime/inno_extractor.js
-          curl -fsSL -o lzma_dec.wasm https://raw.githubusercontent.com/rstreefland/tmnf-wasm/main/public/wasm/lzma_dec.wasm
-          curl -fsSL -o TmForever.map https://raw.githubusercontent.com/Delorean12DMC/tmnf-plugins/main/source/TmForever.map
-          cat > extract.mjs <<'JS'
-          import fs from 'fs';
-          import { openInnoSetupInstaller } from './inno_extractor.mjs';
-          const fd = fs.openSync('setup.exe', 'r');
-          const size = fs.fstatSync(fd).size;
-          const reader = { size, async readSlice(off, len) { const b = Buffer.alloc(len); fs.readSync(fd, b, 0, len, off); return new Uint8Array(b.buffer, b.byteOffset, len); } };
-          const inst = await openInnoSetupInstaller(reader, fs.readFileSync('lzma_dec.wasm'));
-          for (const f of inst.files) if (f.relPath.toLowerCase() === 'tmforever.exe') fs.writeFileSync('TmForever.exe', await inst.extractEntry(f));
-          JS
-          node extract.mjs
-          python3 - <<'PY'
-          import re, subprocess
-          exe = 'TmForever.exe'
-          names = {}
-          with open('TmForever.map', errors='ignore') as f:
-              for line in f:
-                  m = re.match(r'\s+0001:([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{8})\s', line)
-                  if m:
-                      a = int(m.group(3), 16)
-                      n = m.group(2)
-                      if a not in names or (names[a].startswith('?') and not n.startswith('?')):
-                          names[a] = n
-          out = subprocess.check_output(['objdump', '-d', '-M', 'intel', '--no-show-raw-insn', '--start-address=0x5ecbe0', '--stop-address=0x5ece30', exe], text=True, errors='replace')
-          for l in out.splitlines():
-              if '\t' in l or l.strip().endswith(':'):
-                  m = re.search(r'call\s+([0-9a-f]+)', l)
-                  if m:
-                      t = int(m.group(1), 16)
-                      if t in names: l += '  ; ' + names[t]
-                  print(l)
+          for line in open('TmForever.map', errors='ignore'):
+              m = re.match(r'\s+0001:([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{8})\s', line)
+              if m:
+                  a = int(m.group(3), 16)
+                  n = m.group(2)
+                  if a not in names or (names[a].startswith('?') and not n.startswith('?')):
+                      names[a] = n
+          ranges = [
+              (0x42b290, 0x42b4a0, 'ForceUpdateFidProps'),
+              (0x43c2d0, 0x43c350, 'FindPackDesc'),
+              (0x43c350, 0x43c6d0, 'CanComputeChecksum'),
+              (0x43d670, 0x43d790, 'AddPackDesc'),
+              (0x442490, 0x4425a0, 'ComputeChecksum'),
+              (0x5eb830, 0x5ebb20, 'LoadAndRefreshFidCache'),
+              (0x5e68a0, 0x5e6960, 'CryptedSaveProfileAndScore'),
+          ]
+          for start, stop, label in ranges:
+              print('===== %s 0x%08x-0x%08x =====' % (label, start, stop))
+              out = subprocess.check_output(['objdump', '-d', '-M', 'intel', '--no-show-raw-insn',
+                                             '--start-address=0x%x' % start, '--stop-address=0x%x' % stop, exe],
+                                            text=True, errors='replace')
+              for l in out.splitlines():
+                  if '\t' in l or l.strip().endswith(':'):
+                      m = re.search(r'call\s+([0-9a-f]+)', l)
+                      if m:
+                          t = int(m.group(1), 16)
+                          if t in names: l += '  ; ' + names[t]
+                      print(l)
+          # find callers of InitBeforeProfiles and ScanDiskForAvatars / DialogCreateProfile
+          targets = {}
+          for line in open('TmForever.map', errors='ignore'):
+              m = re.match(r'\s+0001:([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{8})\s', line)
+              if m:
+                  a = int(m.group(3), 16)
+                  if 'InitBeforeProfiles' in m.group(2) or 'DialogCreateProfile' in m.group(2) or 'ScanDiskForAvatars' in m.group(2) or 'LoadAndRefreshFidCache' in m.group(2):
+                      targets[a] = m.group(2)
+          print('TARGETS', {hex(k): v for k, v in targets.items()})
+          data = open(exe, 'rb').read()
+          import struct
+          pe = struct.unpack_from('<I', data, 0x3c)[0]
+          nsect = struct.unpack_from('<H', data, pe + 6)[0]
+          optsz = struct.unpack_from('<H', data, pe + 20)[0]
+          base = struct.unpack_from('<I', data, pe + 24 + 28)[0]
+          soff = pe + 24 + optsz
+          for i in range(nsect):
+              vs, va, rs, rp = struct.unpack_from('<IIII', data, soff + i * 40 + 8)
+              blob = data[rp:rp + rs]
+              pos = 0
+              while True:
+                  j = blob.find(b'\xe8', pos)
+                  if j < 0 or j + 5 > len(blob): break
+                  rel = struct.unpack_from('<i', blob, j + 1)[0]
+                  va_call = base + va + j
+                  t = va_call + 5 + rel
+                  if t in targets:
+                      print('CALL', hex(t), targets[t], 'at', hex(va_call))
+                  pos = j + 1
           PY
