@@ -30,7 +30,7 @@ final class InputOverlayModel: ObservableObject {
         specs: [TouchButtonSpec] = TouchControlStore.load(),
         persist: @escaping ([TouchButtonSpec]) -> Void = TouchControlStore.save,
         keyboardPanelCenter: KeyboardPanelPosition = KeyboardPanelStore.load(),
-        persistKeyboardPanel: @escaping (KeyboardPanelPosition) -> Void = KeyboardPanelStore.save
+        persistKeyboardPanel: @escaping (KeyboardPanelPosition) -> Void = { KeyboardPanelStore.save($0) }
     ) {
         self.specs = specs
         self.persist = persist
