@@ -1674,6 +1674,7 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
     rel[0] = '\0';
     if (!winpath || !*winpath) return;
     char norm[1024];
+    char fallback[300];
     size_t n = 0u;
     for (size_t i = 0u; winpath[i] && n + 1u < sizeof(norm); i++) {
         char ch = winpath[i];
@@ -1778,18 +1779,31 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
                 /* 0.16.37: a folder browse arrives as <dir>\*.*; the basename
                  * of the whole path was "*.*" (the game root), so any folder
                  * outside the anchored roots listed the game root. Name the
-                 * parent folder of the wildcard instead (C:\*.* stays the
-                 * root). */
+                 * parent folder of the wildcard and keep the wildcard leaf
+                 * (C:\*.* stays the root). */
                 const char *last_slash = strrchr(r, '/');
                 const char *leaf = last_slash ? last_slash + 1 : r;
                 if (strchr(leaf, '*') || strchr(leaf, '?')) {
                     const char *end = last_slash;
                     while (end && end > r && end[-1] == '/') end--;
                     if (!end || end == r) {
-                        r += strlen(r);
+                        r = leaf;
                     } else {
-                        norm[(size_t)(end - norm)] = '\0';
-                        r = module_base_name(r);
+                        const char *start = end;
+                        while (start > r && start[-1] != '/') start--;
+                        size_t plen = (size_t)(end - start);
+                        if (plen > 127u) plen = 127u;
+                        size_t llen = strlen(leaf);
+                        if (llen > 127u) llen = 127u;
+                        if (plen + 1u + llen < sizeof(fallback)) {
+                            memcpy(fallback, start, plen);
+                            fallback[plen] = '/';
+                            memcpy(fallback + plen + 1u, leaf, llen);
+                            fallback[plen + 1u + llen] = '\0';
+                            r = fallback;
+                        } else {
+                            r = leaf;
+                        }
                     }
                 } else {
                     r = module_base_name(r);
