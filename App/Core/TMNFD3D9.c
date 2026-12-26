@@ -219,8 +219,14 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
 
 #define D3D9_MAX_TEX     512
 #define D3D9_MAX_LEVELS  16
-#define D3D9_MAX_VB      128
-#define D3D9_MAX_IB      64
+/* 0.16.41: the game keeps one vertex buffer per static geometry record and
+ * builds the next menu screen before releasing the previous one. 128 slots
+ * ran out while opening the White campaign menu; CreateVertexBuffer returned
+ * E_OUTOFMEMORY and CDx9VisualKeeper::LoadStaticGeometry dereferenced the
+ * NULL vertex buffer (0x00978368, [esi + 0x14] == NULL). The slots are still
+ * inside the low D3D9 object region before the D3DX buffer objects. */
+#define D3D9_MAX_VB      512
+#define D3D9_MAX_IB      256
 #define D3D9_MAX_SURF    512
 #define D3D9_MAX_VDECL   64
 #define D3D9_MAX_VS      64
@@ -1089,6 +1095,41 @@ static void d3d9_sweep_retired_objects(void) {
             memset(b, 0, sizeof(*b));
         }
     }
+}
+
+/* 0.16.41: the game's CDx9VisualKeeper::LoadStaticGeometry retries
+ * CreateVertexBuffer right after freeing geometry (inside the same frame), so
+ * the defer-to-Present sweep was too late and the retry got E_OUTOFMEMORY
+ * with a NULL out pointer. Vertex and index data is copied into the frame
+ * draw list when the draw is recorded, so a retired, unbound buffer can be
+ * reused at once. Textures stay on the Present sweep: the recorded draws
+ * keep their RGBA pointer until the scene is rendered. */
+static int d3d9_reclaim_retired_vbs(void) {
+    int freed = 0;
+    for (int i = 0; i < D3D9_MAX_VB; i++) {
+        D3D9Buffer *b = &g_d3d9_vb[i];
+        if (!b->used || !b->retired || b->refs > 0) continue;
+        int bound = 0;
+        for (int s = 0; s < 16; s++) if (g_d3d9_dev.stream_vb[s] == b->obj) { bound = 1; break; }
+        if (bound) continue;
+        if (b->data_ptr) tmnf_win32_heap_free(b->data_ptr);
+        memset(b, 0, sizeof(*b));
+        freed++;
+    }
+    return freed;
+}
+
+static int d3d9_reclaim_retired_ibs(void) {
+    int freed = 0;
+    for (int i = 0; i < D3D9_MAX_IB; i++) {
+        D3D9Buffer *b = &g_d3d9_ib[i];
+        if (!b->used || !b->retired || b->refs > 0) continue;
+        if (g_d3d9_dev.ib_obj == b->obj) continue;
+        if (b->data_ptr) tmnf_win32_heap_free(b->data_ptr);
+        memset(b, 0, sizeof(*b));
+        freed++;
+    }
+    return freed;
 }
 
 /* ---- Texture decode (BGRA/BGR/16-bit/DXT1/3/5) to RGBA8 for Metal ---- */
@@ -4351,6 +4392,9 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t pool = com_arg(c, 3), out = com_arg(c, 4);
             int idx = -1;
             for (int i = 0; i < D3D9_MAX_VB; i++) if (!g_d3d9_vb[i].used) { idx = i; break; }
+            if (idx < 0 && d3d9_reclaim_retired_vbs() > 0) {
+                for (int i = 0; i < D3D9_MAX_VB; i++) if (!g_d3d9_vb[i].used) { idx = i; break; }
+            }
             uint32_t obj = 0u;
             if (idx >= 0) {
                 D3D9Buffer *b = &g_d3d9_vb[idx];
@@ -4364,6 +4408,21 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 b->obj = D3D9_VB_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(b->obj, D3D9_TYPE_VB, (uint32_t)idx);
                 obj = b->obj;
+            } else {
+                static int vb_full_logs = 0;
+                if (++vb_full_logs <= 8) {
+                    int live = 0, retired = 0, held = 0;
+                    for (int i = 0; i < D3D9_MAX_VB; i++) {
+                        const D3D9Buffer *b = &g_d3d9_vb[i];
+                        if (!b->used) continue;
+                        live++;
+                        if (b->retired) retired++;
+                        if (b->refs > 0) held++;
+                    }
+                    log_line("D3D9 CreateVertexBuffer(%u bytes) FAILED: vertex buffer pool full "
+                             "(%d/%d used, %d retired, %d refs>0)\n",
+                             len, live, (int)D3D9_MAX_VB, retired, held);
+                }
             }
             if (out) gw32(out, obj);
             if (obj) {
@@ -4378,6 +4437,9 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t pool = com_arg(c, 3), out = com_arg(c, 4);
             int idx = -1;
             for (int i = 0; i < D3D9_MAX_IB; i++) if (!g_d3d9_ib[i].used) { idx = i; break; }
+            if (idx < 0 && d3d9_reclaim_retired_ibs() > 0) {
+                for (int i = 0; i < D3D9_MAX_IB; i++) if (!g_d3d9_ib[i].used) { idx = i; break; }
+            }
             uint32_t obj = 0u;
             if (idx >= 0) {
                 D3D9Buffer *b = &g_d3d9_ib[idx];
@@ -4391,6 +4453,21 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 b->obj = D3D9_IB_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(b->obj, D3D9_TYPE_IB, (uint32_t)idx);
                 obj = b->obj;
+            } else {
+                static int ib_full_logs = 0;
+                if (++ib_full_logs <= 8) {
+                    int live = 0, retired = 0, held = 0;
+                    for (int i = 0; i < D3D9_MAX_IB; i++) {
+                        const D3D9Buffer *b = &g_d3d9_ib[i];
+                        if (!b->used) continue;
+                        live++;
+                        if (b->retired) retired++;
+                        if (b->refs > 0) held++;
+                    }
+                    log_line("D3D9 CreateIndexBuffer(%u bytes) FAILED: index buffer pool full "
+                             "(%d/%d used, %d retired, %d refs>0)\n",
+                             len, live, (int)D3D9_MAX_IB, retired, held);
+                }
             }
             if (out) gw32(out, obj);
             if (obj) {
@@ -6572,6 +6649,103 @@ done:
                  "create2_ok=%d slots=%u batch=200 stage=%s",
                  pass ? "PASS" : "FAIL", create1_ok, release_ok, sweep_ok, create2_ok,
                  (unsigned)D3D9_MAX_TEX, stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.16.41: the menu keeps one vertex buffer per static geometry record and
+ * builds the next screen before releasing the previous one. The pool holds
+ * several screens' buffers, a Released buffer is reclaimed at once by the next
+ * CreateVertexBuffer in the same frame, and a truly full pool reports
+ * E_OUTOFMEMORY with a NULL out pointer. */
+int tmnf_d3d9_buffer_pool_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 buffer pool self-test FAIL: no guest memory");
+        return 0;
+    }
+    int create_ok = 0, full_ok = 0, reclaim_ok = 0, present_ok = 0, pass = 0;
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[8];
+    uint32_t outDev = 0x00318000u, pp = 0x00319000u, outBuf = 0x00319040u;
+    gzero(0x00318000u, 0x1000u);
+    gw32(pp + 0u, 8u);
+    gw32(pp + 4u, 8u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    /* Fill the pool: every slot, then one more fails with E_OUTOFMEMORY. */
+    stage = "CreateAll";
+    create_ok = 1;
+    for (int i = 0; i < D3D9_MAX_VB; i++) {
+        gw32(outBuf, 0u);
+        memset(a, 0, sizeof(a));
+        a[0] = 64u; a[1] = 0u; a[2] = 0u; a[3] = 1u; a[4] = outBuf; a[5] = 0u;
+        uint32_t hr = d3d9_st_call(dev, 26u, a, 6);
+        if (hr != 0u || gr32(outBuf) == 0u) create_ok = 0;
+    }
+    stage = "PoolFull";
+    gw32(outBuf, 0xDEADBEEFu);
+    memset(a, 0, sizeof(a));
+    a[0] = 64u; a[1] = 0u; a[2] = 0u; a[3] = 1u; a[4] = outBuf; a[5] = 0u;
+    uint32_t full_hr = d3d9_st_call(dev, 26u, a, 6);
+    full_ok = (full_hr == 0x8007000Eu && gr32(outBuf) == 0u) ? 1 : 0;
+
+    /* Release them all and create the same batch again with no Present in
+     * between: the next CreateVertexBuffer reclaims the retired slots. */
+    stage = "Release1";
+    for (int i = 0; i < D3D9_MAX_VB; i++) {
+        (void)d3d9_st_call(D3D9_VB_BASE + (uint32_t)i * D3D9_RES_STRIDE, 2u, NULL, 0);
+    }
+    stage = "ReclaimSameFrame";
+    reclaim_ok = 1;
+    for (int i = 0; i < D3D9_MAX_VB; i++) {
+        gw32(outBuf, 0u);
+        memset(a, 0, sizeof(a));
+        a[0] = 64u; a[1] = 0u; a[2] = 0u; a[3] = 1u; a[4] = outBuf; a[5] = 0u;
+        uint32_t hr = d3d9_st_call(dev, 26u, a, 6);
+        if (hr != 0u || gr32(outBuf) == 0u) reclaim_ok = 0;
+    }
+    stage = "PresentSweep";
+    for (int i = 0; i < D3D9_MAX_VB; i++) {
+        (void)d3d9_st_call(D3D9_VB_BASE + (uint32_t)i * D3D9_RES_STRIDE, 2u, NULL, 0);
+    }
+    memset(a, 0, sizeof(a));
+    (void)d3d9_st_call(dev, 17u, a, 4);
+    int still_used = 0;
+    for (int i = 0; i < D3D9_MAX_VB; i++) if (g_d3d9_vb[i].used) still_used++;
+    present_ok = (still_used == 0) ? 1 : 0;
+
+    pass = (create_ok && full_ok && reclaim_ok && present_ok) ? 1 : 0;
+done:
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 buffer pool self-test %s: create_ok=%d full_ok=%d reclaim_ok=%d present_ok=%d "
+                 "slots=%u stage=%s",
+                 pass ? "PASS" : "FAIL", create_ok, full_ok, reclaim_ok, present_ok,
+                 (unsigned)D3D9_MAX_VB, stage);
     }
     d3d9_reset_state();
     if (temp) {

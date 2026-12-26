@@ -261,6 +261,25 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("create2_ok=1"), log)
     }
 
+    func testVertexBufferPoolReclaimsReleasedBuffersInSameFrame() {
+        // 0.16.41: the menu keeps one vertex buffer per static geometry record
+        // and builds the next screen before the old one is released; a Released
+        // buffer is reclaimed by the next CreateVertexBuffer in the same frame
+        // (the game retries before Present), and a full pool reports failure
+        // with a null out pointer.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_d3d9_buffer_pool_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3D9 buffer pool self-test PASS"), log)
+        XCTAssertTrue(log.contains("create_ok=1"), log)
+        XCTAssertTrue(log.contains("full_ok=1"), log)
+        XCTAssertTrue(log.contains("reclaim_ok=1"), log)
+        XCTAssertTrue(log.contains("present_ok=1"), log)
+    }
+
     func testDrawUsesGameSetStage0TextureForBackgroundAndFont() {
         // 0.16.11: the background draw samples the background texture loaded
         // through D3DX into a DXT5 texture (not the font atlas), the font draw
