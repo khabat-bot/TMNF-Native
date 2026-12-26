@@ -6,15 +6,14 @@ on:
       - .github/workflows/inspect-exe.yml
 
 jobs:
-  inspect:
+  scan:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Inspect avatar list population
+      - name: Dump ScanDiskForAvatars
         run: |
           set -uo pipefail
-          mkdir -p /tmp/ex
-          cd /tmp/ex
+          mkdir -p /tmp/ex && cd /tmp/ex
           curl -fsSL --max-time 240 -o setup.exe https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe
           curl -fsSL -o inno_extractor.mjs https://raw.githubusercontent.com/rstreefland/tmnf-wasm/main/src/runtime/inno_extractor.js
           curl -fsSL -o lzma_dec.wasm https://raw.githubusercontent.com/rstreefland/tmnf-wasm/main/public/wasm/lzma_dec.wasm
@@ -24,86 +23,74 @@ jobs:
           import { openInnoSetupInstaller } from './inno_extractor.mjs';
           const fd = fs.openSync('setup.exe', 'r');
           const size = fs.fstatSync(fd).size;
-          const reader = {
-            size,
-            async readSlice(off, len) {
-              const b = Buffer.alloc(len);
-              fs.readSync(fd, b, 0, len, off);
-              return new Uint8Array(b.buffer, b.byteOffset, len);
-            },
-          };
+          const reader = { size, async readSlice(off, len) { const b = Buffer.alloc(len); fs.readSync(fd, b, 0, len, off); return new Uint8Array(b.buffer, b.byteOffset, len); } };
           const inst = await openInnoSetupInstaller(reader, fs.readFileSync('lzma_dec.wasm'));
-          for (const f of inst.files) {
-            if (f.relPath.toLowerCase() === 'tmforever.exe') {
-              fs.writeFileSync('TmForever.exe', await inst.extractEntry(f));
-            }
-          }
+          for (const f of inst.files) if (f.relPath.toLowerCase() === 'tmforever.exe') fs.writeFileSync('TmForever.exe', await inst.extractEntry(f));
           JS
           node extract.mjs
           python3 - <<'PY'
-          import re, subprocess, struct, bisect
+          import re, subprocess
           exe = 'TmForever.exe'
-          data = open(exe, 'rb').read()
-          syms = []
+          names = {}
           with open('TmForever.map', errors='ignore') as f:
               for line in f:
                   m = re.match(r'\s+0001:([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{8})\s', line)
                   if m:
-                      syms.append((int(m.group(3), 16), m.group(2)))
-          syms.sort()
-          addrs = [a for a, n in syms]
-          def name_of(va):
-              i = bisect.bisect_right(addrs, va) - 1
-              if i >= 0:
-                  a, n = syms[i]
-                  return n if va - a < 0x20000 else None
-              return None
-          def next_sym(va):
-              i = bisect.bisect_right(addrs, va)
-              return syms[i] if i < len(syms) else (None, None)
-          e = struct.unpack_from('<I', data, 0x3c)[0]
-          nsec = struct.unpack_from('<H', data, e + 6)[0]
-          opt = e + 24
-          sec_off = opt + struct.unpack_from('<H', data, e + 20)[0]
-          for i in range(nsec):
-              h = sec_off + i * 40
-              vsize, vaddr, rawsize, rawptr = struct.unpack_from('<IIII', data, h + 8)
-              if vaddr == 0x1000:
-                  text_rva, text_raw, text_size = vaddr, rawptr, rawsize
-          def callers_of(target):
-              out = []
-              t = target - 0x400000
-              for i in range(text_raw, text_raw + text_size - 5):
-                  if data[i] == 0xe8:
-                      rel = struct.unpack_from('<i', data, i + 1)[0]
-                      va = 0x400000 + text_rva + (i - text_raw)
-                      if va + 5 + rel == target:
-                          out.append((va, name_of(va)))
-              return out
-          for label, va in [('ScanDiskForAvatars', 0x5f61a0), ('InstallAvatar', 0x5ecbe0), ('AvatarGetFromName', 0x59d6b0)]:
-              ns = next_sym(va + 1)
-              print('SYM', label, hex(va), 'next', hex(ns[0]) if ns[0] else None, ns[1])
-              cs = callers_of(va)
-              print(' callers', [(hex(a), n) for a, n in cs[:12]])
-          def dump(a, b, annotate=True):
-              out = subprocess.check_output(['objdump', '-d', '-M', 'intel', f'--start-address={hex(a)}', f'--stop-address={hex(b)}', exe], text=True, errors='replace')
-              lines = []
-              for l in out.splitlines():
-                  if '\t' not in l:
-                      continue
-                  if annotate:
-                      m = re.search(r'call\s+([0-9a-f]+)', l)
-                      if m:
-                          n = name_of(int(m.group(1), 16))
-                          if n:
-                              l += '   ; ' + n
-                  lines.append(l)
-              return lines
-          ls = dump(0x5f61a0, 0x5f64a0)
-          print('=== ScanDiskForAvatars 0x5f61a0 (' + str(len(ls)) + ' lines, showing calls/jumps only) ===')
-          for l in ls:
-              if any(k in l for k in ('call', 'cmp', 'test', 'j', 'ret', ';')):
+                      a = int(m.group(3), 16)
+                      n = m.group(2)
+                      if a not in names or (names[a].startswith('?') and not n.startswith('?')):
+                          names[a] = n
+          for va in [0x443000, 0x7bcd50, 0x840da0, 0x443250, 0x81af00, 0x904290, 0x69c730, 0x6f6480, 0x5ecbe0]:
+              print('NAME', hex(va), names.get(va))
+          out = subprocess.check_output(['objdump', '-d', '-M', 'intel', '--no-show-raw-insn', '--start-address=0x5f61a0', '--stop-address=0x5f62b0', exe], text=True, errors='replace')
+          for l in out.splitlines():
+              if '\t' in l or l.strip().endswith(':'):
+                  m = re.search(r'call\s+([0-9a-f]+)', l)
+                  if m:
+                      t = int(m.group(1), 16)
+                      if t in names: l += '  ; ' + names[t]
                   print(l)
-          print('=== helpers 59b340/59b350 ===')
-          print('\n'.join(dump(0x59b340, 0x59b390)))
+          PY
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Dump InstallAvatar
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/ex && cd /tmp/ex
+          curl -fsSL --max-time 240 -o setup.exe https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe
+          curl -fsSL -o inno_extractor.mjs https://raw.githubusercontent.com/rstreefland/tmnf-wasm/main/src/runtime/inno_extractor.js
+          curl -fsSL -o lzma_dec.wasm https://raw.githubusercontent.com/rstreefland/tmnf-wasm/main/public/wasm/lzma_dec.wasm
+          curl -fsSL -o TmForever.map https://raw.githubusercontent.com/Delorean12DMC/tmnf-plugins/main/source/TmForever.map
+          cat > extract.mjs <<'JS'
+          import fs from 'fs';
+          import { openInnoSetupInstaller } from './inno_extractor.mjs';
+          const fd = fs.openSync('setup.exe', 'r');
+          const size = fs.fstatSync(fd).size;
+          const reader = { size, async readSlice(off, len) { const b = Buffer.alloc(len); fs.readSync(fd, b, 0, len, off); return new Uint8Array(b.buffer, b.byteOffset, len); } };
+          const inst = await openInnoSetupInstaller(reader, fs.readFileSync('lzma_dec.wasm'));
+          for (const f of inst.files) if (f.relPath.toLowerCase() === 'tmforever.exe') fs.writeFileSync('TmForever.exe', await inst.extractEntry(f));
+          JS
+          node extract.mjs
+          python3 - <<'PY'
+          import re, subprocess
+          exe = 'TmForever.exe'
+          names = {}
+          with open('TmForever.map', errors='ignore') as f:
+              for line in f:
+                  m = re.match(r'\s+0001:([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{8})\s', line)
+                  if m:
+                      a = int(m.group(3), 16)
+                      n = m.group(2)
+                      if a not in names or (names[a].startswith('?') and not n.startswith('?')):
+                          names[a] = n
+          out = subprocess.check_output(['objdump', '-d', '-M', 'intel', '--no-show-raw-insn', '--start-address=0x5ecbe0', '--stop-address=0x5ece30', exe], text=True, errors='replace')
+          for l in out.splitlines():
+              if '\t' in l or l.strip().endswith(':'):
+                  m = re.search(r'call\s+([0-9a-f]+)', l)
+                  if m:
+                      t = int(m.group(1), 16)
+                      if t in names: l += '  ; ' + names[t]
+                  print(l)
           PY
