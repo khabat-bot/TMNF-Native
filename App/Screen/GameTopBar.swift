@@ -111,6 +111,12 @@ struct GameTopBar: View {
     private func menuButton(side: CGFloat) -> some View {
         Menu {
             Button {
+                inputModel.toggleKeyboard()
+            } label: {
+                Label(inputModel.keyboardOpen ? "Close keyboard" : "Keyboard",
+                      systemImage: "keyboard")
+            }
+            Button {
                 inputModel.setEditing(true)
             } label: {
                 Label("Edit controls", systemImage: "slider.horizontal.3")

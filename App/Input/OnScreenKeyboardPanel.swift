@@ -3,11 +3,15 @@ import UIKit
 
 /// Text entry bar for the game's own text boxes (account name, password,
 /// chat). It is a normal text field with the iPhone keyboard plus a row of
-/// keys: Paste, Tab, Enter, Backspace, Done and a clear red Close button.
+/// keys: Paste, Tab, Enter, Backspace, Done and a red Close button. The keys
+/// use the same theme colours, corners, font and 44 pt size as the other
+/// on-screen controls, and the same keys (Paste, Tab, Enter, Backspace, Done)
+/// can be added as custom on-screen buttons from the controls menu / key
+/// picker.
 ///
 /// The keyboard is easy to close in four ways:
 /// * the red **Close** button on the bar,
-/// * the green **Done** key,
+/// * the green **Done** key (also the catalog Done key),
 /// * a tap on the game area outside the bar,
 /// * the Return key (sends Enter, then closes).
 ///
@@ -23,15 +27,15 @@ struct OnScreenKeyboardPanel: View {
     @State private var sentText = ""
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "keyboard")
-                    .font(.callout)
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(TMNFTheme.textSecondary)
 
                 TextField("Type here…", text: $text)
                     .textFieldStyle(.plain)
-                    .font(.callout.monospaced())
+                    .font(.subheadline.monospaced())
                     .foregroundStyle(TMNFTheme.textPrimary)
                     .tint(TMNFTheme.accent)
                     .textInputAutocapitalization(.never)
@@ -40,14 +44,14 @@ struct OnScreenKeyboardPanel: View {
                     .submitLabel(.done)
                     .focused($fieldFocused)
                     .padding(.horizontal, 10)
-                    .frame(minHeight: TMNFTheme.minTap - 8)
+                    .frame(minHeight: TMNFTheme.minTap)
                     .background(
                         RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
                             .fill(TMNFTheme.surface)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                            .stroke(TMNFTheme.stroke, lineWidth: 1)
+                            .stroke(TMNFTheme.strokeStrong, lineWidth: 1)
                     )
                     .onSubmit {
                         sendEnter()
@@ -58,13 +62,17 @@ struct OnScreenKeyboardPanel: View {
                     close()
                 } label: {
                     Label("Close", systemImage: "xmark.circle.fill")
-                        .font(.footnote.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 12)
                         .frame(minHeight: TMNFTheme.minTap)
                         .background(
                             RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
                                 .fill(TMNFTheme.danger.opacity(0.85))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                                .stroke(TMNFTheme.danger.opacity(0.95), lineWidth: 1)
                         )
                 }
                 .buttonStyle(.plain)
@@ -72,23 +80,25 @@ struct OnScreenKeyboardPanel: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    keyButton("Paste") { paste() }
-                    keyButton("Tab") { router.tap(TmnfKeyCatalog.tab) }
-                    keyButton("Enter") { sendEnter() }
-                    keyButton("⌫") { backspace() }
-                    keyButton("Done", emphasized: true) { close() }
+                HStack(spacing: 8) {
+                    keyButton(TmnfKeyCatalog.paste.label, systemImage: "doc.on.clipboard") { paste() }
+                    keyButton(TmnfKeyCatalog.tab.label) { router.tap(TmnfKeyCatalog.tab) }
+                    keyButton(TmnfKeyCatalog.enter.label) { sendEnter() }
+                    keyButton(TmnfKeyCatalog.backspace.label) { backspace() }
+                    keyButton(TmnfKeyCatalog.done.label, systemImage: "checkmark", emphasized: true) { close() }
                 }
+                .padding(.vertical, 1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(10)
+        .padding(8)
         .background(
             RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
                 .fill(TMNFTheme.surfaceStrong)
         )
         .overlay(
             RoundedRectangle(cornerRadius: TMNFTheme.cardCorner, style: .continuous)
-                .stroke(TMNFTheme.stroke, lineWidth: 1)
+                .stroke(TMNFTheme.strokeStrong, lineWidth: 1)
         )
         .onAppear {
             sentText = ""
@@ -99,28 +109,47 @@ struct OnScreenKeyboardPanel: View {
         .onChange(of: text) { newValue in
             sync(newValue)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .onScreenKeyboardDone)) { _ in
+            close()
+        }
     }
 
     // MARK: Key visuals
 
+    /// One keyboard key, styled like the other on-screen controls: the same
+    /// theme colours, corners, semibold font and 44 pt touch target.
     @ViewBuilder
-    private func keyButton(_ title: String, emphasized: Bool = false, action: @escaping () -> Void) -> some View {
+    private func keyButton(
+        _ title: String,
+        systemImage: String? = nil,
+        emphasized: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .frame(minHeight: TMNFTheme.minTap - 8)
-                .background(
-                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                        .fill(emphasized ? TMNFTheme.success.opacity(0.75) : TMNFTheme.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                        .stroke(emphasized ? TMNFTheme.success.opacity(0.6) : TMNFTheme.stroke, lineWidth: 1)
-                )
+            HStack(spacing: 4) {
+                if let systemImage = systemImage {
+                    Image(systemName: systemImage)
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(minWidth: 56, minHeight: TMNFTheme.minTap)
+            .background(
+                RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                    .fill(emphasized ? TMNFTheme.success.opacity(0.8) : TMNFTheme.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                    .stroke(emphasized ? TMNFTheme.success.opacity(0.9) : TMNFTheme.strokeStrong,
+                            lineWidth: 1)
+            )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     // MARK: Text sync

@@ -108,6 +108,22 @@ final class InputOverlayModel: ObservableObject {
         !controlsHidden && cursorMode && !editing && !keyboardOpen
     }
 
+    /// True when the on-screen keyboard panel (with its Close and Done
+    /// controls) should show. A tap on the game view outside the panel also
+    /// closes it.
+    var showsKeyboardPanel: Bool {
+        keyboardOpen && !controlsHidden && !editing
+    }
+
+    /// Opens or closes the on-screen keyboard with one button.
+    func toggleKeyboard() {
+        if keyboardOpen {
+            closeKeyboard()
+        } else {
+            keyboardOpen = true
+        }
+    }
+
     func selectedSizePoints(height: CGFloat) -> Double {
         guard let index = selectedSpecIndex(), height > 0 else {
             return Double(TouchControlLimits.minSide)
@@ -493,11 +509,7 @@ struct InputControlsBar: View {
                     active: model.keyboardOpen,
                     label: model.keyboardOpen ? "Close keyboard" : "Open keyboard"
                 ) {
-                    if model.keyboardOpen {
-                        model.closeKeyboard()
-                    } else {
-                        model.keyboardOpen = true
-                    }
+                    model.toggleKeyboard()
                 }
                 .accessibilityIdentifier("input.typeToggle")
             }
