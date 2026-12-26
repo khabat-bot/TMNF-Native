@@ -8,9 +8,9 @@ on:
 jobs:
   inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
-      - name: Download, extract and disassemble TmForever.exe
+      - name: Disassemble DialogCreateProfile
         run: |
           set -uo pipefail
           sudo apt-get update -qq
@@ -21,30 +21,32 @@ jobs:
           curl -fL --retry 2 -o update.zip https://archive.org/download/tmnationsforever_update_2010-03-15/tmnationsforever_update_2010-03-15.zip && ls -l update.zip || echo "update download failed"
           if [ -f update.zip ]; then
             7z x -y update.zip -oupd >/dev/null || true
-            find upd -type f -ls || true
-            for f in upd/*.exe; do
-              echo "--- update exe $f ---"
-              file "$f" || true
-              innoextract -l "$f" | head -60 || true
-              innoextract -e -d updext "$f" >/dev/null 2>&1 || true
-            done
+            for f in upd/*.exe; do innoextract -e -d updext "$f" >/dev/null 2>&1 || true; done
           fi
           echo "--- official setup ---"
           curl -fL --retry 2 -o setup.exe https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe && ls -l setup.exe || echo "setup download failed"
-          if [ -f setup.exe ]; then
-            innoextract -l setup.exe | head -80 || true
-            innoextract -e -d game setup.exe >/dev/null 2>&1 || true
-          fi
+          if [ -f setup.exe ]; then innoextract -e -d game setup.exe >/dev/null 2>&1 || true; fi
           echo "--- found exes ---"
           find /tmp/ex -iname 'TmForever.exe' -ls || true
-          find /tmp/ex -iname '*.exe' -size +2M -ls | head -20 || true
-          EXE=$(find /tmp/ex -iname 'TmForever.exe' | head -1)
-          if [ -z "$EXE" ]; then echo "no TmForever.exe found"; exit 0; fi
-          echo "EXE=$EXE"
-          ls -l "$EXE"
-          file "$EXE"
-          for r in "6f3780 6f3ad0 DialogCreateProfile" "5d8060 5d80c0 CGameAvatar_GetName" "59bdc0 59be40 AvatarGetRandName" "59d540 59d820 AvatarIndexFromName_GetFromName" "6efd20 6efd40 DialogCreateProfile_OnAvatar" "5d8130 5d81a0 BuildAvatar"; do
-            set -- $r
-            echo "===== $3 $1-$2 ====="
-            objdump -d -M intel --start-address=0x$1 --stop-address=0x$2 "$EXE"
-          done
+          echo "--- dump ---"
+          python3 - <<'PY'
+          import glob, subprocess, os
+          exes = glob.glob('/tmp/ex/**/TmForever.exe', recursive=True)
+          print('candidates:', exes)
+          if not exes:
+              raise SystemExit(0)
+          exe = next((e for e in exes if os.path.getsize(e) == 10498048), exes[0])
+          data = open(exe, 'rb').read()
+          print('chosen:', exe, len(data))
+          pat = bytes.fromhex('8b412083ec0c85c07529568b74241439')
+          pos = data.find(pat)
+          delta = (pos - (0x5d8060 - 0x400000)) if pos >= 0 else 0
+          print('pattern file_off', hex(pos), 'delta', hex(delta))
+          def dump(a, b):
+              out = subprocess.check_output(['objdump', '-d', '-M', 'intel', f'--start-address={hex(a)}', f'--stop-address={hex(b)}', exe], text=True, errors='replace')
+              print(out)
+          print('===== DialogCreateProfile =====')
+          dump(0x6f3780 + delta, 0x6f3ad0 + delta)
+          print('===== AvatarGetRandName =====')
+          dump(0x59bdc0 + delta, 0x59be40 + delta)
+          PY
