@@ -34,15 +34,15 @@ static void hle_blowfish_doblock(CpuState *c) {
         return;
     }
 
-    const uint32_t *P  = (const uint32_t *)(uintptr_t)(self);
-    const uint32_t *S0 = (const uint32_t *)(uintptr_t)(self + 0x0048u);
-    const uint32_t *S1 = (const uint32_t *)(uintptr_t)(self + 0x0448u);
-    const uint32_t *S2 = (const uint32_t *)(uintptr_t)(self + 0x0848u);
-    const uint32_t *S3 = (const uint32_t *)(uintptr_t)(self + 0x0C48u);
+    const uint32_t *P  = (const uint32_t *)tmnf_guest_ptr(self);
+    const uint32_t *S0 = (const uint32_t *)tmnf_guest_ptr(self + 0x0048u);
+    const uint32_t *S1 = (const uint32_t *)tmnf_guest_ptr(self + 0x0448u);
+    const uint32_t *S2 = (const uint32_t *)tmnf_guest_ptr(self + 0x0848u);
+    const uint32_t *S3 = (const uint32_t *)tmnf_guest_ptr(self + 0x0C48u);
 
     uint32_t L, R;
-    __builtin_memcpy(&L, (const void *)(uintptr_t)in_ptr, 4);
-    __builtin_memcpy(&R, (const void *)(uintptr_t)(in_ptr + 4u), 4);
+    __builtin_memcpy(&L, (const void *)tmnf_guest_ptr(in_ptr), 4);
+    __builtin_memcpy(&R, (const void *)tmnf_guest_ptr(in_ptr + 4u), 4);
 
     L ^= P[0];
     for (int i = 1; i <= 15; i += 2) {
@@ -54,8 +54,8 @@ static void hle_blowfish_doblock(CpuState *c) {
     uint32_t out_lo = R ^ P[17];
     uint32_t out_hi = L;
 
-    __builtin_memcpy((void *)(uintptr_t)out_ptr, &out_lo, 4);
-    __builtin_memcpy((void *)(uintptr_t)(out_ptr + 4u), &out_hi, 4);
+    __builtin_memcpy((void *)tmnf_guest_ptr(out_ptr), &out_lo, 4);
+    __builtin_memcpy((void *)tmnf_guest_ptr(out_ptr + 4u), &out_hi, 4);
 
     c->gpr[REG_ESP] = esp + 12u; /* ret 8 */
     c->eip = ret_eip;
@@ -270,10 +270,10 @@ static void hle_mdct_backward(CpuState *c) {
         return;
     }
 
-    const float   *trig   = (const float *)(uintptr_t)trig_va;
-    const int32_t *bitrev = (const int32_t *)(uintptr_t)brev_va;
-    const float   *in     = (const float *)(uintptr_t)in_ptr;
-    float         *out    = (float *)(uintptr_t)out_ptr;
+    const float   *trig   = (const float *)tmnf_guest_ptr(trig_va);
+    const int32_t *bitrev = (const int32_t *)tmnf_guest_ptr(brev_va);
+    const float   *in     = (const float *)tmnf_guest_ptr(in_ptr);
+    float         *out    = (float *)tmnf_guest_ptr(out_ptr);
 
     int n2 = n >> 1;
     int n4 = n >> 2;
@@ -440,8 +440,8 @@ static void hle_memcpy(CpuState *c) {
 
     if (n > 0u) {
         if (!check_addr(c, dst_va, n) || !check_addr(c, src_va, n)) return;
-        uint8_t *d = (uint8_t *)(uintptr_t)dst_va;
-        const uint8_t *s = (const uint8_t *)(uintptr_t)src_va;
+        uint8_t *d = (uint8_t *)tmnf_guest_ptr(dst_va);
+        const uint8_t *s = (const uint8_t *)tmnf_guest_ptr(src_va);
         if (d < s || d >= s + n) {
             /* Forward copy: 8 bytes at a time */
             uint32_t i = 0;
@@ -480,7 +480,7 @@ static void hle_memset(CpuState *c) {
 
     if (n > 0u) {
         if (!check_addr(c, dst_va, n)) return;
-        uint8_t *d = (uint8_t *)(uintptr_t)dst_va;
+        uint8_t *d = (uint8_t *)tmnf_guest_ptr(dst_va);
         uint64_t v64 = (uint64_t)val * 0x0101010101010101ULL;
         uint32_t i = 0;
         while (i + 8u <= n) {
@@ -525,7 +525,7 @@ static void hle_crc32(CpuState *c) {
         hle_crc32_inited = 1;
     }
 
-    const uint8_t *p = (const uint8_t *)(uintptr_t)buf_va;
+    const uint8_t *p = (const uint8_t *)tmnf_guest_ptr(buf_va);
     uint32_t acc = ~crc;
     for (uint32_t i = 0; i < len; i++) {
         acc = hle_crc32_table[(acc ^ p[i]) & 0xFFu] ^ (acc >> 8);
@@ -746,10 +746,10 @@ static void hle_md5_process(CpuState *c) {
     if (!check_addr(c, data_va, 64u) || !check_addr(c, pms_va, 24u)) return;
 
     uint32_t x[16];
-    __builtin_memcpy(x, (const void *)(uintptr_t)data_va, 64);
+    __builtin_memcpy(x, (const void *)tmnf_guest_ptr(data_va), 64);
 
     uint32_t abcd[4];
-    __builtin_memcpy(abcd, (const void *)(uintptr_t)(pms_va + 8u), 16);
+    __builtin_memcpy(abcd, (const void *)tmnf_guest_ptr(pms_va + 8u), 16);
     uint32_t a = abcd[0], b = abcd[1], cc = abcd[2], d = abcd[3];
 
     static const uint32_t k[64] = {
@@ -783,7 +783,7 @@ static void hle_md5_process(CpuState *c) {
     }
 
     abcd[0] += a; abcd[1] += b; abcd[2] += cc; abcd[3] += d;
-    __builtin_memcpy((void *)(uintptr_t)(pms_va + 8u), abcd, 16);
+    __builtin_memcpy((void *)tmnf_guest_ptr(pms_va + 8u), abcd, 16);
 
     c->gpr[REG_ESP] = esp + 4u;
     c->eip = ret_eip;
@@ -796,8 +796,8 @@ static void hle_stricmp(CpuState *c) {
     uint32_t b = mem_r32(c, esp + 8u);
     int32_t diff = 0;
     if (a >= 0x1000u && b >= 0x1000u && a < c->mem_limit && b < c->mem_limit) {
-        const uint8_t *pa = (const uint8_t *)(uintptr_t)a;
-        const uint8_t *pb = (const uint8_t *)(uintptr_t)b;
+        const uint8_t *pa = (const uint8_t *)tmnf_guest_ptr(a);
+        const uint8_t *pb = (const uint8_t *)tmnf_guest_ptr(b);
         for (;;) {
             uint8_t ca = *pa++;
             uint8_t cb = *pb++;
