@@ -293,7 +293,10 @@ static uint32_t g_next_timer_id = 1u;
  * and context pointers here. */
 #define WIN32_OPENAL_DEVICE_HANDLE  0x7F00A001u
 #define WIN32_OPENAL_CONTEXT_HANDLE 0x7F00A002u
-#define WIN32_OPENAL_STR_BASE       0x000C0000u
+/* 0.16.42: moved from 0x000C0000 to 0x000CE000 so the D3D9 object tables
+ * (vertex buffers up to 2048 slots, ending at 0x000C7C00) have room below the
+ * thread stack fallback at 0x000D0000. */
+#define WIN32_OPENAL_STR_BASE       0x000CE000u
 #define WIN32_OPENAL_STR_SLOT       128u
 #define WIN32_OPENAL_STR_MAX        16
 static ALCdevice *g_oa_device = NULL;

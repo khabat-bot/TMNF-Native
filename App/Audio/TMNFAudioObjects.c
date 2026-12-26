@@ -486,7 +486,15 @@ void tmnf_audio_on_backend_finished(uint32_t source_id, uint32_t generation) {
     tmnf_audio_lock();
     TmnfAudioSource *s = tmnf_audio_find_source((ALuint)source_id);
     if (s && s->inUse && s->generation == generation && s->state == AL_PLAYING) {
-        tmnf_audio_mark_stopped(s, "done");
+        /* 0.16.42: a queued stream is finished only when every queued buffer has
+         * played. The backend reports a round's last buffer done even though the
+         * game (COalAudioBufferKeeper::InternalUploadData) has queued more buffers
+         * since; TMNF music keeps four 0.25 s buffers queued and refills one every
+         * frame. Stopping on that report made the source stop and restart every
+         * second (the every-second stutter). */
+        if (s->queueCount <= 0 || s->processed >= s->queueCount) {
+            tmnf_audio_mark_stopped(s, "done");
+        }
     }
     tmnf_audio_unlock();
 }

@@ -192,3 +192,81 @@ const TmnfAudioSelfTestResult *tmnf_audio_self_test_run(void) {
     if (device) alcCloseDevice(device);
     return &g_self_test;
 }
+
+/* 0.16.42: a queued stream must not stop when the backend reports one buffer
+ * done while more buffers remain queued. TMNF's music streamer keeps four
+ * 0.25 s buffers queued (COalAudioBufferKeeper) and refills them every frame;
+ * the old finish path stopped the source and restarted it every second. */
+int tmnf_audio_queue_finish_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    int created = 0, play_ok = 0, mid_ok = 0, end_ok = 0;
+
+    ALCdevice *device = alcOpenDevice(NULL);
+    ALCcontext *context = device ? alcCreateContext(device, NULL) : NULL;
+    if (context && alcMakeContextCurrent(context)) created = 1;
+
+    ALuint buffers[2] = { 0u, 0u };
+    ALuint source = 0u;
+    if (created) {
+        /* 1 s of silence per buffer so the silent-mode clock cannot expire
+         * them while the test runs. */
+        const size_t bytes = 44100u * 2u;
+        int16_t *pcm = (int16_t *)calloc(1u, bytes);
+        if (pcm) {
+            (void)alGetError();
+            alGenBuffers(2, buffers);
+            for (int i = 0; i < 2; i++) {
+                alBufferData(buffers[i], AL_FORMAT_MONO16, pcm, (ALsizei)bytes, 44100);
+            }
+            alGenSources(1, &source);
+            if (source != 0u && buffers[0] != 0u && buffers[1] != 0u) {
+                alSourceQueueBuffers(source, 2, buffers);
+                alSourcePlay(source);
+                play_ok = 1;
+            }
+            free(pcm);
+        }
+    }
+
+    if (play_ok && source != 0u) {
+        TmnfAudioSource *s = tmnf_audio_find_source(source);
+        if (s) {
+            uint32_t gen = s->generation;
+            /* First buffer done while the second is still queued: the stream
+             * must stay playing. */
+            tmnf_audio_on_backend_buffer_done(source, gen);
+            tmnf_audio_on_backend_finished(source, gen);
+            ALint state = 0, processed = 0;
+            alGetSourcei(source, AL_SOURCE_STATE, &state);
+            alGetSourcei(source, AL_BUFFERS_PROCESSED, &processed);
+            mid_ok = (state == AL_PLAYING && processed == 1) ? 1 : 0;
+            /* Last queued buffer done: now the source stops. */
+            tmnf_audio_on_backend_buffer_done(source, gen);
+            tmnf_audio_on_backend_finished(source, gen);
+            alGetSourcei(source, AL_SOURCE_STATE, &state);
+            end_ok = (state == AL_STOPPED) ? 1 : 0;
+        }
+    }
+
+    int pass = (created && play_ok && mid_ok && end_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "audio queue finish self-test %s: created=%d play_ok=%d mid_ok=%d end_ok=%d",
+                 pass ? "PASS" : "FAIL", created, play_ok, mid_ok, end_ok);
+    }
+
+    if (source != 0u) {
+        alSourceStop(source);
+        ALuint tmp = source;
+        alDeleteSources(1, &tmp);
+    }
+    if (buffers[0] != 0u || buffers[1] != 0u) {
+        alDeleteBuffers(2, buffers);
+    }
+    if (context) {
+        alcMakeContextCurrent(NULL);
+        alcDestroyContext(context);
+    }
+    if (device) alcCloseDevice(device);
+    return pass;
+}

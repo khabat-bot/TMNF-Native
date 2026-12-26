@@ -223,9 +223,13 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
  * builds the next menu screen before releasing the previous one. 128 slots
  * ran out while opening the White campaign menu; CreateVertexBuffer returned
  * E_OUTOFMEMORY and CDx9VisualKeeper::LoadStaticGeometry dereferenced the
- * NULL vertex buffer (0x00978368, [esi + 0x14] == NULL). The slots are still
- * inside the low D3D9 object region before the D3DX buffer objects. */
-#define D3D9_MAX_VB      512
+ * NULL vertex buffer (0x00978368, [esi + 0x14] == NULL).
+ * 0.16.42: loading challenge A01 kept 512 live vertex buffers (512/512 used,
+ * 0 retired, 512 refs>0) and asked for a 513th 40-byte buffer. The pool is up
+ * to 2048 slots, still inside the low D3D9 object region: with the OpenAL
+ * string slots moved to 0x000CE000 the object tables end at 0x000C7C00,
+ * before the thread stack fallback at 0x000D0000. */
+#define D3D9_MAX_VB      2048
 #define D3D9_MAX_IB      256
 #define D3D9_MAX_SURF    512
 #define D3D9_MAX_VDECL   64

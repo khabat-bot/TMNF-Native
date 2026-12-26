@@ -585,6 +585,105 @@ static void startup_log_stop(const CpuState *c, uint64_t start_insn, uint32_t st
     }
 }
 
+/* 0.16.42: the native port carries the fast HLE handlers from x86_hle.h but
+ * never installed the 0F 3F <id> opcodes on the guest functions the browser
+ * port patched (tmnf-wasm hle_fast.js). Without them libvorbis _mdct_backward
+ * (music decoding), memcpy/memmove/memset and the geometry/math leaf functions
+ * ran as emulated x86: the music decoder spent a large instruction burst every
+ * second (the visible stutter) and file/texture loading was slow.
+ *
+ * Each patch replaces the function entry with jmp -> stub in 0x01911000. The
+ * stub runs the HLE opcode and, when the handler declines (invalid pointer),
+ * executes the displaced prologue bytes and jumps back, so the original x86
+ * function still runs. Prologue signatures are checked before patching. */
+#define TMNF_HLE_TRAMP_BASE 0x01911000u
+#define TMNF_HLE_TRAMP_END  0x01920000u
+
+typedef struct {
+    uint32_t va;        /* preferred VA (image base 0x400000) */
+    uint32_t sig0;      /* first 4 prologue bytes */
+    uint32_t sig1;      /* next 4 prologue bytes */
+    uint8_t id;         /* 0F 3F <id> handler in x86_hle.h */
+    uint8_t displace;   /* whole prologue instructions replaced by the jmp */
+} TmnfFastHleSite;
+
+static const TmnfFastHleSite kFastHleSites[] = {
+    { 0x0090d6e0u, 0x57565553u, 0x14247c8bu, 1u, 8u },  /* CClassicCrypto_BlowFish::DoBlock */
+    { 0x00a071c0u, 0x5c8b5351u, 0x038b0c24u, 2u, 6u },  /* libvorbis _mdct_backward */
+    { 0x0040c730u, 0x57ec8b55u, 0x0c758b56u, 3u, 5u },  /* _memcpy */
+    { 0x0040a8c0u, 0x57ec8b55u, 0x0c758b56u, 3u, 5u },  /* _memmove */
+    { 0x0040af70u, 0x0c24548bu, 0x04244c8bu, 4u, 8u },  /* _memset */
+    { 0x00913f00u, 0x08244c8bu, 0x0375c985u, 5u, 6u },  /* zlib _crc32 */
+    { 0x00913f20u, 0x0084ec81u, 0x03a80000u, 14u, 6u }, /* _md5_process */
+    { 0x00537530u, 0x0424548bu, 0xd80842d9u, 42u, 7u }, /* GmBoxAligned::TestInter */
+    { 0x0052c600u, 0x0424448bu, 0x548b00d9u, 43u, 6u }, /* GmBoxAligned::SetMinMax */
+    { 0x008e2750u, 0x8b24ec83u, 0xd9282454u, 44u, 7u }, /* GmIso4::SetMult */
+    { 0x004574a0u, 0x0824548bu, 0x0424448bu, 45u, 8u }, /* GmVec3::SetMult */
+    { 0x008e5c00u, 0x245c8b53u, 0x8b57560cu, 47u, 5u }, /* GmVec4::SetMult */
+    { 0x0045bc60u, 0x8b0cec83u, 0x04518b01u, 48u, 5u }, /* GmVec3::Mult */
+    { 0x009778f0u, 0x00d0ec81u, 0x05d90000u, 66u, 6u }, /* CLoadGeomDynaSpriteGen::LoadSprite */
+    { 0x008e2640u, 0x5608ec83u, 0x247c8b57u, 67u, 5u }, /* GmIso4::NUScaleSetInverse */
+    { 0x008dfe20u, 0x8320ec83u, 0x13740039u, 68u, 6u }, /* GmFrustum::TestInter */
+    { 0x008f4650u, 0x5648ec83u, 0x4c8bf18bu, 69u, 6u }, /* GmFrustumLocated::TestInter */
+    { 0x0095ab10u, 0x24748b56u, 0x7e8d5708u, 71u, 5u }, /* CVisionViewportDx9::ComputeDriverWorldMatrix */
+    { 0x008e5230u, 0x0824448bu, 0x0424548bu, 72u, 8u }, /* GmBoxAligned::SetMult */
+    { 0x008e5610u, 0xec83eed9u, 0x0c51d824u, 73u, 5u }, /* GmBoxAligned::Include */
+};
+
+static int core_fast_hle_patch_site(uint8_t *memory, uint32_t memory_size,
+                                    uint32_t va, const TmnfFastHleSite *site,
+                                    uint32_t *tramp_used) {
+    if (va < 0x1000u || va + 8u > memory_size) return 0;
+    uint32_t sig0 = (uint32_t)memory[va] | ((uint32_t)memory[va + 1u] << 8) |
+                    ((uint32_t)memory[va + 2u] << 16) | ((uint32_t)memory[va + 3u] << 24);
+    uint32_t sig1 = (uint32_t)memory[va + 4u] | ((uint32_t)memory[va + 5u] << 8) |
+                    ((uint32_t)memory[va + 6u] << 16) | ((uint32_t)memory[va + 7u] << 24);
+    if (sig0 != site->sig0 || sig1 != site->sig1) return 0;
+    uint32_t displace = site->displace;
+    if (displace < 5u || va + displace > memory_size) return 0;
+    uint32_t stub = TMNF_HLE_TRAMP_BASE + *tramp_used;
+    uint32_t stub_len = 3u + displace + 5u;
+    if (stub_len > 32u || stub + 32u > TMNF_HLE_TRAMP_END || stub + 32u > memory_size) return 0;
+    uint8_t *s = memory + stub;
+    s[0] = 0x0Fu;
+    s[1] = 0x3Fu;
+    s[2] = site->id;
+    memcpy(s + 3u, memory + va, displace);
+    uint32_t back = va + displace;
+    uint32_t jmp_at = stub + 3u + displace;
+    s[3u + displace] = 0xE9u;
+    int32_t back_rel = (int32_t)(back - (jmp_at + 5u));
+    s[4u + displace] = (uint8_t)(back_rel);
+    s[5u + displace] = (uint8_t)(back_rel >> 8);
+    s[6u + displace] = (uint8_t)(back_rel >> 16);
+    s[7u + displace] = (uint8_t)(back_rel >> 24);
+    uint8_t *p = memory + va;
+    int32_t rel = (int32_t)(stub - (va + 5u));
+    p[0] = 0xE9u;
+    p[1] = (uint8_t)(rel);
+    p[2] = (uint8_t)(rel >> 8);
+    p[3] = (uint8_t)(rel >> 16);
+    p[4] = (uint8_t)(rel >> 24);
+    for (uint32_t i = 5u; i < displace; i++) p[i] = 0x90u;
+    *tramp_used += 32u;
+    return 1;
+}
+
+static int core_install_fast_hle(uint8_t *memory, uint32_t memory_size, uint32_t image_base) {
+    if (!memory || memory_size == 0u) return 0;
+    uint32_t delta = image_base - 0x400000u;
+    uint32_t tramp_used = 0u;
+    int patched = 0;
+    size_t count = sizeof(kFastHleSites) / sizeof(kFastHleSites[0]);
+    for (size_t i = 0u; i < count; i++) {
+        uint32_t va = kFastHleSites[i].va + delta;
+        if (core_fast_hle_patch_site(memory, memory_size, va, &kFastHleSites[i], &tramp_used)) {
+            patched++;
+        }
+    }
+    return patched;
+}
+
 static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t size,
                                                   uint32_t force_base,
                                                   const char *game_root,
@@ -631,6 +730,14 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
 
     tmnf_win32_set_image_base(info.image_base);
     tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
+
+    int fast_hle_sites = core_install_fast_hle(memory, memory_size, info.image_base);
+    if (!synthetic) {
+        startup_log_append("[game] fast HLE: %d/%zu prologue patches installed (tramp=0x%08X)\n",
+                           fast_hle_sites,
+                           sizeof(kFastHleSites) / sizeof(kFastHleSites[0]),
+                           (unsigned)TMNF_HLE_TRAMP_BASE);
+    }
 
     TmnfCoreCallbacks callbacks;
     memset(&callbacks, 0, sizeof(callbacks));
