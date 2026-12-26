@@ -111,10 +111,25 @@ struct GameTopBar: View {
     private func menuButton(side: CGFloat) -> some View {
         Menu {
             Button {
+                inputModel.cursorMode.toggle()
+                if inputModel.cursorMode {
+                    inputModel.closeKeyboard()
+                }
+            } label: {
+                Label(inputModel.cursorMode ? "Cursor mode on" : "Cursor",
+                      systemImage: "cursorarrow")
+            }
+            Button {
                 inputModel.toggleKeyboard()
             } label: {
-                Label(inputModel.keyboardOpen ? "Close keyboard" : "Keyboard",
+                Label(inputModel.keyboardOpen ? "Close keyboard" : "Type",
                       systemImage: "keyboard")
+            }
+            Button {
+                inputModel.toggleControls()
+            } label: {
+                Label(inputModel.controlsHidden ? "Show controls" : "Hide controls",
+                      systemImage: inputModel.controlsHidden ? "eye" : "eye.slash")
             }
             Button {
                 inputModel.setEditing(true)

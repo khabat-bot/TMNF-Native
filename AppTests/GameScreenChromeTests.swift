@@ -26,10 +26,23 @@ final class GameScreenChromeTests: XCTestCase {
 
     func testEverySecondaryActionLivesInTheMenu() {
         let expected: Set<GamePlayChrome.MenuAction> = [
+            .cursorMode, .typeKeyboard, .hideControls,
             .editControls, .frameRate, .gameFiles, .steam,
             .log, .diagnostics, .sound, .toggleTopBar
         ]
         XCTAssertEqual(Set(GamePlayChrome.menuActions), expected)
+    }
+
+    // 0.16.27: no fixed bottom input bar; Cursor, Type and Hide live in the Menu.
+    func testNoBottomBarAndMenuHasCursorTypeAndHide() {
+        XCTAssertFalse(GamePlayChrome.bottomInputBarVisible)
+        XCTAssertTrue(GamePlayChrome.menuActions.contains(.cursorMode))
+        XCTAssertTrue(GamePlayChrome.menuActions.contains(.typeKeyboard))
+        XCTAssertTrue(GamePlayChrome.menuActions.contains(.hideControls))
+        XCTAssertEqual(GamePlayChrome.inputMenuTitles(controlsHidden: false),
+                       ["Cursor", "Type", "Hide controls"])
+        XCTAssertEqual(GamePlayChrome.inputMenuTitles(controlsHidden: true),
+                       ["Cursor", "Type", "Show controls"])
     }
 
     @MainActor
