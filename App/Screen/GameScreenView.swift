@@ -74,7 +74,7 @@ struct GameOverlayView: View {
                 if inputModel.showsControlPad {
                     ControlPadRepresentable(model: inputModel, router: model.router)
                 }
-                if inputModel.keyboardOpen {
+                if inputModel.showsKeyboardPanel {
                     Color.black.opacity(0.001)
                         .contentShape(Rectangle())
                         .onTapGesture { inputModel.closeKeyboard() }
@@ -84,7 +84,7 @@ struct GameOverlayView: View {
                 GameTopBar(model: model, inputModel: inputModel, chrome: chrome)
             }
             .overlay(alignment: .top) {
-                if inputModel.keyboardOpen {
+                if inputModel.showsKeyboardPanel {
                     OnScreenKeyboardPanel(
                         text: $inputModel.keyboardText,
                         router: model.router,
