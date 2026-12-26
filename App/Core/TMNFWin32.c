@@ -2544,9 +2544,9 @@ DX_IMPL_FN(D3DXCreateTextureFromFileW, 3)
 DX_IMPL_FN(D3DXCreateTextureFromFileExA, 14)
 DX_IMPL_FN(D3DXCreateTextureFromFileExW, 14)
 DX_IMPL_FN(D3DXLoadSurfaceFromMemory, 10)
-DX_IMPL_FN(D3DXLoadSurfaceFromFileInMemory, 8)
-DX_IMPL_FN(D3DXLoadSurfaceFromFileA, 7)
-DX_IMPL_FN(D3DXLoadSurfaceFromFileW, 7)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileInMemory, 9)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileA, 8)
+DX_IMPL_FN(D3DXLoadSurfaceFromFileW, 8)
 DX_IMPL_FN(D3DXLoadSurfaceFromSurface, 8)
 DX_IMPL_FN(D3DXSaveSurfaceToFileInMemory, 5)
 DX_IMPL_FN(D3DXSaveSurfaceToFileA, 5)
@@ -6736,9 +6736,9 @@ static const Win32Def g_defs[] = {
     DX_FN("D3DXCreateTextureFromFileExA", 14, win_d3dx_real_D3DXCreateTextureFromFileExA),
     DX_FN("D3DXCreateTextureFromFileExW", 14, win_d3dx_real_D3DXCreateTextureFromFileExW),
     DX_FN("D3DXLoadSurfaceFromMemory", 10, win_d3dx_real_D3DXLoadSurfaceFromMemory),
-    DX_FN("D3DXLoadSurfaceFromFileInMemory", 8, win_d3dx_real_D3DXLoadSurfaceFromFileInMemory),
-    DX_FN("D3DXLoadSurfaceFromFileA", 7, win_d3dx_real_D3DXLoadSurfaceFromFileA),
-    DX_FN("D3DXLoadSurfaceFromFileW", 7, win_d3dx_real_D3DXLoadSurfaceFromFileW),
+    DX_FN("D3DXLoadSurfaceFromFileInMemory", 9, win_d3dx_real_D3DXLoadSurfaceFromFileInMemory),
+    DX_FN("D3DXLoadSurfaceFromFileA", 8, win_d3dx_real_D3DXLoadSurfaceFromFileA),
+    DX_FN("D3DXLoadSurfaceFromFileW", 8, win_d3dx_real_D3DXLoadSurfaceFromFileW),
     DX_FN("D3DXLoadSurfaceFromSurface", 8, win_d3dx_real_D3DXLoadSurfaceFromSurface),
     DX_FN("D3DXSaveSurfaceToFileInMemory", 5, win_d3dx_real_D3DXSaveSurfaceToFileInMemory),
     DX_FN("D3DXSaveSurfaceToFileA", 5, win_d3dx_real_D3DXSaveSurfaceToFileA),
@@ -9776,6 +9776,7 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     uint32_t th_texex = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCreateTextureFromFileExA");
     uint32_t th_filter = tmnf_win32_register_import("d3dx9_30.dll", "D3DXFilterTexture");
     uint32_t th_surfmem = tmnf_win32_register_import("d3dx9_30.dll", "D3DXLoadSurfaceFromMemory");
+    uint32_t th_surffilemem = tmnf_win32_register_import("d3dx9_30.dll", "D3DXLoadSurfaceFromFileInMemory");
     uint32_t th_vecproj = tmnf_win32_register_import("d3dx9_30.dll", "D3DXVec3Project");
     uint32_t th_assemble = tmnf_win32_register_import("d3dx9_30.dll", "D3DXAssembleShader");
     uint32_t th_font = tmnf_win32_register_import("d3dx9_30.dll", "D3DXCreateFontA");
@@ -9808,6 +9809,8 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     uint32_t filter_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_surfmem, args, 10);
     uint32_t surfmem_esp = c.gpr[REG_ESP];
+    (void)win_self_call(&c, th_surffilemem, args, 9);
+    uint32_t surffilemem_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_vecproj, args, 6);
     uint32_t vecproj_esp = c.gpr[REG_ESP];
     (void)win_self_call(&c, th_assemble, args, 7);
@@ -9818,6 +9821,7 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     uint32_t u_esp = c.gpr[REG_ESP];
     int arg_counts_ok = (filter_esp == 0x00100000u + 5u * 4u &&
                          surfmem_esp == 0x00100000u + 11u * 4u &&
+                         surffilemem_esp == 0x00100000u + 10u * 4u &&
                          vecproj_esp == 0x00100000u + 7u * 4u &&
                          assemble_esp == 0x00100000u + 8u * 4u &&
                          font_esp == 0x00100000u + 13u * 4u) ? 1 : 0;
@@ -9830,6 +9834,7 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
                     tex_esp == 0x00100000u + 15u * 4u &&
                     filter_esp == 0x00100000u + 5u * 4u &&
                     surfmem_esp == 0x00100000u + 11u * 4u &&
+                    surffilemem_esp == 0x00100000u + 10u * 4u &&
                     vecproj_esp == 0x00100000u + 7u * 4u &&
                     assemble_esp == 0x00100000u + 8u * 4u &&
                     font_esp == 0x00100000u + 13u * 4u &&
@@ -9843,11 +9848,11 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
         snprintf(log, log_cap,
                  "D3DX self-test %s: D3DXCheckVersion(32,30)=0x%08X esp=0x%X (32,29)=0x%08X esp=0x%X "
                  "vs=\"%s\" esp=0x%X ps=\"%s\" esp=0x%X driver=%u esp=0x%X matrix_esp=0x%X "
-                 "tex_ex_esp=0x%X filter_esp=0x%X surfmem_esp=0x%X vecproj_esp=0x%X "
+                 "tex_ex_esp=0x%X filter_esp=0x%X surfmem_esp=0x%X surffilemem_esp=0x%X vecproj_esp=0x%X "
                  "assemble_esp=0x%X font_esp=0x%X unknown_esp=0x%X stack_ok=%d arg_counts=%d",
                  pass ? "PASS" : "FAIL", check_ok, check_ok_esp, check_bad, check_bad_esp,
                  vs, vs_esp, ps, ps_esp, driver_level, driver_esp, m_esp, tex_esp,
-                 filter_esp, surfmem_esp, vecproj_esp, assemble_esp, font_esp, u_esp,
+                 filter_esp, surfmem_esp, surffilemem_esp, vecproj_esp, assemble_esp, font_esp, u_esp,
                  stack_ok, arg_counts_ok);
     }
     tmnf_win32_reset(NULL);
