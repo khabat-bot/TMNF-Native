@@ -1303,20 +1303,89 @@ static int win_get_cp_info(CpuState *c) {
     gzero(p, 20u); gw32(p, 1u); gw8(p + 4u, '?');
     return win_ret(c, 2u, 1u);
 }
-static int win_locale_info_a(CpuState *c) {
-    uint32_t buf = arg(c, 2), cap = arg(c, 3);
-    const char *val = "en-US";
-    if (cap == 0u) return win_ret(c, 4u, (uint32_t)strlen(val) + 1u);
-    guest_write_cstr(buf, val, cap);
-    return win_ret(c, 4u, (uint32_t)strlen(val) + 1u);
+/* 0.16.29: the game asks Windows for its locale strings when it creates the
+ * local profile and picks the country flag avatar (Skins\Avatars\Flags\
+ * <ISO 3166-1 alpha-3>.dds, for example USA.dds). Every LCTYPE returned
+ * "en-US" before, so the flag lookup failed and CGameAvatar::GetName ran on
+ * a null avatar. Return the real en-US values for the common LCTYPEs. */
+static int g_locale_info_logs = 0;
+static const char *win_locale_en_us(uint32_t lctype) {
+    static const char *const day_names[7] = {
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+    };
+    static const char *const abbrev_day_names[7] = {
+        "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
+    };
+    static const char *const month_names[12] = {
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+    };
+    static const char *const abbrev_month_names[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    lctype &= ~(0x20000000u | 0x40000000u | 0x80000000u);
+    if (lctype >= 0x2Au && lctype < 0x2Au + 7u) return day_names[lctype - 0x2Au];
+    if (lctype >= 0x31u && lctype < 0x31u + 7u) return abbrev_day_names[lctype - 0x31u];
+    if (lctype >= 0x38u && lctype < 0x38u + 12u) return month_names[lctype - 0x38u];
+    if (lctype >= 0x44u && lctype < 0x44u + 12u) return abbrev_month_names[lctype - 0x44u];
+    switch (lctype) {
+        case 0x0001u: return "0409"; /* LOCALE_ILANGUAGE */
+        case 0x0002u: return "English (United States)"; /* LOCALE_SLANGUAGE */
+        case 0x0003u: return "ENU"; /* LOCALE_SABBREVLANGNAME */
+        case 0x0004u: return "English"; /* LOCALE_SNATIVELANGNAME */
+        case 0x0005u: return "1"; /* LOCALE_ICOUNTRY */
+        case 0x0006u: return "United States"; /* LOCALE_SCOUNTRY */
+        case 0x0007u: return "USA"; /* LOCALE_SABBREVCTRYNAME */
+        case 0x0008u: return "United States"; /* LOCALE_SNATIVECTRYNAME */
+        case 0x0009u: return "0409"; /* LOCALE_IDEFAULTLANGUAGE */
+        case 0x000Au: return "1"; /* LOCALE_IDEFAULTCOUNTRY */
+        case 0x000Bu: return "437"; /* LOCALE_IDEFAULTCODEPAGE */
+        case 0x000Cu: return ","; /* LOCALE_SLIST */
+        case 0x000Du: return "0"; /* LOCALE_IMEASURE */
+        case 0x000Eu: return "."; /* LOCALE_SDECIMAL */
+        case 0x000Fu: return ","; /* LOCALE_STHOUSAND */
+        case 0x0010u: return "3;0"; /* LOCALE_SGROUPING */
+        case 0x0011u: return "2"; /* LOCALE_IDIGITS */
+        case 0x0012u: return "1"; /* LOCALE_ILZERO */
+        case 0x0014u: return "$"; /* LOCALE_SCURRENCY */
+        case 0x0015u: return "USD"; /* LOCALE_SINTLSYMBOL */
+        case 0x0017u: return ","; /* LOCALE_SMONDTHOUS */
+        case 0x0018u: return "."; /* LOCALE_SMONDDECIMALSEP */
+        case 0x001Fu: return "M/d/yyyy"; /* LOCALE_SSHORTDATE */
+        case 0x0020u: return "dddd, MMMM d, yyyy"; /* LOCALE_SLONGDATE */
+        case 0x0028u: return "AM"; /* LOCALE_S1159 */
+        case 0x0029u: return "PM"; /* LOCALE_S2359 */
+        case 0x0050u: return ""; /* LOCALE_SPOSITIVESIGN */
+        case 0x0051u: return "-"; /* LOCALE_SNEGATIVESIGN */
+        case 0x0059u: return "en"; /* LOCALE_SISO639LANGNAME */
+        case 0x005Au: return "US"; /* LOCALE_SISO3166CTRYNAME */
+        case 0x1001u: return "English"; /* LOCALE_SENGLANGUAGE */
+        case 0x1002u: return "United States"; /* LOCALE_SENGCOUNTRY */
+        case 0x1003u: return "h:mm:ss tt"; /* LOCALE_STIMEFORMAT */
+        case 0x1004u: return "1252"; /* LOCALE_IDEFAULTANSICODEPAGE */
+        case 0x1010u: return "1"; /* LOCALE_INEGNUMBER */
+        case 0x1011u: return "10000"; /* LOCALE_IDEFAULTMACCODEPAGE */
+        default: return "";
+    }
 }
-static int win_locale_info_w(CpuState *c) {
-    uint32_t buf = arg(c, 2), cap = arg(c, 3);
-    const char *val = "en-US";
-    if (cap == 0u) return win_ret(c, 4u, (uint32_t)strlen(val) + 1u);
-    guest_write_wstr(buf, val, cap);
-    return win_ret(c, 4u, (uint32_t)strlen(val) + 1u);
+static int win_locale_info(CpuState *c, int wide) {
+    uint32_t lcid = arg(c, 0), lctype = arg(c, 1), buf = arg(c, 2), cap = arg(c, 3);
+    (void)lcid;
+    const char *val = win_locale_en_us(lctype);
+    uint32_t needed = (uint32_t)strlen(val) + 1u;
+    if (cap == 0u) return win_ret(c, 4u, needed);
+    if (wide) guest_write_wstr(buf, val, cap);
+    else guest_write_cstr(buf, val, cap);
+    if (g_locale_info_logs < 8) {
+        g_locale_info_logs++;
+        log_append("LOCALE GetLocaleInfo%s(lctype=0x%04X) -> \"%s\"\n",
+                   wide ? "W" : "A", lctype & 0xFFFFu, val);
+    }
+    return win_ret(c, 4u, needed);
 }
+static int win_locale_info_a(CpuState *c) { return win_locale_info(c, 0); }
+static int win_locale_info_w(CpuState *c) { return win_locale_info(c, 1); }
 static int win_mb_to_wc(CpuState *c) {
     uint32_t src = arg(c, 2), cb = (uint32_t)(int32_t)arg(c, 3), dst = arg(c, 4), cch = (uint32_t)(int32_t)arg(c, 5);
     char s[512]; size_t n = 0u;
@@ -2721,10 +2790,11 @@ static int win_get_private_profile_string_a(CpuState *c) {
     guest_cstr(arg(c, 2), def, sizeof(def));
     guest_cstr(arg(c, 5), file, sizeof(file));
     char val[512]; snprintf(val, sizeof(val), "%s", def);
+    char top_val[512]; int have_top = 0;
     char host[1024]; resolve_game_path(file, host, sizeof(host));
     FILE *fp = fopen(host, "rb");
     if (fp) {
-        char line[512]; int in_sec = 0;
+        char line[512]; int in_sec = 0; int seen_section = 0; int found = 0;
         while (fgets(line, sizeof(line), fp)) {
             char *s = line;
             while (*s == ' ' || *s == '\t') s++;
@@ -2733,20 +2803,22 @@ static int win_get_private_profile_string_a(CpuState *c) {
             if (!*s || *s == ';') continue;
             if (*s == '[' && n > 1 && s[n - 1] == ']') {
                 s[n - 1] = 0;
+                seen_section = 1;
                 in_sec = (strcasecmp(s + 1, sec) == 0);
                 continue;
             }
-            if (in_sec) {
-                char *eq = strchr(s, '=');
-                if (eq) {
-                    *eq = 0;
-                    char *k = s; size_t kn = strlen(k);
-                    while (kn > 0 && (k[kn - 1] == ' ' || k[kn - 1] == '\t')) k[--kn] = 0;
-                    char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
-                    if (strcasecmp(k, key) == 0) { snprintf(val, sizeof(val), "%s", v); break; }
-                }
-            }
+            char *eq = strchr(s, '=');
+            if (!eq) continue;
+            *eq = 0;
+            char *k = s; size_t kn = strlen(k);
+            while (kn > 0 && (k[kn - 1] == ' ' || k[kn - 1] == '\t')) k[--kn] = 0;
+            char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+            if (strcasecmp(k, key) != 0) continue;
+            /* 0.16.29: Nadeo.ini has top-level keys with no [section] header. */
+            if (in_sec || sec[0] == '\0') { snprintf(val, sizeof(val), "%s", v); found = 1; break; }
+            if (!seen_section && !have_top) { snprintf(top_val, sizeof(top_val), "%s", v); have_top = 1; }
         }
+        if (!found && have_top) snprintf(val, sizeof(val), "%s", top_val);
         fclose(fp);
     }
     guest_write_cstr(arg(c, 3), val, arg(c, 4));
@@ -3492,12 +3564,33 @@ static int win_event_write(CpuState *c) { return win_ret(c, 4u, 0u); }
 static int win_event_unregister(CpuState *c) { return win_ret(c, 1u, 0u); }
 
 /* SHELL32 / SHFOLDER */
+/* 0.16.29: return the right folder for each CSIDL. The TMNF user data root
+ * lives under Documents (CGameCtnApp::GetWritableDir), so CSIDL_PERSONAL must
+ * be C:\Users\Player\Documents; returning AppData\Roaming for every CSIDL
+ * made the game look for its profile and avatar folders in the wrong place. */
+static const char *win_shell_folder_path(uint32_t csidl) {
+    switch (csidl & 0xFFu) {
+        case 0x05u: case 0x0Cu: return "C:\\Users\\Player\\Documents"; /* PERSONAL/MYDOCUMENTS */
+        case 0x1Au: return "C:\\Users\\Player\\AppData\\Roaming"; /* APPDATA */
+        case 0x1Cu: return "C:\\Users\\Player\\AppData\\Local"; /* LOCAL_APPDATA */
+        case 0x28u: return "C:\\Users\\Player"; /* PROFILE */
+        case 0x23u: return "C:\\ProgramData"; /* COMMON_APPDATA */
+        case 0x24u: return "C:\\Windows"; /* WINDOWS */
+        case 0x25u: return "C:\\Windows\\System32"; /* SYSTEM */
+        case 0x26u: return "C:\\Program Files"; /* PROGRAM_FILES */
+        case 0x27u: return "C:\\Users\\Player\\Pictures"; /* MYPICTURES */
+        case 0x10u: return "C:\\Users\\Player\\Desktop"; /* DESKTOPDIRECTORY */
+        case 0x15u: return "C:\\Users\\Player\\AppData\\Roaming\\Microsoft\\Windows\\Templates";
+        case 0x2Eu: return "C:\\Users\\Public\\Documents"; /* COMMON_DOCUMENTS */
+        default: return "C:\\Users\\Player\\AppData\\Roaming";
+    }
+}
 static int win_sh_get_folder_path_w(CpuState *c) {
-    guest_write_wstr(arg(c, 4), "C:\\Users\\Player\\AppData\\Roaming", 260u);
+    guest_write_wstr(arg(c, 4), win_shell_folder_path(arg(c, 1)), 260u);
     return win_ret(c, 5u, 0u);
 }
 static int win_sh_get_folder_path_a(CpuState *c) {
-    guest_write_cstr(arg(c, 4), "C:\\Users\\Player\\AppData\\Roaming", 260u);
+    guest_write_cstr(arg(c, 4), win_shell_folder_path(arg(c, 1)), 260u);
     return win_ret(c, 5u, 0u);
 }
 static int win_command_line_to_argv_w(CpuState *c) {
@@ -4480,9 +4573,9 @@ static int win_wsa_connect(CpuState *c) {
                    ip & 0xFFu, (unsigned)port);
         return win_ret(c, 3u, 0u);
     }
-    /* Offline: fail immediately with a clean connection-refused result. */
-    g_wsa_last_error = WS2_WSAECONNREFUSED;
-    log_append("WS2_32 connect(s=0x%08X, tcp %u.%u.%u.%u:%u) -> SOCKET_ERROR (WSAECONNREFUSED 10061, nargs=3)\n",
+    /* Offline: fail immediately with a clean no-route result. */
+    g_wsa_last_error = WS2_WSAENETUNREACH;
+    log_append("WS2_32 connect(s=0x%08X, tcp %u.%u.%u.%u:%u) -> SOCKET_ERROR (WSAENETUNREACH 10051, nargs=3)\n",
                s->handle, (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu,
                ip & 0xFFu, (unsigned)port);
     return win_ret(c, 3u, WS2_SOCKET_ERROR);
@@ -4605,12 +4698,24 @@ static int win_wsa_select(CpuState *c) {
     }
     return win_ret(c, 5u, 0u);
 }
+static int ws2_host_is_local(const char *name) {
+    if (!name || !name[0]) return 1;
+    return strcasecmp(name, "localhost") == 0 || strcasecmp(name, "tmnf") == 0 ||
+           strcasecmp(name, "tmnf-wasm") == 0 || strcmp(name, "127.0.0.1") == 0;
+}
 static int win_wsa_gethostbyname(CpuState *c) {
     uint32_t p = arg(c, 0);
     char name[256];
     name[0] = '\0';
     if (p && gw_valid(p, 1u)) guest_cstr(p, name, sizeof(name));
     if (!name[0]) snprintf(name, sizeof(name), "tmnf");
+    /* 0.16.29: offline DNS resolves only the phone itself. Answering 127.0.0.1
+     * for every name let the game think nadeo.com was reachable. */
+    if (!ws2_host_is_local(name)) {
+        g_wsa_last_error = WS2_WSAHOST_NOT_FOUND;
+        log_append("WS2_32 gethostbyname(\"%s\") -> NULL (offline, WSAHOST_NOT_FOUND 11001, nargs=1)\n", name);
+        return win_ret(c, 1u, 0u);
+    }
     uint32_t he = ws2_hostent(name, WIN32_WS2_LOCAL_IP);
     if (!he) {
         g_wsa_last_error = WS2_WSAHOST_NOT_FOUND;
@@ -5119,9 +5224,14 @@ static int wininet_get_connected_state_ex_w(CpuState *c) {
 static int wininet_attempt_connect(CpuState *c) {
     uint32_t reserved = arg(c, 0);
     wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    log_append("WININET InternetAttemptConnect(reserved=0x%X) -> 1 (no connection, err=%u)\n",
+    log_append("WININET InternetAttemptConnect(reserved=0x%X) -> %u (ERROR_INTERNET_CANNOT_CONNECT, nargs=1)\n",
                reserved, WININET_ERROR_CANNOT_CONNECT);
-    return win_ret(c, 1u, 1u);
+    return win_ret(c, 1u, WININET_ERROR_CANNOT_CONNECT);
+}
+static int wininet_log_budget(uint32_t *counter) {
+    if (*counter >= 4u) return 0;
+    (*counter)++;
+    return 1;
 }
 static int wininet_open_a(CpuState *c) {
     char agent[128];
@@ -5168,6 +5278,97 @@ static int wininet_close_handle(CpuState *c) {
     wininet_set_last_error(0u);
     log_append("WININET InternetCloseHandle(0x%08X) -> TRUE (nargs=1)\n", h);
     return win_ret(c, 1u, 1u);
+}
+/* 0.16.29: every offline WinINet call answers the same way: NULL/FALSE with
+ * ERROR_INTERNET_CANNOT_CONNECT (12029) in the TEB last-error slot, so the
+ * game never mistakes the phone for an online machine. */
+static int wininet_connect_common(CpuState *c, int wide) {
+    char host[256];
+    host[0] = '\0';
+    if (arg(c, 1)) {
+        if (wide) guest_wstr(arg(c, 1), host, sizeof(host));
+        else guest_cstr(arg(c, 1), host, sizeof(host));
+    }
+    uint32_t port = arg(c, 2) & 0xFFFFu;
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET InternetConnect%s(server=\"%s\", port=%u) -> NULL (no connection, err=%u, nargs=8)\n",
+                   wide ? "W" : "A", host, port, WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 8u, 0u);
+}
+static int wininet_connect_a(CpuState *c) { return wininet_connect_common(c, 0); }
+static int wininet_connect_w(CpuState *c) { return wininet_connect_common(c, 1); }
+static int wininet_http_open_request_common(CpuState *c, int wide) {
+    char verb[32], object[256];
+    verb[0] = '\0';
+    object[0] = '\0';
+    if (arg(c, 1)) {
+        if (wide) guest_wstr(arg(c, 1), verb, sizeof(verb));
+        else guest_cstr(arg(c, 1), verb, sizeof(verb));
+    }
+    if (arg(c, 2)) {
+        if (wide) guest_wstr(arg(c, 2), object, sizeof(object));
+        else guest_cstr(arg(c, 2), object, sizeof(object));
+    }
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET HttpOpenRequest%s(verb=\"%s\", object=\"%s\") -> NULL (no connection, err=%u, nargs=8)\n",
+                   wide ? "W" : "A", verb, object, WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 8u, 0u);
+}
+static int wininet_http_open_request_a(CpuState *c) { return wininet_http_open_request_common(c, 0); }
+static int wininet_http_open_request_w(CpuState *c) { return wininet_http_open_request_common(c, 1); }
+static int wininet_http_send_request_common(CpuState *c, int wide) {
+    (void)wide;
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET HttpSendRequest%s(handle=0x%08X) -> FALSE (no connection, err=%u, nargs=5)\n",
+                   wide ? "W" : "A", arg(c, 0), WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 5u, 0u);
+}
+static int wininet_http_send_request_a(CpuState *c) { return wininet_http_send_request_common(c, 0); }
+static int wininet_http_send_request_w(CpuState *c) { return wininet_http_send_request_common(c, 1); }
+static int wininet_http_query_info_common(CpuState *c, int wide) {
+    (void)wide;
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET HttpQueryInfo%s(handle=0x%08X, level=%u) -> FALSE (no connection, err=%u, nargs=5)\n",
+                   wide ? "W" : "A", arg(c, 0), arg(c, 1), WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 5u, 0u);
+}
+static int wininet_http_query_info_a(CpuState *c) { return wininet_http_query_info_common(c, 0); }
+static int wininet_http_query_info_w(CpuState *c) { return wininet_http_query_info_common(c, 1); }
+static int wininet_query_data_available(CpuState *c) {
+    uint32_t out = arg(c, 1);
+    if (out && gw_valid(out, 4u)) gw32(out, 0u);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    static uint32_t logs = 0;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET InternetQueryDataAvailable(handle=0x%08X) -> FALSE (no connection, err=%u, nargs=4)\n",
+                   arg(c, 0), WININET_ERROR_CANNOT_CONNECT);
+    }
+    return win_ret(c, 4u, 0u);
+}
+static int wininet_read_file_ex_common(CpuState *c, int wide) {
+    (void)wide;
+    uint32_t buffers = arg(c, 1);
+    if (buffers && gw_valid(buffers, 40u)) gw32(buffers + 24u, 0u);
+    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+    return win_ret(c, 4u, 0u);
+}
+static int wininet_read_file_ex_a(CpuState *c) { return wininet_read_file_ex_common(c, 0); }
+static int wininet_read_file_ex_w(CpuState *c) { return wininet_read_file_ex_common(c, 1); }
+static int wininet_set_status_callback(CpuState *c) {
+    wininet_set_last_error(0u);
+    return win_ret(c, 2u, 0u);
 }
 static int wininet_read_file(CpuState *c) {
     uint32_t h = arg(c, 0), buf = arg(c, 1), want = arg(c, 2), out_read = arg(c, 3);
@@ -6010,18 +6211,18 @@ static const Win32Def g_defs[] = {
     WI_FN("InternetQueryOptionW", 4, wininet_query_option_a),
     WI_FN("InternetSetOptionA", 4, wininet_set_option_a),
     WI_FN("InternetSetOptionW", 4, wininet_set_option_a),
-    WI_SIMPLE("InternetQueryDataAvailable", 4, 0u),
-    WI_SIMPLE("InternetSetStatusCallback", 2, 0u),
-    WI_SIMPLE("InternetConnectA", 8, 0u),
-    WI_SIMPLE("InternetConnectW", 8, 0u),
-    WI_SIMPLE("HttpOpenRequestA", 8, 0u),
-    WI_SIMPLE("HttpOpenRequestW", 8, 0u),
-    WI_SIMPLE("HttpSendRequestA", 5, 0u),
-    WI_SIMPLE("HttpSendRequestW", 5, 0u),
-    WI_SIMPLE("HttpQueryInfoA", 5, 0u),
-    WI_SIMPLE("HttpQueryInfoW", 5, 0u),
-    WI_SIMPLE("InternetReadFileExA", 4, 0u),
-    WI_SIMPLE("InternetReadFileExW", 4, 0u),
+    WI_FN("InternetQueryDataAvailable", 4, wininet_query_data_available),
+    WI_FN("InternetSetStatusCallback", 2, wininet_set_status_callback),
+    WI_FN("InternetConnectA", 8, wininet_connect_a),
+    WI_FN("InternetConnectW", 8, wininet_connect_w),
+    WI_FN("HttpOpenRequestA", 8, wininet_http_open_request_a),
+    WI_FN("HttpOpenRequestW", 8, wininet_http_open_request_w),
+    WI_FN("HttpSendRequestA", 5, wininet_http_send_request_a),
+    WI_FN("HttpSendRequestW", 5, wininet_http_send_request_w),
+    WI_FN("HttpQueryInfoA", 5, wininet_http_query_info_a),
+    WI_FN("HttpQueryInfoW", 5, wininet_http_query_info_w),
+    WI_FN("InternetReadFileExA", 4, wininet_read_file_ex_a),
+    WI_FN("InternetReadFileExW", 4, wininet_read_file_ex_w),
     WI_SIMPLE("InternetSetFilePointer", 5, 0u),
     WI_SIMPLE("InternetWriteFile", 4, 0u),
     WI_SIMPLE("InternetFindNextFileA", 2, 0u),
@@ -7129,6 +7330,7 @@ void tmnf_win32_reset(const char *game_root) {
     memset(g_gpa_counts, 0, sizeof(g_gpa_counts));
     memset(g_gpa_eips, 0, sizeof(g_gpa_eips));
     memset(g_name_addr_logged, 0, sizeof(g_name_addr_logged));
+    g_locale_info_logs = 0;
     g_pointer_cookie = (uint32_t)(now_ms() * 1000.0) ^ 0x9E3779B9u;
     if (g_pointer_cookie == 0u) g_pointer_cookie = 0x6D2B79F5u;
     memset(g_missing_names, 0, sizeof(g_missing_names));
@@ -8521,6 +8723,7 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     uint32_t th_listen = tmnf_win32_register_import("WS2_32.dll", "#13");
     uint32_t th_accept = tmnf_win32_register_import("WS2_32.dll", "#1");
     uint32_t th_close = tmnf_win32_register_import("WS2_32.dll", "#3");
+    uint32_t th_connect = tmnf_win32_register_import("WS2_32.dll", "#4");
     uint32_t th_gethost = tmnf_win32_register_import("WS2_32.dll", "#52");
     uint32_t th_hostname = tmnf_win32_register_import("WS2_32.dll", "#57");
     uint32_t th_last_error = tmnf_win32_register_import("WS2_32.dll", "#111");
@@ -8592,6 +8795,23 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     }
     args[0] = sock;
     uint32_t close_ret = win_self_call(&c, th_close, args, 1);
+    /* 0.16.29: a non-local name must not resolve and a TCP connect must fail
+     * with WSAENETUNREACH, so the game sees a consistent offline phone. */
+    uint32_t pname2 = 0x00090500u;
+    guest_write_cstr(pname2, "test.nadeo.com", 64u);
+    args[0] = pname2;
+    uint32_t off_host = win_self_call(&c, th_gethost, args, 1);
+    uint32_t off_host_err = win_self_call(&c, th_last_error, NULL, 0);
+    int offline_dns_ok = (off_host == 0u && off_host_err == 11001u) ? 1 : 0;
+    args[0] = 2u; args[1] = 1u; args[2] = 0u;
+    uint32_t tcp_sock = win_self_call(&c, th_socket, args, 3);
+    args[0] = tcp_sock; args[1] = sa; args[2] = 16u;
+    uint32_t connect_ret = win_self_call(&c, th_connect, args, 3);
+    uint32_t connect_err = win_self_call(&c, th_last_error, NULL, 0);
+    int offline_connect_ok = (tcp_sock != 0u && tcp_sock != 0xFFFFFFFFu &&
+                              connect_ret == 0xFFFFFFFFu && connect_err == 10051u) ? 1 : 0;
+    args[0] = tcp_sock;
+    (void)win_self_call(&c, th_close, args, 1);
     args[0] = 0x1234u;
     uint32_t htons_ret = win_self_call(&c, th_htons, args, 1);
     args[0] = 0x12345678u;
@@ -8608,6 +8828,7 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
                 bind_ret == 0u && close_ret == 0u &&
                 listen_ret == 0u && accept_ret == 0xFFFFFFFFu && accept_err == 10035u &&
                 host_ret != 0u && hostent_ok && hostname_ok &&
+                offline_dns_ok && offline_connect_ok &&
                 htons_ret == 0x3412u &&
                 htonl_ret == 0x78563412u) ? 1 : 0;
     if (log && log_cap > 0u) {
@@ -8615,11 +8836,13 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
                  "WS2 self-test %s: WSAStartup=%u v=%04X/%04X desc=\"%s\" status=\"%s\" "
                  "maxSockets=%u maxUdp=%u vendor=%u cleared=%d WSACleanup=%u again=0x%08X "
                  "esp_ok=%d socket=0x%08X lastError=%u bind=%u close=%u gethostbyname=0x%08X "
-                 "hostent_ok=%d hostname_ok=%d htons=0x%04X htonl=0x%08X listen=%u accept=0x%08X accept_err=%u",
+                 "hostent_ok=%d hostname_ok=%d htons=0x%04X htonl=0x%08X listen=%u accept=0x%08X accept_err=%u "
+                 "offline_dns_ok=%d offline_connect_ok=%d offline_connect_err=%u",
                  pass ? "PASS" : "FAIL", startup_ret, wVersion, wHigh, desc, status,
                  maxSockets, maxUdp, vendor, cleared, cleanup_ret, cleanup_again,
                  esp_ok, sock, last_err, bind_ret, close_ret, host_ret, hostent_ok,
-                 hostname_ok, htons_ret, htonl_ret, listen_ret, accept_ret, accept_err);
+                 hostname_ok, htons_ret, htonl_ret, listen_ret, accept_ret, accept_err,
+                 offline_dns_ok, offline_connect_ok, connect_err);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -11137,6 +11360,11 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     uint32_t th_open_url = tmnf_win32_register_import("WININET.dll", "InternetOpenUrlA");
     uint32_t th_close = tmnf_win32_register_import("WININET.dll", "InternetCloseHandle");
     uint32_t th_read = tmnf_win32_register_import("WININET.dll", "InternetReadFile");
+    uint32_t th_attempt = tmnf_win32_register_import("WININET.dll", "InternetAttemptConnect");
+    uint32_t th_connect = tmnf_win32_register_import("WININET.dll", "InternetConnectA");
+    uint32_t th_http_open = tmnf_win32_register_import("WININET.dll", "HttpOpenRequestA");
+    uint32_t th_http_send = tmnf_win32_register_import("WININET.dll", "HttpSendRequestA");
+    uint32_t th_query = tmnf_win32_register_import("WININET.dll", "InternetQueryDataAvailable");
     const uint32_t url_ptr = 0x00350000u, flags_ptr = 0x00350100u, read_ptr = 0x00350104u;
     const uint32_t buf_ptr = 0x00350200u;
     t_d3dx_puts(url_ptr, "http://www.trackmania.com/");
@@ -11222,16 +11450,223 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     close_ok = (c.gpr[REG_EAX] == 1u && c.gpr[REG_ESP] == base_esp + 8u &&
                 gr32(base_esp + 8u) == 0xCAFEBABEu) ? 1 : 0;
 
+    /* 0.16.29: InternetAttemptConnect returns the Win32 error code 12029 (not
+     * 1) and every offline WinINet handle call is NULL/FALSE with 12029. */
+    int attempt_ok = 0, connect_ok = 0, httpopen_ok = 0, send_ok = 0, query_ok = 0;
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    gw32(base_esp + 4u, 0u);
+    gw32(base_esp + 8u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_attempt - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    attempt_ok = (c.gpr[REG_EAX] == 12029u && c.gpr[REG_ESP] == base_esp + 8u &&
+                  gr32(base_esp + 8u) == 0xCAFEBABEu &&
+                  gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
+    memset(a, 0, sizeof(a));
+    a[0] = handle; a[1] = url_ptr; a[2] = 80u; a[6] = 3u;
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 8; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 8u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_connect - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    connect_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 36u &&
+                  gr32(base_esp + 36u) == 0xCAFEBABEu &&
+                  gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
+    memset(a, 0, sizeof(a));
+    a[1] = url_ptr; a[2] = url_ptr;
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 8; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 8u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_http_open - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    httpopen_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 36u &&
+                   gr32(base_esp + 36u) == 0xCAFEBABEu &&
+                   gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, 0u);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_http_send - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    send_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+               gr32(base_esp + 24u) == 0xCAFEBABEu &&
+               gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
+    gw32(flags_ptr, 0xDEADBEEFu);
+    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
+    gw32(base_esp + 0u, 0x00001000u);
+    gw32(base_esp + 4u, 0u);
+    gw32(base_esp + 8u, flags_ptr);
+    gw32(base_esp + 12u, 0u);
+    gw32(base_esp + 16u, 0u);
+    gw32(base_esp + 20u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_query - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    query_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 20u &&
+                gr32(flags_ptr) == 0u && gr32(base_esp + 20u) == 0xCAFEBABEu &&
+                gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+
     int log_ok = (strstr(wlog, "WININET InternetCheckConnectionA") != NULL &&
-                  strstr(wlog, "nargs=3") != NULL) ? 1 : 0;
+                  strstr(wlog, "nargs=3") != NULL &&
+                  strstr(wlog, "InternetAttemptConnect") != NULL &&
+                  strstr(wlog, "-> 12029 (ERROR_INTERNET_CANNOT_CONNECT") != NULL) ? 1 : 0;
     int pass = (check_ok && state_ok && open_ok && openurl_ok && read_ok &&
-                close_ok && log_ok) ? 1 : 0;
+                close_ok && attempt_ok && connect_ok && httpopen_ok && send_ok &&
+                query_ok && log_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "WININET self-test %s: check3_ok=%d stack=0x%X eax=0x%X eip=0x%X canary=0x%X "
-                 "state_ok=%d open_ok=%d openurl_ok=%d read_ok=%d close_ok=%d log_ok=%d",
+                 "state_ok=%d open_ok=%d openurl_ok=%d read_ok=%d close_ok=%d "
+                 "attempt_ok=%d connect_ok=%d httpopen_ok=%d send_ok=%d query_ok=%d log_ok=%d",
                  pass ? "PASS" : "FAIL", check_ok, esp, eax, eip, canary,
-                 state_ok, open_ok, openurl_ok, read_ok, close_ok, log_ok);
+                 state_ok, open_ok, openurl_ok, read_ok, close_ok,
+                 attempt_ok, connect_ok, httpopen_ok, send_ok, query_ok, log_ok);
+    }
+    tmnf_win32_set_log(NULL, 0);
+    t_d3dx_guest_end(temp, saved_base, saved_size);
+    return pass;
+}
+
+/* 0.16.29: the local profile picks the country flag avatar from the Windows
+ * locale (Skins\Avatars\Flags\<ISO 3166-1 alpha-3>.dds). GetLocaleInfoW must
+ * return "USA" for LOCALE_SABBREVCTRYNAME, "US" for LOCALE_SISO3166CTRYNAME
+ * and "en" for LOCALE_SISO639LANGNAME, and SHGetFolderPath must return the
+ * Documents folder for CSIDL_PERSONAL so the profile and avatar folders are
+ * found. */
+int tmnf_win32_locale_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = NULL;
+    uint32_t saved_size = 0u;
+    uint8_t *temp = t_d3dx_guest_begin(&saved_base, &saved_size);
+    if (!temp) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Locale self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    uint32_t th_w = tmnf_win32_register_import("kernel32.dll", "GetLocaleInfoW");
+    uint32_t th_a = tmnf_win32_register_import("kernel32.dll", "GetLocaleInfoA");
+    uint32_t th_folder_w = tmnf_win32_register_import("shell32.dll", "SHGetFolderPathW");
+    uint32_t th_folder_a = tmnf_win32_register_import("shell32.dll", "SHGetFolderPathA");
+    const uint32_t buf_ptr = 0x00350000u, folder_ptr = 0x00350200u;
+    const uint32_t base_esp = 0x00100000u;
+    CpuState c;
+    uint32_t a[8];
+    char got[128];
+
+    /* GetLocaleInfoW(0x0400, LOCALE_SABBREVCTRYNAME, buf, 32) -> "USA", pops 4. */
+    memset(a, 0, sizeof(a));
+    a[0] = 0x0400u; a[1] = 0x07u; a[2] = buf_ptr; a[3] = 32u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 4; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 4u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(buf_ptr, got, sizeof(got));
+    int country3_ok = (c.gpr[REG_EAX] == 4u && c.gpr[REG_ESP] == base_esp + 20u &&
+                       gr32(base_esp + 20u) == 0xCAFEBABEu && strcmp(got, "USA") == 0) ? 1 : 0;
+
+    /* GetLocaleInfoW(..., LOCALE_SISO3166CTRYNAME, buf, 32) -> "US". */
+    memset(a, 0, sizeof(a));
+    a[0] = 0x0400u; a[1] = 0x5Au; a[2] = buf_ptr; a[3] = 32u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 4; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 4u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(buf_ptr, got, sizeof(got));
+    int country2_ok = (c.gpr[REG_EAX] == 3u && c.gpr[REG_ESP] == base_esp + 20u &&
+                       gr32(base_esp + 20u) == 0xCAFEBABEu && strcmp(got, "US") == 0) ? 1 : 0;
+
+    /* GetLocaleInfoW(..., LOCALE_SISO639LANGNAME, buf, 32) -> "en". */
+    a[1] = 0x59u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 4; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 4u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(buf_ptr, got, sizeof(got));
+    int lang_ok = (c.gpr[REG_EAX] == 3u && c.gpr[REG_ESP] == base_esp + 20u &&
+                   gr32(base_esp + 20u) == 0xCAFEBABEu && strcmp(got, "en") == 0) ? 1 : 0;
+
+    /* GetLocaleInfoA(..., LOCALE_SABBREVCTRYNAME, buf, 32) -> "USA". */
+    a[1] = 0x07u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 4; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 4u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_a - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_cstr(buf_ptr, got, sizeof(got));
+    int country3_a_ok = (c.gpr[REG_EAX] == 4u && c.gpr[REG_ESP] == base_esp + 20u &&
+                         gr32(base_esp + 20u) == 0xCAFEBABEu && strcmp(got, "USA") == 0) ? 1 : 0;
+
+    /* SHGetFolderPathW(0, CSIDL_PERSONAL=5, 0, 0, buf) -> Documents, pops 5. */
+    memset(a, 0, sizeof(a));
+    a[1] = 5u; a[4] = folder_ptr;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_folder_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(folder_ptr, got, sizeof(got));
+    int docs_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+                   gr32(base_esp + 24u) == 0xCAFEBABEu &&
+                   strcmp(got, "C:\\Users\\Player\\Documents") == 0) ? 1 : 0;
+
+    /* SHGetFolderPathW(0, CSIDL_APPDATA=0x1A, 0, 0, buf) -> AppData\Roaming. */
+    a[1] = 0x1Au;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_folder_w - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_wstr(folder_ptr, got, sizeof(got));
+    int appdata_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+                      gr32(base_esp + 24u) == 0xCAFEBABEu &&
+                      strcmp(got, "C:\\Users\\Player\\AppData\\Roaming") == 0) ? 1 : 0;
+
+    /* SHGetFolderPathA(0, CSIDL_PERSONAL=5, 0, 0, buf) -> Documents. */
+    a[1] = 5u;
+    gw32(base_esp + 0u, 0x00001000u);
+    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
+    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
+    memset(&c, 0, sizeof(c));
+    c.gpr[REG_ESP] = base_esp;
+    (void)tmnf_win32_thunk(NULL, &c, (th_folder_a - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    got[0] = '\0';
+    guest_cstr(folder_ptr, got, sizeof(got));
+    int docs_a_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
+                     gr32(base_esp + 24u) == 0xCAFEBABEu &&
+                     strcmp(got, "C:\\Users\\Player\\Documents") == 0) ? 1 : 0;
+
+    int pass = (country3_ok && country2_ok && lang_ok && country3_a_ok &&
+                docs_ok && appdata_ok && docs_a_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Locale self-test %s: country3_ok=%d country2_ok=%d lang_ok=%d "
+                 "country3_a_ok=%d docs_ok=%d appdata_ok=%d docs_a_ok=%d",
+                 pass ? "PASS" : "FAIL", country3_ok, country2_ok, lang_ok,
+                 country3_a_ok, docs_ok, appdata_ok, docs_a_ok);
     }
     tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);

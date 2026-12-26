@@ -19,6 +19,11 @@ final class Win32WinInetTests: XCTestCase {
         XCTAssertTrue(log.contains("openurl_ok=1"), log)
         XCTAssertTrue(log.contains("read_ok=1"), log)
         XCTAssertTrue(log.contains("close_ok=1"), log)
+        XCTAssertTrue(log.contains("attempt_ok=1"), log)
+        XCTAssertTrue(log.contains("connect_ok=1"), log)
+        XCTAssertTrue(log.contains("httpopen_ok=1"), log)
+        XCTAssertTrue(log.contains("send_ok=1"), log)
+        XCTAssertTrue(log.contains("query_ok=1"), log)
         XCTAssertTrue(log.contains("log_ok=1"), log)
     }
 }
