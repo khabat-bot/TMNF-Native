@@ -947,10 +947,31 @@ static void frame_report_log(const CpuState *c, uint32_t stop) {
     char rep[640];
     rep[0] = '\0';
     (void)tmnf_win32_heap_report(rep, sizeof(rep));
-    startup_log_append("[game] frame running long: frames=%llu presents=%u eip=0x%08X stop=%u insns=%llu heap_avail=%u hot=%s %s\n",
+    /* 0.16.34: a few code addresses from the guest stack (a crashed-scan
+     * backtrace): the sampled eip names the loop body, the stack names its
+     * callers when the frames kept return addresses. */
+    char stk[160];
+    size_t su = 0u;
+    stk[0] = '\0';
+    if (c && g_frame_image_size > 0u) {
+        uint32_t esp = c->gpr[REG_ESP];
+        int found = 0;
+        for (uint32_t i = 0u; i < 160u && found < 8; i++) {
+            uint32_t v = 0u;
+            if (!startup_guest_read32(esp + i * 4u, &v)) break;
+            if (v < g_frame_image_base) continue;
+            if (v - g_frame_image_base >= g_frame_image_size) continue;
+            int n = snprintf(stk + su, sizeof(stk) - su, "%s0x%08X", found ? "," : "", v);
+            if (n < 0 || (size_t)n >= sizeof(stk) - su) break;
+            su += (size_t)n;
+            found++;
+        }
+    }
+    if (su == 0u) snprintf(stk, sizeof(stk), "none");
+    startup_log_append("[game] frame running long: frames=%llu presents=%u eip=0x%08X stop=%u insns=%llu heap_avail=%u hot=%s stk=%s %s\n",
                        (unsigned long long)g_frame_frames, fs.present_count,
                        c ? c->eip : g_frame_last_eip, stop, (unsigned long long)insns,
-                       tmnf_win32_heap_available(), hot[0] ? hot : "none", rep);
+                       tmnf_win32_heap_available(), hot[0] ? hot : "none", stk, rep);
 }
 
 int tmnf_game_frame_start(void) {
