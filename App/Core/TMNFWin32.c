@@ -26,6 +26,10 @@
 #define WIN32_MAX_FILES 32
 #define WIN32_MAX_FINDS 8
 #define WIN32_MAX_MAPPINGS 8
+/* 0.16.40: Packs\stadium.pak is larger than the old 64 MB cap, so
+ * CreateFileMappingW fell back to a zeroed 64 KB mapping and the campaign
+ * 3D scene loaded with no geometry data. */
+#define WIN32_MAX_MAPPING_BYTES (256L * 1024L * 1024L)
 #define WIN32_MAX_MISSING 96
 #define WIN32_MAX_MODULES 32
 /* 0.16.32: the browser port reserves 0x02000000..0x06000000 for its HLE
@@ -3227,7 +3231,7 @@ static int win_create_file_mapping(CpuState *c) {
     if (fp) {
         long cur = ftell(fp);
         fseek(fp, 0, SEEK_END); long end = ftell(fp); fseek(fp, cur, SEEK_SET);
-        if (end > 0 && end < 64L * 1024L * 1024L) {
+        if (end > 0 && end <= WIN32_MAX_MAPPING_BYTES) {
             size = (size_t)end;
             data = (uint8_t *)calloc(1u, size);
             if (data) { fseek(fp, 0, SEEK_SET); (void)fread(data, 1u, size, fp); fseek(fp, cur, SEEK_SET); }
@@ -3236,7 +3240,7 @@ static int win_create_file_mapping(CpuState *c) {
     if (!data) {
         uint32_t sz = arg(c, 4);
         if (sz == 0u) sz = 65536u;
-        if (sz > 64u * 1024u * 1024u) sz = 64u * 1024u * 1024u;
+        if (sz > (uint32_t)WIN32_MAX_MAPPING_BYTES) sz = (uint32_t)WIN32_MAX_MAPPING_BYTES;
         size = sz;
         data = (uint8_t *)calloc(1u, size);
     }
@@ -8831,6 +8835,104 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     g_tmnf_guest_base = saved_base;
     g_tmnf_guest_size = saved_size;
     free(temp);
+    return pass;
+}
+
+/* 0.16.40: a pack file larger than 64 MB (Packs\stadium.pak) must map its
+ * whole contents, not fall back to a zeroed 64 KB mapping. */
+int tmnf_win32_mapping_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char root[900], gamedata[1000], file[1100];
+    snprintf(root, sizeof(root), "%s/tmnf-map-test-%d", tmp, (int)getpid());
+    snprintf(gamedata, sizeof(gamedata), "%s/GameData", root);
+    snprintf(file, sizeof(file), "%s/BigMapTest.bin", gamedata);
+    mkdir(root, 0755);
+    mkdir(gamedata, 0755);
+    const uint32_t file_size = 65u * 1024u * 1024u + 123u;
+    const uint8_t head[8] = { 'T', 'M', 'N', 'F', 'M', 'A', 'P', '1' };
+    const uint8_t tail[8] = { 'M', 'A', 'P', 'E', 'N', 'D', '!', '!' };
+    FILE *fp = fopen(file, "wb");
+    int file_ok = 0;
+    if (fp) {
+        if (fwrite(head, 1u, 8u, fp) == 8u &&
+            fseek(fp, (long)(file_size - 8u), SEEK_SET) == 0 &&
+            fwrite(tail, 1u, 8u, fp) == 8u) file_ok = 1;
+        fclose(fp);
+    }
+    if (!file_ok) {
+        remove(file);
+        rmdir(gamedata);
+        rmdir(root);
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 mapping self-test FAIL: cannot create test file");
+        return 0;
+    }
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint8_t *temp = (uint8_t *)calloc(1u, 160u * 1024u * 1024u);
+    if (!temp) {
+        remove(file);
+        rmdir(gamedata);
+        rmdir(root);
+        if (log && log_cap > 0u) snprintf(log, log_cap, "Win32 mapping self-test FAIL: no temp guest memory");
+        return 0;
+    }
+    g_tmnf_guest_base = temp;
+    g_tmnf_guest_size = 160u * 1024u * 1024u;
+    tmnf_win32_reset(root);
+    uint32_t th_cf = tmnf_win32_register_import("kernel32.dll", "CreateFileW");
+    uint32_t th_map = tmnf_win32_register_import("kernel32.dll", "CreateFileMappingW");
+    uint32_t th_view = tmnf_win32_register_import("kernel32.dll", "MapViewOfFile");
+    uint32_t th_unmap = tmnf_win32_register_import("kernel32.dll", "UnmapViewOfFile");
+    uint32_t th_close = tmnf_win32_register_import("kernel32.dll", "CloseHandle");
+    uint32_t p_path = 0x00090000u;
+    guest_write_wstr(p_path, "C:\\TrackMania\\GameData\\BigMapTest.bin", 260u);
+    CpuState c;
+    uint32_t args[8];
+    memset(args, 0, sizeof(args));
+    args[0] = p_path; args[1] = 0x80000000u; args[2] = 1u; args[3] = 0u;
+    args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
+    uint32_t fh = win_self_call(&c, th_cf, args, 7);
+    int open_ok = (fh != 0u && fh != 0xFFFFFFFFu) ? 1 : 0;
+    int map_ok = 0, head_ok = 0, tail_ok = 0;
+    uint32_t view = 0u;
+    if (open_ok) {
+        memset(args, 0, sizeof(args));
+        args[0] = fh; args[1] = 0u; args[2] = 2u; args[3] = 0u; args[4] = 0u; args[5] = 0u;
+        uint32_t mh = win_self_call(&c, th_map, args, 6);
+        map_ok = mh ? 1 : 0;
+        if (map_ok) {
+            memset(args, 0, sizeof(args));
+            args[0] = mh; args[1] = 4u; args[2] = 0u; args[3] = 0u; args[4] = 0u;
+            view = win_self_call(&c, th_view, args, 5);
+            if (view && guest_ok(view, file_size)) {
+                head_ok = memcmp(temp + view, head, 8u) == 0 ? 1 : 0;
+                tail_ok = memcmp(temp + view + file_size - 8u, tail, 8u) == 0 ? 1 : 0;
+            }
+            if (view) {
+                args[0] = view;
+                (void)win_self_call(&c, th_unmap, args, 1);
+            }
+            args[0] = mh;
+            (void)win_self_call(&c, th_close, args, 1);
+        }
+        args[0] = fh;
+        (void)win_self_call(&c, th_close, args, 1);
+    }
+    int pass = (open_ok && map_ok && view && head_ok && tail_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "Win32 mapping self-test %s: open=%d map=%d view=%u bytes=%u head=%d tail=%d",
+                 pass ? "PASS" : "FAIL", open_ok, map_ok, view, file_size, head_ok, tail_ok);
+    }
+    tmnf_win32_reset(NULL);
+    g_tmnf_guest_base = saved_base;
+    g_tmnf_guest_size = saved_size;
+    free(temp);
+    remove(file);
+    rmdir(gamedata);
+    rmdir(root);
     return pass;
 }
 
