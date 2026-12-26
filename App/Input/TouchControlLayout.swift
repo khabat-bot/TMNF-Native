@@ -70,3 +70,45 @@ enum TouchControlStore {
         UserDefaults.standard.set(data, forKey: storageKey)
     }
 }
+
+/// Where the on-screen keyboard panel sits between the game top bar and the
+/// bottom control bar. `x` and `y` (0...1) are fractions of the free travel
+/// in each direction, so moving the panel never covers either bar; the
+/// default is near the top, away from the bottom edge.
+struct KeyboardPanelPosition: Codable, Equatable {
+    var x: CGFloat
+    var y: CGFloat
+
+    static let defaultPosition = KeyboardPanelPosition(x: 0.5, y: 0.1)
+    static let minX: CGFloat = 0
+    static let maxX: CGFloat = 1
+    static let minY: CGFloat = 0
+    static let maxY: CGFloat = 1
+
+    func clamped() -> KeyboardPanelPosition {
+        let safeX = x.isFinite ? x : Self.defaultPosition.x
+        let safeY = y.isFinite ? y : Self.defaultPosition.y
+        return KeyboardPanelPosition(
+            x: min(Self.maxX, max(Self.minX, safeX)),
+            y: min(Self.maxY, max(Self.minY, safeY))
+        )
+    }
+}
+
+/// Persists the on-screen keyboard panel position in app-private storage.
+enum KeyboardPanelStore {
+    static let storageKey = "tmnf.native.input.keyboardPanel.v1"
+
+    static func load(defaults: UserDefaults = .standard) -> KeyboardPanelPosition {
+        guard let data = defaults.data(forKey: storageKey),
+              let position = try? JSONDecoder().decode(KeyboardPanelPosition.self, from: data) else {
+            return .defaultPosition
+        }
+        return position.clamped()
+    }
+
+    static func save(_ position: KeyboardPanelPosition, defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(position.clamped()) else { return }
+        defaults.set(data, forKey: storageKey)
+    }
+}

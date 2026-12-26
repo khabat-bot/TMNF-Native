@@ -85,19 +85,7 @@ struct GameOverlayView: View {
             }
             .overlay {
                 if inputModel.showsKeyboardPanel {
-                    // 0.16.26: the keyboard panel sits between the game top bar
-                    // and the bottom control bar, so it never covers either.
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 56)
-                        OnScreenKeyboardPanel(
-                            text: $inputModel.keyboardText,
-                            router: model.router,
-                            onDismiss: { inputModel.closeKeyboard() }
-                        )
-                        .frame(maxWidth: 720)
-                        .padding(.horizontal, 8)
-                        Spacer(minLength: 60)
-                    }
+                    keyboardPanel(in: geo.size)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -129,6 +117,34 @@ struct GameOverlayView: View {
                 }
             }
         }
+    }
+
+    /// The on-screen keyboard panel floats at its saved place between the game
+    /// top bar and the bottom control bar (so it never covers either); its
+    /// grip drags it to a new place and the position is saved. Close and Done
+    /// stay on the panel.
+    @ViewBuilder
+    private func keyboardPanel(in size: CGSize) -> some View {
+        let width = min(560, max(280, size.width - 16))
+        let topBand: CGFloat = 56
+        let bottomBand: CGFloat = 60
+        let panelHeight: CGFloat = 110
+        let xRange = max(1, size.width - width)
+        let yRange = max(1, size.height - topBand - bottomBand - panelHeight)
+        let center = inputModel.keyboardPanelCenter
+        let x = width / 2 + center.x * xRange
+        let y = topBand + panelHeight / 2 + center.y * yRange
+        OnScreenKeyboardPanel(
+            text: $inputModel.keyboardText,
+            router: model.router,
+            position: center,
+            xRange: xRange,
+            yRange: yRange,
+            onMove: { inputModel.moveKeyboardPanel(to: $0) },
+            onDismiss: { inputModel.closeKeyboard() }
+        )
+        .frame(width: width)
+        .position(x: x, y: y)
     }
 }
 
