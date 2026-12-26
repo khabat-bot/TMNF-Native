@@ -370,8 +370,14 @@ typedef struct JitBlock {
 
 #define JIT_CHUNK_SIZE        (64u * 1024u)
 #define JIT_MAX_CHUNKS        128
-#define JIT_BLOCK_SLOTS       8192
-#define JIT_TABLE_SIZE        4096u
+/* 0.16.43: the block table ran out after 8192 blocks, which the game reaches
+ * during startup (menu and loader code), so later code such as the challenge
+ * loader's mipmap loops was never translated: no new block compiled, and the
+ * 8 MB code cache was never full enough to recycle either. The table is now
+ * 4x larger with the hash table scaled with it; the cache still recycles by
+ * flushing when the chunks are full. */
+#define JIT_BLOCK_SLOTS       32768
+#define JIT_TABLE_SIZE        16384u
 #define JIT_HOT_SLOTS         2048u
 #define JIT_MAX_GUEST_PAGES   131074u  /* 512 MB guest / 4 KB + 2 */
 #define JIT_BLOCK_MAX_CODE    4096u
