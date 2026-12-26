@@ -8906,7 +8906,7 @@ int tmnf_win32_mapping_self_test(char *log, size_t log_cap) {
             memset(args, 0, sizeof(args));
             args[0] = mh; args[1] = 4u; args[2] = 0u; args[3] = 0u; args[4] = 0u;
             view = win_self_call(&c, th_view, args, 5);
-            if (view && guest_ok(view, file_size)) {
+            if (view && gw_valid(view, file_size)) {
                 head_ok = memcmp(temp + view, head, 8u) == 0 ? 1 : 0;
                 tail_ok = memcmp(temp + view + file_size - 8u, tail, 8u) == 0 ? 1 : 0;
             }
