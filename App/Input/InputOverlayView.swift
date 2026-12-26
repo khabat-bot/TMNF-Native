@@ -41,9 +41,22 @@ final class InputOverlayModel: ObservableObject {
     /// Moves the on-screen keyboard panel (clamped so it stays reachable) and
     /// saves its position for the next time the keyboard opens.
     func moveKeyboardPanel(to center: KeyboardPanelPosition) {
+        setKeyboardPanelCenter(center)
+        saveKeyboardPanelCenter()
+    }
+
+    /// Live move while the panel is being dragged: updates the position
+    /// without writing to storage on every touch move (no drag jitter).
+    func setKeyboardPanelCenter(_ center: KeyboardPanelPosition) {
         let clamped = center.clamped()
-        keyboardPanelCenter = clamped
-        persistKeyboardPanel(clamped)
+        if clamped != keyboardPanelCenter {
+            keyboardPanelCenter = clamped
+        }
+    }
+
+    /// Saves the panel position once, when a drag ends.
+    func saveKeyboardPanelCenter() {
+        persistKeyboardPanel(keyboardPanelCenter)
     }
 
     func save() {

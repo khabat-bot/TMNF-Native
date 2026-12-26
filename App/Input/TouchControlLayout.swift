@@ -112,3 +112,35 @@ enum KeyboardPanelStore {
         defaults.set(data, forKey: storageKey)
     }
 }
+
+/// Layout rules for the on-screen keyboard panel key row.
+enum KeyboardPanelLayout {
+    /// 0.16.28: the key row never scrolls sideways. Every key is always
+    /// visible at once: the five keys share the row width equally and their
+    /// labels shrink to fit.
+    static let keyRowScrollsSideways = false
+    static let keyCount = 5
+    static let keySpacing: CGFloat = 6
+
+    /// Width one key gets in a row of `totalWidth` points, with no scrolling.
+    static func keyWidth(totalWidth: CGFloat) -> CGFloat {
+        let usable = max(1, totalWidth)
+        return max(1, (usable - keySpacing * CGFloat(keyCount - 1)) / CGFloat(keyCount))
+    }
+}
+
+/// Pure drag math for moving the keyboard panel. The translation is taken
+/// from the panel's position when the drag started, so a zero translation
+/// (finger down) never jumps and the panel follows the finger smoothly.
+enum KeyboardPanelDrag {
+    static func moved(
+        from start: KeyboardPanelPosition,
+        translation: CGSize,
+        xRange: CGFloat,
+        yRange: CGFloat
+    ) -> KeyboardPanelPosition {
+        let nx = start.x + translation.width / max(1, xRange)
+        let ny = start.y + translation.height / max(1, yRange)
+        return KeyboardPanelPosition(x: nx, y: ny).clamped()
+    }
+}
