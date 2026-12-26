@@ -28,13 +28,25 @@
 #define WIN32_MAX_MAPPINGS 8
 #define WIN32_MAX_MISSING 96
 #define WIN32_MAX_MODULES 32
-#define WIN32_HEAP_START 0x06000000u
-#define WIN32_HEAP_END   0x0F000000u
+/* 0.16.32: the browser port reserves 0x02000000..0x06000000 for its HLE
+ * small-object slab; the native core never executes those slab handlers, so
+ * the guest heap starts there instead. Ending one MB below the guest memory
+ * top (matching the browser port's HEAP_END) gives the 256 MB guest a 223 MB
+ * heap window instead of 144 MB: the phone's frame-0 skin scan reached
+ * 0x0EFF64C0 with freeblocks=1 (live memory, not fragmentation) and
+ * OnProgramMemoryDepletion fired at 0x0090C064. */
+#define WIN32_HEAP_START 0x02000000u
+#define WIN32_HEAP_END   0x0FF00000u
+/* 0.16.32: read-only installed game files report this fixed 2008-04-16
+ * FILETIME, the same value the browser port returns, so the game's
+ * Config\checksum.txt cache stays valid when the files were copied or
+ * extracted at a different time. */
+#define WIN32_ASSET_FILETIME 128528000000000000ULL
 
 static uint32_t heap_end(void) {
     uint32_t lim = WIN32_HEAP_END;
-    if (g_tmnf_guest_size > 0x01000000u) {
-        uint32_t safe = g_tmnf_guest_size - 0x01000000u;
+    if (g_tmnf_guest_size > 0x00100000u) {
+        uint32_t safe = g_tmnf_guest_size - 0x00100000u;
         if (lim > safe) lim = safe;
     }
     if (lim <= WIN32_HEAP_START) lim = WIN32_HEAP_START + 0x01000000u;
@@ -68,6 +80,7 @@ typedef struct {
 typedef struct {
     DIR *dir;
     char dirpath[1024];
+    char relpath[768];
     char pattern[260];
     int used;
 } WinFind;
@@ -105,10 +118,9 @@ static uint32_t g_fls[1024];
 static uint32_t g_heap_next = WIN32_HEAP_START;
 /* 0.16.16: the guest heap is a bump arena, but the game frees its own
  * allocations (HeapFree/LocalFree/GlobalFree/VirtualFree), unmaps file views and
- * releases D3D9 resources constantly. Reuse freed blocks so the 144 MB heap
- * window (0x06000000..0x0F000000) does not run out during startup; when it ran
- * out, later menu textures (background, fonts) failed to load and the old
- * texture stayed on screen. */
+ * releases D3D9 resources constantly. Reuse freed blocks so the heap window
+ * does not run out during startup; when it ran out, later menu textures
+ * (background, fonts) failed to load and the old texture stayed on screen. */
 #define WIN32_HEAP_MAGIC 0x48454150u
 /* 0.16.31: the frame-0 skin/avatar scan does hundreds of thousands of small
  * allocations and frees. Keep a FREE marker in the block header and the
@@ -654,6 +666,19 @@ static void heap_set_next_prev(uint32_t end, uint32_t total, uint32_t limit) {
         gw32(end + 12u, total);
 }
 
+static void heap_log_full(uint32_t size, uint32_t limit) {
+    if (g_heap_fail_logs >= 8) return;
+    g_heap_fail_logs++;
+    uint32_t maxfree = 0u;
+    for (int i = 0; i < g_heap_free_count; i++) {
+        if (g_heap_free[i].total > maxfree) maxfree = g_heap_free[i].total;
+    }
+    uint32_t avail = limit > g_heap_next ? limit - g_heap_next : 0u;
+    for (int i = 0; i < g_heap_free_count; i++) avail += g_heap_free[i].total;
+    log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d maxfree=%u avail=%u\n",
+               size, g_heap_next, limit, g_heap_free_count, maxfree, avail);
+}
+
 static uint32_t heap_alloc_size(uint32_t size, int zero) {
     if (size == 0u) size = 16u;
     uint32_t total = (size + 15u) & ~15u;
@@ -685,20 +710,12 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
         hdr = base;
     } else {
         if (g_heap_next >= limit) {
-            if (g_heap_fail_logs < 8) {
-                g_heap_fail_logs++;
-                log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d\n",
-                           size, g_heap_next, limit, g_heap_free_count);
-            }
+            heap_log_full(size, limit);
             return 0u;
         }
         hdr = (g_heap_next + 15u) & ~15u;
         if (hdr >= limit || limit - hdr < block_total) {
-            if (g_heap_fail_logs < 8) {
-                g_heap_fail_logs++;
-                log_append("Win32 heap full: request=%u cursor=0x%08X limit=0x%08X freeblocks=%d\n",
-                           size, g_heap_next, limit, g_heap_free_count);
-            }
+            heap_log_full(size, limit);
             return 0u;
         }
         if (hdr == WIN32_HEAP_START || hdr != g_heap_next) gw32(hdr + 12u, 0u);
@@ -774,7 +791,7 @@ uint32_t tmnf_win32_heap_available(void) {
 
 /* A self-test that swaps in its own guest memory must also rewind this heap
  * cursor: the game's startup run leaves g_heap_next wherever it spent the
- * heap, and the 128 MB D3D9 self-test memory only has 16 MB of heap window. */
+ * heap, and the 128 MB D3D9 self-test memory only has a 95 MB heap window. */
 uint32_t tmnf_win32_heap_mark(void) {
     return g_heap_next;
 }
@@ -1970,12 +1987,21 @@ static int win_get_file_time(CpuState *c) {
      * GetFileTime(h, NULL, NULL, &filetime) for the checksum cache timestamp.
      * The old handler wrote 24 bytes at lpCreationTime only, so this call
      * left the last-write FILETIME uninitialized and the game kept recomputing
-     * file props/checksums. Write each requested FILETIME from the file's mtime. */
-    FILE *fp = file_for_handle(arg(c, 0));
+     * file props/checksums. Write each requested FILETIME from the file's mtime.
+     * 0.16.32: read-only installed assets use the same fixed 2008-04-16
+     * FILETIME as the browser port so the checksum cache stays valid even when
+     * the game files were copied or extracted later. */
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h);
     uint64_t ft = 0u;
-    struct stat st;
-    if (fp && fstat(fileno(fp), &st) == 0)
-        ft = ((uint64_t)st.st_mtime + 11644473600ULL) * 10000000ULL;
+    uint32_t slot = h - 0x100u;
+    if (fp && slot < WIN32_MAX_FILES && g_file_readonly[slot]) {
+        ft = WIN32_ASSET_FILETIME;
+    } else if (fp) {
+        struct stat st;
+        if (fstat(fileno(fp), &st) == 0)
+            ft = ((uint64_t)st.st_mtime + 11644473600ULL) * 10000000ULL;
+    }
     for (int i = 1; i <= 3; i++) {
         uint32_t p = arg(c, (uint32_t)i);
         if (p) gw64(p, ft);
@@ -2538,7 +2564,7 @@ static void write_win32_file_attributes(uint32_t p, const struct stat *st, int o
     uint32_t attr = S_ISDIR(st->st_mode) ? 0x10u : 0x80u;
     if (readonly) attr |= 0x01u;
     gw32(p + 0u, attr);
-    uint64_t ft = filetime_from_time(st->st_mtime);
+    uint64_t ft = readonly ? WIN32_ASSET_FILETIME : filetime_from_time(st->st_mtime);
     gw64(p + 4u, ft); gw64(p + 12u, ft); gw64(p + 20u, ft);
     gw32(p + 28u, (uint32_t)((uint64_t)st->st_size >> 32));
     gw32(p + 32u, (uint32_t)st->st_size);
@@ -2590,7 +2616,7 @@ static int wildcard_ci(const char *pat, const char *name) {
 }
 
 static int read_find_entry(WinFind *f, char *name_out, size_t name_cap,
-                           int *is_dir, uint64_t *size, time_t *mtime) {
+                           int *is_dir, uint64_t *size, uint64_t *filetime) {
     if (!f || !f->dir) return 0;
     struct dirent *de;
     while ((de = readdir(f->dir)) != NULL) {
@@ -2603,28 +2629,30 @@ static int read_find_entry(WinFind *f, char *name_out, size_t name_cap,
         snprintf(name_out, name_cap, "%s", de->d_name);
         *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
         *size = (uint64_t)st.st_size;
-        *mtime = st.st_mtime;
+        char rel[1024];
+        if (f->relpath[0]) snprintf(rel, sizeof(rel), "%s/%s", f->relpath, de->d_name);
+        else snprintf(rel, sizeof(rel), "%s", de->d_name);
+        int readonly = fs_path_readonly(rel, 1, *is_dir);
+        *filetime = readonly ? WIN32_ASSET_FILETIME : filetime_from_time(st.st_mtime);
         return 1;
     }
     return 0;
 }
 
-static void write_find_data_w(uint32_t ptr, const char *name, int is_dir, uint64_t size, time_t mtime) {
+static void write_find_data_w(uint32_t ptr, const char *name, int is_dir, uint64_t size, uint64_t ft) {
     if (!gw_valid(ptr, 592u)) return;
     memset(g_tmnf_guest_base + ptr, 0, 592u);
     gw32(ptr + 0u, is_dir ? 0x10u : 0x80u);
-    uint64_t ft = filetime_from_time(mtime);
     gw64(ptr + 4u, ft); gw64(ptr + 12u, ft); gw64(ptr + 20u, ft);
     gw32(ptr + 28u, (uint32_t)(size >> 32));
     gw32(ptr + 32u, (uint32_t)size);
     guest_write_wstr(ptr + 44u, name, 260u);
 }
 
-static void write_find_data_a(uint32_t ptr, const char *name, int is_dir, uint64_t size, time_t mtime) {
+static void write_find_data_a(uint32_t ptr, const char *name, int is_dir, uint64_t size, uint64_t ft) {
     if (!gw_valid(ptr, 320u)) return;
     memset(g_tmnf_guest_base + ptr, 0, 320u);
     gw32(ptr + 0u, is_dir ? 0x10u : 0x80u);
-    uint64_t ft = filetime_from_time(mtime);
     gw64(ptr + 4u, ft); gw64(ptr + 12u, ft); gw64(ptr + 20u, ft);
     gw32(ptr + 28u, (uint32_t)(size >> 32));
     gw32(ptr + 32u, (uint32_t)size);
@@ -2679,7 +2707,6 @@ static uint32_t find_open_pattern(const char *winpat, int wide_out, uint32_t out
         g_last_error = 3u;
         return 0xFFFFFFFFu;
     }
-    (void)rel_dir;
     if (!dirpath[0]) snprintf(dirpath, sizeof(dirpath), ".");
     int slot = -1;
     for (int i = 0; i < WIN32_MAX_FINDS; i++) if (!g_finds[i].used) { slot = i; break; }
@@ -2690,15 +2717,16 @@ static uint32_t find_open_pattern(const char *winpat, int wide_out, uint32_t out
     memset(f, 0, sizeof(*f));
     f->dir = d; f->used = 1;
     snprintf(f->dirpath, sizeof(f->dirpath), "%s", dirpath);
+    snprintf(f->relpath, sizeof(f->relpath), "%s", rel_dir);
     snprintf(f->pattern, sizeof(f->pattern), "%s", pattern);
-    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
-    if (!read_find_entry(f, name, sizeof(name), &is_dir, &size, &mtime)) {
+    char name[260]; int is_dir = 0; uint64_t size = 0; uint64_t ft = 0u;
+    if (!read_find_entry(f, name, sizeof(name), &is_dir, &size, &ft)) {
         closedir(d); memset(f, 0, sizeof(*f));
         g_last_error = 2u;
         return 0xFFFFFFFFu;
     }
-    if (wide_out) write_find_data_w(out_ptr, name, is_dir, size, mtime);
-    else write_find_data_a(out_ptr, name, is_dir, size, mtime);
+    if (wide_out) write_find_data_w(out_ptr, name, is_dir, size, ft);
+    else write_find_data_a(out_ptr, name, is_dir, size, ft);
     return 0x500u + (uint32_t)slot;
 }
 
@@ -2715,21 +2743,21 @@ static int win_find_first_file_a(CpuState *c) {
 static int win_find_next_file_w(CpuState *c) {
     int slot = find_slot_for_handle(arg(c, 0));
     if (slot < 0 || !g_finds[slot].used) { g_last_error = 18u; return win_ret(c, 2u, 0u); }
-    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
-    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &mtime)) {
+    char name[260]; int is_dir = 0; uint64_t size = 0; uint64_t ft = 0u;
+    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &ft)) {
         g_last_error = 18u; return win_ret(c, 2u, 0u);
     }
-    write_find_data_w(arg(c, 1), name, is_dir, size, mtime);
+    write_find_data_w(arg(c, 1), name, is_dir, size, ft);
     return win_ret(c, 2u, 1u);
 }
 static int win_find_next_file_a(CpuState *c) {
     int slot = find_slot_for_handle(arg(c, 0));
     if (slot < 0 || !g_finds[slot].used) { g_last_error = 18u; return win_ret(c, 2u, 0u); }
-    char name[260]; int is_dir = 0; uint64_t size = 0; time_t mtime = 0;
-    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &mtime)) {
+    char name[260]; int is_dir = 0; uint64_t size = 0; uint64_t ft = 0u;
+    if (!read_find_entry(&g_finds[slot], name, sizeof(name), &is_dir, &size, &ft)) {
         g_last_error = 18u; return win_ret(c, 2u, 0u);
     }
-    write_find_data_a(arg(c, 1), name, is_dir, size, mtime);
+    write_find_data_a(arg(c, 1), name, is_dir, size, ft);
     return win_ret(c, 2u, 1u);
 }
 static void close_find_slot(int slot) {
@@ -3048,14 +3076,17 @@ static int win_set_file_pointer_ex(CpuState *c) {
     return win_ret(c, 5u, 1u);
 }
 static int win_get_file_information_by_handle(CpuState *c) {
-    FILE *fp = file_for_handle(arg(c, 0));
+    uint32_t h = arg(c, 0);
+    FILE *fp = file_for_handle(h);
     uint32_t p = arg(c, 1);
     if (!fp || !gw_valid(p, 52u)) return win_ret(c, 2u, 0u);
     memset(g_tmnf_guest_base + p, 0, 52u);
     struct stat st;
     if (fstat(fileno(fp), &st) == 0) {
+        uint32_t slot = h - 0x100u;
+        int readonly = (slot < WIN32_MAX_FILES && g_file_readonly[slot]) ? 1 : 0;
         gw32(p + 0u, S_ISDIR(st.st_mode) ? 0x10u : 0x80u);
-        uint64_t ft = filetime_from_time(st.st_mtime);
+        uint64_t ft = readonly ? WIN32_ASSET_FILETIME : filetime_from_time(st.st_mtime);
         gw64(p + 4u, ft); gw64(p + 12u, ft); gw64(p + 20u, ft);
         gw32(p + 28u, 0x12345678u);
         gw32(p + 32u, (uint32_t)((uint64_t)st.st_size >> 32));
@@ -8138,8 +8169,6 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     uint32_t read_ret = 0u, read_bytes = 0u, size_val = 0u, seek_val = 0xFFFFFFFFu;
     int filetime_ok = 0;
     uint32_t ft_ret = 0u;
-    struct stat fst;
-    uint64_t want_ft = 0u;
     if (ci_open) {
         args[0] = gh; args[1] = p_buf1; args[2] = 64u; args[3] = p_read; args[4] = 0u;
         read_ret = win_self_call(&c, th_read, args, 5);
@@ -8149,15 +8178,15 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         args[0] = gh; args[1] = 0u; args[2] = 0u; args[3] = 0u;
         seek_val = win_self_call(&c, th_seek, args, 4);
         /* 0.16.31: CSystemManagerFile::GetTimeWrite asks for only the
-         * last-write FILETIME: GetFileTime(h, NULL, NULL, &out). */
+         * last-write FILETIME: GetFileTime(h, NULL, NULL, &out).
+         * 0.16.32: the read-only GameData asset reports the browser port's
+         * fixed asset FILETIME so the checksum cache stays valid. */
         gw32(p_ftime, 0u);
         gw32(p_ftime + 4u, 0u);
         args[0] = gh; args[1] = 0u; args[2] = 0u; args[3] = p_ftime;
         ft_ret = win_self_call(&c, th_ftime, args, 4);
-        if (stat(game_file, &fst) == 0)
-            want_ft = ((uint64_t)fst.st_mtime + 11644473600ULL) * 10000000ULL;
         uint64_t got_ft = (uint64_t)gr32(p_ftime) | ((uint64_t)gr32(p_ftime + 4u) << 32);
-        filetime_ok = (ft_ret == 1u && want_ft != 0u && got_ft == want_ft) ? 1 : 0;
+        filetime_ok = (ft_ret == 1u && got_ft == WIN32_ASSET_FILETIME) ? 1 : 0;
         args[0] = gh;
         (void)win_self_call(&c, th_close, args, 1);
     }
@@ -8199,6 +8228,7 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
     args[4] = 3u; args[5] = 0x80u; args[6] = 0u;
     uint32_t ch2 = win_self_call(&c, th_cf_a, args, 7);
     int case_open = (ch2 != 0xFFFFFFFFu && ch2 != 0u) ? 1 : 0;
+    int config_time_ok = 0;
     uint32_t cfg_read = 0u, cfg_bytes = 0u, cfg_size = 0u, cfg_seek = 0xFFFFFFFFu;
     if (case_open) {
         args[0] = ch2; args[1] = p_buf2; args[2] = 64u; args[3] = p_read; args[4] = 0u;
@@ -8208,6 +8238,18 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
         cfg_size = win_self_call(&c, th_size, args, 2);
         args[0] = ch2; args[1] = 0u; args[2] = 0u; args[3] = 0u;
         cfg_seek = win_self_call(&c, th_seek, args, 4);
+        gw32(p_ftime, 0u);
+        gw32(p_ftime + 4u, 0u);
+        args[0] = ch2; args[1] = 0u; args[2] = 0u; args[3] = p_ftime;
+        uint32_t cft_ret = win_self_call(&c, th_ftime, args, 4);
+        char cfg_host[1400];
+        snprintf(cfg_host, sizeof(cfg_host), "%s/Config/Default.Input.Gbx", game_root);
+        struct stat cst;
+        uint64_t want_cft = 0u;
+        if (stat(cfg_host, &cst) == 0)
+            want_cft = ((uint64_t)cst.st_mtime + 11644473600ULL) * 10000000ULL;
+        uint64_t got_cft = (uint64_t)gr32(p_ftime) | ((uint64_t)gr32(p_ftime + 4u) << 32);
+        config_time_ok = (cft_ret == 1u && want_cft != 0u && got_cft == want_cft) ? 1 : 0;
         args[0] = ch2;
         (void)win_self_call(&c, th_close, args, 1);
     }
@@ -8326,20 +8368,20 @@ int tmnf_win32_fs_self_test(const char *game_root, char *log, size_t log_cap) {
 
     int pass = (ci_open && data_match && size_val == 16u && seek_val == 0u &&
                 filetime_ok && readonly_ok && ro_blocked && config_roundtrip &&
-                case_open && dir_ok && find_ok && wildcard_dir && wildcard_dds &&
-                temp_ok && current_ok && module_ok &&
+                config_time_ok && case_open && dir_ok && find_ok && wildcard_dir &&
+                wildcard_dds && temp_ok && current_ok && module_ok &&
                 nadeo_read && doubled_read && docs_dir) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 fs self-test %s: game_data_read=%d bytes=%u size=%u ci_open=%d "
                  "filetime_ok=%d readonly=0x%02X ro_write_blocked=%d case_open=%d "
-                 "config_roundtrip=%u dir=%d find=%d find_name=\"%s\" "
+                 "config_roundtrip=%u config_time_ok=%d dir=%d find=%d find_name=\"%s\" "
                  "wildcard_dir=%d wildcard_dds=%d temp_file=%d current_ok=%d "
                  "module_ok=%d nadeo=%d doubled=%d docs_dir=%d",
                  pass ? "PASS" : "FAIL", data_match, read_bytes, size_val, ci_open,
-                 filetime_ok, gattr, ro_blocked, case_open, cfg_bytes, dir_ok,
-                 find_ok, found, wildcard_dir, wildcard_dds, temp_ok, current_ok,
-                 module_ok, nadeo_read, doubled_read, docs_dir);
+                 filetime_ok, gattr, ro_blocked, case_open, cfg_bytes, config_time_ok,
+                 dir_ok, find_ok, found, wildcard_dir, wildcard_dds, temp_ok,
+                 current_ok, module_ok, nadeo_read, doubled_read, docs_dir);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -9039,7 +9081,7 @@ int tmnf_win32_rpc_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
-    /* 128 MB: the guest heap starts at WIN32_HEAP_START (0x06000000), so the
+    /* 128 MB: the guest heap starts at WIN32_HEAP_START (0x02000000), so the
      * test memory must cover it for the UuidToStringA string block. */
     uint8_t *temp = (uint8_t *)calloc(1u, 128u * 1024u * 1024u);
     if (!temp) {
@@ -9167,7 +9209,7 @@ int tmnf_win32_d3dx_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     uint8_t *saved_base = g_tmnf_guest_base;
     uint32_t saved_size = g_tmnf_guest_size;
-    /* The guest heap starts at WIN32_HEAP_START (0x06000000), so the test
+    /* The guest heap starts at WIN32_HEAP_START (0x02000000), so the test
      * memory must cover it for the shader profile string. */
     uint8_t *temp = (uint8_t *)calloc(1u, 128u * 1024u * 1024u);
     if (!temp) {
@@ -12210,7 +12252,7 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
     tmnf_win32_reset(NULL);
     tmnf_win32_heap_rewind(0u);
     int reuse_ok = 0, zero_ok = 0, double_free_ok = 0, size_ok = 0, avail_ok = 0;
-    int decommit_ok = 0, release_ok = 0, coalesce_ok = 0, nocap_ok = 0;
+    int decommit_ok = 0, release_ok = 0, coalesce_ok = 0, nocap_ok = 0, window_ok = 0;
     uint32_t a = tmnf_win32_heap_alloc(64u, 1);
     uint32_t b = tmnf_win32_heap_alloc(256u, 1);
     if (a && b && a != b) {
@@ -12300,15 +12342,31 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
             tmnf_win32_heap_free(guard);
         }
     }
+    {
+        /* 0.16.32: the 128 MB self-test guest must have a 95 MB heap window
+         * (0x02000000..0x07F00000), not the old 16 MB, so one 32 MB request
+         * fits and freeing it restores the whole window. */
+        tmnf_win32_heap_rewind(0u);
+        uint32_t base_avail = tmnf_win32_heap_available();
+        uint32_t big = tmnf_win32_heap_alloc(32u * 1024u * 1024u, 1);
+        if (big) {
+            uint32_t after_alloc = tmnf_win32_heap_available();
+            tmnf_win32_heap_free(big);
+            uint32_t after_free = tmnf_win32_heap_available();
+            window_ok = (base_avail >= 32u * 1024u * 1024u &&
+                         after_alloc <= base_avail - 32u * 1024u * 1024u &&
+                         after_free == base_avail) ? 1 : 0;
+        }
+    }
     int pass = (reuse_ok && zero_ok && double_free_ok && size_ok && avail_ok &&
-                decommit_ok && release_ok && coalesce_ok && nocap_ok) ? 1 : 0;
+                decommit_ok && release_ok && coalesce_ok && nocap_ok && window_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 heap self-test %s: reuse_ok=%d zero_ok=%d double_free_ok=%d "
                  "size_ok=%d avail_ok=%d decommit_ok=%d release_ok=%d "
-                 "coalesce_ok=%d nocap_ok=%d",
+                 "coalesce_ok=%d nocap_ok=%d window_ok=%d",
                  pass ? "PASS" : "FAIL", reuse_ok, zero_ok, double_free_ok, size_ok,
-                 avail_ok, decommit_ok, release_ok, coalesce_ok, nocap_ok);
+                 avail_ok, decommit_ok, release_ok, coalesce_ok, nocap_ok, window_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;

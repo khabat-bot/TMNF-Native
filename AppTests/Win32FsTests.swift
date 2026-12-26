@@ -26,6 +26,7 @@ final class Win32FsTests: XCTestCase {
         XCTAssertTrue(log.contains("ro_write_blocked=1"), log)
         XCTAssertTrue(log.contains("case_open=1"), log)
         XCTAssertTrue(log.contains("config_roundtrip=19"), log)
+        XCTAssertTrue(log.contains("config_time_ok=1"), log)
         XCTAssertTrue(log.contains("dir=1"), log)
         XCTAssertTrue(log.contains("find=1"), log)
         XCTAssertTrue(log.contains("wildcard_dir=1"), log)

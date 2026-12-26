@@ -5295,8 +5295,8 @@ int tmnf_d3d9_self_test(char *log, size_t log_cap) {
         g_tmnf_guest_base = temp;
         g_tmnf_guest_size = temp_size;
         /* The game's startup run leaves the guest heap cursor wherever it
-         * spent it (mapped .pak files, D3D9 surfaces). The temp memory only
-         * has a 16 MB heap window, so start it at WIN32_HEAP_START. */
+         * spent it (mapped .pak files, D3D9 surfaces). Start the temp memory
+         * heap at WIN32_HEAP_START. */
         tmnf_win32_heap_rewind(0u);
     } else if (!g_tmnf_guest_base) {
         if (log) snprintf(log, log_cap, "D3D9 synthetic draw FAIL: no guest memory");

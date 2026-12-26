@@ -40,5 +40,6 @@ final class Win32CompatTests: XCTestCase {
         XCTAssertTrue(log.contains("release_ok=1"), log)
         XCTAssertTrue(log.contains("coalesce_ok=1"), log)
         XCTAssertTrue(log.contains("nocap_ok=1"), log)
+        XCTAssertTrue(log.contains("window_ok=1"), log)
     }
 }
