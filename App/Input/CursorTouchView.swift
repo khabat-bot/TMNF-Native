@@ -4,10 +4,13 @@ import UIKit
 /// Cursor mode layer. The touch screen works as a trackpad for the game's
 /// mouse pointer:
 ///
-/// * Drag a finger: the pointer moves (relative movement, scaled by
-///   `sensitivity`).
+/// * Drag a finger: the pointer moves by the finger movement (relative,
+///   same direction), scaled by `sensitivity`. The pointer never jumps to the
+///   finger.
 /// * Tap: a left click at the current pointer position. There is no separate
 ///   Click button.
+/// * The pointer dot is always visible while cursor mode is on, at the
+///   pointer position.
 ///
 /// The pointer position is stored in `GameInputRouter` as a normalized point
 /// (0...1) inside this view, so the game layer can map it to the game window.
@@ -18,13 +21,9 @@ final class CursorTouchView: UIView {
     /// Called when the view size changes (full screen points).
     var onSizeChange: ((CGSize) -> Void)?
     private var lastReportedSize: CGSize = .zero
-    private let tapMoveLimit: CGFloat = 10
-    private let tapTimeLimit: TimeInterval = 0.45
 
     private weak var activeTouch: UITouch?
-    private var lastPoint: CGPoint = .zero
-    private var movedDistance: CGFloat = 0
-    private var startTime: TimeInterval = 0
+    private var pad = CursorTouchpad()
     private let pointerDot = UIView()
     private let pointerSide: CGFloat = 26
 
@@ -34,11 +33,12 @@ final class CursorTouchView: UIView {
         backgroundColor = .clear
         isOpaque = false
         isMultipleTouchEnabled = true
+        isUserInteractionEnabled = true
         pointerDot.isUserInteractionEnabled = false
         pointerDot.backgroundColor = UIColor(white: 1, alpha: 0.85)
         pointerDot.layer.borderWidth = 1.5
         pointerDot.layer.borderColor = UIColor.black.withAlphaComponent(0.85).cgColor
-        pointerDot.isHidden = true
+        pointerDot.isHidden = false
         addSubview(pointerDot)
     }
 
@@ -55,8 +55,11 @@ final class CursorTouchView: UIView {
         placePointerDot()
     }
 
-    private func placePointerDot() {
+    /// Keeps the pointer dot at the router's pointer position. The dot is
+    /// always visible in cursor mode, also between touches.
+    func placePointerDot() {
         let p = router.pointerPosition
+        pointerDot.isHidden = false
         pointerDot.bounds = CGRect(x: 0, y: 0, width: pointerSide, height: pointerSide)
         pointerDot.center = CGPoint(x: p.x * bounds.width, y: p.y * bounds.height)
         pointerDot.layer.cornerRadius = pointerSide / 2
@@ -67,42 +70,35 @@ final class CursorTouchView: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard activeTouch == nil, let touch = touches.first else { return }
         activeTouch = touch
-        lastPoint = touch.location(in: self)
-        movedDistance = 0
-        startTime = CACurrentMediaTime()
-        pointerDot.isHidden = false
+        pad.sensitivity = sensitivity
+        pad.began(at: touch.location(in: self), time: CACurrentMediaTime())
         placePointerDot()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activeTouch, touches.contains(where: { $0 === touch }) else { return }
-        let point = touch.location(in: self)
-        let dx = point.x - lastPoint.x
-        let dy = point.y - lastPoint.y
-        lastPoint = point
-        movedDistance += hypot(dx, dy)
-        let width = max(1, bounds.width)
-        let height = max(1, bounds.height)
-        router.movePointer(dx: dx / width * sensitivity, dy: dy / height * sensitivity)
+        guard let delta = pad.dragDelta(to: touch.location(in: self), in: bounds.size) else { return }
+        router.movePointer(dx: delta.x, dy: delta.y)
         placePointerDot()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activeTouch, touches.contains(where: { $0 === touch }) else { return }
-        let elapsed = CACurrentMediaTime() - startTime
-        let wasTap = movedDistance < tapMoveLimit && elapsed < tapTimeLimit
+        let point = touch.location(in: self)
+        let wasTap = pad.isTap(at: point, time: CACurrentMediaTime())
+        pad.ended()
         activeTouch = nil
-        pointerDot.isHidden = true
         if wasTap {
             router.click(.left)
         }
+        placePointerDot()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activeTouch, touches.contains(where: { $0 === touch }) else { return }
+        pad.ended()
         activeTouch = nil
-        movedDistance = 0
-        pointerDot.isHidden = true
+        placePointerDot()
     }
 }
 
@@ -125,5 +121,6 @@ struct CursorTouchRepresentable: UIViewRepresentable {
 
     func updateUIView(_ view: CursorTouchView, context: Context) {
         view.onSizeChange = onSizeChange
+        view.placePointerDot()
     }
 }

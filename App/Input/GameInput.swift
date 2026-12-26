@@ -28,6 +28,57 @@ enum TmnfMouseButton: Hashable {
     case middle
 }
 
+/// Touchpad gesture for cursor mode. A drag moves the pointer by the finger
+/// movement, in the direction the finger moved (the pointer never jumps to the
+/// finger); a short, still touch is a tap. Pure math so tests can check it
+/// without UIKit.
+struct CursorTouchpad {
+    /// Pointer speed multiplier for finger movement.
+    var sensitivity: CGFloat = 1.6
+    /// A touch that moved less than this is still a tap.
+    let tapMoveLimit: CGFloat = 10
+    /// A touch that lasted longer than this is not a tap.
+    let tapTimeLimit: TimeInterval = 0.45
+
+    private var lastPoint: CGPoint = .zero
+    private var movedDistance: CGFloat = 0
+    private var startTime: TimeInterval = 0
+    private(set) var isActive = false
+
+    mutating func began(at point: CGPoint, time: TimeInterval) {
+        isActive = true
+        lastPoint = point
+        movedDistance = 0
+        startTime = time
+    }
+
+    /// Normalized pointer delta for the finger movement since the last call
+    /// (0...1 is the view size, same direction as the finger).
+    mutating func dragDelta(to point: CGPoint, in size: CGSize) -> CGPoint? {
+        guard isActive else { return nil }
+        let width = max(1, size.width)
+        let height = max(1, size.height)
+        let dx = point.x - lastPoint.x
+        let dy = point.y - lastPoint.y
+        lastPoint = point
+        movedDistance += hypot(dx, dy)
+        return CGPoint(x: dx / width * sensitivity, y: dy / height * sensitivity)
+    }
+
+    /// True when the touch that began with `began` and ends at `point`/`time`
+    /// was a tap (no real movement and short).
+    func isTap(at point: CGPoint, time: TimeInterval) -> Bool {
+        guard isActive else { return false }
+        let travel = movedDistance + hypot(point.x - lastPoint.x, point.y - lastPoint.y)
+        return travel < tapMoveLimit && (time - startTime) < tapTimeLimit
+    }
+
+    mutating func ended() {
+        isActive = false
+        movedDistance = 0
+    }
+}
+
 // MARK: - Key catalog
 
 /// Names, labels, virtual-key codes and scan codes for every key the controls

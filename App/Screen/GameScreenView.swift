@@ -65,13 +65,13 @@ struct GameOverlayView: View {
                     model.setInputViewSize(size)
                 }
                 .ignoresSafeArea()
-                if inputModel.cursorMode && !inputModel.editing && !inputModel.keyboardOpen {
+                if inputModel.showsCursorLayer {
                     CursorTouchRepresentable(router: model.router) { size in
                         model.setInputViewSize(size)
                     }
                     .ignoresSafeArea()
                 }
-                if inputModel.buttonsVisible && !inputModel.keyboardOpen {
+                if inputModel.showsControlPad {
                     ControlPadRepresentable(model: inputModel, router: model.router)
                 }
                 if inputModel.keyboardOpen {
@@ -94,6 +94,13 @@ struct GameOverlayView: View {
                     .padding(.horizontal, 8)
                     .padding(.top, 58)
                 }
+            }
+            .overlay(alignment: .bottom) {
+                // 0.16.25: compact Cursor / Type toggles and the one-tap
+                // hide/show control for the whole control overlay. The
+                // hide/show button stays so the same tap restores it.
+                InputControlsBar(model: inputModel)
+                    .padding(.bottom, 6)
             }
             .overlay(alignment: .topTrailing) {
                 if model.showLog {
