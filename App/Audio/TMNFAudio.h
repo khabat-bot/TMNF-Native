@@ -233,6 +233,11 @@ typedef struct TmnfAudioSelfTestResult {
  * result valid until the next call. */
 const TmnfAudioSelfTestResult *tmnf_audio_self_test_run(void);
 
+/* 0.16.42: checks that a queued stream only stops when its last queued buffer
+ * has finished, not when a backend completion arrives with buffers still
+ * queued. Returns 1 on pass and writes a one-line log. */
+int tmnf_audio_queue_finish_self_test(char *log, size_t log_cap);
+
 /* Audio log buffer (engine start/stop, source start/stop, errors). */
 const char *tmnf_audio_last_log(void);
 void tmnf_audio_clear_log(void);

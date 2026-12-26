@@ -352,6 +352,8 @@ final class D3DXRealTests: XCTestCase {
         XCTAssertTrue(text.contains("save=1"), text)
         XCTAssertTrue(text.contains("fromSurface=1"), text)
         XCTAssertTrue(text.contains("fromFileMemory=1"), text)
+        XCTAssertTrue(text.contains("bmpinfo=1"), text)
+        XCTAssertTrue(text.contains("jpgmem=1"), text)
     }
 
     func testSurfaceLoadIntoCompressedTextureFormats() {

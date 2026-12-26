@@ -50,4 +50,19 @@ final class AudioSelfTestTests: XCTestCase {
         }
         print(result.summary)
     }
+
+    func testQueuedStreamOnlyFinishesWhenAllQueuedBuffersAreDone() {
+        // 0.16.42: a backend completion must not stop a queued stream while
+        // buffers remain queued; the old path stopped and restarted the menu
+        // music source every second.
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_audio_queue_finish_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("audio queue finish self-test PASS"), log)
+        XCTAssertTrue(log.contains("mid_ok=1"), log)
+        XCTAssertTrue(log.contains("end_ok=1"), log)
+    }
 }

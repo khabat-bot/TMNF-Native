@@ -22,7 +22,7 @@ uint32_t x86_run(uint32_t max_steps);
 
 #define TMNF_SELF_TEST_CODE_ADDR  0x00401000u
 #define TMNF_SELF_TEST_STACK_TOP  0x003FF000u
-#define TMNF_SELF_TEST_MEMORY     (256u * 1024u * 1024u)
+#define TMNF_SELF_TEST_MEMORY     (512u * 1024u * 1024u)
 #define TMNF_PE_TEST_LOAD_BASE    0x00500000u
 
 uint8_t *g_tmnf_guest_base = NULL;
@@ -33,7 +33,9 @@ static uint8_t *g_test_memory = NULL;
 static uint32_t g_test_memory_size = 0u;
 static char g_pe_log[2048];
 static TmnfPeSelfTestResult g_pe_result;
-static char g_startup_log[1048576];
+/* 0.16.34: 2 MB so a long frame's diagnostics still fit after the startup log
+ * and the skin-scan trace (1 MB was close to full on the phone). */
+static char g_startup_log[2u * 1024u * 1024u];
 static TmnfStartupResult g_startup_result;
 static int g_frame_stop_requested = 0;
 
@@ -56,6 +58,7 @@ static int (*g_frame_thunk_fn)(void *, void *, uint32_t) = NULL;
 
 static void frame_runner_reset_state(void);
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c);
+static void frame_report_reset(const CpuState *c);
 
 void tmnf_core_request_frame_stop(void) { g_frame_stop_requested = 1; }
 void tmnf_core_clear_frame_stop(void) { g_frame_stop_requested = 0; }
@@ -76,13 +79,18 @@ uint64_t tmnf_core_elapsed_ms(void) {
 
 static uint8_t *ensure_test_memory(void) {
     if (!g_test_memory) {
-        const uint32_t sizes[4] = {
+        /* 0.16.33: the browser port gives the guest 1 GB and the phone log
+         * showed frame 0 already spending 223 MB of the guest heap on the
+         * skin/resource scan. Use a 512 MB guest (479 MB heap window); fall
+         * back to 256 MB if the device cannot allocate it. */
+        const uint32_t sizes[5] = {
             TMNF_SELF_TEST_MEMORY,
+            256u * 1024u * 1024u,
             128u * 1024u * 1024u,
             64u * 1024u * 1024u,
             32u * 1024u * 1024u
         };
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             uint8_t *p = (uint8_t *)calloc(1u, sizes[i]);
             if (p) {
                 g_test_memory = p;
@@ -577,6 +585,95 @@ static void startup_log_stop(const CpuState *c, uint64_t start_insn, uint32_t st
     }
 }
 
+/* 0.16.42: the native port carries the fast HLE handlers from x86_hle.h but
+ * never installed the 0F 3F <id> opcodes on the guest functions the browser
+ * port patched (tmnf-wasm hle_fast.js). Without them libvorbis _mdct_backward
+ * (music decoding) and memcpy/memmove/memset ran as emulated x86: the music
+ * decoder spent a large instruction burst every second (the visible stutter)
+ * and file/texture loading was slow.
+ *
+ * Each patch replaces the function entry with jmp -> stub in 0x01911000. The
+ * stub runs the HLE opcode and, when the handler declines (invalid pointer),
+ * executes the displaced prologue bytes and jumps back, so the original x86
+ * function still runs. Prologue signatures are checked before patching. The
+ * handlers were written for the browser port where guest memory starts at host
+ * address 0; the ones used here now go through tmnf_guest_ptr() for the native
+ * guest memory base. */
+#define TMNF_HLE_TRAMP_BASE 0x01911000u
+#define TMNF_HLE_TRAMP_END  0x01920000u
+
+typedef struct {
+    uint32_t va;        /* preferred VA (image base 0x400000) */
+    uint32_t sig0;      /* first 4 prologue bytes */
+    uint32_t sig1;      /* next 4 prologue bytes */
+    uint8_t id;         /* 0F 3F <id> handler in x86_hle.h */
+    uint8_t displace;   /* whole prologue instructions replaced by the jmp */
+} TmnfFastHleSite;
+
+static const TmnfFastHleSite kFastHleSites[] = {
+    { 0x0090d6e0u, 0x57565553u, 0x14247c8bu, 1u, 8u },  /* CClassicCrypto_BlowFish::DoBlock */
+    { 0x00a071c0u, 0x5c8b5351u, 0x038b0c24u, 2u, 6u },  /* libvorbis _mdct_backward */
+    { 0x0040c730u, 0x57ec8b55u, 0x0c758b56u, 3u, 5u },  /* _memcpy */
+    { 0x0040a8c0u, 0x57ec8b55u, 0x0c758b56u, 3u, 5u },  /* _memmove */
+    { 0x0040af70u, 0x0c24548bu, 0x04244c8bu, 4u, 8u },  /* _memset */
+    { 0x00913f00u, 0x08244c8bu, 0x0375c985u, 5u, 6u },  /* zlib _crc32 */
+    { 0x00913f20u, 0x0084ec81u, 0x03a80000u, 14u, 6u }, /* _md5_process */
+};
+
+static int core_fast_hle_patch_site(uint8_t *memory, uint32_t memory_size,
+                                    uint32_t va, const TmnfFastHleSite *site,
+                                    uint32_t *tramp_used) {
+    if (va < 0x1000u || va + 8u > memory_size) return 0;
+    uint32_t sig0 = (uint32_t)memory[va] | ((uint32_t)memory[va + 1u] << 8) |
+                    ((uint32_t)memory[va + 2u] << 16) | ((uint32_t)memory[va + 3u] << 24);
+    uint32_t sig1 = (uint32_t)memory[va + 4u] | ((uint32_t)memory[va + 5u] << 8) |
+                    ((uint32_t)memory[va + 6u] << 16) | ((uint32_t)memory[va + 7u] << 24);
+    if (sig0 != site->sig0 || sig1 != site->sig1) return 0;
+    uint32_t displace = site->displace;
+    if (displace < 5u || va + displace > memory_size) return 0;
+    uint32_t stub = TMNF_HLE_TRAMP_BASE + *tramp_used;
+    uint32_t stub_len = 3u + displace + 5u;
+    if (stub_len > 32u || stub + 32u > TMNF_HLE_TRAMP_END || stub + 32u > memory_size) return 0;
+    uint8_t *s = memory + stub;
+    s[0] = 0x0Fu;
+    s[1] = 0x3Fu;
+    s[2] = site->id;
+    memcpy(s + 3u, memory + va, displace);
+    uint32_t back = va + displace;
+    uint32_t jmp_at = stub + 3u + displace;
+    s[3u + displace] = 0xE9u;
+    int32_t back_rel = (int32_t)(back - (jmp_at + 5u));
+    s[4u + displace] = (uint8_t)(back_rel);
+    s[5u + displace] = (uint8_t)(back_rel >> 8);
+    s[6u + displace] = (uint8_t)(back_rel >> 16);
+    s[7u + displace] = (uint8_t)(back_rel >> 24);
+    uint8_t *p = memory + va;
+    int32_t rel = (int32_t)(stub - (va + 5u));
+    p[0] = 0xE9u;
+    p[1] = (uint8_t)(rel);
+    p[2] = (uint8_t)(rel >> 8);
+    p[3] = (uint8_t)(rel >> 16);
+    p[4] = (uint8_t)(rel >> 24);
+    for (uint32_t i = 5u; i < displace; i++) p[i] = 0x90u;
+    *tramp_used += 32u;
+    return 1;
+}
+
+static int core_install_fast_hle(uint8_t *memory, uint32_t memory_size, uint32_t image_base) {
+    if (!memory || memory_size == 0u) return 0;
+    uint32_t delta = image_base - 0x400000u;
+    uint32_t tramp_used = 0u;
+    int patched = 0;
+    size_t count = sizeof(kFastHleSites) / sizeof(kFastHleSites[0]);
+    for (size_t i = 0u; i < count; i++) {
+        uint32_t va = kFastHleSites[i].va + delta;
+        if (core_fast_hle_patch_site(memory, memory_size, va, &kFastHleSites[i], &tramp_used)) {
+            patched++;
+        }
+    }
+    return patched;
+}
+
 static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t size,
                                                   uint32_t force_base,
                                                   const char *game_root,
@@ -623,6 +720,14 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
 
     tmnf_win32_set_image_base(info.image_base);
     tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
+
+    int fast_hle_sites = core_install_fast_hle(memory, memory_size, info.image_base);
+    if (!synthetic) {
+        startup_log_append("[game] fast HLE: %d/%zu prologue patches installed (tramp=0x%08X)\n",
+                           fast_hle_sites,
+                           sizeof(kFastHleSites) / sizeof(kFastHleSites[0]),
+                           (unsigned)TMNF_HLE_TRAMP_BASE);
+    }
 
     TmnfCoreCallbacks callbacks;
     memset(&callbacks, 0, sizeof(callbacks));
@@ -828,6 +933,7 @@ static void frame_runner_reset_state(void) {
     g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
     g_frame_last_stop = 0u;
     g_frame_last_eip = 0u;
+    frame_report_reset(NULL);
 }
 
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c) {
@@ -842,6 +948,7 @@ static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, co
     g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
     g_frame_last_stop = 0u;
     g_frame_last_eip = c ? c->eip : 0u;
+    frame_report_reset(c);
 }
 
 int tmnf_game_frame_ready(void) { return g_frame_ready; }
@@ -872,6 +979,98 @@ static void frame_runner_log_stop(const char *reason, uint32_t stop, const CpuSt
     tmnf_win32_log_summary();
 }
 
+/* 0.16.34: a frame that runs long reports where it is. The 0.16.33 phone log
+ * showed frame 0 taking 4.95 billion instructions and filling the guest heap
+ * (496 MB live in 232,494 blocks) before it faulted, with no line saying what
+ * the game was doing. Every 5 seconds of wall time or 200M instructions the
+ * frame runner logs a few sampled guest eips, the Win32 calls of the window and
+ * the heap allocation sites of the window, so the log names the loop. */
+#define FRAME_REPORT_EIP_SLOTS 12
+static double g_frame_report_seconds = 0.0;
+static uint64_t g_frame_report_insn = 0u;
+static uint32_t g_frame_report_eips[FRAME_REPORT_EIP_SLOTS];
+static uint32_t g_frame_report_counts[FRAME_REPORT_EIP_SLOTS];
+static int g_frame_report_eip_n = 0;
+
+static void frame_report_reset(const CpuState *c) {
+    g_frame_report_seconds = core_now_seconds();
+    g_frame_report_insn = c ? c->insn_count : 0u;
+    g_frame_report_eip_n = 0;
+    memset(g_frame_report_counts, 0, sizeof(g_frame_report_counts));
+}
+
+static void frame_report_sample(uint32_t eip) {
+    for (int i = 0; i < g_frame_report_eip_n; i++) {
+        if (g_frame_report_eips[i] == eip) { g_frame_report_counts[i]++; return; }
+    }
+    if (g_frame_report_eip_n < FRAME_REPORT_EIP_SLOTS) {
+        int i = g_frame_report_eip_n++;
+        g_frame_report_eips[i] = eip;
+        g_frame_report_counts[i] = 1u;
+        return;
+    }
+    int small = 0;
+    for (int i = 1; i < g_frame_report_eip_n; i++) {
+        if (g_frame_report_counts[i] < g_frame_report_counts[small]) small = i;
+    }
+    if (g_frame_report_counts[small] <= 1u) {
+        g_frame_report_eips[small] = eip;
+        g_frame_report_counts[small] = 1u;
+    }
+}
+
+static void frame_report_log(const CpuState *c, uint32_t stop) {
+    TmnfD3D9FrameStats fs;
+    memset(&fs, 0, sizeof(fs));
+    tmnf_d3d9_get_frame_stats(&fs);
+    uint64_t insns = 0u;
+    if (c && c->insn_count >= g_frame_start_insn) insns = c->insn_count - g_frame_start_insn;
+    char hot[96];
+    size_t used = 0u;
+    hot[0] = '\0';
+    for (int k = 0; k < 3; k++) {
+        int best = -1;
+        for (int i = 0; i < g_frame_report_eip_n; i++) {
+            if (g_frame_report_counts[i] == 0u) continue;
+            if (best < 0 || g_frame_report_counts[i] > g_frame_report_counts[best]) best = i;
+        }
+        if (best < 0) break;
+        int n = snprintf(hot + used, sizeof(hot) - used, "%s0x%08X(%u)",
+                         k ? "," : "", g_frame_report_eips[best], g_frame_report_counts[best]);
+        if (n < 0 || (size_t)n >= sizeof(hot) - used) break;
+        used += (size_t)n;
+        g_frame_report_counts[best] = 0u;
+    }
+    char rep[640];
+    rep[0] = '\0';
+    (void)tmnf_win32_heap_report(rep, sizeof(rep));
+    /* 0.16.34: a few code addresses from the guest stack (a crashed-scan
+     * backtrace): the sampled eip names the loop body, the stack names its
+     * callers when the frames kept return addresses. */
+    char stk[160];
+    size_t su = 0u;
+    stk[0] = '\0';
+    if (c && g_frame_image_size > 0u) {
+        uint32_t esp = c->gpr[REG_ESP];
+        int found = 0;
+        for (uint32_t i = 0u; i < 160u && found < 8; i++) {
+            uint32_t v = 0u;
+            if (!startup_guest_read32(esp + i * 4u, &v)) break;
+            if (v < g_frame_image_base) continue;
+            if (v - g_frame_image_base >= g_frame_image_size) continue;
+            int n = snprintf(stk + su, sizeof(stk) - su, "%s0x%08X", found ? "," : "", v);
+            if (n < 0 || (size_t)n >= sizeof(stk) - su) break;
+            su += (size_t)n;
+            found++;
+        }
+    }
+    if (su == 0u) snprintf(stk, sizeof(stk), "none");
+    startup_log_append("[game] frame running long: frames=%llu presents=%u eip=0x%08X stop=%u insns=%llu heap_avail=%u hot=%s stk=%s %s\n",
+                       (unsigned long long)g_frame_frames, fs.present_count,
+                       c ? c->eip : g_frame_last_eip, stop, (unsigned long long)insns,
+                       tmnf_win32_heap_available(), hot[0] ? hot : "none", stk, rep);
+}
+
 int tmnf_game_frame_start(void) {
     if (!g_frame_ready || g_frame_running || !g_tmnf_guest_base) return 0;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
@@ -891,6 +1090,7 @@ int tmnf_game_frame_start(void) {
     startup_log_append("[game] frame loop start: eip=0x%08X presents=%u draws=%u triangles=%u elapsed_ms=%llu\n",
                        c->eip, fs.present_count, fs.frame_draws, fs.frame_triangles,
                        (unsigned long long)tmnf_core_elapsed_ms());
+    frame_report_reset(c);
     return 1;
 }
 
@@ -957,6 +1157,7 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
     if (result == TMNF_FRAME_RESULT_PRESENT) {
         g_frame_frames++;
         tmnf_core_clear_frame_stop();
+        frame_report_reset(c);
         TmnfD3D9FrameStats fs;
         memset(&fs, 0, sizeof(fs));
         tmnf_d3d9_get_frame_stats(&fs);
@@ -989,6 +1190,17 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         g_frame_ready = 0;
         g_frame_abort = 0;
         return TMNF_FRAME_RESULT_STOPPED;
+    }
+    /* The frame is not done (another budget step follows): report where the
+     * guest is when this frame has run long. */
+    if (g_frame_report_seconds <= 0.0) frame_report_reset(c);
+    frame_report_sample(c->eip);
+    double report_now = core_now_seconds();
+    if (report_now - g_frame_report_seconds >= 5.0 ||
+        (c->insn_count >= g_frame_report_insn &&
+         c->insn_count - g_frame_report_insn >= 200000000ULL)) {
+        frame_report_log(c, stop);
+        frame_report_reset(c);
     }
     return TMNF_FRAME_RESULT_BUDGET;
 }
