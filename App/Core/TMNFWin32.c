@@ -9490,7 +9490,8 @@ int tmnf_win32_netapi_self_test(char *log, size_t log_cap) {
     memset(args, 0, sizeof(args));
     args[2] = buf;
     uint32_t size_after = win_self_call(&c, th_size, args, 3);
-    /* The second RAND_poll call uses LanmanServer and a different block. */
+    /* The second RAND_poll call uses LanmanServer; it also gets a block and
+     * frees it (the free list may hand back the same address). */
     guest_write_wstr(svc, "LanmanServer", 32u);
     gw32(out_ptr, 0xDEADBEEFu);
     memset(args, 0, sizeof(args));
@@ -9499,6 +9500,9 @@ int tmnf_win32_netapi_self_test(char *log, size_t log_cap) {
     uint32_t buf2 = gr32(out_ptr);
     args[0] = buf2;
     (void)win_self_call(&c, th_free, args, 1);
+    memset(args, 0, sizeof(args));
+    args[2] = buf2;
+    uint32_t size_after2 = win_self_call(&c, th_size, args, 3);
     gw32(ci, 20u);
     gw32(ci + 8u, 0xCAFEBABEu);
     args[0] = ci;
@@ -9511,7 +9515,7 @@ int tmnf_win32_netapi_self_test(char *log, size_t log_cap) {
     int pass = (stats_ret == 0u && buf != 0u && buf != 0xDEADBEEFu &&
                 zero_sum == 0u && size_before == 512u &&
                 free_ret == 0u && size_after == 0u &&
-                stats2_ret == 0u && buf2 != 0u && buf2 != buf &&
+                stats2_ret == 0u && buf2 != 0u && size_after2 == 0u &&
                 esp_ok && cursor_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
@@ -9519,7 +9523,8 @@ int tmnf_win32_netapi_self_test(char *log, size_t log_cap) {
                  "NetApiBufferFree=%u freed=%d server=%d esp_ok=%d cursor_info=%d",
                  pass ? "PASS" : "FAIL", stats_ret, buf != 0u ? 1 : 0,
                  zero_sum == 0u ? 1 : 0, size_before, free_ret,
-                 size_after == 0u ? 1 : 0, (stats2_ret == 0u && buf2 != 0u) ? 1 : 0,
+                 size_after == 0u ? 1 : 0,
+                 (stats2_ret == 0u && buf2 != 0u && size_after2 == 0u) ? 1 : 0,
                  esp_ok, cursor_ok);
     }
     tmnf_win32_reset(NULL);
