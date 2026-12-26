@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Dump DialogCreateProfile start, avatar lookups and strings
+      - name: Dump DialogCreateProfile start and strings
         run: |
           set -uo pipefail
           mkdir -p /tmp/ex
@@ -36,7 +36,6 @@ jobs:
             if (f.relPath.toLowerCase() === 'tmforever.exe') {
               const bytes = await inst.extractEntry(f);
               fs.writeFileSync('TmForever.exe', bytes);
-              console.log('wrote', bytes.length);
             }
           }
           JS
@@ -66,14 +65,13 @@ jobs:
                           s.append(b)
                       return s.decode('latin1', 'replace')
               return None
-          for va in [0xb82ca4, 0xb63a94, 0xb82cc8, 0xb70478, 0xb6f464, 0xb45d7c]:
-              print(hex(va), repr(read_cstr(va)))
-          def dump(a, b):
-              print(subprocess.check_output(['objdump', '-d', '-M', 'intel', f'--start-address={hex(a)}', f'--stop-address={hex(b)}', exe], text=True, errors='replace'))
-          print('=== DialogCreateProfile start ===')
-          dump(0x6f3780, 0x6f38e0)
-          print('=== fn 59b390 ===')
-          dump(0x59b390, 0x59b430)
-          print('=== AvatarGetFromIndex / Rand ===')
-          dump(0x59bd00, 0x59be40)
+          for va in [0xb82ca4, 0xb63a94, 0xb82cc8, 0xb70478]:
+              print('STR', hex(va), repr(read_cstr(va)))
+          def dump(label, a, b):
+              print('=== ' + label + ' ===')
+              out = subprocess.check_output(['objdump', '-d', '-M', 'intel', f'--start-address={hex(a)}', f'--stop-address={hex(b)}', exe], text=True, errors='replace')
+              lines = [l for l in out.splitlines() if '\t' in l or l.startswith('  6')]
+              print('\n'.join(lines))
+          dump('DialogCreateProfile start', 0x6f3780, 0x6f38e5)
+          dump('fn59b390', 0x59b390, 0x59b3d0)
           PY
