@@ -1,0 +1,50 @@
+name: inspect-exe
+
+on:
+  push:
+    paths:
+      - .github/workflows/inspect-exe.yml
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download, extract and disassemble TmForever.exe
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq innoextract p7zip-full binutils curl python3
+          mkdir -p /tmp/ex
+          cd /tmp/ex
+          echo "--- update package ---"
+          curl -fL --retry 2 -o update.zip https://archive.org/download/tmnationsforever_update_2010-03-15/tmnationsforever_update_2010-03-15.zip && ls -l update.zip || echo "update download failed"
+          if [ -f update.zip ]; then
+            7z x -y update.zip -oupd >/dev/null || true
+            find upd -type f -ls || true
+            for f in upd/*.exe; do
+              echo "--- update exe $f ---"
+              file "$f" || true
+              innoextract -l "$f" | head -60 || true
+              innoextract -e -d updext "$f" >/dev/null 2>&1 || true
+            done
+          fi
+          echo "--- official setup ---"
+          curl -fL --retry 2 -o setup.exe https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe && ls -l setup.exe || echo "setup download failed"
+          if [ -f setup.exe ]; then
+            innoextract -l setup.exe | head -80 || true
+            innoextract -e -d game setup.exe >/dev/null 2>&1 || true
+          fi
+          echo "--- found exes ---"
+          find /tmp/ex -iname 'TmForever.exe' -ls || true
+          find /tmp/ex -iname '*.exe' -size +2M -ls | head -20 || true
+          EXE=$(find /tmp/ex -iname 'TmForever.exe' | head -1)
+          if [ -z "$EXE" ]; then echo "no TmForever.exe found"; exit 0; fi
+          echo "EXE=$EXE"
+          ls -l "$EXE"
+          file "$EXE"
+          for r in "6f3780 6f3ad0 DialogCreateProfile" "5d8060 5d80c0 CGameAvatar_GetName" "59bdc0 59be40 AvatarGetRandName" "59d540 59d820 AvatarIndexFromName_GetFromName" "6efd20 6efd40 DialogCreateProfile_OnAvatar" "5d8130 5d81a0 BuildAvatar"; do
+            set -- $r
+            echo "===== $3 $1-$2 ====="
+            objdump -d -M intel --start-address=0x$1 --stop-address=0x$2 "$EXE"
+          done
