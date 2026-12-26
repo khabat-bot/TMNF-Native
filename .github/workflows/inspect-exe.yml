@@ -6,11 +6,11 @@ on:
       - .github/workflows/inspect-exe.yml
 
 jobs:
-  dump2:
+  small:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Dump avatar/profile related functions
+      - name: Dump small functions
         run: |
           set -uo pipefail
           mkdir -p /tmp/ex && cd /tmp/ex
@@ -40,13 +40,10 @@ jobs:
                   if a not in names or (names[a].startswith('?') and not n.startswith('?')):
                       names[a] = n
           ranges = [
-              (0x42b290, 0x42b4a0, 'ForceUpdateFidProps'),
+              (0x42b290, 0x42b3c0, 'ForceUpdateFidProps'),
               (0x43c2d0, 0x43c350, 'FindPackDesc'),
-              (0x43c350, 0x43c6d0, 'CanComputeChecksum'),
               (0x43d670, 0x43d790, 'AddPackDesc'),
-              (0x442490, 0x4425a0, 'ComputeChecksum'),
-              (0x5eb830, 0x5ebb20, 'LoadAndRefreshFidCache'),
-              (0x5e68a0, 0x5e6960, 'CryptedSaveProfileAndScore'),
+              (0x5eb690, 0x5eb840, 'LoadAndRefreshFidCache_head'),
           ]
           for start, stop, label in ranges:
               print('===== %s 0x%08x-0x%08x =====' % (label, start, stop))
@@ -60,33 +57,16 @@ jobs:
                           t = int(m.group(1), 16)
                           if t in names: l += '  ; ' + names[t]
                       print(l)
-          # find callers of InitBeforeProfiles and ScanDiskForAvatars / DialogCreateProfile
-          targets = {}
-          for line in open('TmForever.map', errors='ignore'):
-              m = re.match(r'\s+0001:([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{8})\s', line)
-              if m:
-                  a = int(m.group(3), 16)
-                  if 'InitBeforeProfiles' in m.group(2) or 'DialogCreateProfile' in m.group(2) or 'ScanDiskForAvatars' in m.group(2) or 'LoadAndRefreshFidCache' in m.group(2):
-                      targets[a] = m.group(2)
-          print('TARGETS', {hex(k): v for k, v in targets.items()})
-          data = open(exe, 'rb').read()
-          import struct
-          pe = struct.unpack_from('<I', data, 0x3c)[0]
-          nsect = struct.unpack_from('<H', data, pe + 6)[0]
-          optsz = struct.unpack_from('<H', data, pe + 20)[0]
-          base = struct.unpack_from('<I', data, pe + 24 + 28)[0]
-          soff = pe + 24 + optsz
-          for i in range(nsect):
-              vs, va, rs, rp = struct.unpack_from('<IIII', data, soff + i * 40 + 8)
-              blob = data[rp:rp + rs]
-              pos = 0
-              while True:
-                  j = blob.find(b'\xe8', pos)
-                  if j < 0 or j + 5 > len(blob): break
-                  rel = struct.unpack_from('<i', blob, j + 1)[0]
-                  va_call = base + va + j
-                  t = va_call + 5 + rel
-                  if t in targets:
-                      print('CALL', hex(t), targets[t], 'at', hex(va_call))
-                  pos = j + 1
+          for c in [0x497f2e, 0x5ffef0, 0x5f4660, 0x605a20]:
+              print('===== ctx 0x%08x =====' % c)
+              out = subprocess.check_output(['objdump', '-d', '-M', 'intel', '--no-show-raw-insn',
+                                             '--start-address=0x%x' % c, '--stop-address=0x%x' % (c + 0x60), exe],
+                                            text=True, errors='replace')
+              for l in out.splitlines():
+                  if '\t' in l or l.strip().endswith(':'):
+                      m = re.search(r'call\s+([0-9a-f]+)', l)
+                      if m:
+                          t = int(m.group(1), 16)
+                          if t in names: l += '  ; ' + names[t]
+                      print(l)
           PY
