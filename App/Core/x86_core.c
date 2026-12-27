@@ -414,6 +414,19 @@ void x86_hle_mipmap_stats(uint32_t out[6]) {
     for (int i = 0; i < 6; i++) out[i] = g_hle_mm_stats[i];
 }
 
+void x86_hle_plspot_stats(uint32_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_hle_pls_stats[i];
+}
+
+/* 0.16.54: 0F 3F <id> executed from inside a compiled block (inline call of
+ * the same exec_hle_op() the interpreter uses). */
+int x86_jit_hle_step(CpuState *c, uint32_t id) {
+    if (!c || id > 0xFFu) return 0;
+    exec_hle_op(c, (uint8_t)id);
+    return 1;
+}
+
 /* 0.16.53: which 0xD9 (x87) forms the interpreter still runs because the JIT
  * does not translate them, indexed by the ModRM byte. The frame log reports
  * the top ones so the next log shows which x87 form to add to the JIT. */

@@ -1080,6 +1080,250 @@ static void hle_plug_mipmap_level(CpuState *c) {
 #undef MM_OK
 }
 
+/* 0.16.54: CHmsZoneVPacker::PrecalcLighting_Spot (0x005609D0). The map-load
+ * lighting pass calls it once per (vertex, light) pair and the 0.16.53 log
+ * showed a load window running 7.5-9.8 billion guest instructions almost all
+ * in its x87 body (top eips 0x005609D0..0x00560B75). The handler reproduces
+ * the function in C with the same double-precision x87 operations and the
+ * same float32 stores, so the colour entries and the FPU condition codes match
+ * running the guest code. Entry 77 patches the call inside the vertex loop at
+ * 0x00561D3D and walks the whole remaining range itself, which also removes
+ * the per-vertex guest call and loop overhead. Anything outside the translated
+ * function - a bad pointer, an unexpected return site - declines before
+ * touching any state, and the trampoline runs the original x86 code. */
+#define HLE_PRECALC_LIGHTING_SPOT      76
+#define HLE_PRECALC_LIGHTING_SPOT_LOOP 77
+
+/* counters: 0 calls, 1 ran, 2 loop calls, 3 loop vertices, 4 loop ran,
+ * 5 declined */
+static uint32_t g_hle_pls_stats[6];
+
+static inline double hle_pls_r(double v) { volatile double t = v; return t; }
+static inline uint32_t hle_pls_u32(const uint8_t *gb, uint32_t a) {
+    uint32_t v;
+    __builtin_memcpy(&v, gb + a, 4u);
+    return v;
+}
+static inline float hle_pls_f32(const uint8_t *gb, uint32_t a) {
+    float v;
+    __builtin_memcpy(&v, gb + a, 4u);
+    return v;
+}
+static inline void hle_pls_wf32(uint8_t *gb, uint32_t a, float v) {
+    __builtin_memcpy(gb + a, &v, 4u);
+}
+static inline int hle_pls_ok(uint32_t a, uint64_t n, uint32_t mem_limit) {
+    return (uint64_t)a >= 0x1000ull && (uint64_t)a + n <= (uint64_t)mem_limit;
+}
+
+/* __CIpow as the interpreter runs the CRT default path (FYL2X then
+ * __twoToTOS: FRNDINT/F2XM1/FSCALE) with base = ST(1), exponent = ST(0). */
+static double hle_pls_pow(const CpuState *c, double base, double exp) {
+    double t = hle_pls_r(exp * js_log2(base));
+    double n = fpu_round_mode(c, t);
+    double frac = hle_pls_r(t - n);
+    double a = hle_pls_r(js_pow(2.0, frac) - 1.0);
+    double b = hle_pls_r(a + 1.0);
+    return hle_pls_r(b * js_pow(2.0, __builtin_trunc(n)));
+}
+
+/* GxLightSpot::ComputeAttenuation_Hyberbolic (0x00560860) and
+ * ComputeAttenuation_1minusD2 (0x00560940): __thiscall, arg1 = distance,
+ * arg2 = cone dot. Both return the attenuation as a float. */
+static float hle_pls_atten_hyperbolic(CpuState *c, const uint8_t *gb, uint32_t light,
+                                      float dist, float dot) {
+    double b0 = (double)hle_pls_f32(gb, light + 0xb0u);
+    fpu_set_cc(c, b0, (double)dot);
+    if (b0 > (double)dot) return 0.0f;
+    double l78 = (double)hle_pls_f32(gb, light + 0x78u);
+    double l7c = (double)hle_pls_f32(gb, light + 0x7cu);
+    double A = (double)dist;
+    double t = hle_pls_r(hle_pls_r(l7c * A) + l78);
+    t = hle_pls_r(A * t);
+    float df = (float)hle_pls_r(1.0 / hle_pls_r(t + 1.0));
+    double ac = (double)hle_pls_f32(gb, light + 0xacu);
+    fpu_set_cc(c, ac, (double)dot);
+    if (!(ac > (double)dot)) return df;
+    float ratiof = (float)hle_pls_r(hle_pls_r((double)dot - b0) / hle_pls_r(ac - b0));
+    float pf = (float)hle_pls_pow(c, (double)ratiof, (double)hle_pls_f32(gb, light + 0xa8u));
+    return (float)hle_pls_r((double)pf * (double)df);
+}
+
+static float hle_pls_atten_1minusd2(CpuState *c, const uint8_t *gb, uint32_t light,
+                                    float dist, float dot) {
+    double b0 = (double)hle_pls_f32(gb, light + 0xb0u);
+    fpu_set_cc(c, b0, (double)dot);
+    if (b0 > (double)dot) return 0.0f;
+    double l68 = (double)hle_pls_f32(gb, light + 0x68u);
+    float uf = (float)hle_pls_r((double)dist / l68);
+    float qf = (float)hle_pls_r(1.0 - hle_pls_r((double)uf * (double)uf));
+    double ac = (double)hle_pls_f32(gb, light + 0xacu);
+    fpu_set_cc(c, ac, (double)dot);
+    if (!(ac > (double)dot)) return qf;
+    float ratiof = (float)hle_pls_r(hle_pls_r((double)dot - b0) / hle_pls_r(ac - b0));
+    float pf = (float)hle_pls_pow(c, (double)ratiof, (double)hle_pls_f32(gb, light + 0xa8u));
+    return (float)hle_pls_r((double)pf * (double)qf);
+}
+
+/* The body of PrecalcLighting_Spot. The caller validates every pointer and
+ * size; colour_va points at a 16-byte GxColor (three float channels updated
+ * in place), vertex_va at a 0x18 byte vertex position/normal prefix. */
+static void hle_pls_spot(CpuState *c, uint8_t *gb, uint32_t color_va, uint32_t vertex_va,
+                         uint32_t spot_va, uint32_t spot0, uint32_t light) {
+    float sx = hle_pls_f32(gb, spot_va + 8u);
+    float sy = hle_pls_f32(gb, spot_va + 0xcu);
+    float sz = hle_pls_f32(gb, spot_va + 0x10u);
+    float vx = hle_pls_f32(gb, vertex_va);
+    float vy = hle_pls_f32(gb, vertex_va + 4u);
+    float vz = hle_pls_f32(gb, vertex_va + 8u);
+    float dxf = (float)hle_pls_r((double)sx - (double)vx);
+    float dyf = (float)hle_pls_r((double)sy - (double)vy);
+    float dzf = (float)hle_pls_r((double)sz - (double)vz);
+    double d2x = hle_pls_r((double)dxf * (double)dxf);
+    double d2y = hle_pls_r((double)dyf * (double)dyf);
+    double d2z = hle_pls_r((double)dzf * (double)dzf);
+    float d2f = (float)hle_pls_r(hle_pls_r(d2x + d2y) + d2z);
+    float distf = (float)__builtin_sqrt((double)d2f);
+    double c1 = (double)1e-5f; /* f32 at 0x00B59B1C */
+    fpu_set_cc(c, (double)distf, c1);
+    if (distf < c1) return;
+    double l68 = (double)hle_pls_f32(gb, light + 0x68u);
+    fpu_set_cc(c, l68, (double)distf);
+    if (l68 < (double)distf) return;
+    float invdf = (float)hle_pls_r(1.0 / (double)distf);
+    dxf = (float)hle_pls_r((double)invdf * (double)dxf);
+    dyf = (float)hle_pls_r((double)invdf * (double)dyf);
+    dzf = (float)hle_pls_r((double)invdf * (double)dzf);
+    float snx = hle_pls_f32(gb, spot_va + 0x14u);
+    float sny = hle_pls_f32(gb, spot_va + 0x18u);
+    float snz = hle_pls_f32(gb, spot_va + 0x1cu);
+    double sdx = hle_pls_r((double)snx * (double)dxf);
+    double sdy = hle_pls_r((double)sny * (double)dyf);
+    double sdz = hle_pls_r((double)snz * (double)dzf);
+    float dotf = (float)hle_pls_r(hle_pls_r(sdy + sdx) + sdz);
+    float attf;
+    if ((gb[light + 0x64u] & 0x38u) == 0u)
+        attf = hle_pls_atten_hyperbolic(c, gb, light, distf, dotf);
+    else
+        attf = hle_pls_atten_1minusd2(c, gb, light, distf, dotf);
+    {
+        uint64_t cbits = 0x3f1a36e2e0000000ull; /* f64 at 0x00B36298: 1e-4f */
+        double c2;
+        __builtin_memcpy(&c2, &cbits, 8u);
+        fpu_set_cc(c, (double)attf, c2);
+        if ((double)attf < c2) return;
+    }
+    float amtf = attf;
+    if ((gb[spot0 + 0x54u] & 4u) != 0u) {
+        float n0 = hle_pls_f32(gb, vertex_va + 0xcu);
+        float n1 = hle_pls_f32(gb, vertex_va + 0x10u);
+        float n2 = hle_pls_f32(gb, vertex_va + 0x14u);
+        double nd1 = hle_pls_r((double)n1 * (double)dyf);
+        double nd0 = hle_pls_r((double)n0 * (double)dxf);
+        double nd2 = hle_pls_r((double)n2 * (double)dzf);
+        float ndf = (float)hle_pls_r(hle_pls_r(nd1 + nd0) + nd2);
+        fpu_set_cc(c, (double)ndf, 0.0); /* GmFunc::Max compares ndf with 0.0 */
+        float mf = (ndf < 0.0f) ? 0.0f : ndf; /* GmFunc::Max(0.0f, ndf) */
+        amtf = (float)hle_pls_r((double)mf * (double)attf);
+    }
+    float lr = hle_pls_f32(gb, light + 0x2cu);
+    float lg = hle_pls_f32(gb, light + 0x30u);
+    float lb = hle_pls_f32(gb, light + 0x34u);
+    float dr = (float)hle_pls_r((double)lr * (double)amtf);
+    float dg = (float)hle_pls_r((double)lg * (double)amtf);
+    float db = (float)hle_pls_r((double)amtf * (double)lb);
+    float cr = hle_pls_f32(gb, color_va);
+    float cg = hle_pls_f32(gb, color_va + 4u);
+    float cb = hle_pls_f32(gb, color_va + 8u);
+    hle_pls_wf32(gb, color_va, (float)hle_pls_r((double)cr + (double)dr));
+    hle_pls_wf32(gb, color_va + 4u, (float)hle_pls_r((double)cg + (double)dg));
+    hle_pls_wf32(gb, color_va + 8u, (float)hle_pls_r((double)cb + (double)db));
+}
+
+static void hle_precalc_lighting_spot(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t mem_limit = c->mem_limit;
+    g_hle_pls_stats[0]++;
+    if (!gb) { g_hle_pls_stats[5]++; return; }
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_pls_ok(esp, 0x14u, mem_limit)) { g_hle_pls_stats[5]++; return; }
+    uint32_t ret_eip = hle_pls_u32(gb, esp);
+    uint32_t color_va = hle_pls_u32(gb, esp + 4u);
+    uint32_t vertex_va = hle_pls_u32(gb, esp + 8u);
+    uint32_t spot_va = hle_pls_u32(gb, esp + 0xcu);
+    if (!hle_pls_ok(color_va, 16u, mem_limit) || !hle_pls_ok(vertex_va, 0x18u, mem_limit) ||
+        !hle_pls_ok(spot_va, 0x20u, mem_limit)) { g_hle_pls_stats[5]++; return; }
+    uint32_t spot0 = hle_pls_u32(gb, spot_va);
+    uint32_t light = hle_pls_u32(gb, spot_va + 4u);
+    if (!hle_pls_ok(spot0, 0x58u, mem_limit) || !hle_pls_ok(light, 0xb4u, mem_limit)) {
+        g_hle_pls_stats[5]++;
+        return;
+    }
+    hle_pls_spot(c, gb, color_va, vertex_va, spot_va, spot0, light);
+    c->gpr[REG_ESP] = esp + 0x10u;
+    c->eip = ret_eip;
+    g_hle_pls_stats[1]++;
+}
+
+/* 0x00561D3D, the PrecalcLighting_Spot call of the octree vertex loop:
+ *   lea edx,[esp+0xb8] ; push edx ; push edi ; push esi ; mov ecx,0xd67ba0 ;
+ *   call CFastBuffer<GxColor>::operator[] ; mov ecx,[esp+0x54] ; push eax ;
+ *   call PrecalcLighting_Spot ; add esi,1 ; add edi,0x28 ; cmp esi,ebp ;
+ *   jb 0x00561D24
+ * The handler runs every remaining iteration (indices esi..ebp-1 over the
+ * colour buffer at 0xd67ba0 and the 0x28-byte vertices at edi) and returns
+ * with esi/edi set for the last one, so the loop tail at 0x00561D42 exits the
+ * loop exactly like the guest. */
+static void hle_precalc_lighting_spot_loop(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t mem_limit = c->mem_limit;
+    uint32_t delta = g_tmnf_image_base - 0x00400000u;
+    g_hle_pls_stats[2]++;
+    if (!gb) { g_hle_pls_stats[5]++; return; }
+    /* the call at 0x561d3d was replaced by the jmp to the trampoline, so the
+     * three pushed arguments sit at [esp], [esp+4], [esp+8] (no return
+     * address) and the handler pops them itself. */
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_pls_ok(esp, 0x10u, mem_limit)) { g_hle_pls_stats[5]++; return; }
+    uint32_t color_va = hle_pls_u32(gb, esp);
+    uint32_t vertex_va = hle_pls_u32(gb, esp + 4u);
+    uint32_t spot_va = hle_pls_u32(gb, esp + 8u);
+    uint32_t buf = 0x00d67ba0u + delta;
+    if (!hle_pls_ok(buf, 8u, mem_limit) || !hle_pls_ok(spot_va, 0x20u, mem_limit)) {
+        g_hle_pls_stats[5]++;
+        return;
+    }
+    uint32_t base = hle_pls_u32(gb, buf + 4u); /* CFastBuffer<GxColor>::data */
+    uint32_t i0 = c->gpr[REG_ESI];
+    uint32_t iend = c->gpr[REG_EBP];
+    if (iend <= i0 || iend - i0 > 0x100000u) { g_hle_pls_stats[5]++; return; }
+    uint32_t count = iend - i0;
+    if (c->gpr[REG_EDI] != vertex_va) { g_hle_pls_stats[5]++; return; }
+    uint64_t cstart = (uint64_t)base + (uint64_t)i0 * 16u;
+    if (cstart != (uint64_t)color_va ||
+        !hle_pls_ok((uint32_t)cstart, (uint64_t)count * 16u, mem_limit) ||
+        !hle_pls_ok(vertex_va, (uint64_t)count * 0x28u, mem_limit)) {
+        g_hle_pls_stats[5]++;
+        return;
+    }
+    uint32_t spot0 = hle_pls_u32(gb, spot_va);
+    uint32_t light = hle_pls_u32(gb, spot_va + 4u);
+    if (!hle_pls_ok(spot0, 0x58u, mem_limit) || !hle_pls_ok(light, 0xb4u, mem_limit)) {
+        g_hle_pls_stats[5]++;
+        return;
+    }
+    for (uint32_t k = 0u; k < count; k++) {
+        hle_pls_spot(c, gb, (uint32_t)(cstart + (uint64_t)k * 16u),
+                     vertex_va + k * 0x28u, spot_va, spot0, light);
+    }
+    c->gpr[REG_ESI] = iend - 1u;
+    c->gpr[REG_EDI] = vertex_va + (count - 1u) * 0x28u;
+    c->gpr[REG_ESP] = esp + 0xcu;
+    c->eip = 0x00561d42u + delta;
+    g_hle_pls_stats[3] += count;
+    g_hle_pls_stats[4]++;
+}
+
 extern double js_now(void);
 
 /* Shared linear-memory D3D9 fast-state mirror at D3D9_STATE_ADDR (0x01920000) */
@@ -2390,6 +2634,8 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             return;
         }
         case HLE_PLUG_MIPMAP_LEVEL: hle_plug_mipmap_level(c); return;
+        case HLE_PRECALC_LIGHTING_SPOT: hle_precalc_lighting_spot(c); return;
+        case HLE_PRECALC_LIGHTING_SPOT_LOOP: hle_precalc_lighting_spot_loop(c); return;
         default:
             c->unimpl_opcode = 0x0F3Fu;
             c->stop_reason = STOP_UNIMPL;

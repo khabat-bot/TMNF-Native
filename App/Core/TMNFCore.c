@@ -196,6 +196,9 @@ static void prof_samples_report(char *out, size_t cap, int max_n) {
 }
 
 static uint32_t g_frame_log_d9_forms[256];
+/* 0.16.54: last PrecalcLighting_Spot HLE counters reported, for the window
+ * deltas of the frame log. */
+static uint32_t g_frame_log_pls[6];
 
 static void frame_log_d9_forms(char *out, size_t cap, int max_n) {
     if (!out || cap == 0u) return;
@@ -299,6 +302,7 @@ static void frame_log_profile_reset(const CpuState *c) {
     prof_samples_reset();
     x86_interp_op_profile_snapshot(g_frame_log_interp_ops);
     x86_x87_d9_profile_snapshot(g_frame_log_d9_forms);
+    x86_hle_plspot_stats(g_frame_log_pls);
 }
 
 static void frame_runner_reset_state(void);
@@ -925,6 +929,9 @@ static const TmnfFastHleSite kFastHleSites[] = {
     { 0x009c26ccu, 0xaff83d83u, 0x740000d7u, 74u, 7u }, /* __CIexp (guarded) */
     /* 0.16.52: texture mipmap generation (the map-load bottleneck) */
     { 0x00842a60u, 0x83ec8b55u, 0xec81f8e4u, 75u, 6u }, /* CPlugBitmap::ComputeMipMapLevel */
+    /* 0.16.54: per-vertex spot lighting (the rest of the map-load window) */
+    { 0x005609d0u, 0x530cec83u, 0x18245c8bu, 76u, 8u }, /* CHmsZoneVPacker::PrecalcLighting_Spot */
+    { 0x00561d3du, 0xffec8ee8u, 0x01c683ffu, 77u, 5u }, /* its call inside the octree vertex loop */
 };
 
 static int core_fast_hle_patch_site(uint8_t *memory, uint32_t memory_size,
@@ -1574,6 +1581,20 @@ static void frame_log_on_present(void) {
         x86_hle_mipmap_stats(ms);
         startup_log_append("[game] hle mipmap: calls=%u ran=%u declined=(weights=%u fmt16=%u bounds=%u other=%u)\n",
                            ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
+    }
+    {
+        uint32_t ps[6], pd[6];
+        int any = 0;
+        x86_hle_plspot_stats(ps);
+        for (int i = 0; i < 6; i++) {
+            pd[i] = ps[i] - g_frame_log_pls[i];
+            g_frame_log_pls[i] = ps[i];
+            if (pd[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle spot: calls=%u ran=%u loops=%u loop_verts=%u loop_ran=%u declined=%u\n",
+                               pd[0], pd[1], pd[2], pd[3], pd[4], pd[5]);
+        }
     }
 
     if (g_frame_max_sample.frame_us > 0u &&

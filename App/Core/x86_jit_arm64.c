@@ -3491,6 +3491,42 @@ static int translate_one(Ctx *x) {
             uint8_t op2 = fetch8v(x);
             if (x->bad) return 0;
             switch (op2) {
+                /* 0.16.54: 0F 3F <id>, the fast-HLE opcode its trampolines run.
+                 * Call the same handler the interpreter uses from inside the
+                 * block. When the handler handled the whole function it sets
+                 * c->eip to the return address and the block leaves through
+                 * the chain dispatcher; otherwise (declined) the block goes on
+                 * with the displaced prologue bytes that follow the opcode. */
+                case 0x3F: {
+                    uint8_t hid = fetch8v(x);
+                    if (x->bad) return 0;
+                    uint32_t hafter = x->ip;
+                    em_store_cached(x);
+                    em_const32(x, 16, hafter);
+                    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+                    EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+                    em_const32(x, 1, (uint32_t)hid);
+                    em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_hle_step);
+                    EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+                    for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+                    /* a handler that stopped the run (unknown id: STOP_UNIMPL)
+                     * hands the state back to the interpreter at the next
+                     * instruction, like the interpreter's 0F 3F case */
+                    EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+                    int hrun = new_label(x);
+                    em_cbz_fix(x, 0, 0, 9, hrun);
+                    em_exit_to(x, x->epilogue, hafter, x->insn_index + 1u, JEXIT_FALLTHROUGH);
+                    bind_label(x, hrun);
+                    EM(x, enc_ldr32_imm(9, C_REGS, OFF_EIP));
+                    em_const32(x, 10, hafter);
+                    EM(x, enc_addsub_reg(1, 1, 0, 31, 9, 10, 0, 0)); /* cmp w9, w10 */
+                    int hcont = new_label(x);
+                    em_bc_fix(x, COND_EQ, hcont);
+                    em_update_counts(x, x->insn_index + 1u);
+                    em_chain_jump(x);
+                    bind_label(x, hcont);
+                    break;
+                }
                 case 0x18: case 0x19: case 0x1A: case 0x1B:
                 case 0x1C: case 0x1D: case 0x1E: case 0x1F: {
                     JitModRM m = decode_modrm_c(x);
@@ -4196,6 +4232,14 @@ static void jit_entry_mark_dead(uint32_t eip) {
     }
 }
 
+/* 0.16.54: 1 when eip points at a 0F 3F <id> fast-HLE opcode. */
+static int jit_hle_peek(CpuState *c, uint32_t eip) {
+    if (!g_tmnf_guest_base) return 0;
+    if (eip < 0x1000u || (uint64_t)eip + 3ULL > (uint64_t)c->mem_limit) return 0;
+    const uint8_t *p = (const uint8_t *)g_tmnf_guest_base + eip;
+    return p[0] == 0x0Fu && p[1] == 0x3Fu;
+}
+
 /* 0.16.46: string instructions and SSE are executed by C helpers from inside
  * the compiled block. The helper receives the block's cached guest GPRs in
  * CpuState and they are reloaded afterwards, so control can stay in the JIT
@@ -4265,26 +4309,38 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (g_jit_only_set && (eip < g_jit_only_lo || eip >= g_jit_only_hi)) break;
         JitBlock *b = jit_lookup(eip);
         if (!b) {
-            if (jit_try_hle_inline(c, eip)) {
-                ran = 1;
-                if (c->stop_reason != STOP_LIMIT) break;
-                if (c->insn_count >= stop_insn) break;
-                continue;
+            /* 0.16.54: a hot fast-HLE stub becomes a compiled block that calls
+             * the handler inline. Before this, every visit to a patched
+             * function bounced to this hook and ran the handler in C, which
+             * made per-call HLE far too slow for a function called from the
+             * map-load inner loops. */
+            int hle_here = jit_hle_peek(c, eip);
+            if (hle_here && !jit_entry_dead(eip) && jit_hot_hit(eip, threshold)) {
+                b = compile_block(c, eip);
+                if (!b) jit_entry_mark_dead(eip);
             }
-            if (jit_entry_dead(eip)) {
-                x86_jit_retry_eip = eip;
-                stopped_no_block = 1;
-                break;
-            }
-            if (!jit_hot_hit(eip, threshold)) { stopped_no_block = 1; break; }
-            b = compile_block(c, eip);
             if (!b) {
-                if (g_jit_last_unsupported) {
-                    jit_entry_mark_dead(eip);
-                    x86_jit_retry_eip = eip;
+                if (hle_here && jit_try_hle_inline(c, eip)) {
+                    ran = 1;
+                    if (c->stop_reason != STOP_LIMIT) break;
+                    if (c->insn_count >= stop_insn) break;
+                    continue;
                 }
-                stopped_no_block = 1;
-                break;
+                if (jit_entry_dead(eip)) {
+                    x86_jit_retry_eip = eip;
+                    stopped_no_block = 1;
+                    break;
+                }
+                if (!jit_hot_hit(eip, threshold)) { stopped_no_block = 1; break; }
+                b = compile_block(c, eip);
+                if (!b) {
+                    if (g_jit_last_unsupported) {
+                        jit_entry_mark_dead(eip);
+                        x86_jit_retry_eip = eip;
+                    }
+                    stopped_no_block = 1;
+                    break;
+                }
             }
         }
         if (c->insn_count + (uint64_t)b->insn_count > stop_insn) break;
