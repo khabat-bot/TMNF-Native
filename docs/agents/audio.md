@@ -1,0 +1,46 @@
+# Native audio layer (OpenAL 1.1 on AVAudioEngine)
+
+`App/Audio/` is a native OpenAL 1.1 implementation for the iOS port. The game's OpenAL calls (`TmForever.exe` imports `OpenAL32.dll` directly) go to the C entry points in `TMNFAudio.h`; PCM is played through `AVAudioEngine`.
+
+## How the Win32 layer calls in
+
+- `App/Core/TMNFWin32.c` imports the `OpenAL32.dll` functions through its own table. Point those slots at the functions declared in `App/Audio/TMNFAudio.h` instead of a DLL: names, arguments and types match OpenAL 1.1, with the same Windows sizes (`ALuint`/`ALenum`/`ALCdevice*` etc.). Keep the existing import thunks and let them resolve to these symbols, or call them directly from C. No Objective-C is needed on the game side.
+- `alGetProcAddress`/`alcGetProcAddress` return NULL, so the game only uses the functions it imports statically (the list is the one in `TMNFAudio.h`).
+- `App/TMNFNative-Bridging-Header.h` includes `Audio/TMNFAudio.h`, so Swift code can call the `tmnf_audio_*` helpers.
+- Log lines: every audio line is kept in `tmnf_audio_last_log()` and, with `tmnf_audio_set_win32_log(1)` (the default), also passed to `tmnf_win32_log_line()`, so engine start/stop, source start/stop and errors appear in the existing app log panel.
+- Self test without the game: `tmnf_audio_self_test_run()` generates a 0.25 s 440 Hz tone, copies it into a buffer, plays it on a source and logs `Audio PASS: buffer=.. samples=.. format=.. rate=.. duration=.. engine=running|silent`. From Swift use `AudioSelfTestRunner.run()` in `AudioSelfTest.swift`; `AppTests/AudioSelfTestTests.swift` runs it in the simulator test step. To show the result in the UI, call `AudioSelfTestRunner.run()` from the app shell and show `summary` and `logLines` (not wired here because startup files belong to the input work).
+
+## Behaviour
+
+- Buffers copy their PCM bytes (`alBufferData`): mono/stereo, 8/16 bit, 4–192 kHz (the game's 22050/44100 are covered). The mixer node converts sample rate and channel layout to the output device.
+- Each source is `AVAudioPlayerNode -> AVAudioUnitVarispeed -> engine.mainMixerNode`. Gain goes to the player volume, pitch (0.25–4.0) to the varispeed rate, 3D distance attenuation (inverse clamped default, linear, exponent, none) is computed in C from source/listener positions and applied as volume, with a small pan from the X offset. On `alDeleteSources` / context close the nodes are stopped, disconnected, detached and released.
+- Looping uses `AVAudioPlayerNodeBufferLoops` for a single buffer; a looping queue repeats its round. Pause/resume, stop, rewind, queue/unqueue and `AL_BUFFERS_PROCESSED` are implemented.
+- Audio session: category `.ambient` with `.mixWithOthers` (mixes with other audio, follows the ring switch), activated when the context becomes current and deactivated with notify-others when the context/device closes.
+- Silent mode: if session or engine setup fails (for example a simulator with no audio device), `alcMakeContextCurrent` still succeeds. Sources then run on a monotonic clock and report `AL_STOPPED` when their duration (divided by pitch) has elapsed. Nothing throws or crashes.
+
+## Still stubs / limits
+
+- `alcCapture*` (`alcCaptureOpenDevice`, `alcCaptureCloseDevice`, `alcCaptureStart`, `alcCaptureStop`, `alcCaptureSamples`): harmless stubs; open returns NULL, the rest do nothing.
+- `alcGetProcAddress`, `alGetProcAddress`: return NULL. `alcIsExtensionPresent`, `alIsExtensionPresent`: return false. Extension strings are empty.
+- Doppler (`alDopplerFactor`, `alDopplerVelocity`, `alSpeedOfSound`, source/listener velocity), source cones (`AL_CONE_*`) and `AL_ORIENTATION` are stored but not simulated. `alEnable`/`alDisable`/`alIsEnabled` are no-ops.
+- Seeking (`AL_SEC_OFFSET`, `AL_SAMPLE_OFFSET`, `AL_BYTE_OFFSET` writes) is ignored; offsets read back as 0.
+- A queued stream must keep one format and sample rate; buffers with another format are skipped when the queue plays. Appending a clip to a playing source is skipped on format mismatch.
+- Gain is applied as player volume (clamped 0–1), so gains above 1 are not boosted.
+
+## Not possible to verify without a real device
+
+- Audible output, latency, route changes (speaker/headphones), interruptions and the ring/silent switch behaviour of `.ambient` need a real iPhone. The simulator may start the engine or fall back to silent mode; the self test passes in both cases, so it proves the OpenAL path and logging, not audible sound.
+
+## Files
+
+- `TMNFAudio.h` — public C API (types, constants, all `alc*`/`al*` entry points, `tmnf_audio_*` control and self test).
+- `TMNFAudioInternal.h` — shared state for the C files.
+- `TMNFAudioContext.c` — device/context, global AL state, errors, log buffer, capture stubs.
+- `TMNFAudioObjects.c` — buffers, sources, attenuation, play/pause/stop/rewind, queueing, backend callbacks.
+- `TMNFAudioAPI.c` — `alGen*`, `alDelete*`, `alBufferData`, `alSource*`, `alGetSource*`, `alListener*`.
+- `TMNFAudioSelfTest.c` — 440 Hz self test.
+- `TMNFAudioBackend.h` — C interface between the front-end and the engine backend.
+- `TMNFAudioBackendInternal.h` — Objective-C class declarations shared by the backend files.
+- `TMNFAudioMixer.m` — source nodes, PCM conversion, scheduling.
+- `TMNFAudioBackend.m` — AVAudioSession, AVAudioEngine start/stop, backend entry points.
+- `AudioSelfTest.swift` — Swift wrapper (`AudioSelfTestRunner`).
