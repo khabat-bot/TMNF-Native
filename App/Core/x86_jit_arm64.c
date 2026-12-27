@@ -3404,7 +3404,14 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     jit_trace("compile start", eip, 0);
     g_jit_last_unsupported = 0;
     if (!J.available || J.cur_chunk < 0) return NULL;
-    if (J.nblocks >= JIT_BLOCK_SLOTS) return NULL;
+    if (J.nblocks >= JIT_BLOCK_SLOTS) {
+        /* 0.16.46: the block table can fill before the code chunks do (the
+         * extra split blocks around unsupported instructions make that more
+         * likely). Recycle the cache instead of refusing every new block for
+         * the rest of the run. */
+        jit_flush_internal();
+        if (J.cur_chunk < 0) return NULL;
+    }
     if (!g_tmnf_guest_base) return NULL;
     if (eip < 0x1000u || eip >= c->mem_limit) return NULL;
     jit_tables_set_limits(c->mem_limit);
