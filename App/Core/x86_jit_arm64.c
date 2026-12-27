@@ -379,6 +379,7 @@ typedef struct JitBlock {
 #define JIT_BLOCK_SLOTS       32768
 #define JIT_TABLE_SIZE        16384u
 #define JIT_HOT_SLOTS         2048u
+#define JIT_DEAD_SLOTS        32768u
 #define JIT_MAX_GUEST_PAGES   131074u  /* 512 MB guest / 4 KB + 2 */
 #define JIT_BLOCK_MAX_CODE    4096u
 #define JIT_BLOCK_MAX_INSNS   64u
@@ -407,9 +408,11 @@ static struct {
     uint32_t nblocks;
     uint32_t hot_eip[JIT_HOT_SLOTS];
     uint16_t hot_count[JIT_HOT_SLOTS];
-    uint8_t hot_dead[JIT_HOT_SLOTS];
+    uint32_t dead_eip[JIT_DEAD_SLOTS];
     TmnfJitArm64Stats stats;
 } J;
+
+uint32_t x86_jit_retry_eip = 0u;
 
 static int g_user_enabled = 1; /* persisted user toggle (diagnostics) */
 #ifndef X86_JIT_HOST_FREESTANDING
@@ -514,7 +517,8 @@ static void jit_trace_guest_bytes(uint32_t eip) {
 
 static void jit_flush_internal(void) {
     for (uint32_t i = 0; i < JIT_TABLE_SIZE; i++) J.table[i] = NULL;
-    for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; J.hot_dead[i] = 0; }
+    for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; }
+    for (uint32_t i = 0; i < JIT_DEAD_SLOTS; i++) J.dead_eip[i] = 0u;
     for (uint32_t i = 0; i < JIT_MAX_GUEST_PAGES; i++) g_jit_page_bitmap[i] = 0;
     J.nblocks = 0;
     if (J.nchunks > 0) {
@@ -3622,27 +3626,30 @@ static int jit_hot_hit(uint32_t eip, uint16_t threshold) {
 
 /* 0.16.45: an entry whose first instruction the JIT cannot translate (HLE
  * stubs, SSE loop headers) used to retry compile_block on every visit. Once
- * its hot slot is marked dead, skip it until the cache is flushed. */
+ * its entry is dead it is skipped until the cache is flushed. 0.16.46: a
+ * dedicated direct-mapped table replaces the 4-probe hot table slots, which
+ * could not store a dead entry once a probe chain was full, so hot
+ * unsupported entries kept retrying compile_block millions of times. */
+static uint32_t jit_dead_slot(uint32_t eip) {
+    return (eip * 2654435761u) & (JIT_DEAD_SLOTS - 1u);
+}
+
 static int jit_entry_dead(uint32_t eip) {
-    uint32_t h = (eip * 2654435761u) & (JIT_HOT_SLOTS - 1u);
-    for (uint32_t i = 0; i < 4u; i++) {
-        uint32_t idx = (h + i) & (JIT_HOT_SLOTS - 1u);
-        if (J.hot_eip[idx] == eip) return J.hot_dead[idx] != 0u;
-        if (J.hot_eip[idx] == 0u) return 0;
+    uint32_t idx = jit_dead_slot(eip);
+    for (uint32_t i = 0; i < 16u; i++) {
+        uint32_t v = J.dead_eip[(idx + i) & (JIT_DEAD_SLOTS - 1u)];
+        if (v == eip) return 1;
+        if (v == 0u) return 0;
     }
     return 0;
 }
 
 static void jit_entry_mark_dead(uint32_t eip) {
-    uint32_t h = (eip * 2654435761u) & (JIT_HOT_SLOTS - 1u);
-    for (uint32_t i = 0; i < 4u; i++) {
-        uint32_t idx = (h + i) & (JIT_HOT_SLOTS - 1u);
-        if (J.hot_eip[idx] == eip || J.hot_eip[idx] == 0u) {
-            J.hot_eip[idx] = eip;
-            if (J.hot_count[idx] < 1u) J.hot_count[idx] = 1u;
-            J.hot_dead[idx] = 1u;
-            return;
-        }
+    uint32_t idx = jit_dead_slot(eip);
+    for (uint32_t i = 0; i < 64u; i++) {
+        uint32_t *p = &J.dead_eip[(idx + i) & (JIT_DEAD_SLOTS - 1u)];
+        if (*p == eip) return;
+        if (*p == 0u) { *p = eip; return; }
     }
 }
 
@@ -3671,6 +3678,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
 
     int ran = 0;
     int blocks = 0;
+    int stopped_no_block = 0;
     for (;;) {
         if (c->stop_reason != STOP_LIMIT) break;
         if (c->insn_count >= stop_insn) break;
@@ -3686,11 +3694,19 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (g_jit_only_set && (eip < g_jit_only_lo || eip >= g_jit_only_hi)) break;
         JitBlock *b = jit_lookup(eip);
         if (!b) {
-            if (jit_entry_dead(eip)) break;
-            if (!jit_hot_hit(eip, threshold)) break;
+            if (jit_entry_dead(eip)) {
+                x86_jit_retry_eip = eip;
+                stopped_no_block = 1;
+                break;
+            }
+            if (!jit_hot_hit(eip, threshold)) { stopped_no_block = 1; break; }
             b = compile_block(c, eip);
             if (!b) {
-                if (g_jit_last_unsupported) jit_entry_mark_dead(eip);
+                if (g_jit_last_unsupported) {
+                    jit_entry_mark_dead(eip);
+                    x86_jit_retry_eip = eip;
+                }
+                stopped_no_block = 1;
                 break;
             }
         }
@@ -3777,7 +3793,11 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
     if (ran) {
         if (c->insn_count >= stop_insn && c->stop_reason == STOP_LIMIT) J.stats.exit_budget++;
     }
-    return ran;
+    /* 0.16.46: stopping at an instruction with no block hands control back to
+     * the interpreter now; returning 0 avoids a second hook call at the same
+     * eip from try_recomp. The retry marker makes the interpreter re-enter
+     * the JIT as soon as that instruction has run. */
+    return stopped_no_block ? 0 : ran;
 }
 
 static void jit_hook_clear(void *context) {
@@ -4984,6 +5004,8 @@ int tmnf_jit_arm64_fuzz_test(char *log, size_t log_cap, int iters, uint32_t seed
 }
 
 #else /* !X86_JIT_ARM64 */
+
+uint32_t x86_jit_retry_eip = 0u;
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
     if (log && log_cap) {

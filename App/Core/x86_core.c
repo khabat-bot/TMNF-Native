@@ -1363,6 +1363,15 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             return STOP_UNIMPL;
         }
 
+        /* 0.16.46: the JIT stopped at this eip because it cannot translate it.
+         * The instruction just ran in the interpreter; go back to the JIT at
+         * the next eip instead of interpreting on until the next branch. */
+        if (__builtin_expect(x86_jit_retry_eip == start_eip && x86_jit_retry_eip != 0u, 0)) {
+            x86_jit_retry_eip = 0u;
+            if (c->stop_reason == STOP_LIMIT && c->eip != stop_eip)
+                try_recomp(c, stop_eip, stop_insn, depth);
+        }
+
         if (c->stop_reason != STOP_LIMIT) {
             /* 0.15.8: a data fault leaves eip after the decoded instruction.
              * Report the faulting instruction, as x86 does on a page fault,

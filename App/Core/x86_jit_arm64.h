@@ -63,6 +63,12 @@ void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out);
 /* 0.16.45: top unsupported opcodes that ended JIT blocks, for diagnostics. */
 size_t x86_jit_arm64_unsup_summary(char *out, size_t cap);
 
+/* 0.16.46: eip of an instruction the JIT gave back to the interpreter because
+ * it could not translate it at that address. Once the interpreter has run
+ * that instruction, it re-enters the JIT at the next eip instead of staying
+ * in the interpreter until the next branch. 0 means none. */
+extern uint32_t x86_jit_retry_eip;
+
 /* Interpreter fetch fault at eip: dumps the JIT trace ring (diagnostics). */
 void x86_jit_arm64_trace_bad_fetch(uint32_t eip, uint32_t last_eip);
 
