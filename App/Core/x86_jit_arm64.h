@@ -60,6 +60,8 @@ void x86_jit_arm64_set_enabled(int enabled);
 int x86_jit_arm64_enabled(void);
 void x86_jit_arm64_flush(void);
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out);
+/* 0.16.45: top unsupported opcodes that ended JIT blocks, for diagnostics. */
+size_t x86_jit_arm64_unsup_summary(char *out, size_t cap);
 
 /* Interpreter fetch fault at eip: dumps the JIT trace ring (diagnostics). */
 void x86_jit_arm64_trace_bad_fetch(uint32_t eip, uint32_t last_eip);

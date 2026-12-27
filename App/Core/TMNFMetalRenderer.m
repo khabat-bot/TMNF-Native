@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static char g_metal_log[8192];
 static TmnfRenderTestResult g_result;
@@ -330,11 +331,9 @@ static id<MTLLibrary> g_scene_library = nil;
 static id<MTLFunction> g_scene_vs = nil;
 static id<MTLFunction> g_scene_ps = nil;
 static MTLVertexDescriptor *g_scene_vd = nil;
-static NSMutableDictionary *g_scene_pipelines = nil;
-static NSMutableDictionary *g_depth_states = nil;
-static NSMutableDictionary *g_sampler_states = nil;
 static id<MTLFunction> g_shader_fixed_ps = nil;
 static id<MTLTexture> g_scene_white = nil;
+static int g_scene_ready = 0;
 
 /* 0.16.44: per-frame Metal overhead was dominated by Objective-C allocations
  * and dropped caches: every draw made a new vertex buffer (hundreds per
@@ -368,6 +367,52 @@ static uint32_t g_shader_pipe_cache_next = 0u;
 
 static id<MTLBuffer> g_scene_frame_vb = nil;
 static size_t g_scene_frame_vb_cap = 0u;
+static uint64_t g_scene_render_us_total = 0u;
+
+static uint64_t scene_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+/* 0.16.45: cumulative microseconds spent in tmnf_metal_render_scene (scene
+ * packing, draw encoding and the GPU wait), for the frame-rate log. */
+uint64_t tmnf_metal_render_us_total(void) {
+    return g_scene_render_us_total;
+}
+
+/* 0.16.45: fixed-function pipelines, depth states, samplers and the render
+ * target are cached in plain C arrays too, so a 400-draw race frame does no
+ * NSNumber boxing or dictionary lookups per draw and allocates no render
+ * target and depth textures per frame. The four target slots keep the frame
+ * on screen safe from being overwritten while the main thread presents it. */
+#define SCENE_FIXED_PIPE_SLOTS 64u
+typedef struct {
+    uint32_t key;
+    uint8_t valid;
+    void *pipeline;
+} SceneFixedPipeEntry;
+static SceneFixedPipeEntry g_scene_fixed_pipes[SCENE_FIXED_PIPE_SLOTS];
+
+#define SCENE_DEPTH_STATE_SLOTS 256u
+static void *g_depth_state_cache[SCENE_DEPTH_STATE_SLOTS];
+
+#define SCENE_SAMPLER_SLOTS 128u
+typedef struct {
+    uint64_t key;
+    uint8_t valid;
+    void *sampler;
+} SceneSamplerEntry;
+static SceneSamplerEntry g_sampler_cache[SCENE_SAMPLER_SLOTS];
+
+#define SCENE_TARGET_SLOTS 4u
+typedef struct {
+    uint32_t w, h;
+    void *color;
+    void *depth;
+} SceneTargetSlot;
+static SceneTargetSlot g_scene_targets[SCENE_TARGET_SLOTS];
+static uint32_t g_scene_target_next = 0u;
 
 static void scene_release_cached_object(void *ptr) {
     if (ptr) CFRelease((CFTypeRef)ptr);
@@ -413,8 +458,8 @@ static void scene_log(char *log, size_t cap, const char *fmt, ...) {
 }
 
 static int scene_init(char *log, size_t cap) {
-    if (g_scene_device && g_scene_queue && g_scene_vs && g_scene_ps && g_scene_vd && g_scene_white &&
-        g_shader_fixed_ps && g_sampler_states && g_depth_states) return 1;
+    if (g_scene_ready && g_scene_device && g_scene_queue && g_scene_vs && g_scene_ps && g_scene_vd &&
+        g_scene_white && g_shader_fixed_ps) return 1;
     g_scene_device = MTLCreateSystemDefaultDevice();
     if (!g_scene_device) { scene_log(log, cap, "Metal scene FAIL: no device"); return 0; }
     g_scene_queue = [g_scene_device newCommandQueue];
@@ -602,13 +647,16 @@ static int scene_init(char *log, size_t cap) {
         return 0;
     }
     g_scene_ps = g_shader_fixed_ps;
-    g_scene_pipelines = [NSMutableDictionary dictionary];
-    g_depth_states = [NSMutableDictionary dictionary];
-    g_sampler_states = [NSMutableDictionary dictionary];
+    memset(g_scene_fixed_pipes, 0, sizeof(g_scene_fixed_pipes));
+    memset(g_depth_state_cache, 0, sizeof(g_depth_state_cache));
+    memset(g_sampler_cache, 0, sizeof(g_sampler_cache));
+    memset(g_scene_targets, 0, sizeof(g_scene_targets));
+    g_scene_target_next = 0u;
     memset(g_scene_texture_cache, 0, sizeof(g_scene_texture_cache));
     g_scene_texture_cache_clock = 0u;
     memset(g_shader_pipe_cache, 0, sizeof(g_shader_pipe_cache));
     g_shader_pipe_cache_next = 0u;
+    g_scene_ready = 1;
     return 1;
 }
 
@@ -689,21 +737,24 @@ static void scene_apply_pipeline_state(MTLRenderPipelineDescriptor *pd,
 }
 
 static id<MTLRenderPipelineState> scene_pipeline(const TmnfMetalDrawCall *dc, char *log, size_t cap) {
-    NSNumber *key = @(scene_draw_state_key(dc));
-    id<MTLRenderPipelineState> pipe = g_scene_pipelines[key];
-    if (pipe) return pipe;
+    uint32_t key = scene_draw_state_key(dc);
+    SceneFixedPipeEntry *ce = &g_scene_fixed_pipes[(key * 2654435761u) >> 26];
+    if (ce->valid && ce->key == key) return (__bridge id<MTLRenderPipelineState>)ce->pipeline;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
     pd.vertexFunction = g_scene_vs;
     pd.fragmentFunction = g_scene_ps;
     pd.vertexDescriptor = g_scene_vd;
     scene_apply_pipeline_state(pd, dc);
     NSError *error = nil;
-    pipe = [g_scene_device newRenderPipelineStateWithDescriptor:pd error:&error];
+    id<MTLRenderPipelineState> pipe = [g_scene_device newRenderPipelineStateWithDescriptor:pd error:&error];
     if (!pipe) {
         scene_log(log, cap, "Metal scene FAIL: pipeline: %s", error ? [[error localizedDescription] UTF8String] : "unknown");
         return nil;
     }
-    g_scene_pipelines[key] = pipe;
+    if (ce->valid && ce->pipeline) scene_release_cached_object(ce->pipeline);
+    ce->valid = 1u;
+    ce->key = key;
+    ce->pipeline = (__bridge_retained void *)pipe;
     return pipe;
 }
 
@@ -838,9 +889,9 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
 
 static id<MTLSamplerState> scene_shader_sampler(uint32_t packed, int has_mips) {
     uint64_t cacheKey = (uint64_t)packed | ((uint64_t)(has_mips ? 1u : 0u) << 32);
-    NSNumber *key = @(cacheKey);
-    id<MTLSamplerState> cached = g_sampler_states[key];
-    if (cached) return cached;
+    uint32_t slot = (uint32_t)((cacheKey * 11400714819323198485ULL) >> 57);
+    SceneSamplerEntry *ce = &g_sampler_cache[slot];
+    if (ce->valid && ce->key == cacheKey) return (__bridge id<MTLSamplerState>)ce->sampler;
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     uint32_t magRaw = TMNF_SAMPLER_MAG(packed);
     uint32_t minRaw = TMNF_SAMPLER_MIN(packed);
@@ -855,16 +906,20 @@ static id<MTLSamplerState> scene_shader_sampler(uint32_t packed, int has_mips) {
     sd.sAddressMode = scene_address_mode(TMNF_SAMPLER_ADDRU(packed));
     sd.tAddressMode = scene_address_mode(TMNF_SAMPLER_ADDRV(packed));
     id<MTLSamplerState> samp = [g_scene_device newSamplerStateWithDescriptor:sd];
-    if (samp) g_sampler_states[key] = samp;
+    if (samp) {
+        if (ce->valid && ce->sampler) scene_release_cached_object(ce->sampler);
+        ce->valid = 1u;
+        ce->key = cacheKey;
+        ce->sampler = (__bridge_retained void *)samp;
+    }
     return samp;
 }
 
 static id<MTLDepthStencilState> scene_depth_state(const TmnfMetalDrawCall *dc) {
     uint32_t key = (dc->depth_test ? 1u : 0u) | ((dc->depth_write ? 1u : 0u) << 1) |
                    ((dc->depth_func & 0xFu) << 4);
-    NSNumber *k = @(key);
-    id<MTLDepthStencilState> ds = g_depth_states[k];
-    if (ds) return ds;
+    if (key < SCENE_DEPTH_STATE_SLOTS && g_depth_state_cache[key])
+        return (__bridge id<MTLDepthStencilState>)g_depth_state_cache[key];
     MTLDepthStencilDescriptor *dd = [[MTLDepthStencilDescriptor alloc] init];
     if (dc->depth_test) {
         dd.depthCompareFunction = scene_compare_func(dc->depth_func);
@@ -873,8 +928,9 @@ static id<MTLDepthStencilState> scene_depth_state(const TmnfMetalDrawCall *dc) {
         dd.depthCompareFunction = MTLCompareFunctionAlways;
         dd.depthWriteEnabled = NO;
     }
-    ds = [g_scene_device newDepthStencilStateWithDescriptor:dd];
-    if (ds) g_depth_states[k] = ds;
+    id<MTLDepthStencilState> ds = [g_scene_device newDepthStencilStateWithDescriptor:dd];
+    if (ds && key < SCENE_DEPTH_STATE_SLOTS)
+        g_depth_state_cache[key] = (__bridge_retained void *)ds;
     return ds;
 }
 
@@ -1128,9 +1184,47 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
     return 1;
 }
 
+static int scene_get_targets(uint32_t w, uint32_t h, id<MTLTexture> *out_color, id<MTLTexture> *out_depth) {
+    uint32_t slot = g_scene_target_next % SCENE_TARGET_SLOTS;
+    g_scene_target_next++;
+    SceneTargetSlot *t = &g_scene_targets[slot];
+    if (t->color && t->depth && t->w == w && t->h == h) {
+        *out_color = (__bridge id<MTLTexture>)t->color;
+        *out_depth = (__bridge id<MTLTexture>)t->depth;
+        return 1;
+    }
+    if (t->color) { scene_release_cached_object(t->color); t->color = NULL; }
+    if (t->depth) { scene_release_cached_object(t->depth); t->depth = NULL; }
+    t->w = t->h = 0u;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                    width:w
+                                                                                   height:h
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> color = [g_scene_device newTextureWithDescriptor:desc];
+    if (!color) return 0;
+    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                         width:w
+                                                                                        height:h
+                                                                                     mipmapped:NO];
+    depthDesc.usage = MTLTextureUsageRenderTarget;
+    depthDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> depth = [g_scene_device newTextureWithDescriptor:depthDesc];
+    if (!depth) return 0;
+    t->w = w;
+    t->h = h;
+    t->color = (__bridge_retained void *)color;
+    t->depth = (__bridge_retained void *)depth;
+    *out_color = color;
+    *out_depth = depth;
+    return 1;
+}
+
 int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                             size_t readback_cap, char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
+    uint64_t render_started_us = scene_now_us();
     if (!scene || scene->width == 0u || scene->height == 0u) {
         scene_log(log, log_cap, "Metal scene FAIL: bad size");
         return 0;
@@ -1175,22 +1269,12 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         vb_host = (uint8_t *)g_scene_frame_vb.contents;
         if (!vb_host) { scene_log(log, log_cap, "Metal scene FAIL: vertex buffer"); return 0; }
     }
-    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                    width:scene->width
-                                                                                   height:scene->height
-                                                                                mipmapped:NO];
-    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    desc.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> target = [g_scene_device newTextureWithDescriptor:desc];
-    if (!target) { scene_log(log, log_cap, "Metal scene FAIL: render target"); return 0; }
-    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
-                                                                                         width:scene->width
-                                                                                        height:scene->height
-                                                                                     mipmapped:NO];
-    depthDesc.usage = MTLTextureUsageRenderTarget;
-    depthDesc.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> depthTex = [g_scene_device newTextureWithDescriptor:depthDesc];
-    if (!depthTex) { scene_log(log, log_cap, "Metal scene FAIL: depth target"); return 0; }
+    id<MTLTexture> target = nil;
+    id<MTLTexture> depthTex = nil;
+    if (!scene_get_targets(scene->width, scene->height, &target, &depthTex)) {
+        scene_log(log, log_cap, "Metal scene FAIL: render target");
+        return 0;
+    }
     id<MTLCommandBuffer> cmd = [g_scene_queue commandBuffer];
     BOOL has_clear_markers = NO;
     for (uint32_t i = 0u; i < scene->draw_count; i++) {
@@ -1315,6 +1399,9 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
     scene_log(log, log_cap, "Metal scene %ux%u: draws=%u triangles=%u%s",
               scene->width, scene->height, scene->draw_count, triangles,
               rb ? " (readback ok)" : "");
+    uint64_t render_ended_us = scene_now_us();
+    if (render_ended_us >= render_started_us)
+        g_scene_render_us_total += render_ended_us - render_started_us;
     return 1;
 }
 

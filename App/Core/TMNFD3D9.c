@@ -15,7 +15,13 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define TMNF_D3D9_HAVE_NEON 1
+#endif
+
 static int g_d3d9_present_count = 0;
+static uint64_t g_d3d9_present_us_total = 0u;
 static uint32_t g_d3d9_last_draws = 0u;
 static uint32_t g_d3d9_last_triangles = 0u;
 static int g_d3d9_last_present_ok = 0;
@@ -70,6 +76,12 @@ void tmnf_d3d9_get_frame_stats(TmnfD3D9FrameStats *out) {
     out->frame_draws = g_d3d9_last_draws;
     out->frame_triangles = g_d3d9_last_triangles;
     out->last_present_ok = g_d3d9_last_present_ok;
+}
+
+/* 0.16.45: total time spent inside D3D9 Present (draw conversion, scene
+ * packing and the Metal command buffer wait), for the frame-rate log. */
+uint64_t tmnf_d3d9_present_us_total(void) {
+    return g_d3d9_present_us_total;
 }
 
 #define D3D9_MAGIC       0x44334439u
@@ -2726,9 +2738,39 @@ static int d3d9_fetch_attr(const D3D9DrawCtx *ctx, const D3D9VAttr *a,
     return d3d9_decode_decl_elem_host(guest_base() + addr, a->type, out);
 }
 
-static void d3d9_cam_position(const float wv[16], const float p[4], float out[4]) {
+/* 0.16.45: a race frame transforms ~360k fixed-function vertices. The scalar
+ * matrix transform is 16 multiplies/adds per vertex; four NEON lanes compute
+ * the whole clip-space vector with three fused multiply-adds. */
+static inline void d3d9_xform_p4(const float m[16], const float p[4], float out[4]) {
+#if defined(TMNF_D3D9_HAVE_NEON)
+    float32x4_t r = vmulq_n_f32(vld1q_f32(m + 12), p[3]);
+    r = vfmaq_n_f32(r, vld1q_f32(m + 0), p[0]);
+    r = vfmaq_n_f32(r, vld1q_f32(m + 4), p[1]);
+    r = vfmaq_n_f32(r, vld1q_f32(m + 8), p[2]);
+    vst1q_f32(out, r);
+#else
     for (int j = 0; j < 4; j++)
-        out[j] = p[0] * wv[j] + p[1] * wv[4 + j] + p[2] * wv[8 + j] + p[3] * wv[12 + j];
+        out[j] = p[0] * m[j] + p[1] * m[4 + j] + p[2] * m[8 + j] + p[3] * m[12 + j];
+#endif
+}
+
+static inline void d3d9_xform_pos(const float m[16], float x, float y, float z, float out[4]) {
+#if defined(TMNF_D3D9_HAVE_NEON)
+    float32x4_t r = vld1q_f32(m + 12);
+    r = vfmaq_n_f32(r, vld1q_f32(m + 0), x);
+    r = vfmaq_n_f32(r, vld1q_f32(m + 4), y);
+    r = vfmaq_n_f32(r, vld1q_f32(m + 8), z);
+    vst1q_f32(out, r);
+#else
+    out[0] = x * m[0] + y * m[4] + z * m[8] + m[12];
+    out[1] = x * m[1] + y * m[5] + z * m[9] + m[13];
+    out[2] = x * m[2] + y * m[6] + z * m[10] + m[14];
+    out[3] = x * m[3] + y * m[7] + z * m[11] + m[15];
+#endif
+}
+
+static void d3d9_cam_position(const float wv[16], const float p[4], float out[4]) {
+    d3d9_xform_p4(wv, p, out);
     if (out[3] != 0.0f && out[3] != 1.0f) {
         out[0] /= out[3]; out[1] /= out[3]; out[2] /= out[3];
     }
@@ -2795,11 +2837,7 @@ static int d3d9_fetch_vertex(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
         out->pos[2] = z;
         out->pos[3] = 1.0f;
     } else {
-        const float *m = ctx->wvp;
-        out->pos[0] = pv[0] * m[0] + pv[1] * m[4] + pv[2] * m[8] + m[12];
-        out->pos[1] = pv[0] * m[1] + pv[1] * m[5] + pv[2] * m[9] + m[13];
-        out->pos[2] = pv[0] * m[2] + pv[1] * m[6] + pv[2] * m[10] + m[14];
-        out->pos[3] = pv[0] * m[3] + pv[1] * m[7] + pv[2] * m[11] + m[15];
+        d3d9_xform_pos(ctx->wvp, pv[0], pv[1], pv[2], out->pos);
     }
     float c0[4], c1[4];
     d3d9_fetch_attr(ctx, &ctx->lay.color, vertex_index, c0);
@@ -2881,8 +2919,7 @@ static int d3d9_fetch_vertex(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
         if (!ctx->lay.is_transformed && count >= 1u && count <= 4u) {
             const float *m = ctx->tex_matrix[i];
             float r[4];
-            for (int j = 0; j < 4; j++)
-                r[j] = c[0] * m[j] + c[1] * m[4 + j] + c[2] * m[8 + j] + c[3] * m[12 + j];
+            d3d9_xform_p4(m, c, r);
             memcpy(c, r, sizeof(c));
             if ((ttf & 0x100u) != 0u) {
                 float div = (count >= 4u) ? c[3] : (count == 3u ? c[2] : (count == 2u ? c[1] : c[0]));
@@ -3566,6 +3603,25 @@ static int d3d9_fetch_index(const D3D9IndexSource *is, uint32_t i, uint32_t *out
     return 1;
 }
 
+static inline int d3d9_fast_fetch_index(int fast_ok, const uint8_t *ptr, uint32_t stride,
+                                        uint32_t avail, int32_t base_vertex,
+                                        const D3D9IndexSource *is, uint32_t i,
+                                        uint32_t *out_vertex_index) {
+    if (!fast_ok) return d3d9_fetch_index(is, i, out_vertex_index);
+    if (i >= avail) return 0;
+    const uint8_t *p = ptr + (size_t)i * stride;
+    uint32_t raw;
+    if (stride == 4u) {
+        raw = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    } else {
+        raw = (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+    }
+    int64_t vi = (int64_t)raw + (int64_t)base_vertex;
+    if (vi < 0 || vi > 0x7FFFFFFFLL) return 0;
+    *out_vertex_index = (uint32_t)vi;
+    return 1;
+}
+
 static void d3d9_log_draw_index(const D3D9DrawCtx *ctx, uint32_t idx, uint32_t verts) {
     if (!ctx || idx >= 64u || g_d3d9_draw_index_logged[idx]) return;
     g_d3d9_draw_index_logged[idx] = 1u;
@@ -3644,6 +3700,38 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
     uint8_t scache_valid[D3D9_SHADER_CACHE];
     memset(vcache_valid, 0, sizeof(vcache_valid));
     memset(scache_valid, 0, sizeof(scache_valid));
+    /* 0.16.45: non-indexed triangle lists use every vertex once, so the
+     * cache only adds a second 112-byte copy per vertex. */
+    int use_vcache = use_indices || prim_type != 4u;
+    /* Resolve the index buffer to a host pointer once and bounds check the
+     * whole range up front instead of calling guest_ok per index. */
+    int fast_idx_ok = 0;
+    const uint8_t *fast_idx_ptr = NULL;
+    uint32_t fast_idx_stride = 2u, fast_idx_avail = 0u;
+    int32_t fast_idx_basev = 0;
+    if (use_indices && is) {
+        uint32_t stride = (is->index_format == 102u) ? 4u : 2u;
+        uint64_t start = (uint64_t)is->start_index * (uint64_t)stride;
+        uint64_t a64 = ~0ULL, limit = 0u;
+        if (is->up_index_base) {
+            a64 = (uint64_t)is->up_index_base + start;
+            limit = (uint64_t)g_tmnf_guest_size;
+        } else if (is->ib_obj) {
+            uint64_t base = is->ib_data_ptr;
+            limit = base + (uint64_t)is->ib_length;
+            if (start <= (uint64_t)is->ib_length) a64 = base + start;
+        }
+        if (limit > (uint64_t)g_tmnf_guest_size) limit = (uint64_t)g_tmnf_guest_size;
+        if (a64 <= 0xFFFFFFFFULL && a64 < limit && g_tmnf_guest_base) {
+            uint64_t avail = (limit - a64) / (uint64_t)stride;
+            if (avail > 0xFFFFFFFFULL) avail = 0xFFFFFFFFULL;
+            fast_idx_ptr = (const uint8_t *)g_tmnf_guest_base + a64;
+            fast_idx_stride = stride;
+            fast_idx_avail = (uint32_t)avail;
+            fast_idx_basev = is->base_vertex;
+            fast_idx_ok = 1;
+        }
+    }
     int want_bounds = (g_d3d9_present_count == 24 || g_d3d9_present_count == 25 ||
                        (g_d3d9_present_count >= 20 && !g_d3d9_steady_table_logged)) ||
                       (g_d3d9_frame_draw_count < 64u &&
@@ -3655,7 +3743,8 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
             for (int k = 0; k < 3; k++) {
                 uint32_t pos = p * 3u + (uint32_t)k;
                 if (use_indices) {
-                    if (!d3d9_fetch_index(is, pos, &vi[k])) { ok = 0; break; }
+                    if (!d3d9_fast_fetch_index(fast_idx_ok, fast_idx_ptr, fast_idx_stride,
+                                               fast_idx_avail, fast_idx_basev, is, pos, &vi[k])) { ok = 0; break; }
                 } else {
                     vi[k] = start_vertex + pos;
                 }
@@ -3664,16 +3753,20 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
             for (int k = 0; k < 3; k++) {
                 uint32_t pos = p + (uint32_t)k;
                 if (use_indices) {
-                    if (!d3d9_fetch_index(is, pos, &vi[k])) { ok = 0; break; }
+                    if (!d3d9_fast_fetch_index(fast_idx_ok, fast_idx_ptr, fast_idx_stride,
+                                               fast_idx_avail, fast_idx_basev, is, pos, &vi[k])) { ok = 0; break; }
                 } else {
                     vi[k] = start_vertex + pos;
                 }
             }
         } else {
             if (use_indices) {
-                if (!d3d9_fetch_index(is, 0u, &vi[0]) ||
-                    !d3d9_fetch_index(is, p + 1u, &vi[1]) ||
-                    !d3d9_fetch_index(is, p + 2u, &vi[2])) ok = 0;
+                if (!d3d9_fast_fetch_index(fast_idx_ok, fast_idx_ptr, fast_idx_stride,
+                                           fast_idx_avail, fast_idx_basev, is, 0u, &vi[0]) ||
+                    !d3d9_fast_fetch_index(fast_idx_ok, fast_idx_ptr, fast_idx_stride,
+                                           fast_idx_avail, fast_idx_basev, is, p + 1u, &vi[1]) ||
+                    !d3d9_fast_fetch_index(fast_idx_ok, fast_idx_ptr, fast_idx_stride,
+                                           fast_idx_avail, fast_idx_basev, is, p + 2u, &vi[2])) ok = 0;
             } else {
                 vi[0] = start_vertex;
                 vi[1] = start_vertex + p + 1u;
@@ -3686,14 +3779,19 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
             if (!d3d9_frame_reserve_shader_floats(3u * fv)) break;
             float *dst = &g_d3d9_frame_shader_verts[g_d3d9_frame_shader_float_count];
             for (int k = 0; k < 3; k++) {
-                uint32_t slot = (vi[k] * 2654435761u) >> 27; /* top 5 bits: 0..31 */
-                if (scache_valid[slot] && scache_key[slot] == vi[k]) {
-                    memcpy(dst + (uint32_t)k * fv, scache[slot], (size_t)fv * sizeof(float));
-                } else if (d3d9_fetch_shader_vertex(&ctx, vi[k], dst + (uint32_t)k * fv)) {
-                    memcpy(scache[slot], dst + (uint32_t)k * fv, (size_t)fv * sizeof(float));
-                    scache_key[slot] = vi[k];
-                    scache_valid[slot] = 1u;
-                } else {
+                if (use_vcache) {
+                    uint32_t slot = (vi[k] * 2654435761u) >> 27; /* top 5 bits: 0..31 */
+                    if (scache_valid[slot] && scache_key[slot] == vi[k]) {
+                        memcpy(dst + (uint32_t)k * fv, scache[slot], (size_t)fv * sizeof(float));
+                    } else if (d3d9_fetch_shader_vertex(&ctx, vi[k], dst + (uint32_t)k * fv)) {
+                        memcpy(scache[slot], dst + (uint32_t)k * fv, (size_t)fv * sizeof(float));
+                        scache_key[slot] = vi[k];
+                        scache_valid[slot] = 1u;
+                    } else {
+                        ok = 0;
+                        break;
+                    }
+                } else if (!d3d9_fetch_shader_vertex(&ctx, vi[k], dst + (uint32_t)k * fv)) {
                     ok = 0;
                     break;
                 }
@@ -3704,14 +3802,19 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
             if (!d3d9_frame_reserve_vertices(3u)) break;
             TmnfMetalVertex *dst = &g_d3d9_frame_verts[g_d3d9_frame_vert_count];
             for (int k = 0; k < 3; k++) {
-                uint32_t slot = (vi[k] * 2654435761u) >> 26; /* top 6 bits: 0..63 */
-                if (vcache_valid[slot] && vcache_key[slot] == vi[k]) {
-                    memcpy(&dst[k], &vcache[slot], sizeof(TmnfMetalVertex));
-                } else if (d3d9_fetch_vertex(&ctx, d, vi[k], &dst[k])) {
-                    memcpy(&vcache[slot], &dst[k], sizeof(TmnfMetalVertex));
-                    vcache_key[slot] = vi[k];
-                    vcache_valid[slot] = 1u;
-                } else {
+                if (use_vcache) {
+                    uint32_t slot = (vi[k] * 2654435761u) >> 26; /* top 6 bits: 0..63 */
+                    if (vcache_valid[slot] && vcache_key[slot] == vi[k]) {
+                        memcpy(&dst[k], &vcache[slot], sizeof(TmnfMetalVertex));
+                    } else if (d3d9_fetch_vertex(&ctx, d, vi[k], &dst[k])) {
+                        memcpy(&vcache[slot], &dst[k], sizeof(TmnfMetalVertex));
+                        vcache_key[slot] = vi[k];
+                        vcache_valid[slot] = 1u;
+                    } else {
+                        ok = 0;
+                        break;
+                    }
+                } else if (!d3d9_fetch_vertex(&ctx, d, vi[k], &dst[k])) {
                     ok = 0;
                     break;
                 }
@@ -4133,6 +4236,7 @@ static void d3d9_fill_shader_texture(TmnfMetalShaderTexture *out, uint32_t tex_o
 
 static int d3d9_present_device(void) {
     D3D9DeviceState *d = &g_d3d9_dev;
+    uint64_t present_started_us = d3d9_now_us();
     d3d9_pace_present();
     d3d9_log_menu_frame_table();
     d3d9_log_steady_frame_table();
@@ -4298,6 +4402,9 @@ static int d3d9_present_device(void) {
     g_d3d9_last_present_ok = ok;
     d3d9_clear_frame();
     d3d9_sweep_retired_objects();
+    uint64_t present_ended_us = d3d9_now_us();
+    if (present_ended_us >= present_started_us)
+        g_d3d9_present_us_total += present_ended_us - present_started_us;
     return ok;
 }
 

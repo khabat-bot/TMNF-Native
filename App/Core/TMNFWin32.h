@@ -25,6 +25,8 @@ size_t tmnf_win32_log_length(void);
 void tmnf_win32_log_resync(char *buf, size_t cap);
 /* Last 4 Win32/D3D9 calls with their guest ret addresses (fault report). */
 void tmnf_win32_note_hle_call(const char *line);
+/* 0.16.45: compact D3D9 call note (no formatting on the hot path). */
+void tmnf_win32_note_d3d9_call(uint32_t obj_type, uint32_t slot, uint32_t ret);
 int tmnf_win32_fault_calls(char *out, size_t cap);
 uint32_t tmnf_win32_register_import(const char *dll, const char *name);
 int tmnf_win32_thunk(void *context, void *cpu, uint32_t thunk_id);

@@ -3311,6 +3311,88 @@ static void em_stub_exit(Ctx *x, uint32_t eip_const, uint32_t count, uint32_t co
     em_b_fix(x, x->epilogue);
 }
 
+/* 0.16.45: count instructions that ended a compiled block because
+ * translate_one cannot translate them yet, so the frame log can name the
+ * opcodes that keep hot game code in the interpreter (SSE, x87, ...). */
+static uint32_t g_jit_unsup_counts[512];
+
+static void jit_note_unsupported(const Ctx *x) {
+    if (!x || !x->gbase) return;
+    uint32_t a = x->insn_start;
+    if (a < 0x1000u || (uint64_t)a + 16ULL > (uint64_t)x->mem_limit) return;
+    const uint8_t *p = (const uint8_t *)x->gbase + a;
+    uint32_t k = 0u;
+    while (k < 8u) {
+        uint8_t b = p[k];
+        if (b == 0x66 || b == 0x67 || b == 0xF2 || b == 0xF3 || b == 0xF0 ||
+            b == 0x64 || b == 0x65 || b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36) {
+            k++;
+            continue;
+        }
+        break;
+    }
+    uint8_t op = p[k];
+    uint32_t idx = op;
+    if (op == 0x0Fu) {
+        idx = 0x100u + p[k + 1u];
+    } else if (op >= 0xD8u && op <= 0xDFu) {
+        idx = 0x200u + (uint32_t)(op - 0xD8u) * 8u + (uint32_t)((p[k + 1u] >> 3) & 7u);
+    }
+    if (idx < 512u) g_jit_unsup_counts[idx]++;
+}
+
+size_t x86_jit_arm64_unsup_summary(char *out, size_t cap) {
+    if (!out || cap == 0u) return 0u;
+    out[0] = '\0';
+    size_t used = 0u;
+    uint16_t picked[3] = { 0u, 0u, 0u };
+    static const char hx[] = "0123456789ABCDEF";
+    for (int n = 0; n < 3; n++) {
+        int best = -1;
+        for (int i = 0; i < 512; i++) {
+            if (g_jit_unsup_counts[i] == 0u) continue;
+            int skip = 0;
+            for (int j = 0; j < n; j++) if (picked[j] == (uint16_t)i) skip = 1;
+            if (skip) continue;
+            if (best < 0 || g_jit_unsup_counts[i] > g_jit_unsup_counts[best]) best = i;
+        }
+        if (best < 0) break;
+        picked[n] = (uint16_t)best;
+        char tok[32];
+        size_t tn = 0u;
+        if (used > 0u) tok[tn++] = ',';
+        if (best < 0x100) {
+            tok[tn++] = 'o';
+            tok[tn++] = hx[(best >> 4) & 15];
+            tok[tn++] = hx[best & 15];
+        } else if (best < 0x200) {
+            tok[tn++] = '0';
+            tok[tn++] = 'F';
+            tok[tn++] = hx[((best - 0x100) >> 4) & 15];
+            tok[tn++] = hx[(best - 0x100) & 15];
+        } else {
+            int g = best - 0x200;
+            int op = 0xD8 + g / 8;
+            tok[tn++] = 'X';
+            tok[tn++] = hx[(op >> 4) & 15];
+            tok[tn++] = hx[op & 15];
+            tok[tn++] = '/';
+            tok[tn++] = (char)('0' + (g % 8));
+        }
+        tok[tn++] = ':';
+        uint32_t v = g_jit_unsup_counts[best];
+        char dec[12];
+        size_t dn = 0u;
+        do { dec[dn++] = (char)('0' + (v % 10u)); v /= 10u; } while (v != 0u && dn < sizeof(dec));
+        while (dn > 0u) tok[tn++] = dec[--dn];
+        if (used + tn + 1u > cap) break;
+        for (size_t i = 0u; i < tn; i++) out[used + i] = tok[i];
+        used += tn;
+        out[used] = '\0';
+    }
+    return used;
+}
+
 static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     jit_trace("compile start", eip, 0);
     if (!J.available || J.cur_chunk < 0) return NULL;
@@ -3351,6 +3433,7 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
         int ok = translate_one(&x);
         if (!ok || x.a.err || x.overrun) {
             int hard_err = x.a.err;
+            if (!ok) jit_note_unsupported(&x);
             x.a.len = len0;
             x.a.err = 0;
             x.nfix = nfix0;
@@ -4896,6 +4979,10 @@ void x86_jit_arm64_trace_bad_fetch(uint32_t eip, uint32_t last_eip) {
 }
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out) {
     if (out) *out = (TmnfJitArm64Stats){ 0 };
+}
+size_t x86_jit_arm64_unsup_summary(char *out, size_t cap) {
+    if (out && cap > 0u) out[0] = '\0';
+    return 0u;
 }
 
 #endif /* X86_JIT_ARM64 */

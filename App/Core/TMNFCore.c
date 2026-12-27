@@ -55,6 +55,29 @@ static uint32_t g_frame_last_stop = 0u;
 static uint32_t g_frame_last_eip = 0u;
 static double g_run_start_seconds = 0.0;
 static int (*g_frame_thunk_fn)(void *, void *, uint32_t) = NULL;
+static double core_now_seconds(void);
+/* 0.16.45: per-60-frame performance counters for the frame log. */
+static double g_frame_log_seconds = 0.0;
+static uint64_t g_frame_log_insns = 0u;
+static uint64_t g_frame_log_jit_insns = 0u;
+static uint64_t g_frame_log_present_us = 0u;
+static uint64_t g_frame_log_metal_us = 0u;
+static uint64_t g_frame_log_win32_calls = 0u;
+
+static void frame_log_profile_reset(const CpuState *c) {
+    TmnfJitArm64Stats js;
+    memset(&js, 0, sizeof(js));
+    x86_jit_arm64_get_stats(&js);
+    TmnfWin32Stats ws;
+    memset(&ws, 0, sizeof(ws));
+    tmnf_win32_get_stats(&ws);
+    g_frame_log_seconds = core_now_seconds();
+    g_frame_log_insns = c ? c->insn_count : 0u;
+    g_frame_log_jit_insns = js.guest_instructions;
+    g_frame_log_present_us = tmnf_d3d9_present_us_total();
+    g_frame_log_metal_us = tmnf_metal_render_us_total();
+    g_frame_log_win32_calls = ws.calls;
+}
 
 static void frame_runner_reset_state(void);
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c);
@@ -188,22 +211,18 @@ static int startup_guest_read32(uint32_t addr, uint32_t *out) {
 
 int tmnf_core_dispatch_hle(void *cpu, uint8_t id) {
     CpuState *c = (CpuState *)cpu;
-    uint32_t esp = c ? c->gpr[REG_ESP] : 0u;
-    uint32_t ret_addr = 0u, this_ptr = 0u, obj_type = 0xFFFFFFFFu;
-    int have_ret = c ? startup_guest_read32(esp, &ret_addr) : 0;
-    if (have_ret && startup_guest_read32(esp + 4u, &this_ptr)) {
-        (void)startup_guest_read32(this_ptr + 8u, &obj_type);
-    }
     if (tmnf_d3d9_dispatch_hle(cpu, id)) {
         /* 0.15.8: remember D3D9 calls with their guest ret address so the
-         * fault report shows the last 4 Win32 or D3D9 calls. */
-        if (have_ret && id >= 0x80u) {
-            const char *iface = obj_type == 0u ? "IDirect3D9" :
-                                (obj_type == 1u ? "IDirect3DDevice9" : "object");
-            char line[160];
-            snprintf(line, sizeof(line), "D3D9 %s slot=%u ret=0x%08X",
-                     iface, (unsigned)(id - 0x80u), ret_addr);
-            tmnf_win32_note_hle_call(line);
+         * fault report shows the last 4 Win32 or D3D9 calls. The note stores
+         * raw fields; no string is formatted on this hot path. */
+        if (c && id >= 0x80u) {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_addr = 0u, this_ptr = 0u, obj_type = 0xFFFFFFFFu;
+            int have_ret = startup_guest_read32(esp, &ret_addr);
+            if (have_ret && startup_guest_read32(esp + 4u, &this_ptr)) {
+                (void)startup_guest_read32(this_ptr + 8u, &obj_type);
+            }
+            if (have_ret) tmnf_win32_note_d3d9_call(obj_type, (uint32_t)id - 0x80u, ret_addr);
         }
         return 1;
     }
@@ -1103,6 +1122,7 @@ int tmnf_game_frame_start(void) {
                        c->eip, fs.present_count, fs.frame_draws, fs.frame_triangles,
                        (unsigned long long)tmnf_core_elapsed_ms());
     frame_report_reset(c);
+    frame_log_profile_reset(c);
     return 1;
 }
 
@@ -1174,9 +1194,44 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         memset(&fs, 0, sizeof(fs));
         tmnf_d3d9_get_frame_stats(&fs);
         if ((g_frame_frames % 60u) == 0u) {
-            startup_log_append("[game] frame %llu: draws=%u triangles=%u elapsed_ms=%llu\n",
+            TmnfJitArm64Stats js;
+            memset(&js, 0, sizeof(js));
+            x86_jit_arm64_get_stats(&js);
+            TmnfWin32Stats ws;
+            memset(&ws, 0, sizeof(ws));
+            tmnf_win32_get_stats(&ws);
+            uint64_t nframes = g_frame_frames >= 60u ? 60u : (g_frame_frames ? g_frame_frames : 1u);
+            double now_s = core_now_seconds();
+            double dt = now_s > g_frame_log_seconds ? now_s - g_frame_log_seconds : 0.0;
+            uint64_t avg_us = (uint64_t)(dt * 1000000.0 / (double)nframes);
+            uint64_t insns = c->insn_count >= g_frame_log_insns ? c->insn_count - g_frame_log_insns : 0u;
+            uint64_t jit_delta = js.guest_instructions >= g_frame_log_jit_insns
+                                     ? js.guest_instructions - g_frame_log_jit_insns : 0u;
+            uint64_t present_total = tmnf_d3d9_present_us_total();
+            uint64_t present_delta = present_total >= g_frame_log_present_us
+                                         ? present_total - g_frame_log_present_us : 0u;
+            uint64_t metal_total = tmnf_metal_render_us_total();
+            uint64_t metal_delta = metal_total >= g_frame_log_metal_us
+                                       ? metal_total - g_frame_log_metal_us : 0u;
+            uint64_t calls_delta = ws.calls >= g_frame_log_win32_calls
+                                       ? ws.calls - g_frame_log_win32_calls : 0u;
+            unsigned jit_pct = insns > 0u ? (unsigned)((jit_delta * 100u) / insns) : 0u;
+            char unsup[96];
+            x86_jit_arm64_unsup_summary(unsup, sizeof(unsup));
+            startup_log_append("[game] frame %llu: draws=%u triangles=%u elapsed_ms=%llu avg_us=%llu insns_per_frame=%llu jit_pct=%u present_us=%llu metal_us=%llu win32_per_frame=%llu unsup=%s\n",
                                (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles,
-                               (unsigned long long)tmnf_core_elapsed_ms());
+                               (unsigned long long)tmnf_core_elapsed_ms(),
+                               (unsigned long long)avg_us, (unsigned long long)(insns / nframes),
+                               jit_pct, (unsigned long long)(present_delta / nframes),
+                               (unsigned long long)(metal_delta / nframes),
+                               (unsigned long long)(calls_delta / nframes),
+                               unsup[0] ? unsup : "none");
+            g_frame_log_seconds = now_s;
+            g_frame_log_insns = c->insn_count;
+            g_frame_log_jit_insns = js.guest_instructions;
+            g_frame_log_present_us = present_total;
+            g_frame_log_metal_us = metal_total;
+            g_frame_log_win32_calls = ws.calls;
         }
         return TMNF_FRAME_RESULT_PRESENT;
     }
