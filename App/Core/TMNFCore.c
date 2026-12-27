@@ -87,7 +87,58 @@ typedef struct {
     uint64_t insns;
     unsigned jit_pct;
     uint32_t eip;
+    /* 0.16.48: guest eips sampled once per 100k-instruction batch during the
+     * slowest frame, so the next log names the loop behind long frames. */
+    uint32_t hot_eip[3];
+    uint32_t hot_n[3];
 } FrameLogSlowest;
+
+/* 0.16.48: 2-way set-associative sample table (128 sets) for the current
+ * frame's batch-boundary eips. */
+#define FRAME_SAMPLE_SETS 128u
+typedef struct {
+    uint32_t eip;
+    uint32_t count;
+} FrameSampleSlot;
+static FrameSampleSlot g_frame_samples[FRAME_SAMPLE_SETS * 2u];
+
+static void frame_samples_reset(void) {
+    memset(g_frame_samples, 0, sizeof(g_frame_samples));
+}
+
+static void frame_sample_eip(uint32_t eip) {
+    if (eip == 0u) return;
+    uint32_t set = ((eip >> 2) * 2654435761u) >> 25;
+    FrameSampleSlot *a = &g_frame_samples[(set & (FRAME_SAMPLE_SETS - 1u)) * 2u];
+    FrameSampleSlot *b = a + 1u;
+    if (a->eip == eip) {
+        if (a->count != 0xFFFFFFFFu) a->count++;
+        return;
+    }
+    if (b->eip == eip) {
+        if (b->count != 0xFFFFFFFFu) b->count++;
+        return;
+    }
+    if (a->count == 0u) { a->eip = eip; a->count = 1u; return; }
+    if (b->count == 0u) { b->eip = eip; b->count = 1u; return; }
+    FrameSampleSlot *victim = (a->count <= b->count) ? a : b;
+    victim->eip = eip;
+    victim->count = 1u;
+}
+
+static void frame_samples_top3(FrameLogSlowest *s) {
+    for (int k = 0; k < 3; k++) {
+        int best = -1;
+        for (unsigned i = 0; i < FRAME_SAMPLE_SETS * 2u; i++) {
+            if (g_frame_samples[i].count == 0u) continue;
+            if (best < 0 || g_frame_samples[i].count > g_frame_samples[best].count) best = (int)i;
+        }
+        if (best < 0) break;
+        s->hot_eip[k] = g_frame_samples[best].eip;
+        s->hot_n[k] = g_frame_samples[best].count;
+        g_frame_samples[best].count = 0u;
+    }
+}
 
 /* 0.16.45: per-60-frame performance counters for the frame log. */
 static uint64_t g_guest_us_total = 0u;
@@ -150,6 +201,7 @@ static void frame_log_profile_reset(const CpuState *c) {
     g_pf_insns = g_frame_log_insns;
     g_pf_jit_insns = g_frame_log_jit_insns;
     memset(&g_frame_max_sample, 0, sizeof(g_frame_max_sample));
+    frame_samples_reset();
     x86_interp_op_profile_snapshot(g_frame_log_interp_ops);
 }
 
@@ -1262,7 +1314,9 @@ static void frame_log_on_present(void) {
         s->insns = f_insns;
         s->jit_pct = f_jit_pct;
         s->eip = c ? c->eip : 0u;
+        frame_samples_top3(s);
     }
+    frame_samples_reset();
     g_pf_totals = cur;
     g_pf_insns = cur_insns;
     g_pf_jit_insns = js.guest_instructions;
@@ -1343,9 +1397,17 @@ static void frame_log_on_present(void) {
         (g_frame_max_sample.frame_us > avg_us + avg_us / 2u ||
          g_frame_max_sample.frame_us > 40000u)) {
         const FrameLogSlowest *s = &g_frame_max_sample;
+        char hot[96];
+        if (s->hot_n[0] || s->hot_n[1] || s->hot_n[2]) {
+            snprintf(hot, sizeof(hot), "0x%08X:%u,0x%08X:%u,0x%08X:%u",
+                     s->hot_eip[0], s->hot_n[0], s->hot_eip[1], s->hot_n[1],
+                     s->hot_eip[2], s->hot_n[2]);
+        } else {
+            snprintf(hot, sizeof(hot), "none");
+        }
         startup_log_append("[game] frame %llu slowest: frame_us=%llu guest_us=%llu outside_us=%llu "
                            "present_us=%llu pace_us=%llu metal_us=%llu d3d9_us=%llu draw_us=%llu "
-                           "win32_us=%llu view_us=%llu insns=%llu jit_pct=%u eip=0x%08X\n",
+                           "win32_us=%llu view_us=%llu insns=%llu jit_pct=%u eip=0x%08X hot=%s\n",
                            (unsigned long long)g_frame_frames,
                            (unsigned long long)s->frame_us,
                            (unsigned long long)s->guest_us,
@@ -1359,7 +1421,8 @@ static void frame_log_on_present(void) {
                            (unsigned long long)s->view_us,
                            (unsigned long long)s->insns,
                            s->jit_pct,
-                           s->eip);
+                           s->eip,
+                           hot);
     }
 
     g_frame_log_seconds = now_s;
@@ -1434,6 +1497,7 @@ static int game_frame_step_inner(uint32_t max_instructions) {
         uint32_t batch = remain > 100000ULL ? 100000u : (uint32_t)remain;
         if (batch == 0u) break;
         stop = x86_run(batch);
+        frame_sample_eip(c->eip);
         if (stop == STOP_YIELD) {
             if (c->eip == HOST_RETURN_ADDR) { result = TMNF_FRAME_RESULT_STOPPED; break; }
             if (tmnf_core_frame_stop_requested()) { result = TMNF_FRAME_RESULT_PRESENT; break; }

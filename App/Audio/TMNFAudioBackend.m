@@ -237,16 +237,19 @@ int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips
             TmnfBackendSource *src = [b sourceForId:source_id create:YES];
             NSMutableArray<AVAudioPCMBuffer *> *buffers = [NSMutableArray array];
             AVAudioFormat *format = nil;
-            NSString *formatKey = nil;
+            uint32_t formatChannels = 0u;
+            double formatRate = 0.0;
             for (int i = 0; src && i < count && i < 64; i++) {
                 AVAudioPCMBuffer *buffer = [b bufferForClip:&clips[i]];
                 if (!buffer) continue;
-                NSString *key = [b formatKeyFor:buffer.format];
+                uint32_t channels = (uint32_t)buffer.format.channelCount;
+                double rate = buffer.format.sampleRate;
                 if (!format) {
                     format = buffer.format;
-                    formatKey = key;
+                    formatChannels = channels;
+                    formatRate = rate;
                 }
-                if (![key isEqualToString:formatKey]) {
+                if (channels != formatChannels || rate != formatRate) {
                     tmnf_audio_backend_log(@"[audio] queue: mixed buffer formats skipped");
                     continue;
                 }
@@ -282,7 +285,8 @@ int tmnf_audio_backend_append_clip(uint32_t source_id, const TmnfAudioClip *clip
             AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
             if (src && buffer && src.connected &&
                 backend_ensure_engine_running(b) &&
-                [src.formatKey isEqualToString:[b formatKeyFor:buffer.format]]) {
+                src.formatChannels == (uint32_t)buffer.format.channelCount &&
+                src.formatRate == buffer.format.sampleRate) {
                 src.looping = looping != 0;
                 src.generation = generation;
                 [b scheduleAppendedBuffer:buffer sourceId:source_id generation:generation];

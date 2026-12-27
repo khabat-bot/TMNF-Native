@@ -8040,7 +8040,14 @@ void tmnf_win32_get_stats(TmnfWin32Stats *out) {
 }
 
 void tmnf_win32_log_line(const char *line) {
-    if (line) log_append("%s", line);
+    if (!line || !g_log || g_log_cap == 0u || g_log_len >= g_log_cap - 1u) return;
+    size_t n = strlen(line);
+    size_t room = g_log_cap - 1u - g_log_len;
+    if (n > room) n = room;
+    if (n == 0u) return;
+    memcpy(g_log + g_log_len, line, n);
+    g_log_len += n;
+    g_log[g_log_len] = '\0';
 }
 
 uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero) {

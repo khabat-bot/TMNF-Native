@@ -39,8 +39,7 @@ double tmnf_audio_now(void) {
 
 /* MARK: Logging */
 
-static void log_append_locked(const char *line) {
-    size_t n = strlen(line);
+static void log_append_locked(const char *line, size_t n) {
     if (n + 2u >= TMNF_AUDIO_LOG_CAP) {
         n = TMNF_AUDIO_LOG_CAP - 3u;
     }
@@ -60,19 +59,19 @@ static void log_emit(const char *text) {
     char line[768];
     size_t n = strlen(text);
     while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) n--;
-    if (n >= sizeof(line)) n = sizeof(line) - 1u;
+    if (n > sizeof(line) - 2u) n = sizeof(line) - 2u;
+    if (n == 0) return;
     memcpy(line, text, n);
     line[n] = '\0';
-    if (n == 0) return;
     int forward = 0;
     tmnf_audio_lock();
-    log_append_locked(line);
+    log_append_locked(line, n);
     forward = g_audio.win32Log;
     tmnf_audio_unlock();
     if (forward) {
-        char fwd[800];
-        snprintf(fwd, sizeof(fwd), "%s\n", line);
-        tmnf_win32_log_line(fwd);
+        line[n++] = '\n';
+        line[n] = '\0';
+        tmnf_win32_log_line(line);
     }
 }
 
@@ -266,6 +265,11 @@ ALCboolean alcMakeContextCurrent(ALCcontext *context) {
             tmnf_audio_logf("[audio] engine not started (silent mode): the game runs without sound\n");
         }
     }
+    tmnf_audio_lock();
+    for (int i = 0; i < TMNF_AUDIO_MAX_SOURCES; i++) {
+        if (g_audio.sources[i].inUse) g_audio.sources[i].backendPushed = 0;
+    }
+    tmnf_audio_unlock();
     tmnf_audio_push_all_sources();
     return ALC_TRUE;
 }
@@ -526,9 +530,10 @@ void alDistanceModel(ALenum distanceModel) {
             return;
     }
     tmnf_audio_lock();
-    g_audio.distanceModel = distanceModel;
+    int changed = g_audio.distanceModel != distanceModel;
+    if (changed) g_audio.distanceModel = distanceModel;
     tmnf_audio_unlock();
-    tmnf_audio_push_all_sources();
+    if (changed) tmnf_audio_push_all_sources();
 }
 
 void alDopplerFactor(ALfloat value) {

@@ -1,5 +1,8 @@
 #import "TMNFAudioBackendInternal.h"
 #import "TMNFAudio.h"
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 /* Nodes and scheduling. The C front-end owns the OpenAL state; these helpers
  * build the player -> varispeed -> main mixer chain and report completions
@@ -18,7 +21,6 @@ void tmnf_audio_backend_log(NSString *text) {
     if (self) {
         _player = [[AVAudioPlayerNode alloc] init];
         _varispeed = [[AVAudioUnitVarispeed alloc] init];
-        _formatKey = @"";
         _roundBuffers = [NSMutableArray array];
     }
     return self;
@@ -87,34 +89,107 @@ void tmnf_audio_backend_log(NSString *text) {
     float *const *out = buffer.floatChannelData;
     if (!out) return nil;
     const uint8_t *p = clip->pcm;
+    AVAudioFrameCount i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const float scale16 = 1.0f / 32768.0f;
+    const float scale8 = 1.0f / 128.0f;
+    if (is16 && channels == 1) {
+        float *dst = out[0];
+        for (; i + 8u <= frames; i += 8u) {
+            int16x8_t s = vld1q_s16((const int16_t *)(const void *)(p + (size_t)i * 2u));
+            int32x4_t lo = vmovl_s16(vget_low_s16(s));
+            int32x4_t hi = vmovl_s16(vget_high_s16(s));
+            vst1q_f32(dst + i, vmulq_n_f32(vcvtq_f32_s32(lo), scale16));
+            vst1q_f32(dst + i + 4u, vmulq_n_f32(vcvtq_f32_s32(hi), scale16));
+        }
+        for (; i < frames; i++) {
+            size_t off = (size_t)i * 2u;
+            int16_t value = (int16_t)((uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8));
+            dst[i] = (float)value * scale16;
+        }
+    } else if (is16 && channels == 2) {
+        float *dl = out[0];
+        float *dr = out[1];
+        for (; i + 8u <= frames; i += 8u) {
+            const int16_t *q = (const int16_t *)(const void *)(p + (size_t)i * 4u);
+            int16x8x2_t d = vld2q_s16(q);
+            int32x4_t l0 = vmovl_s16(vget_low_s16(d.val[0]));
+            int32x4_t l1 = vmovl_s16(vget_high_s16(d.val[0]));
+            int32x4_t r0 = vmovl_s16(vget_low_s16(d.val[1]));
+            int32x4_t r1 = vmovl_s16(vget_high_s16(d.val[1]));
+            vst1q_f32(dl + i, vmulq_n_f32(vcvtq_f32_s32(l0), scale16));
+            vst1q_f32(dl + i + 4u, vmulq_n_f32(vcvtq_f32_s32(l1), scale16));
+            vst1q_f32(dr + i, vmulq_n_f32(vcvtq_f32_s32(r0), scale16));
+            vst1q_f32(dr + i + 4u, vmulq_n_f32(vcvtq_f32_s32(r1), scale16));
+        }
+        for (; i < frames; i++) {
+            size_t off = (size_t)i * 4u;
+            int16_t vl = (int16_t)((uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8));
+            int16_t vr = (int16_t)((uint16_t)p[off + 2u] | ((uint16_t)p[off + 3u] << 8));
+            dl[i] = (float)vl * scale16;
+            dr[i] = (float)vr * scale16;
+        }
+    } else if (!is16 && channels == 1) {
+        float *dst = out[0];
+        int16x8_t bias = vdupq_n_s16(128);
+        for (; i + 8u <= frames; i += 8u) {
+            uint8x8_t u = vld1_u8(p + i);
+            int16x8_t s = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u)), bias);
+            vst1q_f32(dst + i, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s))), scale8));
+            vst1q_f32(dst + i + 4u, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s))), scale8));
+        }
+        for (; i < frames; i++) dst[i] = ((float)p[i] - 128.0f) * scale8;
+    } else {
+        float *dl = out[0];
+        float *dr = out[1];
+        int16x8_t bias = vdupq_n_s16(128);
+        for (; i + 8u <= frames; i += 8u) {
+            uint8x8x2_t d = vld2_u8(p + (size_t)i * 2u);
+            int16x8_t sl = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(d.val[0])), bias);
+            int16x8_t sr = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(d.val[1])), bias);
+            vst1q_f32(dl + i, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(sl))), scale8));
+            vst1q_f32(dl + i + 4u, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(sl))), scale8));
+            vst1q_f32(dr + i, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(sr))), scale8));
+            vst1q_f32(dr + i + 4u, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(sr))), scale8));
+        }
+        for (; i < frames; i++) {
+            size_t off = (size_t)i * 2u;
+            dl[i] = ((float)p[off] - 128.0f) * scale8;
+            dr[i] = ((float)p[off + 1u] - 128.0f) * scale8;
+        }
+    }
+#else
+    (void)i;
     for (int c = 0; c < channels; c++) {
         float *dst = out[c];
         if (is16) {
-            for (AVAudioFrameCount i = 0; i < frames; i++) {
-                size_t off = ((size_t)i * (size_t)channels + (size_t)c) * 2u;
+            for (AVAudioFrameCount k = 0; k < frames; k++) {
+                size_t off = ((size_t)k * (size_t)channels + (size_t)c) * 2u;
                 int16_t value = (int16_t)((uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8));
-                dst[i] = (float)value / 32768.0f;
+                dst[k] = (float)value / 32768.0f;
             }
         } else {
-            for (AVAudioFrameCount i = 0; i < frames; i++) {
-                size_t off = (size_t)i * (size_t)channels + (size_t)c;
-                dst[i] = ((float)p[off] - 128.0f) / 128.0f;
+            for (AVAudioFrameCount k = 0; k < frames; k++) {
+                size_t off = (size_t)k * (size_t)channels + (size_t)c;
+                dst[k] = ((float)p[off] - 128.0f) / 128.0f;
             }
         }
     }
+#endif
     return buffer;
 }
 
-- (NSString *)formatKeyFor:(AVAudioFormat *)format {
-    return [NSString stringWithFormat:@"%u-%.0f", (unsigned)format.channelCount, format.sampleRate];
-}
-
 - (BOOL)connectSource:(TmnfBackendSource *)src format:(AVAudioFormat *)format {
-    NSString *key = [self formatKeyFor:format];
-    if (src.connected && [src.formatKey isEqualToString:key]) return YES;
+    if (!src || !format || !self.engine) return NO;
+    uint32_t channels = (uint32_t)format.channelCount;
+    double rate = format.sampleRate;
+    if (src.connected && src.formatChannels == channels && src.formatRate == rate) return YES;
     @try {
-        BOOL restart = self.running || self.engine.isRunning;
-        if (self.engine.isRunning) [self.engine stop];
+        BOOL wasRunning = self.engine.isRunning;
+        /* 0.16.48: attach/connect upstream of the main mixer while the engine
+         * keeps running, and only restart it if the graph change actually
+         * stopped it. Stopping the whole AVAudioEngine for every new source
+         * or clip format change blocked the game thread for tens of ms. */
         if (src.connected) {
             [self.engine disconnectNodeOutput:src.player];
             [self.engine disconnectNodeOutput:src.varispeed];
@@ -128,8 +203,9 @@ void tmnf_audio_backend_log(NSString *text) {
         [self.engine connect:src.player to:src.varispeed format:format];
         [self.engine connect:src.varispeed to:self.engine.mainMixerNode format:format];
         src.connected = YES;
-        src.formatKey = key;
-        if (restart) {
+        src.formatChannels = channels;
+        src.formatRate = rate;
+        if (wasRunning && !self.engine.isRunning) {
             NSError *error = nil;
             [self.engine prepare];
             if (![self.engine startAndReturnError:&error] || !self.engine.isRunning) {
@@ -139,6 +215,8 @@ void tmnf_audio_backend_log(NSString *text) {
                 src.connected = NO;
                 return NO;
             }
+            self.running = YES;
+        } else if (self.engine.isRunning) {
             self.running = YES;
         }
         return YES;

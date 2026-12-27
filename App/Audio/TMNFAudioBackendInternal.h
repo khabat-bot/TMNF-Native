@@ -11,7 +11,8 @@
 @interface TmnfBackendSource : NSObject
 @property (nonatomic, strong) AVAudioPlayerNode *player;
 @property (nonatomic, strong) AVAudioUnitVarispeed *varispeed;
-@property (nonatomic, copy) NSString *formatKey;
+@property (nonatomic, assign) uint32_t formatChannels;
+@property (nonatomic, assign) double formatRate;
 @property (nonatomic, assign) BOOL everAttached;
 @property (nonatomic, assign) BOOL connected;
 @property (nonatomic, assign) BOOL looping;
@@ -28,7 +29,6 @@
 + (instancetype)shared;
 - (TmnfBackendSource *)sourceForId:(uint32_t)sid create:(BOOL)create;
 - (AVAudioPCMBuffer *)bufferForClip:(const TmnfAudioClip *)clip;
-- (NSString *)formatKeyFor:(AVAudioFormat *)format;
 - (BOOL)connectSource:(TmnfBackendSource *)src format:(AVAudioFormat *)format;
 - (void)scheduleRoundForSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid generation:(uint32_t)gen;
 - (void)scheduleAppendedBuffer:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid generation:(uint32_t)gen;

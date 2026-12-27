@@ -122,6 +122,14 @@ typedef struct JitTables {
     uint8_t *parity;            /* 296: PF_MASK per low byte value */
     uint32_t inval_seen;        /* 304: set by a translating store, read at the exit */
     uint64_t insn_limit;        /* 312: stop_insn for self-loop budget checks */
+    /* 0.16.48: direct block chaining. Compiled blocks tail-jump through this
+     * shared dispatcher to the next block after the prologue, keeping the
+     * frame and the cached guest GPRs alive across blocks. */
+    uint8_t *chain;             /* 320: JitChainEntry[] direct-mapped table */
+    uint8_t *chain_dispatch;    /* 328: shared dispatcher entry code */
+    uint32_t stop_eip;          /* 336: hook stop address */
+    uint32_t pad1;              /* 340 */
+    uint64_t chain_blocks;      /* 344: chained block count (diagnostics) */
 } JitTables;
 
 #define TBL_OFF_SUB      ((uint32_t)offsetof(JitTables, flags_sub))
@@ -134,6 +142,23 @@ typedef struct JitTables {
 #define TBL_OFF_PARITY   ((uint32_t)offsetof(JitTables, parity))
 #define TBL_OFF_INVAL    ((uint32_t)offsetof(JitTables, inval_seen))
 #define TBL_OFF_INSN_LIMIT ((uint32_t)offsetof(JitTables, insn_limit))
+#define TBL_OFF_CHAIN    ((uint32_t)offsetof(JitTables, chain))
+#define TBL_OFF_CHAIN_DISPATCH ((uint32_t)offsetof(JitTables, chain_dispatch))
+#define TBL_OFF_STOP_EIP ((uint32_t)offsetof(JitTables, stop_eip))
+#define TBL_OFF_CHAIN_BLOCKS ((uint32_t)offsetof(JitTables, chain_blocks))
+
+/* 0.16.48: direct-mapped cache from guest eip to a block's chain entry (the
+ * generated code just after the block prologue). A miss exits to the C hook,
+ * which finds or compiles the block as before. */
+typedef struct JitChainEntry {
+    uint32_t eip;
+    uint32_t insn_count;
+    uint8_t *entry;
+} JitChainEntry;
+
+#define JIT_CHAIN_SLOTS 16384u
+#define JIT_DISPATCH_RESERVE 256u
+static JitChainEntry g_jit_chain[JIT_CHAIN_SLOTS];
 
 static JitTables g_tables;
 static uint8_t g_parity[256];
@@ -160,6 +185,10 @@ static void jit_tables_init(void) {
     for (uint32_t i = 0; i < 256; i++) g_parity[i] = (uint8_t)parity_flag(i);
     g_tables.page_bitmap = NULL;
     g_tables.parity = g_parity;
+    g_tables.chain = (uint8_t *)g_jit_chain;
+    g_tables.chain_dispatch = NULL;
+    g_tables.stop_eip = 0xFFFFFFFFu;
+    g_tables.chain_blocks = 0u;
     g_tables_ready = 1;
 }
 
@@ -374,13 +403,19 @@ typedef struct JitBlock {
 } JitBlock;
 
 #define JIT_CHUNK_SIZE        (64u * 1024u)
-#define JIT_MAX_CHUNKS        128
+#define JIT_MAX_CHUNKS        256
 /* 0.16.43: the block table ran out after 8192 blocks, which the game reaches
  * during startup (menu and loader code), so later code such as the challenge
  * loader's mipmap loops was never translated: no new block compiled, and the
  * 8 MB code cache was never full enough to recycle either. The table is now
  * 4x larger with the hash table scaled with it; the cache still recycles by
- * flushing when the chunks are full. */
+ * flushing when the chunks are full.
+ * 0.16.48: the code chunks filled every ~6 frames during a race, flushing
+ * every compiled block and re-warming the 16-hit hot table each time. The
+ * chunk supply is doubled to 16 MB (the device loop keeps whatever the
+ * debugger manages to prepare) and capacity flushes now keep the hot/dead
+ * tables so blocks recompile on first use instead of falling back to the
+ * interpreter for 16 visits. */
 #define JIT_BLOCK_SLOTS       32768
 #define JIT_TABLE_SIZE        16384u
 #define JIT_HOT_SLOTS         2048u
@@ -411,6 +446,7 @@ static struct {
     int chunk_rx;
     JitBlock *table[JIT_TABLE_SIZE];
     uint32_t nblocks;
+    uint32_t dispatch_len;               /* reserved bytes at the start of chunk 0 */
     uint32_t hot_eip[JIT_HOT_SLOTS];
     uint16_t hot_count[JIT_HOT_SLOTS];
     uint32_t dead_eip[JIT_DEAD_SLOTS];
@@ -520,15 +556,15 @@ static void jit_trace_guest_bytes(uint32_t eip) {
     jit_trace("bad bytes 24", d[6], d[7]);
 }
 
-static void jit_flush_internal(void) {
+static void jit_clear_code_state(void) {
     for (uint32_t i = 0; i < JIT_TABLE_SIZE; i++) J.table[i] = NULL;
-    for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; }
-    for (uint32_t i = 0; i < JIT_DEAD_SLOTS; i++) J.dead_eip[i] = 0u;
-    for (uint32_t i = 0; i < JIT_MAX_GUEST_PAGES; i++) g_jit_page_bitmap[i] = 0;
+    __builtin_memset(g_jit_chain, 0, sizeof(g_jit_chain));
+    __builtin_memset(g_jit_page_bitmap, 0, sizeof(g_jit_page_bitmap));
     J.nblocks = 0;
+    uint32_t reserve = J.dispatch_len;
     if (J.nchunks > 0) {
         J.cur_chunk = 0;
-        J.chunk_used = 0;
+        J.chunk_used = reserve;
         if (x86_jit_os_rw(J.chunks[0], JIT_CHUNK_SIZE) == 0) {
             J.chunk_rx = 0;
             jit_os_write_begin();
@@ -542,6 +578,19 @@ static void jit_flush_internal(void) {
         J.chunk_rx = 0;
     }
     J.stats.cache_flushes++;
+}
+
+static void jit_flush_internal(void) {
+    for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; }
+    for (uint32_t i = 0; i < JIT_DEAD_SLOTS; i++) J.dead_eip[i] = 0u;
+    jit_clear_code_state();
+}
+
+/* 0.16.48: capacity flush for the code cache. Guest code has not changed, so
+ * hot and dead entries stay valid: hot blocks recompile on their first visit
+ * instead of running in the interpreter for HOT_THRESHOLD visits again. */
+static void jit_recycle_cache(void) {
+    jit_clear_code_state();
 }
 
 static int jit_chunk_next(void) {
@@ -558,12 +607,9 @@ static uint8_t *jit_chunk_take(uint32_t need) {
     for (;;) {
         if (J.cur_chunk < 0) return NULL;
         if ((JIT_CHUNK_SIZE - J.chunk_used) < need) {
-            if (J.chunk_used > 0) {
-                x86_jit_os_flush(J.xchunks[J.cur_chunk], J.chunk_used);
-                if (!J.chunk_rx) {
-                    if (x86_jit_os_rx(J.chunks[J.cur_chunk], JIT_CHUNK_SIZE) != 0) return NULL;
-                    J.chunk_rx = 1;
-                }
+            if (!J.chunk_rx) {
+                if (x86_jit_os_rx(J.chunks[J.cur_chunk], JIT_CHUNK_SIZE) != 0) return NULL;
+                J.chunk_rx = 1;
             }
             if (!jit_chunk_next()) return NULL;
             continue;
@@ -579,16 +625,21 @@ static uint8_t *jit_chunk_take(uint32_t need) {
     }
 }
 
-static int jit_chunk_seal(void) {
+/* Flush only the bytes just written: flushing the whole used chunk after
+ * every block compiled made icache invalidation quadratic in compiles. */
+static int jit_chunk_seal(uint32_t flush_off, uint32_t flush_len) {
     if (J.cur_chunk < 0) return 0;
     jit_os_write_end();
-    x86_jit_os_flush(J.xchunks[J.cur_chunk], J.chunk_used);
+    if (flush_len) x86_jit_os_flush(J.xchunks[J.cur_chunk] + flush_off, flush_len);
     if (!J.chunk_rx) {
         if (x86_jit_os_rx(J.chunks[J.cur_chunk], JIT_CHUNK_SIZE) != 0) return -1;
         J.chunk_rx = 1;
     }
     return 0;
 }
+
+static int jit_emit_dispatch_bytes(uint8_t *dst);
+static int jit_install_dispatch(void);
 
 static int jit_init(void) {
     if (J.inited) {
@@ -607,8 +658,10 @@ static int jit_init(void) {
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
+    g_tables.chain = (uint8_t *)g_jit_chain;
     J.enabled = g_user_enabled;
     J.cur_chunk = -1;
+    J.dispatch_len = 0;
 #if X86_JIT_IOS_TRUE_DEVICE
     /* iOS 26 TXM/SPTM (AetherPS4/MeloNX flow): the debugger allocates and
      * prepares the RX region (JIT26PrepareRegion(NULL, size) -> _M<size>,rx),
@@ -620,9 +673,12 @@ static int jit_init(void) {
         void *rx = x86_jit26_prepare_region(NULL, JIT_CHUNK_SIZE);
         if (rx == NULL) break;
         if (!x86_jit26_prepared(rx, JIT_CHUNK_SIZE)) {
-            J.available = 0;
-            jit_trace("init not prepared", (uint32_t)i, 0);
-            return 0;
+            if (i == 0) {
+                J.available = 0;
+                jit_trace("init not prepared", (uint32_t)i, 0);
+                return 0;
+            }
+            break;
         }
         J.xchunks[i] = (uint8_t *)rx;
         J.nchunks = i + 1;
@@ -632,9 +688,13 @@ static int jit_init(void) {
     for (int i = 0; i < J.nchunks; i++) {
         void *rw = x86_jit26_rw_alias(J.xchunks[i], JIT_CHUNK_SIZE);
         if (rw == NULL) {
-            J.available = 0;
-            jit_trace("init alias failed", (uint32_t)i, 0);
-            return 0;
+            if (i == 0) {
+                J.available = 0;
+                jit_trace("init alias failed", (uint32_t)i, 0);
+                return 0;
+            }
+            J.nchunks = i;
+            break;
         }
         J.chunks[i] = (uint8_t *)rw;
     }
@@ -645,6 +705,11 @@ static int jit_init(void) {
     J.chunk_used = 0;
     J.chunk_rx = 1;
     J.available = 1;
+    if (!jit_install_dispatch()) {
+        J.available = 0;
+        jit_trace("init dispatch failed", 0, 0);
+        return 0;
+    }
     jit_trace("init available", 1, 0);
     return 1;
 #else
@@ -671,6 +736,11 @@ static int jit_init(void) {
     J.chunk_used = 0;
     J.chunk_rx = 0;
     J.available = 1;
+    if (!jit_install_dispatch()) {
+        J.available = 0;
+        jit_trace("init dispatch failed", 0, 0);
+        return 0;
+    }
     jit_trace("init available", 1, 0);
     return 1;
 #endif
@@ -1085,6 +1155,96 @@ static void em_const64(Ctx *x, int rd, uint64_t v) {
     }
 }
 static void em_mov(Ctx *x, int rd, int rm) { EM(x, enc_logical_reg(1, 0, 0, rd, 31, rm, 0, 0)); }
+
+/* 0.16.48: the shared chain dispatcher is written once into the start of
+ * chunk 0 at init and jumped to from compiled block exits (and from every
+ * chained block). It keeps the current block's stack frame and cached guest
+ * GPRs alive, looks the next guest eip up in the direct-mapped chain table,
+ * checks the instruction budget/stop address/invalidation flag, and either
+ * tail-jumps to the next block just after its prologue or restores the frame
+ * and returns JEXIT_* to the C hook. */
+static int jit_emit_dispatch_bytes(uint8_t *dst) {
+    if (!dst) return 0;
+    Ctx x;
+    __builtin_memset(&x, 0, sizeof(x));
+    x.a.buf = dst;
+    x.a.cap = JIT_DISPATCH_RESERVE;
+    x.a.len = 0;
+    int miss = new_label(&x);
+    int inval = new_label(&x);
+    int restore = new_label(&x);
+    EM(&x, enc_ldr32_imm(13, C_TAB, TBL_OFF_INVAL));
+    em_cbz_fix(&x, 0, 1, 13, inval);
+    EM(&x, enc_ldr32_imm(16, C_REGS, OFF_EIP));
+    EM(&x, enc_ldr64_imm(15, C_TAB, TBL_OFF_CHAIN));
+    EM(&x, enc_lsr_imm(13, 16, 4));
+    EM(&x, enc_logical_reg(2, 0, 0, 13, 13, 16, 1, 16));
+    EM(&x, enc_sbfm(0, 2, 13, 13, 0, 13));
+    EM(&x, enc_addsub_reg(0, 0, 1, 15, 15, 13, 0, 4));
+    EM(&x, enc_ldr32_imm(14, 15, 0));
+    EM(&x, enc_addsub_reg(1, 1, 0, 31, 14, 16, 0, 0));
+    em_bc_fix(&x, COND_NE, miss);
+    EM(&x, enc_ldr32_imm(14, 15, 4));
+    EM(&x, enc_ldr64_imm(9, C_REGS, OFF_INSNS));
+    EM(&x, enc_addsub_reg(0, 0, 1, 10, 9, 14, 0, 0));
+    EM(&x, enc_ldr64_imm(11, C_TAB, TBL_OFF_INSN_LIMIT));
+    EM(&x, enc_addsub_reg(1, 1, 1, 31, 10, 11, 0, 0));
+    em_bc_fix(&x, COND_HI, miss);
+    EM(&x, enc_ldr32_imm(13, C_TAB, TBL_OFF_STOP_EIP));
+    EM(&x, enc_addsub_reg(1, 1, 0, 31, 16, 13, 0, 0));
+    em_bc_fix(&x, COND_EQ, miss);
+    EM(&x, enc_addsub_reg(1, 1, 0, 31, 16, 29, 0, 0));
+    em_bc_fix(&x, COND_EQ, miss);
+    EM(&x, enc_ldr64_imm(12, C_TAB, TBL_OFF_CHAIN_BLOCKS));
+    EM(&x, enc_addsub_imm(0, 0, 1, 12, 12, 1, 0));
+    EM(&x, enc_str64_imm(12, C_TAB, TBL_OFF_CHAIN_BLOCKS));
+    EM(&x, enc_ldr64_imm(9, 15, 8));
+    EM(&x, enc_logical_reg(1, 0, 1, 29, 31, 16, 0, 0));
+    EM(&x, 0xD61F0000u | (9u << 5));
+    bind_label(&x, miss);
+    EM(&x, enc_movz(0, 0, JEXIT_FALLTHROUGH, 0));
+    em_b_fix(&x, restore);
+    bind_label(&x, inval);
+    EM(&x, enc_movz(0, 0, JEXIT_INVALIDATE, 0));
+    bind_label(&x, restore);
+    /* Returning to the C hook: store the cached guest GPRs before restoring
+     * the caller's callee-saved frame (chained blocks skipped the epilogue). */
+    for (int r = 0; r < 7; r++) EM(&x, enc_str32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+    EM(&x, enc_ldp(29, 30, 31, 10, STP_SIGNED));
+    EM(&x, enc_ldp(27, 28, 31, 8, STP_SIGNED));
+    EM(&x, enc_ldp(25, 26, 31, 6, STP_SIGNED));
+    EM(&x, enc_ldp(23, 24, 31, 4, STP_SIGNED));
+    EM(&x, enc_ldp(21, 22, 31, 2, STP_SIGNED));
+    EM(&x, enc_ldp(19, 20, 31, 14, STP_POST));
+    EM(&x, enc_ret(30));
+    if (x.a.err || !resolve_fixes(&x)) return 0;
+    return (int)x.a.len;
+}
+
+static int jit_install_dispatch(void) {
+    if (!J.chunks[0] || !J.xchunks[0]) return 0;
+    if (J.chunk_rx) {
+        if (x86_jit_os_rw(J.chunks[0], JIT_CHUNK_SIZE) != 0) return 0;
+        J.chunk_rx = 0;
+    }
+    jit_os_write_begin();
+    int len = jit_emit_dispatch_bytes(J.chunks[0]);
+    if (len <= 0 || len > (int)JIT_DISPATCH_RESERVE) {
+        jit_os_write_end();
+        return 0;
+    }
+    jit_os_write_end();
+    x86_jit_os_flush(J.xchunks[0], (size_t)len);
+    if (!J.chunk_rx) {
+        if (x86_jit_os_rx(J.chunks[0], JIT_CHUNK_SIZE) != 0) return 0;
+        J.chunk_rx = 1;
+    }
+    J.cur_chunk = 0;
+    J.chunk_used = ((uint32_t)len + 15u) & ~15u;
+    J.dispatch_len = J.chunk_used;
+    g_tables.chain_dispatch = J.xchunks[0];
+    return 1;
+}
 
 /* guest GPR helpers: r is 0..7 (7 = EDI, kept in memory) */
 static void ld_gpr(Ctx *x, int r, int rd) {
@@ -2053,6 +2213,9 @@ static void em_prologue(Ctx *x) {
     EM(x, enc_logical_reg(1, 0, 1, C_REGS, 31, 0, 0, 0));
     EM(x, enc_logical_reg(1, 0, 1, C_BASE, 31, 1, 0, 0));
     EM(x, enc_logical_reg(1, 0, 1, C_TAB, 31, 2, 0, 0));
+    /* 0.16.48: x29 holds the current block entry eip for chained jump checks;
+     * the C caller's x29 was saved above and is restored at exit. */
+    em_const32(x, 29, x->entry_eip);
     for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
     /* no self-modifying store seen yet (flag lives in g_tables, not x18:
      * x18 is the reserved platform register on Apple arm64) */
@@ -2083,6 +2246,21 @@ static void em_exit_dyn(Ctx *x, int epilogue, int src, uint32_t count, uint32_t 
     em_update_counts(x, count);
     EM(x, enc_movz(0, 0, code, 0));
     em_b_fix(x, epilogue);
+}
+static void em_chain_jump(Ctx *x) {
+    EM(x, enc_ldr64_imm(16, C_TAB, TBL_OFF_CHAIN_DISPATCH));
+    EM(x, 0xD61F0000u | (16u << 5)); /* br x16 */
+}
+static void em_exit_chain_to(Ctx *x, uint32_t eip_const, uint32_t count) {
+    em_const32(x, 16, eip_const);
+    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+    em_update_counts(x, count);
+    em_chain_jump(x);
+}
+static void em_exit_chain_dyn(Ctx *x, int src, uint32_t count) {
+    EM(x, enc_str32_imm(src, C_REGS, OFF_EIP));
+    em_update_counts(x, count);
+    em_chain_jump(x);
 }
 
 /* Replace CF|OF in eflags with w14 (0/1 -> both bits). Clobbers w13, w14, w15. */
@@ -2564,7 +2742,7 @@ static void em_jcc_taken(Ctx *x, uint32_t taken, uint32_t count) {
         EM(x, enc_movz(0, 0, JEXIT_FALLTHROUGH, 0));
         em_b_fix(x, x->epilogue);
     } else {
-        em_exit_to(x, x->epilogue, taken, count, JEXIT_FALLTHROUGH);
+        em_exit_chain_to(x, taken, count);
     }
 }
 
@@ -2750,7 +2928,7 @@ static int translate_one(Ctx *x) {
             em_cbz_fix(x, 0, 0, 16, lbl);
             em_jcc_taken(x, taken, x->insn_index + 1);
             bind_label(x, lbl);
-            em_exit_to(x, x->epilogue, fall, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_to(x, fall, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -3038,13 +3216,13 @@ static int translate_one(Ctx *x) {
             if (x->bad) return 0;
             em_pop32(x, 3);
             EM(x, enc_addsub_imm(0, 0, 0, kGuestReg[REG_ESP], kGuestReg[REG_ESP], n, 0));
-            em_exit_dyn(x, x->epilogue, 3, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_dyn(x, 3, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
         case 0xC3: {
             em_pop32(x, 3);
-            em_exit_dyn(x, x->epilogue, 3, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_dyn(x, 3, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -3081,7 +3259,7 @@ static int translate_one(Ctx *x) {
             uint32_t next = x->ip;
             em_const32(x, 3, next);
             em_push32(x, 3);
-            em_exit_to(x, x->epilogue, next + (uint32_t)rel, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_to(x, next + (uint32_t)rel, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -3089,7 +3267,7 @@ static int translate_one(Ctx *x) {
         case 0xE9: case 0xEB: {
             int32_t rel = (op == 0xE9) ? (int32_t)fetch32v(x) : (int32_t)(int8_t)fetch8v(x);
             if (x->bad) return 0;
-            em_exit_to(x, x->epilogue, x->ip + (uint32_t)rel, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_to(x, x->ip + (uint32_t)rel, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -3247,13 +3425,13 @@ static int translate_one(Ctx *x) {
                     em_read_rm(x, &m, 32, 4);   /* target in w4: em_push32 uses w3 */
                     em_const32(x, 16, next);
                     em_push32(x, 16);
-                    em_exit_dyn(x, x->epilogue, 4, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_exit_chain_dyn(x, 4, x->insn_index + 1);
                     x->terminal = 1;
                     break;
                 }
                 case 4: /* JMP r/m32 */
                     em_read_rm(x, &m, 32, 3);
-                    em_exit_dyn(x, x->epilogue, 3, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_exit_chain_dyn(x, 3, x->insn_index + 1);
                     x->terminal = 1;
                     break;
                 case 6:
@@ -3301,7 +3479,7 @@ static int translate_one(Ctx *x) {
                     em_cbz_fix(x, 0, 0, 16, ft);
                     em_jcc_taken(x, taken, x->insn_index + 1);
                     bind_label(x, ft);
-                    em_exit_to(x, x->epilogue, next, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_exit_chain_to(x, next, x->insn_index + 1);
                     x->terminal = 1;
                     break;
                 }
@@ -3610,6 +3788,13 @@ static JitBlock *jit_lookup(uint32_t eip) {
     return NULL;
 }
 
+static void jit_chain_insert(uint32_t eip, uint32_t insn_count, uint8_t *entry) {
+    uint32_t h = ((eip >> 4) ^ (eip >> 16)) & (JIT_CHAIN_SLOTS - 1u);
+    g_jit_chain[h].eip = eip;
+    g_jit_chain[h].insn_count = insn_count;
+    g_jit_chain[h].entry = entry;
+}
+
 static void em_stub_exit(Ctx *x, uint32_t eip_const, uint32_t count, uint32_t code) {
     em_const32(x, 16, eip_const);
     EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
@@ -3710,8 +3895,8 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
         /* 0.16.46: the block table can fill before the code chunks do (the
          * extra split blocks around unsupported instructions make that more
          * likely). Recycle the cache instead of refusing every new block for
-         * the rest of the run. */
-        jit_flush_internal();
+         * the rest of the run. 0.16.48 keeps the hot/dead tables. */
+        jit_recycle_cache();
         if (J.cur_chunk < 0) return NULL;
     }
     if (!g_tmnf_guest_base) return NULL;
@@ -3812,7 +3997,7 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     uint32_t next_eip = x.ip;
 
     if (!last_terminal) {
-        em_exit_to(&x, x.epilogue, next_eip, n, JEXIT_FALLTHROUGH);
+        em_exit_chain_to(&x, next_eip, n);
     }
     for (int i = 0; i < x.ninval_stubs; i++) {
         bind_label(&x, x.inval_stubs[i].label);
@@ -3850,16 +4035,17 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     uint8_t *dst = jit_chunk_take(len);
     if (!dst) {
         /* Code cache full: drop the translated blocks and reuse the chunks. */
-        jit_flush_internal();
+        jit_recycle_cache();
         dst = jit_chunk_take(len);
     }
     if (!dst) { jit_trace("compile take failed", len, 0); return NULL; }
+    uint32_t chunk_off = (uint32_t)(dst - J.chunks[J.cur_chunk]);
     jit_trace("compile take", (uint32_t)(uintptr_t)dst, len);
     __builtin_memcpy(dst, tmp, len);
     jit_trace("compile copied", 0, 0);
     g_test_last_code = dst;
     g_test_last_len = len;
-    if (jit_chunk_seal() != 0) { jit_trace("compile seal failed", 0, 0); return NULL; }
+    if (jit_chunk_seal(chunk_off, len) != 0) { jit_trace("compile seal failed", 0, 0); return NULL; }
     jit_trace("compile sealed", 0, 0);
     /* On iOS dst is in the writable alias; execute from the matching RX
      * address in the prepared chunk. */
@@ -3902,6 +4088,10 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     uint32_t h = (eip * 2654435761u) & (JIT_TABLE_SIZE - 1u);
     b->next = J.table[h];
     J.table[h] = b;
+    if (x.loop_head >= 0 && x.label_pos[x.loop_head] >= 0 &&
+        (uint32_t)x.label_pos[x.loop_head] < len) {
+        jit_chain_insert(eip, n, dst_rx + (uint32_t)x.label_pos[x.loop_head]);
+    }
     J.stats.blocks_compiled++;
     return b;
 }
@@ -4004,6 +4194,9 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         J.mem_limit = c->mem_limit;
     }
     jit_tables_set_limits(c->mem_limit);
+    g_tables.stop_eip = stop_eip;
+    g_tables.chain = (uint8_t *)g_jit_chain;
+    g_tables.chain_dispatch = J.xchunks[0];
 
     int ran = 0;
     int blocks = 0;
@@ -4054,6 +4247,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         }
         if (c->insn_count + (uint64_t)b->insn_count > stop_insn) break;
         uint64_t before = c->insn_count;
+        uint64_t chain_before = g_tables.chain_blocks;
         g_tables.insn_limit = stop_insn;
         if (g_jit_blocks_total < 16u || (g_jit_blocks_total % 512u) == 0u) {
             jit_trace("block call", eip, (uint32_t)b->insn_count);
@@ -4087,6 +4281,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
 #endif
         J.stats.guest_instructions += c->insn_count - before;
+        J.stats.blocks_executed += 1u + (g_tables.chain_blocks - chain_before);
         g_jit_blocks_total++;
         if (g_jit_blocks_total <= 16u || (g_jit_blocks_total % 512u) == 0u) {
             jit_trace("block run", eip, c->insn_count);
@@ -4118,6 +4313,8 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (r == JEXIT_INVALIDATE) {
             J.stats.exit_invalidate++;
             jit_flush_internal();
+            g_tables.chain = (uint8_t *)g_jit_chain;
+            g_tables.chain_dispatch = J.xchunks[0];
             J.guest_base = g_tmnf_guest_base;
             J.mem_limit = c->mem_limit;
             break;
