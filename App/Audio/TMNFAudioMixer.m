@@ -283,12 +283,16 @@ void tmnf_audio_backend_log(NSString *text) {
     if (src.connected && src.formatChannels == channels && src.formatRate == rate) return YES;
     BOOL formatChanged = src.connected && (src.formatChannels != channels || src.formatRate != rate);
     @try {
-        /* AVAudioEngine can stop on its own after a graph change while it is
-         * running (a new player/varispeed chain or a different clip format),
-         * and -play on a player of a stopped engine raises. Stop before
-         * reconnecting and restart afterwards so the new graph is active. */
-        BOOL restart = self.running || self.engine.isRunning;
-        if (self.engine.isRunning) [self.engine stop];
+        /* 0.16.50: connect the new source chain while the engine keeps
+         * running. Through 0.16.49 every new source stopped AVAudioEngine,
+         * reconnected and started it again; prepare + start is 50-65 ms on
+         * the game thread (the 0.16.49 log's `[win32] slow OpenAL alSourcePlay`
+         * lines), and the first seconds of a race create several new sources
+         * (3-7 engine restarts per 60 frames in that log, then none once the
+         * race's sounds exist). Every clip has one canonical format now, so
+         * the graph edit keeps the mixer format and the running engine applies
+         * it. If the engine is not running (first source, or it stopped on a
+         * change), it is started here. */
         if (src.connected) {
             [self.engine disconnectNodeOutput:src.player];
             [self.engine disconnectNodeOutput:src.varispeed];
@@ -304,7 +308,8 @@ void tmnf_audio_backend_log(NSString *text) {
         src.connected = YES;
         src.formatChannels = channels;
         src.formatRate = rate;
-        if (restart) {
+        int restarted = 0;
+        if (!self.engine.isRunning) {
             NSError *error = nil;
             [self.engine prepare];
             if (![self.engine startAndReturnError:&error] || !self.engine.isRunning) {
@@ -314,21 +319,56 @@ void tmnf_audio_backend_log(NSString *text) {
                 src.connected = NO;
                 return NO;
             }
-            self.running = YES;
+            restarted = 1;
         }
-        tmnf_audio_note_backend_connect(restart ? 1 : 0);
+        self.running = YES;
+        tmnf_audio_note_backend_connect(restarted);
         static int connect_logs = 0;
         if (connect_logs < 16) {
             connect_logs++;
             tmnf_audio_backend_log([NSString stringWithFormat:
                 @"[audio] connect source=%u channels=%u rate=%.0f formatChanged=%d restart=%d",
-                src.sourceId, channels, rate, formatChanged ? 1 : 0, restart ? 1 : 0]);
+                src.sourceId, channels, rate, formatChanged ? 1 : 0, restarted]);
         }
         return YES;
     } @catch (NSException *ex) {
-        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] connect failed: %@", ex.reason ?: @"exception"]);
-        src.connected = NO;
-        return NO;
+        /* The running engine rejected the graph edit: fall back once to the
+         * stopped-engine connect path. */
+        @try {
+            if (self.engine.isRunning) [self.engine stop];
+            if (src.connected) {
+                [self.engine disconnectNodeOutput:src.player];
+                [self.engine disconnectNodeOutput:src.varispeed];
+                src.connected = NO;
+            }
+            if (!src.everAttached) {
+                [self.engine attachNode:src.player];
+                [self.engine attachNode:src.varispeed];
+                src.everAttached = YES;
+            }
+            [self.engine connect:src.player to:src.varispeed format:format];
+            [self.engine connect:src.varispeed to:self.engine.mainMixerNode format:format];
+            src.connected = YES;
+            src.formatChannels = channels;
+            src.formatRate = rate;
+            NSError *error2 = nil;
+            [self.engine prepare];
+            if (![self.engine startAndReturnError:&error2] || !self.engine.isRunning) {
+                tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] connect failed: %@ (fallback: %@)",
+                                        ex.reason ?: @"exception", error2.localizedDescription ?: @"not running"]);
+                self.running = NO;
+                src.connected = NO;
+                return NO;
+            }
+            self.running = YES;
+            tmnf_audio_note_backend_connect(1);
+            return YES;
+        } @catch (NSException *ex2) {
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] connect failed: %@ / %@",
+                                    ex.reason ?: @"exception", ex2.reason ?: @"exception"]);
+            src.connected = NO;
+            return NO;
+        }
     }
 }
 

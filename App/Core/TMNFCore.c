@@ -782,12 +782,21 @@ static void startup_log_stop(const CpuState *c, uint64_t start_insn, uint32_t st
  * decoder spent a large instruction burst every second (the visible stutter)
  * and file/texture loading was slow.
  *
+ * 0.16.50: the 0.16.49 phone log showed the remaining race stutter coming
+ * from the same cause in the 3D engine's leaf functions: GmBoxAligned::
+ * TestInter (0x00537530) and the other Gm box/frustum/matrix and CRT math
+ * helpers the browser port patches as ids 42..74 ran as emulated x86 during
+ * culling (the browser port measured 52% of in-car CPU in them). The table
+ * now carries those sites too, with the signatures and displaced-instruction
+ * lengths from hle_fast.js. Handlers that decline fall through the trampoline
+ * exactly like the browser port's guarded patches.
+ *
  * Each patch replaces the function entry with jmp -> stub in 0x01911000. The
  * stub runs the HLE opcode and, when the handler declines (invalid pointer),
  * executes the displaced prologue bytes and jumps back, so the original x86
  * function still runs. Prologue signatures are checked before patching. The
  * handlers were written for the browser port where guest memory starts at host
- * address 0; the ones used here now go through tmnf_guest_ptr() for the native
+ * address 0; the ones used here go through tmnf_guest_ptr() for the native
  * guest memory base. */
 #define TMNF_HLE_TRAMP_BASE 0x01911000u
 #define TMNF_HLE_TRAMP_END  0x01920000u
@@ -808,6 +817,27 @@ static const TmnfFastHleSite kFastHleSites[] = {
     { 0x0040af70u, 0x0c24548bu, 0x04244c8bu, 4u, 8u },  /* _memset */
     { 0x00913f00u, 0x08244c8bu, 0x0375c985u, 5u, 6u },  /* zlib _crc32 */
     { 0x00913f20u, 0x0084ec81u, 0x03a80000u, 14u, 6u }, /* _md5_process */
+    /* 0.16.50: 3D culling / matrix math leaf functions (hot in the race log) */
+    { 0x00537530u, 0x0424548bu, 0xd80842d9u, 42u, 7u }, /* GmBoxAligned::TestInter */
+    { 0x0052c600u, 0x0424448bu, 0x548b00d9u, 43u, 6u }, /* GmBoxAligned::SetMinMax */
+    { 0x008e2750u, 0x8b24ec83u, 0xd9282454u, 44u, 7u }, /* GmIso4::SetMult */
+    { 0x004574a0u, 0x0824548bu, 0x0424448bu, 45u, 8u }, /* GmVec3::SetMult */
+    { 0x0090f3a0u, 0x00140cb8u, 0x5656e800u, 46u, 5u }, /* CFastRadixSort::Sort (guarded) */
+    { 0x008e5c00u, 0x245c8b53u, 0x8b57560cu, 47u, 5u }, /* GmVec4::SetMult */
+    { 0x0045bc60u, 0x8b0cec83u, 0x04518b01u, 48u, 5u }, /* GmVec3::Mult */
+    { 0x009c1b40u, 0xdd0cec83u, 0xade82414u, 49u, 6u }, /* __CIsqrt (guarded) */
+    { 0x009c9980u, 0x51ec8b55u, 0xbe565351u, 50u, 5u }, /* __floor_default (guarded) */
+    { 0x009c1f1bu, 0xdd0cec83u, 0xd2e82414u, 51u, 6u }, /* __CIcos_default (guarded) */
+    { 0x009c85ccu, 0x53ec8b55u, 0x006a5756u, 52u, 5u }, /* __modf_default (guarded) */
+    { 0x009c204bu, 0xdd0cec83u, 0xa2e82414u, 65u, 6u }, /* __CIsin_default (guarded) */
+    { 0x009778f0u, 0x00d0ec81u, 0x05d90000u, 66u, 6u }, /* CLoadGeomDynaSpriteGen::LoadSprite */
+    { 0x008e2640u, 0x5608ec83u, 0x247c8b57u, 67u, 5u }, /* GmIso4::NUScaleSetInverse */
+    { 0x008dfe20u, 0x8320ec83u, 0x13740039u, 68u, 5u }, /* GmFrustum::TestInter */
+    { 0x008f4650u, 0x5648ec83u, 0x4c8bf18bu, 69u, 5u }, /* GmFrustumLocated::TestInter */
+    { 0x0095ab10u, 0x24748b56u, 0x7e8d5708u, 71u, 5u }, /* CVisionViewportDx9::ComputeDriverWorldMatrix */
+    { 0x008e5230u, 0x0824448bu, 0x0424548bu, 72u, 8u }, /* GmBoxAligned::SetMult */
+    { 0x008e5610u, 0xec83eed9u, 0x0c51d824u, 73u, 5u }, /* GmBoxAligned::Include */
+    { 0x009c26ccu, 0xaff83d83u, 0x740000d7u, 74u, 7u }, /* __CIexp (guarded) */
 };
 
 static int core_fast_hle_patch_site(uint8_t *memory, uint32_t memory_size,
