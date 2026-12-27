@@ -11,6 +11,15 @@ static void *g_jit_hook_context = NULL;
 static TmnfJitExecuteFn g_jit_hook_execute = NULL;
 static TmnfJitClearFn g_jit_hook_clear = NULL;
 
+/* 0.16.47: runtime interpreter opcode histogram for the frame log. Index
+ * 0..255 is a one-byte opcode, 256+op2 is a 0x0F two-byte opcode. */
+static uint64_t g_interp_op_counts[X86_INTERP_OP_PROFILE_SIZE];
+
+void x86_interp_op_profile_snapshot(uint64_t *out) {
+    if (!out) return;
+    for (unsigned i = 0u; i < X86_INTERP_OP_PROFILE_SIZE; i++) out[i] = g_interp_op_counts[i];
+}
+
 void x86_set_jit_hook(void *context, TmnfJitExecuteFn execute, TmnfJitClearFn clear) {
     g_jit_hook_context = context;
     g_jit_hook_execute = execute;
@@ -684,6 +693,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             break;
         }
 
+        if (op != 0x0F) g_interp_op_counts[op] += 1u;
+
         switch (op) {
         /* ===== 0x00..0x3F: Standard ALU ops ===== */
         case 0x00: case 0x08: case 0x10: case 0x18: case 0x20: case 0x28: case 0x30: case 0x38: {
@@ -1344,6 +1355,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
         case 0x0F: {
             uint8_t op2 = fetch8(c);
             if (c->stop_reason != STOP_LIMIT) return c->stop_reason;
+            g_interp_op_counts[0x100u + op2] += 1u;
 
             /* Fast check for SSE / SSE2 / MMX opcodes */
             if ((op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2F) ||

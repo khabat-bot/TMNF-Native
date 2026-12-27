@@ -22,6 +22,9 @@
 
 static int g_d3d9_present_count = 0;
 static uint64_t g_d3d9_present_us_total = 0u;
+static uint64_t g_d3d9_pace_us_total = 0u;
+static uint64_t g_d3d9_hle_us_total = 0u;
+static uint64_t g_d3d9_draw_us_total = 0u;
 static uint32_t g_d3d9_last_draws = 0u;
 static uint32_t g_d3d9_last_triangles = 0u;
 static int g_d3d9_last_present_ok = 0;
@@ -79,9 +82,24 @@ void tmnf_d3d9_get_frame_stats(TmnfD3D9FrameStats *out) {
 }
 
 /* 0.16.45: total time spent inside D3D9 Present (draw conversion, scene
- * packing and the Metal command buffer wait), for the frame-rate log. */
+ * packing and the Metal command buffer wait), for the frame-rate log.
+ * 0.16.47: excludes the FPS cap pacing sleep, which is logged separately. */
 uint64_t tmnf_d3d9_present_us_total(void) {
     return g_d3d9_present_us_total;
+}
+
+uint64_t tmnf_d3d9_pace_us_total(void) {
+    return g_d3d9_pace_us_total;
+}
+
+/* 0.16.47: cumulative time in all D3D9 HLE calls (includes Present) and in
+ * draw primitive conversion/vertex fetching, for the frame-rate log. */
+uint64_t tmnf_d3d9_hle_us_total(void) {
+    return g_d3d9_hle_us_total;
+}
+
+uint64_t tmnf_d3d9_draw_us_total(void) {
+    return g_d3d9_draw_us_total;
 }
 
 #define D3D9_MAGIC       0x44334439u
@@ -219,7 +237,11 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
     uint32_t this_ptr = gr32(esp + 4u);
     if (gr32(this_ptr + 4u) != D3D9_MAGIC) return 0;
     uint32_t slot = (uint32_t)id - 0x80u;
-    return d3d9_dispatch_impl(c, this_ptr, slot);
+    uint64_t started_us = d3d9_now_us();
+    int handled = d3d9_dispatch_impl(c, this_ptr, slot);
+    uint64_t ended_us = d3d9_now_us();
+    if (ended_us >= started_us) g_d3d9_hle_us_total += ended_us - started_us;
+    return handled;
 }
 
 
@@ -3666,10 +3688,10 @@ static void d3d9_log_draw_index(const D3D9DrawCtx *ctx, uint32_t idx, uint32_t v
     }
 }
 
-static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
-                                uint32_t prim_count, uint32_t start_vertex,
-                                int use_indices, const D3D9IndexSource *is,
-                                int use_up_vertices, uint32_t up_base, uint32_t up_stride) {
+static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_type,
+                                     uint32_t prim_count, uint32_t start_vertex,
+                                     int use_indices, const D3D9IndexSource *is,
+                                     int use_up_vertices, uint32_t up_base, uint32_t up_stride) {
     if (prim_count == 0u) return;
     if (prim_type != 4u && prim_type != 5u && prim_type != 6u) {
         d3d9_missing("PrimitiveType", prim_type, NULL);
@@ -3869,6 +3891,18 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
             g_d3d9_shader_draw_vertices_total += emitted;
         }
     }
+}
+
+/* 0.16.47: draw primitive HLE conversion and vertex fetching time. */
+static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
+                                uint32_t prim_count, uint32_t start_vertex,
+                                int use_indices, const D3D9IndexSource *is,
+                                int use_up_vertices, uint32_t up_base, uint32_t up_stride) {
+    uint64_t started_us = d3d9_now_us();
+    d3d9_emit_primitive_impl(d, prim_type, prim_count, start_vertex,
+                             use_indices, is, use_up_vertices, up_base, up_stride);
+    uint64_t ended_us = d3d9_now_us();
+    if (ended_us >= started_us) g_d3d9_draw_us_total += ended_us - started_us;
 }
 
 
@@ -4236,8 +4270,11 @@ static void d3d9_fill_shader_texture(TmnfMetalShaderTexture *out, uint32_t tex_o
 
 static int d3d9_present_device(void) {
     D3D9DeviceState *d = &g_d3d9_dev;
-    uint64_t present_started_us = d3d9_now_us();
+    uint64_t pace_started_us = d3d9_now_us();
     d3d9_pace_present();
+    uint64_t present_started_us = d3d9_now_us();
+    if (present_started_us >= pace_started_us)
+        g_d3d9_pace_us_total += present_started_us - pace_started_us;
     d3d9_log_menu_frame_table();
     d3d9_log_steady_frame_table();
     d3d9_log_steady_detail();

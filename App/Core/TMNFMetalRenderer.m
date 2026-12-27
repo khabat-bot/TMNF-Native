@@ -371,6 +371,8 @@ static size_t g_scene_frame_vb_cap[SCENE_TARGET_SLOTS];
 static id<MTLCommandBuffer> g_scene_frame_cmd[SCENE_TARGET_SLOTS];
 static uint32_t g_scene_frame_next = 0u;
 static uint64_t g_scene_render_us_total = 0u;
+/* 0.16.47: updated on the main thread by tmnf_metal_present_latest_to_view. */
+static uint64_t g_metal_view_present_us_total = 0u;
 
 static uint64_t scene_now_us(void) {
     struct timespec ts;
@@ -382,6 +384,12 @@ static uint64_t scene_now_us(void) {
  * packing, draw encoding and the GPU wait), for the frame-rate log. */
 uint64_t tmnf_metal_render_us_total(void) {
     return g_scene_render_us_total;
+}
+
+/* 0.16.47: cumulative microseconds spent presenting the latest scene into the
+ * MTKView drawable (main thread; includes any drawable wait). */
+uint64_t tmnf_metal_view_present_us_total(void) {
+    return __atomic_load_n(&g_metal_view_present_us_total, __ATOMIC_RELAXED);
 }
 
 /* 0.16.45: fixed-function pipelines, depth states, samplers and the render
@@ -1512,7 +1520,7 @@ static int present_init(id<MTLDevice> device, MTLPixelFormat format, char *log, 
     return 1;
 }
 
-int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap) {
+static int metal_present_latest_to_view_impl(void *mtk_view, char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     if (!mtk_view) return 0;
     MTKView *view = (__bridge MTKView *)mtk_view;
@@ -1560,4 +1568,13 @@ int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap)
     [cmd presentDrawable:drawable];
     [cmd commit];
     return 1;
+}
+
+int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap) {
+    uint64_t started_us = scene_now_us();
+    int ok = metal_present_latest_to_view_impl(mtk_view, log, log_cap);
+    uint64_t ended_us = scene_now_us();
+    if (ended_us >= started_us)
+        __atomic_fetch_add(&g_metal_view_present_us_total, ended_us - started_us, __ATOMIC_RELAXED);
+    return ok;
 }

@@ -114,4 +114,9 @@ int x86_jit_sse_step(CpuState *c, uint32_t op2, int prefix_simd, uint32_t seg);
 int x86_jit_string_step(CpuState *c, uint8_t op, int op16, int rep, uint32_t seg);
 int x86_jit_div_step(CpuState *c, uint8_t op, int op16, uint32_t seg);
 
+/* 0.16.47: runtime interpreter opcode histogram (frame log diagnostics).
+ * Index 0..255 is a one-byte opcode, 256+op2 is a 0x0F two-byte opcode. */
+#define X86_INTERP_OP_PROFILE_SIZE 512u
+void x86_interp_op_profile_snapshot(uint64_t *out);
+
 #endif

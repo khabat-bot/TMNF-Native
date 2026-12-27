@@ -34,8 +34,9 @@ static uint32_t g_test_memory_size = 0u;
 static char g_pe_log[2048];
 static TmnfPeSelfTestResult g_pe_result;
 /* 0.16.34: 2 MB so a long frame's diagnostics still fit after the startup log
- * and the skin-scan trace (1 MB was close to full on the phone). */
-static char g_startup_log[2u * 1024u * 1024u];
+ * and the skin-scan trace (1 MB was close to full on the phone).
+ * 0.16.47: 4 MB so the per-60-frame diagnostics outlast gameplay audio logs. */
+static char g_startup_log[4u * 1024u * 1024u];
 static TmnfStartupResult g_startup_result;
 static int g_frame_stop_requested = 0;
 
@@ -56,13 +57,74 @@ static uint32_t g_frame_last_eip = 0u;
 static double g_run_start_seconds = 0.0;
 static int (*g_frame_thunk_fn)(void *, void *, uint32_t) = NULL;
 static double core_now_seconds(void);
+/* 0.16.47: per-frame timing breakdown for the 60-frame diagnostics. `guest_us`
+ * is the time inside tmnf_game_frame_step (guest execution, HLE, Win32 thunks
+ * and D3D9 Present); `outside_us` is the rest of the frame (Swift log drain,
+ * display link scheduling and other app work between frame steps). D3D9 HLE
+ * time includes Present; draw_us is the vertex conversion subset. */
+typedef struct {
+    uint64_t present_us;
+    uint64_t pace_us;
+    uint64_t metal_us;
+    uint64_t hle_us;
+    uint64_t draw_us;
+    uint64_t thunk_us;
+    uint64_t view_us;
+    uint64_t guest_us;
+} FrameLogTotals;
+
+typedef struct {
+    uint64_t frame_us;
+    uint64_t guest_us;
+    uint64_t outside_us;
+    uint64_t present_us;
+    uint64_t pace_us;
+    uint64_t metal_us;
+    uint64_t hle_us;
+    uint64_t draw_us;
+    uint64_t thunk_us;
+    uint64_t view_us;
+    uint64_t insns;
+    unsigned jit_pct;
+    uint32_t eip;
+} FrameLogSlowest;
+
 /* 0.16.45: per-60-frame performance counters for the frame log. */
+static uint64_t g_guest_us_total = 0u;
+static uint64_t g_thunk_us_total = 0u;
 static double g_frame_log_seconds = 0.0;
 static uint64_t g_frame_log_insns = 0u;
 static uint64_t g_frame_log_jit_insns = 0u;
-static uint64_t g_frame_log_present_us = 0u;
-static uint64_t g_frame_log_metal_us = 0u;
 static uint64_t g_frame_log_win32_calls = 0u;
+static uint64_t g_frame_log_jit_blocks = 0u;
+static uint64_t g_frame_log_jit_compiled = 0u;
+static uint64_t g_frame_log_jit_flushes = 0u;
+static uint64_t g_frame_log_jit_unsup = 0u;
+static uint64_t g_frame_log_jit_inval = 0u;
+static uint64_t g_frame_log_jit_budget = 0u;
+static uint64_t g_frame_log_interp_ops[X86_INTERP_OP_PROFILE_SIZE];
+static FrameLogTotals g_frame_log_totals;
+static FrameLogTotals g_pf_totals;
+static double g_frame_last_present_s = 0.0;
+static uint64_t g_pf_insns = 0u;
+static uint64_t g_pf_jit_insns = 0u;
+static FrameLogSlowest g_frame_max_sample;
+
+static uint64_t frame_log_delta(uint64_t now, uint64_t before) {
+    return now >= before ? now - before : 0u;
+}
+
+static void frame_log_read_totals(FrameLogTotals *out) {
+    if (!out) return;
+    out->present_us = tmnf_d3d9_present_us_total();
+    out->pace_us = tmnf_d3d9_pace_us_total();
+    out->metal_us = tmnf_metal_render_us_total();
+    out->hle_us = tmnf_d3d9_hle_us_total();
+    out->draw_us = tmnf_d3d9_draw_us_total();
+    out->thunk_us = g_thunk_us_total;
+    out->view_us = tmnf_metal_view_present_us_total();
+    out->guest_us = g_guest_us_total;
+}
 
 static void frame_log_profile_reset(const CpuState *c) {
     TmnfJitArm64Stats js;
@@ -71,12 +133,24 @@ static void frame_log_profile_reset(const CpuState *c) {
     TmnfWin32Stats ws;
     memset(&ws, 0, sizeof(ws));
     tmnf_win32_get_stats(&ws);
-    g_frame_log_seconds = core_now_seconds();
+    double now_s = core_now_seconds();
+    g_frame_log_seconds = now_s;
+    g_frame_last_present_s = now_s;
     g_frame_log_insns = c ? c->insn_count : 0u;
     g_frame_log_jit_insns = js.guest_instructions;
-    g_frame_log_present_us = tmnf_d3d9_present_us_total();
-    g_frame_log_metal_us = tmnf_metal_render_us_total();
     g_frame_log_win32_calls = ws.calls;
+    g_frame_log_jit_blocks = js.blocks_executed;
+    g_frame_log_jit_compiled = js.blocks_compiled;
+    g_frame_log_jit_flushes = js.cache_flushes;
+    g_frame_log_jit_unsup = js.exit_unsupported;
+    g_frame_log_jit_inval = js.exit_invalidate;
+    g_frame_log_jit_budget = js.exit_budget;
+    frame_log_read_totals(&g_frame_log_totals);
+    g_pf_totals = g_frame_log_totals;
+    g_pf_insns = g_frame_log_insns;
+    g_pf_jit_insns = g_frame_log_jit_insns;
+    memset(&g_frame_max_sample, 0, sizeof(g_frame_max_sample));
+    x86_interp_op_profile_snapshot(g_frame_log_interp_ops);
 }
 
 static void frame_runner_reset_state(void);
@@ -234,7 +308,18 @@ int tmnf_core_dispatch_hle(void *cpu, uint8_t id) {
 
 int tmnf_core_dispatch_thunk(void *cpu, uint32_t thunk_id) {
     if (!g_callbacks.thunk) return 0;
-    return g_callbacks.thunk(g_callbacks.context, cpu, thunk_id);
+    /* 0.16.47: time one call in eight and scale the estimate: level loads run
+     * millions of HeapAlloc/HeapFree thunks, and two clocks per call would
+     * cost more than the diagnostic is worth. */
+    static uint32_t thunk_profile_tick = 0u;
+    if ((thunk_profile_tick++ & 7u) != 0u)
+        return g_callbacks.thunk(g_callbacks.context, cpu, thunk_id);
+    double started_s = core_now_seconds();
+    int result = g_callbacks.thunk(g_callbacks.context, cpu, thunk_id);
+    double ended_s = core_now_seconds();
+    if (ended_s > started_s)
+        g_thunk_us_total += (uint64_t)((ended_s - started_s) * 8000000.0);
+    return result;
 }
 
 int js_dispatch_thunk(void) {
@@ -1102,6 +1187,195 @@ static void frame_report_log(const CpuState *c, uint32_t stop) {
                        tmnf_win32_heap_available(), hot[0] ? hot : "none", stk, rep);
 }
 
+static void frame_log_top_interp_ops(char *out, size_t cap, uint64_t *counts) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    size_t used = 0u;
+    for (int k = 0; k < 5; k++) {
+        unsigned best = X86_INTERP_OP_PROFILE_SIZE;
+        for (unsigned i = 0u; i < X86_INTERP_OP_PROFILE_SIZE; i++) {
+            if (counts[i] == 0u) continue;
+            if (best == X86_INTERP_OP_PROFILE_SIZE || counts[i] > counts[best]) best = i;
+        }
+        if (best == X86_INTERP_OP_PROFILE_SIZE) break;
+        char name[12];
+        if (best >= 256u) snprintf(name, sizeof(name), "0F%02X", best - 256u);
+        else snprintf(name, sizeof(name), "%02X", best);
+        int n = snprintf(out + used, cap - used, "%s%s:%llu",
+                         k ? "," : "", name, (unsigned long long)counts[best]);
+        counts[best] = 0u;
+        if (n < 0 || (size_t)n >= cap - used) {
+            if (used < cap) out[used] = '\0';
+            break;
+        }
+        used += (size_t)n;
+    }
+    if (used == 0u) snprintf(out, cap, "none");
+}
+
+static void frame_log_on_present(void) {
+    CpuState *c = g_tmnf_guest_base ? (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR) : NULL;
+    TmnfJitArm64Stats js;
+    memset(&js, 0, sizeof(js));
+    x86_jit_arm64_get_stats(&js);
+    TmnfWin32Stats ws;
+    memset(&ws, 0, sizeof(ws));
+    tmnf_win32_get_stats(&ws);
+    TmnfD3D9FrameStats fs;
+    memset(&fs, 0, sizeof(fs));
+    tmnf_d3d9_get_frame_stats(&fs);
+
+    double now_s = core_now_seconds();
+    uint64_t frame_us = 0u;
+    if (g_frame_last_present_s > 0.0 && now_s > g_frame_last_present_s) {
+        double frame_dt = now_s - g_frame_last_present_s;
+        if (frame_dt < 5.0) frame_us = (uint64_t)(frame_dt * 1000000.0);
+    }
+    g_frame_last_present_s = now_s;
+
+    FrameLogTotals cur;
+    frame_log_read_totals(&cur);
+    uint64_t f_guest = frame_log_delta(cur.guest_us, g_pf_totals.guest_us);
+    uint64_t f_present = frame_log_delta(cur.present_us, g_pf_totals.present_us);
+    uint64_t f_pace = frame_log_delta(cur.pace_us, g_pf_totals.pace_us);
+    uint64_t f_metal = frame_log_delta(cur.metal_us, g_pf_totals.metal_us);
+    uint64_t f_hle = frame_log_delta(cur.hle_us, g_pf_totals.hle_us);
+    uint64_t f_draw = frame_log_delta(cur.draw_us, g_pf_totals.draw_us);
+    uint64_t f_thunk = frame_log_delta(cur.thunk_us, g_pf_totals.thunk_us);
+    uint64_t f_view = frame_log_delta(cur.view_us, g_pf_totals.view_us);
+    uint64_t cur_insns = c ? c->insn_count : 0u;
+    uint64_t f_insns = frame_log_delta(cur_insns, g_pf_insns);
+    uint64_t f_jit_insns = frame_log_delta(js.guest_instructions, g_pf_jit_insns);
+    unsigned f_jit_pct = f_insns > 0u ? (unsigned)((f_jit_insns * 100u) / f_insns) : 0u;
+    if (frame_us > g_frame_max_sample.frame_us) {
+        FrameLogSlowest *s = &g_frame_max_sample;
+        s->frame_us = frame_us;
+        s->guest_us = f_guest;
+        s->outside_us = frame_us > f_guest ? frame_us - f_guest : 0u;
+        s->present_us = f_present;
+        s->pace_us = f_pace;
+        s->metal_us = f_metal;
+        s->hle_us = f_hle;
+        s->draw_us = f_draw;
+        s->thunk_us = f_thunk;
+        s->view_us = f_view;
+        s->insns = f_insns;
+        s->jit_pct = f_jit_pct;
+        s->eip = c ? c->eip : 0u;
+    }
+    g_pf_totals = cur;
+    g_pf_insns = cur_insns;
+    g_pf_jit_insns = js.guest_instructions;
+
+    if ((g_frame_frames % 60u) != 0u) return;
+
+    uint64_t nframes = g_frame_frames >= 60u ? 60u : (g_frame_frames ? g_frame_frames : 1u);
+    double dt = now_s > g_frame_log_seconds ? now_s - g_frame_log_seconds : 0.0;
+    uint64_t avg_us = (uint64_t)(dt * 1000000.0 / (double)nframes);
+    uint64_t insns = frame_log_delta(cur_insns, g_frame_log_insns);
+    uint64_t jit_delta = frame_log_delta(js.guest_instructions, g_frame_log_jit_insns);
+    unsigned jit_pct = insns > 0u ? (unsigned)((jit_delta * 100u) / insns) : 0u;
+    uint64_t guest_delta = frame_log_delta(cur.guest_us, g_frame_log_totals.guest_us);
+    uint64_t present_delta = frame_log_delta(cur.present_us, g_frame_log_totals.present_us);
+    uint64_t pace_delta = frame_log_delta(cur.pace_us, g_frame_log_totals.pace_us);
+    uint64_t metal_delta = frame_log_delta(cur.metal_us, g_frame_log_totals.metal_us);
+    uint64_t hle_delta = frame_log_delta(cur.hle_us, g_frame_log_totals.hle_us);
+    uint64_t draw_delta = frame_log_delta(cur.draw_us, g_frame_log_totals.draw_us);
+    uint64_t thunk_delta = frame_log_delta(cur.thunk_us, g_frame_log_totals.thunk_us);
+    uint64_t view_delta = frame_log_delta(cur.view_us, g_frame_log_totals.view_us);
+    uint64_t calls_delta = frame_log_delta(ws.calls, g_frame_log_win32_calls);
+    uint64_t blocks_delta = frame_log_delta(js.blocks_executed, g_frame_log_jit_blocks);
+    uint64_t compiled_delta = frame_log_delta(js.blocks_compiled, g_frame_log_jit_compiled);
+    uint64_t flushes_delta = frame_log_delta(js.cache_flushes, g_frame_log_jit_flushes);
+    uint64_t unsup_delta = frame_log_delta(js.exit_unsupported, g_frame_log_jit_unsup);
+    uint64_t inval_delta = frame_log_delta(js.exit_invalidate, g_frame_log_jit_inval);
+    uint64_t budget_delta = frame_log_delta(js.exit_budget, g_frame_log_jit_budget);
+    uint64_t jit_ipb = blocks_delta > 0u ? jit_delta / blocks_delta : 0u;
+
+    uint64_t guest_pf = guest_delta / nframes;
+    uint64_t outside_pf = avg_us > guest_pf ? avg_us - guest_pf : 0u;
+    char unsup[96];
+    x86_jit_arm64_unsup_summary(unsup, sizeof(unsup));
+    uint64_t interp_ops[X86_INTERP_OP_PROFILE_SIZE];
+    x86_interp_op_profile_snapshot(interp_ops);
+    for (unsigned i = 0u; i < X86_INTERP_OP_PROFILE_SIZE; i++) {
+        uint64_t snap = interp_ops[i];
+        interp_ops[i] = frame_log_delta(snap, g_frame_log_interp_ops[i]);
+        g_frame_log_interp_ops[i] = snap;
+    }
+    char interp[160];
+    frame_log_top_interp_ops(interp, sizeof(interp), interp_ops);
+
+    startup_log_append("[game] frame %llu: draws=%u triangles=%u elapsed_ms=%llu "
+                       "avg_us=%llu max_us=%llu guest_us=%llu outside_us=%llu "
+                       "present_us=%llu pace_us=%llu metal_us=%llu d3d9_us=%llu draw_us=%llu "
+                       "win32_us=%llu view_us=%llu insns_per_frame=%llu jit_pct=%u "
+                       "jit_blocks_pf=%llu jit_compiled_pf=%llu jit_ipb=%llu jit_unsup_pf=%llu "
+                       "jit_budget_pf=%llu jit_flushes=%llu jit_inval_exits=%llu "
+                       "win32_per_frame=%llu unsup=%s interp=%s\n",
+                       (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles,
+                       (unsigned long long)tmnf_core_elapsed_ms(),
+                       (unsigned long long)avg_us,
+                       (unsigned long long)g_frame_max_sample.frame_us,
+                       (unsigned long long)guest_pf,
+                       (unsigned long long)outside_pf,
+                       (unsigned long long)(present_delta / nframes),
+                       (unsigned long long)(pace_delta / nframes),
+                       (unsigned long long)(metal_delta / nframes),
+                       (unsigned long long)(hle_delta / nframes),
+                       (unsigned long long)(draw_delta / nframes),
+                       (unsigned long long)(thunk_delta / nframes),
+                       (unsigned long long)(view_delta / nframes),
+                       (unsigned long long)(insns / nframes),
+                       jit_pct,
+                       (unsigned long long)(blocks_delta / nframes),
+                       (unsigned long long)(compiled_delta / nframes),
+                       (unsigned long long)jit_ipb,
+                       (unsigned long long)(unsup_delta / nframes),
+                       (unsigned long long)(budget_delta / nframes),
+                       (unsigned long long)flushes_delta,
+                       (unsigned long long)inval_delta,
+                       (unsigned long long)(calls_delta / nframes),
+                       unsup[0] ? unsup : "none",
+                       interp);
+
+    if (g_frame_max_sample.frame_us > 0u &&
+        (g_frame_max_sample.frame_us > avg_us + avg_us / 2u ||
+         g_frame_max_sample.frame_us > 40000u)) {
+        const FrameLogSlowest *s = &g_frame_max_sample;
+        startup_log_append("[game] frame %llu slowest: frame_us=%llu guest_us=%llu outside_us=%llu "
+                           "present_us=%llu pace_us=%llu metal_us=%llu d3d9_us=%llu draw_us=%llu "
+                           "win32_us=%llu view_us=%llu insns=%llu jit_pct=%u eip=0x%08X\n",
+                           (unsigned long long)g_frame_frames,
+                           (unsigned long long)s->frame_us,
+                           (unsigned long long)s->guest_us,
+                           (unsigned long long)s->outside_us,
+                           (unsigned long long)s->present_us,
+                           (unsigned long long)s->pace_us,
+                           (unsigned long long)s->metal_us,
+                           (unsigned long long)s->hle_us,
+                           (unsigned long long)s->draw_us,
+                           (unsigned long long)s->thunk_us,
+                           (unsigned long long)s->view_us,
+                           (unsigned long long)s->insns,
+                           s->jit_pct,
+                           s->eip);
+    }
+
+    g_frame_log_seconds = now_s;
+    g_frame_log_insns = cur_insns;
+    g_frame_log_jit_insns = js.guest_instructions;
+    g_frame_log_win32_calls = ws.calls;
+    g_frame_log_jit_blocks = js.blocks_executed;
+    g_frame_log_jit_compiled = js.blocks_compiled;
+    g_frame_log_jit_flushes = js.cache_flushes;
+    g_frame_log_jit_unsup = js.exit_unsupported;
+    g_frame_log_jit_inval = js.exit_invalidate;
+    g_frame_log_jit_budget = js.exit_budget;
+    g_frame_log_totals = cur;
+    memset(&g_frame_max_sample, 0, sizeof(g_frame_max_sample));
+}
+
 int tmnf_game_frame_start(void) {
     if (!g_frame_ready || g_frame_running || !g_tmnf_guest_base) return 0;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
@@ -1128,7 +1402,7 @@ int tmnf_game_frame_start(void) {
 
 void tmnf_game_frame_request_stop(void) { g_frame_abort = 1; }
 
-int tmnf_game_frame_step(uint32_t max_instructions) {
+static int game_frame_step_inner(uint32_t max_instructions) {
     if (!g_frame_ready || !g_frame_running || !g_tmnf_guest_base) return TMNF_FRAME_RESULT_STOPPED;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
     if (max_instructions == 0u) max_instructions = TMNF_FRAME_DEFAULT_BUDGET;
@@ -1190,49 +1464,6 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         g_frame_frames++;
         tmnf_core_clear_frame_stop();
         frame_report_reset(c);
-        TmnfD3D9FrameStats fs;
-        memset(&fs, 0, sizeof(fs));
-        tmnf_d3d9_get_frame_stats(&fs);
-        if ((g_frame_frames % 60u) == 0u) {
-            TmnfJitArm64Stats js;
-            memset(&js, 0, sizeof(js));
-            x86_jit_arm64_get_stats(&js);
-            TmnfWin32Stats ws;
-            memset(&ws, 0, sizeof(ws));
-            tmnf_win32_get_stats(&ws);
-            uint64_t nframes = g_frame_frames >= 60u ? 60u : (g_frame_frames ? g_frame_frames : 1u);
-            double now_s = core_now_seconds();
-            double dt = now_s > g_frame_log_seconds ? now_s - g_frame_log_seconds : 0.0;
-            uint64_t avg_us = (uint64_t)(dt * 1000000.0 / (double)nframes);
-            uint64_t insns = c->insn_count >= g_frame_log_insns ? c->insn_count - g_frame_log_insns : 0u;
-            uint64_t jit_delta = js.guest_instructions >= g_frame_log_jit_insns
-                                     ? js.guest_instructions - g_frame_log_jit_insns : 0u;
-            uint64_t present_total = tmnf_d3d9_present_us_total();
-            uint64_t present_delta = present_total >= g_frame_log_present_us
-                                         ? present_total - g_frame_log_present_us : 0u;
-            uint64_t metal_total = tmnf_metal_render_us_total();
-            uint64_t metal_delta = metal_total >= g_frame_log_metal_us
-                                       ? metal_total - g_frame_log_metal_us : 0u;
-            uint64_t calls_delta = ws.calls >= g_frame_log_win32_calls
-                                       ? ws.calls - g_frame_log_win32_calls : 0u;
-            unsigned jit_pct = insns > 0u ? (unsigned)((jit_delta * 100u) / insns) : 0u;
-            char unsup[96];
-            x86_jit_arm64_unsup_summary(unsup, sizeof(unsup));
-            startup_log_append("[game] frame %llu: draws=%u triangles=%u elapsed_ms=%llu avg_us=%llu insns_per_frame=%llu jit_pct=%u present_us=%llu metal_us=%llu win32_per_frame=%llu unsup=%s\n",
-                               (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles,
-                               (unsigned long long)tmnf_core_elapsed_ms(),
-                               (unsigned long long)avg_us, (unsigned long long)(insns / nframes),
-                               jit_pct, (unsigned long long)(present_delta / nframes),
-                               (unsigned long long)(metal_delta / nframes),
-                               (unsigned long long)(calls_delta / nframes),
-                               unsup[0] ? unsup : "none");
-            g_frame_log_seconds = now_s;
-            g_frame_log_insns = c->insn_count;
-            g_frame_log_jit_insns = js.guest_instructions;
-            g_frame_log_present_us = present_total;
-            g_frame_log_metal_us = metal_total;
-            g_frame_log_win32_calls = ws.calls;
-        }
         return TMNF_FRAME_RESULT_PRESENT;
     }
     if (result == TMNF_FRAME_RESULT_FAULT) {
@@ -1270,6 +1501,16 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         frame_report_reset(c);
     }
     return TMNF_FRAME_RESULT_BUDGET;
+}
+
+int tmnf_game_frame_step(uint32_t max_instructions) {
+    double started_s = core_now_seconds();
+    int result = game_frame_step_inner(max_instructions);
+    double ended_s = core_now_seconds();
+    if (ended_s > started_s)
+        g_guest_us_total += (uint64_t)((ended_s - started_s) * 1000000.0);
+    if (result == TMNF_FRAME_RESULT_PRESENT) frame_log_on_present();
+    return result;
 }
 
 void tmnf_game_frame_get_info(TmnfFrameInfo *out) {
