@@ -150,7 +150,6 @@ void tmnf_audio_backend_log(NSString *text) {
         if (outFrames64 == 0u) outFrames64 = 1u;
     }
     if (outFrames64 > TMNF_CLIP_MAX_FRAMES) return nil;
-    AVAudioFrameCount inFrames = (AVAudioFrameCount)inFrames64;
     AVAudioFrameCount frames = (AVAudioFrameCount)outFrames64;
     AVAudioFormat *format = tmnf_canonical_format();
     if (!format) return nil;

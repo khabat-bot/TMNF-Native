@@ -393,11 +393,16 @@ int js_dispatch_thunk(void) {
      * when the host should yield. Treating "handled" as a yield forced every
      * HeapAlloc/OpenAL/Win32 call out of the JIT and interpreter loop to the
      * frame runner, then re-entered through try_recomp and the JIT hook. A
-     * yield is requested only when the thunk itself set STOP_YIELD (D3D9
-     * Present, thread exit); other non-limit reasons (STOP_UNIMPL) are
-     * inspected by the caller right after this call. */
+     * yield is requested when the thunk sets STOP_YIELD (D3D9 Present, thread
+     * exit), or when a handled thunk left eip on the thunk itself (test
+     * callbacks that do not emulate a return; continuing would dispatch the
+     * same thunk forever and never advance the instruction count). Other
+     * non-limit reasons (STOP_UNIMPL) are inspected by the caller. */
+    uint32_t eip_before = c->eip;
     (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
-    return c->stop_reason == STOP_YIELD ? 1 : 0;
+    if (c->stop_reason == STOP_YIELD) return 1;
+    if (c->stop_reason != STOP_LIMIT) return 0;
+    return c->eip == eip_before ? 1 : 0;
 }
 
 /* Re-entrant x86 call from a host callback (WndProc, qsort, timer, ...). */
@@ -1683,6 +1688,9 @@ static int frame_test_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         if (--g_frame_test_countdown <= 0) {
             g_frame_test_countdown = g_frame_test_present_every;
             tmnf_core_request_frame_stop();
+            /* Match D3D9 Present: ask for a frame stop and yield so the frame
+             * runner presents right here instead of running the full batch. */
+            c->stop_reason = STOP_YIELD;
         }
     }
     return 1;
