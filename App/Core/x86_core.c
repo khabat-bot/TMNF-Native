@@ -897,8 +897,10 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             else      write_rm32(c, &m, exec_shift32(c, m.reg, read_rm32(c, &m), imm));
             break;
         }
-        case 0xC2: { uint16_t n = fetch16(c); c->eip = pop32(c); c->gpr[REG_ESP] += n; break; }
-        case 0xC3: c->eip = pop32(c); break;
+        case 0xC2: { uint16_t n = fetch16(c); c->eip = pop32(c); c->gpr[REG_ESP] += n;
+            if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
+        case 0xC3: c->eip = pop32(c);
+            if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break;
         case 0xC6: { ModRM m = decode_modrm(c, seg_base); write_rm8(c, &m, fetch8(c)); break; }
         case 0xC7: {
             ModRM m = decode_modrm(c, seg_base);
@@ -1339,6 +1341,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             case 0x3F: { /* Native in-WASM C HLE accelerator: 0F 3F <u8 id> */
                 uint8_t hle_id = fetch8(c);
                 exec_hle_op(c, hle_id);
+                if (c->stop_reason == STOP_LIMIT && c->eip != stop_eip)
+                    try_recomp(c, stop_eip, stop_insn, depth);
                 break;
             }
 

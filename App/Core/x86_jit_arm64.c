@@ -407,6 +407,7 @@ static struct {
     uint32_t nblocks;
     uint32_t hot_eip[JIT_HOT_SLOTS];
     uint16_t hot_count[JIT_HOT_SLOTS];
+    uint8_t hot_dead[JIT_HOT_SLOTS];
     TmnfJitArm64Stats stats;
 } J;
 
@@ -513,7 +514,7 @@ static void jit_trace_guest_bytes(uint32_t eip) {
 
 static void jit_flush_internal(void) {
     for (uint32_t i = 0; i < JIT_TABLE_SIZE; i++) J.table[i] = NULL;
-    for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; }
+    for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; J.hot_dead[i] = 0; }
     for (uint32_t i = 0; i < JIT_MAX_GUEST_PAGES; i++) g_jit_page_bitmap[i] = 0;
     J.nblocks = 0;
     if (J.nchunks > 0) {
@@ -3393,8 +3394,11 @@ size_t x86_jit_arm64_unsup_summary(char *out, size_t cap) {
     return used;
 }
 
+static int g_jit_last_unsupported = 0;
+
 static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     jit_trace("compile start", eip, 0);
+    g_jit_last_unsupported = 0;
     if (!J.available || J.cur_chunk < 0) return NULL;
     if (J.nblocks >= JIT_BLOCK_SLOTS) return NULL;
     if (!g_tmnf_guest_base) return NULL;
@@ -3433,7 +3437,10 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
         int ok = translate_one(&x);
         if (!ok || x.a.err || x.overrun) {
             int hard_err = x.a.err;
-            if (!ok) jit_note_unsupported(&x);
+            if (!ok) {
+                jit_note_unsupported(&x);
+                if (k == 0) g_jit_last_unsupported = 1;
+            }
             x.a.len = len0;
             x.a.err = 0;
             x.nfix = nfix0;
@@ -3613,6 +3620,32 @@ static int jit_hot_hit(uint32_t eip, uint16_t threshold) {
     return 1;
 }
 
+/* 0.16.45: an entry whose first instruction the JIT cannot translate (HLE
+ * stubs, SSE loop headers) used to retry compile_block on every visit. Once
+ * its hot slot is marked dead, skip it until the cache is flushed. */
+static int jit_entry_dead(uint32_t eip) {
+    uint32_t h = (eip * 2654435761u) & (JIT_HOT_SLOTS - 1u);
+    for (uint32_t i = 0; i < 4u; i++) {
+        uint32_t idx = (h + i) & (JIT_HOT_SLOTS - 1u);
+        if (J.hot_eip[idx] == eip) return J.hot_dead[idx] != 0u;
+        if (J.hot_eip[idx] == 0u) return 0;
+    }
+    return 0;
+}
+
+static void jit_entry_mark_dead(uint32_t eip) {
+    uint32_t h = (eip * 2654435761u) & (JIT_HOT_SLOTS - 1u);
+    for (uint32_t i = 0; i < 4u; i++) {
+        uint32_t idx = (h + i) & (JIT_HOT_SLOTS - 1u);
+        if (J.hot_eip[idx] == eip || J.hot_eip[idx] == 0u) {
+            J.hot_eip[idx] = eip;
+            if (J.hot_count[idx] < 1u) J.hot_count[idx] = 1u;
+            J.hot_dead[idx] = 1u;
+            return;
+        }
+    }
+}
+
 /* Upper bound on blocks run in one hook call, so a bad block or a tight
  * guest loop can never hold the game thread indefinitely. */
 #define JIT_MAX_BLOCKS_PER_HOOK 1024
@@ -3653,9 +3686,13 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (g_jit_only_set && (eip < g_jit_only_lo || eip >= g_jit_only_hi)) break;
         JitBlock *b = jit_lookup(eip);
         if (!b) {
+            if (jit_entry_dead(eip)) break;
             if (!jit_hot_hit(eip, threshold)) break;
             b = compile_block(c, eip);
-            if (!b) break;
+            if (!b) {
+                if (g_jit_last_unsupported) jit_entry_mark_dead(eip);
+                break;
+            }
         }
         if (c->insn_count + (uint64_t)b->insn_count > stop_insn) break;
         uint64_t before = c->insn_count;
