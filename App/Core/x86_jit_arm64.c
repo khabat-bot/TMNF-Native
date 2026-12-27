@@ -3509,13 +3509,20 @@ static int translate_one(Ctx *x) {
                     em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_hle_step);
                     EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
                     for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
-                    /* a handler that stopped the run (unknown id: STOP_UNIMPL)
-                     * hands the state back to the interpreter at the next
-                     * instruction, like the interpreter's 0F 3F case */
+                    /* a handler that stopped the run (Present's STOP_YIELD, an
+                     * unknown id's STOP_UNIMPL) exits with the eip the handler
+                     * left in CpuState, not `hafter`: the interpreter's 0F 3F
+                     * case keeps the handler's eip too, and Present set it to
+                     * its guest return address. 0.16.54 exited at `hafter` here,
+                     * so the yield resumed on the stub's trailing `ret` after
+                     * the handler had already popped the call frame, and the
+                     * ret jumped to the next word on the stack (0.16.54 crash:
+                     * fault at eip=0xD4F12A2A right after Present #1). */
                     EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
                     int hrun = new_label(x);
                     em_cbz_fix(x, 0, 0, 9, hrun);
-                    em_exit_to(x, x->epilogue, hafter, x->insn_index + 1u, JEXIT_FALLTHROUGH);
+                    EM(x, enc_ldr32_imm(16, C_REGS, OFF_EIP));
+                    em_exit_dyn(x, x->epilogue, 16, x->insn_index + 1u, JEXIT_FALLTHROUGH);
                     bind_label(x, hrun);
                     EM(x, enc_ldr32_imm(9, C_REGS, OFF_EIP));
                     em_const32(x, 10, hafter);
