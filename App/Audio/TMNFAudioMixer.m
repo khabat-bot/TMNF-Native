@@ -185,11 +185,12 @@ void tmnf_audio_backend_log(NSString *text) {
     double rate = format.sampleRate;
     if (src.connected && src.formatChannels == channels && src.formatRate == rate) return YES;
     @try {
-        BOOL wasRunning = self.engine.isRunning;
-        /* 0.16.48: attach/connect upstream of the main mixer while the engine
-         * keeps running, and only restart it if the graph change actually
-         * stopped it. Stopping the whole AVAudioEngine for every new source
-         * or clip format change blocked the game thread for tens of ms. */
+        /* AVAudioEngine can stop on its own after a graph change while it is
+         * running (a new player/varispeed chain or a different clip format),
+         * and -play on a player of a stopped engine raises. Stop before
+         * reconnecting and restart afterwards so the new graph is active. */
+        BOOL restart = self.running || self.engine.isRunning;
+        if (self.engine.isRunning) [self.engine stop];
         if (src.connected) {
             [self.engine disconnectNodeOutput:src.player];
             [self.engine disconnectNodeOutput:src.varispeed];
@@ -205,7 +206,7 @@ void tmnf_audio_backend_log(NSString *text) {
         src.connected = YES;
         src.formatChannels = channels;
         src.formatRate = rate;
-        if (wasRunning && !self.engine.isRunning) {
+        if (restart) {
             NSError *error = nil;
             [self.engine prepare];
             if (![self.engine startAndReturnError:&error] || !self.engine.isRunning) {
@@ -215,8 +216,6 @@ void tmnf_audio_backend_log(NSString *text) {
                 src.connected = NO;
                 return NO;
             }
-            self.running = YES;
-        } else if (self.engine.isRunning) {
             self.running = YES;
         }
         return YES;
