@@ -2218,6 +2218,11 @@ static uint32_t file_open_handle(const char *winpath, uint32_t access, uint32_t 
         if (!g_files[i]) {
             g_files[i] = fp;
             g_file_readonly[i] = readonly;
+            /* 0.16.53: a file created or opened for writing can add a name to
+             * its directory, so the cached case-insensitive directories are
+             * no longer complete (the fs self-test created Config\... and
+             * then opened it with different case). */
+            if (writable || creation != 3u) fs_dir_cache_clear();
             if (!writable) win_note_read_image(rel, path);
             if (rel[0]) log_append("file open: Game/%s (%s%s)\n", rel, mode, readonly ? ", read-only" : "");
             else log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
