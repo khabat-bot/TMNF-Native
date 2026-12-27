@@ -1,0 +1,13 @@
+# Technical docs for AI agents and developers
+
+These pages hold the technical and agent-facing detail moved out of the human
+README, ARCHITECTURE.md and app folders. Start with [AGENTS.md](../../AGENTS.md).
+
+- [architecture.md](architecture.md) — full design decision doc (routes A/B/B-fed, reuse, next slices).
+- [status-history.md](status-history.md) — round-by-round development log (steps 15.0 to 16.43).
+- [core.md](core.md) — x86 core and arm64 JIT (was `App/Core/README.md`).
+- [audio.md](audio.md) — native OpenAL/AVAudioEngine layer (was `App/Audio/README.md`).
+- [input.md](input.md) — input layer, touch controls, cursor and keyboard (was `App/Input/README.md`).
+- [screen.md](screen.md) — game screen shell and overlay (was `App/Screen/README.md`).
+- [steam.md](steam.md) — Steam presence implementation (was `App/Steam/README.md`).
+- [ui-design-rules.md](ui-design-rules.md) — UI design rules (was `docs/UI_DESIGN_RULES.md`).
