@@ -402,6 +402,12 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         return;
     }
 
+    /* 0.16.51: queue the source's gain/pitch/pan before the backend starts the
+     * player. The backend worker applies the pending values to the voice
+     * before -play, so the first render quantum does not use the pool
+     * defaults. */
+    tmnf_audio_push_source(s);
+
     int ok = 0;
     if (s->queueCount <= 0) {
         TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->buffer);
@@ -433,7 +439,6 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         tmnf_audio_logf("[audio] source %u start (silent fallback): backend refused\n", s->id);
         return;
     }
-    tmnf_audio_push_source(s);
     if (audio_source_log_allowed())
         tmnf_audio_logf("[audio] source %u start: buffer=%u format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
                         s->id, s->buffer, tmnf_audio_format_name(format), (int)rate, samples, duration,

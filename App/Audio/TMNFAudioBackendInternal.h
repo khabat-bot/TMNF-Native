@@ -13,6 +13,15 @@
 @property (nonatomic, strong) AVAudioPCMBuffer *buffer;
 @end
 
+/* 0.16.51: gain/pitch/pan requests are coalesced per source and applied on the
+ * audio work queue, never on the game thread. */
+@interface TmnfAudioPendingParams : NSObject
+@property (nonatomic, assign) float volume;
+@property (nonatomic, assign) float pitch;
+@property (nonatomic, assign) float pan;
+@property (nonatomic, assign) BOOL scheduled;
+@end
+
 @interface TmnfBackendSource : NSObject
 @property (nonatomic, strong) AVAudioPlayerNode *player;
 @property (nonatomic, strong) AVAudioUnitVarispeed *varispeed;
@@ -35,8 +44,17 @@
 /* 0.16.49: converted canonical-format buffers, keyed by OpenAL buffer id and
  * checked against the buffer data revision. */
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfAudioClipCacheEntry *> *clipCache;
-@property (nonatomic, strong) NSRecursiveLock *lock;
 @property (nonatomic, assign) BOOL running;
+/* 0.16.51: all AVAudioEngine node work (play, stop, pause, schedule, graph
+ * changes) runs on this serial queue. The OpenAL entry points convert the
+ * clip and enqueue, then return at once: starting or stopping an
+ * AVAudioPlayerNode on a running engine blocks for about one render quantum
+ * (21 ms at 48 kHz), which stalled the game thread on every sound start. */
+@property (nonatomic, strong) dispatch_queue_t workQueue;
+@property (nonatomic, strong) NSLock *paramLock;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfAudioPendingParams *> *pendingParams;
+@property (nonatomic, assign) double outputRate;
+@property (nonatomic, assign) unsigned outputChannels;
 
 /* 0.16.50: voices (player -> varispeed -> main mixer chains) are built
  * before the engine starts, because attaching and connecting a node to a

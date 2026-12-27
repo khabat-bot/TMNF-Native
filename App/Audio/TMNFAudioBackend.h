@@ -22,7 +22,9 @@ typedef struct TmnfAudioClip {
 
 /* Backend interface between the OpenAL front-end (TMNFAudio*.c) and the
  * AVAudioEngine implementation (TMNFAudioBackend.m). All return 1 on success
- * and 0 when the engine is not running (silent mode). */
+ * and 0 when the engine is not running (silent mode). Since 0.16.51 the play,
+ * stop, pause, append and parameter calls only enqueue work on the backend's
+ * serial queue and return at once; the node work runs there. */
 
 int tmnf_audio_backend_start(void);
 int tmnf_audio_backend_is_running(void);

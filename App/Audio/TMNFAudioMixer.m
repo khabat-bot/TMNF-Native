@@ -53,6 +53,9 @@ void tmnf_audio_backend_log(NSString *text) {
 @implementation TmnfAudioClipCacheEntry
 @end
 
+@implementation TmnfAudioPendingParams
+@end
+
 @implementation TmnfBackendSource
 - (instancetype)init {
     self = [super init];
@@ -81,7 +84,9 @@ void tmnf_audio_backend_log(NSString *text) {
         _sources = [NSMutableDictionary dictionary];
         _idleSources = [NSMutableArray array];
         _clipCache = [NSMutableDictionary dictionary];
-        _lock = [[NSRecursiveLock alloc] init];
+        _pendingParams = [NSMutableDictionary dictionary];
+        _paramLock = [[NSLock alloc] init];
+        _workQueue = dispatch_queue_create("com.khabat.tmnf.native.audio", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -366,38 +371,38 @@ void tmnf_audio_backend_log(NSString *text) {
 }
 
 /* Schedules one round of a queued source. The last buffer of a looping
- * source starts the next round. */
+ * source starts the next round. Completions hop to the work queue so the
+ * source dictionary is only ever touched there. */
 - (void)scheduleRoundForSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid generation:(uint32_t)gen {
     NSArray<AVAudioPCMBuffer *> *buffers = [src.roundBuffers copy];
     NSUInteger count = buffers.count;
     if (count == 0) return;
+    dispatch_queue_t queue = self.workQueue;
     __weak TmnfAudioBackend *weakBackend = self;
     for (NSUInteger i = 0; i < count; i++) {
         AVAudioPCMBuffer *buffer = buffers[i];
         BOOL isLast = (i == count - 1);
         [src.player scheduleBuffer:buffer atTime:nil options:(AVAudioPlayerNodeBufferOptions)0 completionHandler:^{
-            dispatch_async(dispatch_get_main_queue(), ^{
-                TmnfAudioBackend *strongBackend = weakBackend;
-                if (!strongBackend) return;
-                BOOL loopAgain = NO;
-                BOOL done = NO;
-                [strongBackend.lock lock];
-                TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
-                if (s2 && s2.generation == gen) {
-                    if (isLast && s2.looping) loopAgain = YES;
-                    else if (isLast) done = YES;
-                }
-                [strongBackend.lock unlock];
-                tmnf_audio_on_backend_buffer_done(sid, gen);
-                if (loopAgain) {
-                    [strongBackend.lock lock];
-                    TmnfBackendSource *s3 = strongBackend.sources[@(sid)];
-                    if (s3 && s3.generation == gen && s3.looping) {
-                        [strongBackend scheduleRoundForSource:s3 sourceId:sid generation:gen];
+            dispatch_async(queue, ^{
+                @autoreleasepool {
+                    TmnfAudioBackend *strongBackend = weakBackend;
+                    if (!strongBackend) return;
+                    BOOL loopAgain = NO;
+                    BOOL done = NO;
+                    TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
+                    if (s2 && s2.generation == gen) {
+                        if (isLast && s2.looping) loopAgain = YES;
+                        else if (isLast) done = YES;
                     }
-                    [strongBackend.lock unlock];
-                } else if (done) {
-                    tmnf_audio_on_backend_finished(sid, gen);
+                    tmnf_audio_on_backend_buffer_done(sid, gen);
+                    if (loopAgain) {
+                        TmnfBackendSource *s3 = strongBackend.sources[@(sid)];
+                        if (s3 && s3.generation == gen && s3.looping) {
+                            [strongBackend scheduleRoundForSource:s3 sourceId:sid generation:gen];
+                        }
+                    } else if (done) {
+                        tmnf_audio_on_backend_finished(sid, gen);
+                    }
                 }
             });
         }];
@@ -408,30 +413,29 @@ void tmnf_audio_backend_log(NSString *text) {
 - (void)scheduleAppendedBuffer:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid generation:(uint32_t)gen {
     TmnfBackendSource *src = self.sources[@(sid)];
     if (!src) return;
+    dispatch_queue_t queue = self.workQueue;
     __weak TmnfAudioBackend *weakBackend = self;
     [src.player scheduleBuffer:buffer atTime:nil options:(AVAudioPlayerNodeBufferOptions)0 completionHandler:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            TmnfAudioBackend *strongBackend = weakBackend;
-            if (!strongBackend) return;
-            BOOL again = NO;
-            BOOL done = NO;
-            [strongBackend.lock lock];
-            TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
-            if (s2 && s2.generation == gen) {
-                if (s2.looping) again = YES;
-                else done = YES;
-            }
-            [strongBackend.lock unlock];
-            tmnf_audio_on_backend_buffer_done(sid, gen);
-            if (again) {
-                [strongBackend.lock lock];
-                TmnfBackendSource *s3 = strongBackend.sources[@(sid)];
-                if (s3 && s3.generation == gen && s3.looping) {
-                    [strongBackend scheduleAppendedBuffer:buffer sourceId:sid generation:gen];
+        dispatch_async(queue, ^{
+            @autoreleasepool {
+                TmnfAudioBackend *strongBackend = weakBackend;
+                if (!strongBackend) return;
+                BOOL again = NO;
+                BOOL done = NO;
+                TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
+                if (s2 && s2.generation == gen) {
+                    if (s2.looping) again = YES;
+                    else done = YES;
                 }
-                [strongBackend.lock unlock];
-            } else if (done) {
-                tmnf_audio_on_backend_finished(sid, gen);
+                tmnf_audio_on_backend_buffer_done(sid, gen);
+                if (again) {
+                    TmnfBackendSource *s3 = strongBackend.sources[@(sid)];
+                    if (s3 && s3.generation == gen && s3.looping) {
+                        [strongBackend scheduleAppendedBuffer:buffer sourceId:sid generation:gen];
+                    }
+                } else if (done) {
+                    tmnf_audio_on_backend_finished(sid, gen);
+                }
             }
         });
     }];
