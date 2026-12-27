@@ -494,8 +494,8 @@ static uint16_t gr16(uint32_t a) {
 }
 static uint32_t gr32(uint32_t a) {
     if (!gw_valid(a, 4u)) return 0u;
-    return (uint32_t)gr8(a) | ((uint32_t)gr8(a + 1u) << 8) |
-           ((uint32_t)gr8(a + 2u) << 16) | ((uint32_t)gr8(a + 3u) << 24);
+    uint8_t *p = g_tmnf_guest_base + a;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 static uint64_t gr64(uint32_t a) {
     return (uint64_t)gr32(a) | ((uint64_t)gr32(a + 4u) << 32);
@@ -503,8 +503,10 @@ static uint64_t gr64(uint32_t a) {
 static void gw8(uint32_t a, uint8_t v) { if (gw_valid(a, 1u)) g_tmnf_guest_base[a] = v; }
 static void gw16(uint32_t a, uint16_t v) { gw8(a, (uint8_t)v); gw8(a + 1u, (uint8_t)(v >> 8)); }
 static void gw32(uint32_t a, uint32_t v) {
-    gw8(a, (uint8_t)v); gw8(a + 1u, (uint8_t)(v >> 8));
-    gw8(a + 2u, (uint8_t)(v >> 16)); gw8(a + 3u, (uint8_t)(v >> 24));
+    if (!gw_valid(a, 4u)) return;
+    uint8_t *p = g_tmnf_guest_base + a;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 static void gw64(uint32_t a, uint64_t v) { gw32(a, (uint32_t)v); gw32(a + 4u, (uint32_t)(v >> 32)); }
 static void gzero(uint32_t a, uint32_t n) {
@@ -2517,11 +2519,23 @@ static int win_d3dx_generic(CpuState *c, const char *name, uint32_t nargs) {
     uint32_t args[16];
     memset(args, 0, sizeof(args));
     for (uint32_t i = 0u; i < nargs && i < 16u; i++) args[i] = arg(c, (int)i);
+    /* 0.16.44: D3DXMatrixTranslation is called dozens of times per rendered
+     * frame (the 0.16.43 level log was ~90% these lines). Formatting and
+     * appending one line per call both flooded the log and cost CPU in the
+     * frame loop, so only the first few calls of a run are logged. */
+    int quiet = 0;
+    if (strcmp(name, "D3DXMatrixTranslation") == 0) {
+        static int translation_logs = 0;
+        if (translation_logs >= 4) quiet = 1;
+        else translation_logs++;
+    }
     char logbuf[1024];
     logbuf[0] = '\0';
+    char *logp = quiet ? NULL : logbuf;
+    size_t logcap = quiet ? 0u : sizeof(logbuf);
     uint32_t r = tmnf_d3dx_guest_dispatch(name, args, (int)nargs, c->gpr[REG_ESP],
-                                          logbuf, sizeof(logbuf));
-    if (logbuf[0]) log_append("d3dx9_30.dll!%s\n", logbuf);
+                                          logp, logcap);
+    if (!quiet && logbuf[0]) log_append("d3dx9_30.dll!%s\n", logbuf);
     if (tmnf_d3dx_guest_returns_float(name)) {
         float fv;
         memcpy(&fv, &r, 4u);
@@ -7909,6 +7923,21 @@ void tmnf_win32_log_resync(char *buf, size_t cap) {
         buf[cap - 1u] = '\0';
     }
     g_log_len = len;
+}
+
+/* 0.16.44: TMNFCore already knows the length after vsnprintf, so log writes
+ * no longer rescan the whole 2 MB startup log on every line. */
+void tmnf_win32_log_commit(char *buf, size_t cap, size_t used) {
+    if (!buf || cap == 0u) return;
+    g_log = buf;
+    g_log_cap = cap;
+    if (used >= cap) used = cap - 1u;
+    buf[used] = '\0';
+    g_log_len = used;
+}
+
+size_t tmnf_win32_log_length(void) {
+    return g_log_len;
 }
 
 uint32_t tmnf_win32_register_import(const char *dll, const char *name) {

@@ -1305,6 +1305,7 @@ static void em_li32(Ctx *x, int opc, int rd, int rn, uint32_t v) {
 #define OFF_FPU_TOP ((uint32_t)offsetof(CpuState, fpu_top))
 #define OFF_FPU_CW  ((uint32_t)offsetof(CpuState, fpu_cw))
 #define OFF_FPU_SW  ((uint32_t)offsetof(CpuState, fpu_sw))
+#define OFF_FPU_TW  ((uint32_t)offsetof(CpuState, fpu_tw))
 
 /* x14 = &c->fpu_st[(top + i) & 7] (byte address) */
 static void em_fpu_slot(Ctx *x, int i) {
@@ -1407,6 +1408,43 @@ static void em_fpu_set_cc(Ctx *x, int va, int vb) {
     EM(x, enc_logical_reg(1, 0, 0, 12, 12, 10, 0, 0));
     EM(x, enc_logical_reg(1, 0, 0, 12, 12, 11, 0, 0));
     EM(x, enc_str32_imm(12, C_REGS, OFF_FPU_SW));
+}
+
+/* 0.16.44: FCOMI/FUCOMI/FCOMIP/FUCOMIP write the comparison into EFLAGS
+ * (ZF/PF/CF, unordered sets all three; OF/SF/AF cleared) exactly like
+ * fpu_set_eflags_cmp(). The compiler uses these paired with jcc in the race
+ * and physics math, so leaving them to the interpreter split every block. */
+static void em_fpu_eflags_cmp(Ctx *x, int rm) {
+    em_fpu_get(x, 0, 0);   /* d0 = ST(0) */
+    em_fpu_get(x, 1, rm);  /* d1 = ST(rm) */
+    EM(x, enc_fp3(FP_FCMP, 0, 0, 1));
+    EM(x, enc_cset(9, COND_MI, 0));     /* ST0 < ST(rm) */
+    EM(x, enc_cset(10, COND_VS, 0));    /* unordered */
+    EM(x, enc_cset(11, COND_EQ, 0));    /* equal */
+    EM(x, enc_logical_reg(1, 0, 0, 11, 11, 10, 0, 0)); /* ZF: equal or unordered */
+    EM(x, enc_logical_reg(1, 0, 0, 9, 9, 10, 0, 0));   /* CF: less or unordered */
+    EM(x, enc_ldr32_imm(12, C_REGS, OFF_EFLAGS));
+    em_li32(x, 0, 15, 12, ~(ZF_MASK | PF_MASK | CF_MASK | OF_MASK | SF_MASK | AF_MASK));
+    EM(x, enc_logical_reg(0, 0, 0, 12, 12, 15, 0, 0));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 9, 0, 0));
+    EM(x, enc_lsl_imm(11, 11, 6));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 11, 0, 0));
+    EM(x, enc_lsl_imm(10, 10, 2));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 10, 0, 0));
+    EM(x, enc_str32_imm(12, C_REGS, OFF_EFLAGS));
+}
+
+/* FCMOVcc ST(0), ST(rm): copy ST(rm) when (eflags & mask) != 0 for when_set,
+ * or when (eflags & mask) == 0 otherwise. */
+static void em_fpu_fcmov(Ctx *x, int rm, uint32_t mask, int when_set) {
+    int skip = new_label(x);
+    EM(x, enc_ldr32_imm(9, C_REGS, OFF_EFLAGS));
+    em_li32(x, 0, 10, 9, mask);
+    if (when_set) em_cbz_fix(x, 0, 0, 10, skip);
+    else em_cbz_fix(x, 0, 1, 10, skip);
+    em_fpu_get(x, 0, rm);
+    em_fpu_put(x, 0, 0);
+    bind_label(x, skip);
 }
 
 /* Translate one x87 instruction (op 0xD8..0xDF) exactly like exec_fpu() in
@@ -1514,8 +1552,68 @@ static int translate_x87(Ctx *x, uint8_t op) {
         return 0;
     }
 
+    if (op == 0xDA) {
+        if (!m.is_reg) {
+            /* FIADD/FIMUL/FICOM/FICOMP/FISUB/FISUBR/FIDIV/FIDIVR m32int */
+            em_ea(x, &m, x->seg);
+            em_check(x, 4);
+            EM(x, enc_ldst_reg(2, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            EM(x, enc_fcvt_d_w(0, 9));
+            em_fpu_get(x, 1, 0);
+            switch (reg) {
+                case 0: EM(x, enc_fp3(FP_FADD, 0, 1, 0)); break;
+                case 1: EM(x, enc_fp3(FP_FMUL, 0, 1, 0)); break;
+                case 2: em_fpu_set_cc(x, 1, 0); return 1;
+                case 3: em_fpu_set_cc(x, 1, 0); em_fpu_top_add(x, 1); return 1;
+                case 4: EM(x, enc_fp3(FP_FSUB, 0, 1, 0)); break;
+                case 5: EM(x, enc_fp3(FP_FSUB, 0, 0, 1)); break;
+                case 6: EM(x, enc_fp3(FP_FDIV, 0, 1, 0)); break;
+                case 7: EM(x, enc_fp3(FP_FDIV, 0, 0, 1)); break;
+            }
+            em_fpu_put(x, 0, 0);
+            return 1;
+        }
+        if (reg <= 3) { /* FCMOVB / FCMOVE / FCMOVBE / FCMOVU */
+            uint32_t mask = (reg == 0) ? CF_MASK : (reg == 1) ? ZF_MASK :
+                            (reg == 2) ? (CF_MASK | ZF_MASK) : PF_MASK;
+            em_fpu_fcmov(x, rm, mask, 1);
+            return 1;
+        }
+        return 0;
+    }
+
     if (op == 0xDB) {
-        if (m.is_reg) return 0;
+        if (m.is_reg) {
+            if (reg <= 3) { /* FCMOVNB / FCMOVNE / FCMOVNBE / FCMOVNU */
+                uint32_t mask = (reg == 0) ? CF_MASK : (reg == 1) ? ZF_MASK :
+                                (reg == 2) ? (CF_MASK | ZF_MASK) : PF_MASK;
+                em_fpu_fcmov(x, rm, mask, 0);
+                return 1;
+            }
+            if (reg == 4) {
+                if (rm == 2) { /* FNCLEX */
+                    EM(x, enc_ldr32_imm(9, C_REGS, OFF_FPU_SW));
+                    em_li32(x, 0, 9, 9, 0x7F00u);
+                    EM(x, enc_str32_imm(9, C_REGS, OFF_FPU_SW));
+                    return 1;
+                }
+                if (rm == 3) { /* FNINIT */
+                    em_const32(x, 9, 0x037Fu);
+                    EM(x, enc_str32_imm(9, C_REGS, OFF_FPU_CW));
+                    EM(x, enc_str32_imm(31, C_REGS, OFF_FPU_SW));
+                    em_const32(x, 9, 0xFFFFu);
+                    EM(x, enc_str32_imm(9, C_REGS, OFF_FPU_TW));
+                    EM(x, enc_str32_imm(31, C_REGS, OFF_FPU_TOP));
+                    return 1;
+                }
+                return 0;
+            }
+            if (reg == 5 || reg == 6) { /* FUCOMI / FCOMI */
+                em_fpu_eflags_cmp(x, rm);
+                return 1;
+            }
+            return 0;
+        }
         if (reg <= 3) {
             em_ea(x, &m, x->seg);
             if (reg == 0) { /* FILD m32 */
@@ -1634,6 +1732,15 @@ static int translate_x87(Ctx *x, uint8_t op) {
                 EM(x, enc_uxth(10, 10));
                 EM(x, enc_logical_reg(1, 0, 0, 9, 9, 10, 0, 0));
                 st_r16(x, 0, 9);
+                return 1;
+            }
+            if (reg == 5 || reg == 6) { /* FUCOMIP / FCOMIP */
+                em_fpu_eflags_cmp(x, rm);
+                em_fpu_top_add(x, 1);
+                return 1;
+            }
+            if (reg == 0) { /* FFREEP ST(i) */
+                em_fpu_top_add(x, 1);
                 return 1;
             }
             return 0;
@@ -4051,6 +4158,32 @@ static const JitTestInit kInitFpuMip = {
       { 0x00408008u, 1000u }, { 0x0040800Cu, 7u },
       { 0x00408020u, 0x40600000u }, { 0x00408030u, 0x00000F7Fu } } };
 
+/* 0.16.44: x87 compare-into-EFLAGS and FCMOV: FUCOMIP 3 vs 5 sets CF, pops;
+ * FCMOVB copies ST(1) while FCMOVNB does not when CF=1; FCOMI 5 vs 5 sets ZF.
+ * Results: EAX=3, [0x00408020]=5, [0x00408024]=7. */
+static const uint8_t kCodeFpuCmp[] = {
+    0xB8,0x00,0x00,0x00,0x00,          /* mov eax,0 */
+    0xDB,0x05,0x10,0x80,0x40,0x00,     /* fild dword [0x00408010] (5) */
+    0xDB,0x05,0x14,0x80,0x40,0x00,     /* fild dword [0x00408014] (3) */
+    0xDF,0xE9,                         /* fucomip st(0), st(1) */
+    0x73,0x05,                         /* jnc +5 */
+    0xB8,0x01,0x00,0x00,0x00,          /* mov eax,1 (CF was set) */
+    0xDB,0x05,0x18,0x80,0x40,0x00,     /* fild dword [0x00408018] (7) */
+    0xDA,0xC1,                         /* fcmovb st(0), st(1) -> 5 */
+    0xDB,0x1D,0x20,0x80,0x40,0x00,     /* fistp dword [0x00408020] (5) */
+    0xDB,0x05,0x18,0x80,0x40,0x00,     /* fild dword [0x00408018] (7) */
+    0xDB,0xC1,                         /* fcmovnb st(0), st(1) -> stays 7 */
+    0xDB,0x1D,0x24,0x80,0x40,0x00,     /* fistp dword [0x00408024] (7) */
+    0xDB,0x05,0x10,0x80,0x40,0x00,     /* fild dword [0x00408010] (5) */
+    0xDF,0xF1,                         /* fcomi st(0), st(1): equal */
+    0x75,0x03,                         /* jnz +3 */
+    0x83,0xC8,0x02,                    /* or eax,2 */
+    0xF4                               /* hlt */
+};
+static const JitTestInit kInitFpuCmp = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 3,
+    { { 0x00408010u, 5u }, { 0x00408014u, 3u }, { 0x00408018u, 7u } } };
+
 static const uint8_t kCodeHotLoop[] = {
     0xB8,0x00,0x00,0x00,0x00,       /* mov eax,0 */
     0xB9,0x00,0x04,0x00,0x00,       /* mov ecx,1024 */
@@ -4224,6 +4357,7 @@ static const JitTest kTests[] = {
     { "bitops", kCodeBitops, sizeof(kCodeBitops), &kInitBitops, 128, 1, 0, 0 },
     { "fpu-sse-mix", kCodeFpuSse, sizeof(kCodeFpuSse), &kInitFpuSse, 64, 1, 0, 0 },
     { "x87-mipmap-loop", kCodeFpuMip, sizeof(kCodeFpuMip), &kInitFpuMip, 200, 1, 0, 0 },
+    { "x87-compare-fcmov", kCodeFpuCmp, sizeof(kCodeFpuCmp), &kInitFpuCmp, 128, 1, 0, 0 },
     { "hot-loop-hook", kCodeHotLoop, sizeof(kCodeHotLoop), &kInitHotLoop, 100000, 1, 1, 0 },
     { "unsupported-mid", kCodeUnsupported, sizeof(kCodeUnsupported), &kInitUnsupported, 64, 1, 0, 0 },
     { "unsupported-entry", kCodeUnsupportedEntry, sizeof(kCodeUnsupportedEntry), &kInitUnsupportedEntry, 64, 0, 0, 0 },

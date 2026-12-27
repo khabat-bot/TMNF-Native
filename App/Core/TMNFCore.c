@@ -480,15 +480,24 @@ static uint32_t startup_resolve_import(void *context, const char *dll, const cha
 }
 
 static void startup_log_append(const char *fmt, ...) {
-    size_t used = strlen(g_startup_log);
+    /* 0.16.44: the log length is tracked on every write below, so this no
+     * longer rescans the whole startup log on each line. */
+    size_t used = g_startup_log[0] ? tmnf_win32_log_length() : 0u;
     if (used >= sizeof(g_startup_log) - 1u) return;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(g_startup_log + used, sizeof(g_startup_log) - used, fmt, ap);
+    int n = vsnprintf(g_startup_log + used, sizeof(g_startup_log) - used, fmt, ap);
     va_end(ap);
     /* 0.15.8: TMNFWin32 keeps its own log length. Keep it at the true end so
-     * the D3D9/Win32 summaries (log_append) do not overwrite these lines. */
-    tmnf_win32_log_resync(g_startup_log, sizeof(g_startup_log));
+     * the D3D9/Win32 summaries (log_append) do not overwrite these lines.
+     * 0.16.44: update it from the append result instead of rescanning the
+     * whole buffer on every line (the quadratic scan cost grew with the log). */
+    size_t end = used;
+    if (n > 0) {
+        end += (size_t)n;
+        if (end >= sizeof(g_startup_log)) end = sizeof(g_startup_log) - 1u;
+    }
+    tmnf_win32_log_commit(g_startup_log, sizeof(g_startup_log), end);
 }
 
 static void startup_log_append_code(uint32_t eip) {
@@ -706,6 +715,9 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
                          g_startup_log, sizeof(g_startup_log))) {
         g_startup_result.preferred_base = info.preferred_base;
         g_startup_result.image_base = info.image_base;
+        /* The PE loader wrote into g_startup_log with its own cursor, so
+         * refresh the tracked length before appending to it. */
+        tmnf_win32_log_resync(g_startup_log, sizeof(g_startup_log));
         startup_log_append("Startup FAIL: PE load failed\n");
         return &g_startup_result;
     }
@@ -1228,15 +1240,17 @@ void tmnf_game_frame_get_info(TmnfFrameInfo *out) {
 }
 
 size_t tmnf_game_log_length(void) {
-    return strlen(g_startup_log);
+    /* 0.16.44: g_log_len is kept current by every write; no per-step strlen. */
+    if (!g_startup_log[0]) return 0u;
+    return tmnf_win32_log_length();
 }
 
 int tmnf_game_log_next_line(size_t offset, char *out, size_t cap, size_t *next_offset) {
     if (next_offset) *next_offset = offset;
-    size_t len = strlen(g_startup_log);
+    size_t len = g_startup_log[0] ? tmnf_win32_log_length() : 0u;
     if (offset >= len) return 0;
     const char *start = g_startup_log + offset;
-    const char *nl = strchr(start, '\n');
+    const char *nl = (const char *)memchr(start, '\n', len - offset);
     if (!nl) return 0;
     size_t n = (size_t)(nl - start);
     if (out && cap > 0u) {

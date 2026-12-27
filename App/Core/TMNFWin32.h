@@ -18,6 +18,9 @@ void tmnf_win32_reset(const char *game_root);
 const char *tmnf_win32_last_read_image(void);
 void tmnf_win32_set_image_base(uint32_t image_base);
 void tmnf_win32_set_log(char *buf, size_t cap);
+/* 0.16.44: O(1) log cursor updates for TMNFCore and the game log reader. */
+void tmnf_win32_log_commit(char *buf, size_t cap, size_t used);
+size_t tmnf_win32_log_length(void);
 /* Recomputed log length after TMNFCore writes the startup log directly. */
 void tmnf_win32_log_resync(char *buf, size_t cap);
 /* Last 4 Win32/D3D9 calls with their guest ret addresses (fault report). */

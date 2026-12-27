@@ -30,6 +30,33 @@ struct GameScreenCommands {
     var isRunning: () -> Bool
 }
 
+/// Lock-protected staging buffer for log lines arriving from the game queue.
+/// The first line schedules one main-actor flush; every line that arrives
+/// before or during the flush joins the next batch.
+private final class PendingLogBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    private var scheduled = false
+
+    func append(_ line: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        lines.append(line)
+        if scheduled { return false }
+        scheduled = true
+        return true
+    }
+
+    func take() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        let batch = lines
+        lines.removeAll(keepingCapacity: true)
+        if batch.isEmpty { scheduled = false }
+        return batch
+    }
+}
+
 /// Small lock-protected flag so `commands.isRunning` can be read from any
 /// thread without touching the main-actor model.
 final class GameScreenStateBox: @unchecked Sendable {
@@ -150,6 +177,10 @@ final class GameScreenModel: ObservableObject {
     private let gameQueue = DispatchQueue(label: "com.khabat.tmnf.native.game", qos: .userInitiated)
     private let stateBox: GameScreenStateBox
     private var startupRequested = false
+    /// Log lines from the game queue are coalesced into batches on the main
+    /// actor so a burst of startup/level lines does not create one Task and
+    /// one @Published update per line.
+    private let logBuffer = PendingLogBuffer()
 
     /// Game start glue (`App/Game/GameSession.swift`). It runs the startup
     /// entry on `gameQueue` (the same queue as the launch check, so the two
@@ -206,8 +237,13 @@ final class GameScreenModel: ObservableObject {
         session.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in self?.apply(state: state) }
         }
+        let pendingLogs = logBuffer
         session.onLogLine = { [weak self] line in
-            Task { @MainActor [weak self] in self?.appendLog("[startup] \(line)") }
+            if pendingLogs.append("[startup] \(line)") {
+                Task { @MainActor [weak self] in
+                    self?.flushPendingSessionLogs()
+                }
+            }
         }
         appendLog("[screen] game screen ready, version \(versionLine)")
     }
@@ -248,9 +284,9 @@ final class GameScreenModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.startupLine = line
-                for l in lines { self.appendLog(l) }
+                self.appendLogBatch(lines)
                 let render = MetalRenderer.runSelfTest()
-                for l in render.logLines { self.appendLog("[metal] \(l)") }
+                self.appendLogBatch(render.logLines.map { "[metal] \($0)" })
                 // The Metal self-test renders its own test scene; do not leave
                 // that as the latest frame before the game starts.
                 tmnf_metal_clear_latest()
@@ -261,11 +297,27 @@ final class GameScreenModel: ObservableObject {
     // MARK: Log and sound test
 
     func appendLog(_ line: String) {
-        logLines.append(line)
+        appendLogBatch([line])
+    }
+
+    private func appendLogBatch(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        logLines.append(contentsOf: lines)
         if logLines.count > 20000 {
             logLines.removeFirst(logLines.count - 20000)
         }
-        PersistentLogFile.append(line)
+        PersistentLogFile.append(lines)
+    }
+
+    /// Drains the staging buffer on the main actor. Lines arriving while a
+    /// batch is applied stay in the buffer and are taken by this same loop.
+    @MainActor
+    private func flushPendingSessionLogs() {
+        while true {
+            let batch = logBuffer.take()
+            if batch.isEmpty { return }
+            appendLogBatch(batch)
+        }
     }
 
     func toggleLog() {
@@ -325,6 +377,7 @@ final class GameScreenModel: ObservableObject {
     /// Applies a `GameSession` state on the main actor: updates the phase,
     /// the running flag and the log panel.
     private func apply(state: GameSessionState) {
+        flushPendingSessionLogs()
         gameState = state
         switch state {
         case .idle:

@@ -4089,16 +4089,23 @@ static uint16_t d3dx_gr16(uint32_t a) {
 }
 static uint32_t d3dx_gr32(uint32_t a) {
     if (!d3dx_guest_ok(a, 4u)) return 0u;
-    return (uint32_t)d3dx_gr8(a) | ((uint32_t)d3dx_gr8(a + 1u) << 8) |
-           ((uint32_t)d3dx_gr8(a + 2u) << 16) | ((uint32_t)d3dx_gr8(a + 3u) << 24);
+    const uint8_t *p = g_tmnf_guest_base + a;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 static void d3dx_gw8(uint32_t a, uint8_t v) { if (d3dx_guest_ok(a, 1u)) g_tmnf_guest_base[a] = v; }
 static void d3dx_gw16(uint32_t a, uint16_t v) {
-    d3dx_gw8(a, (uint8_t)v); d3dx_gw8(a + 1u, (uint8_t)(v >> 8));
+    if (!d3dx_guest_ok(a, 2u)) return;
+    uint8_t *p = g_tmnf_guest_base + a;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
 }
 static void d3dx_gw32(uint32_t a, uint32_t v) {
-    d3dx_gw8(a, (uint8_t)v); d3dx_gw8(a + 1u, (uint8_t)(v >> 8));
-    d3dx_gw8(a + 2u, (uint8_t)(v >> 16)); d3dx_gw8(a + 3u, (uint8_t)(v >> 24));
+    /* 0.16.44: one bounds check for the dword instead of four byte checks;
+     * D3DXMatrixTranslation writes 16 dwords per call, dozens of times per frame. */
+    if (!d3dx_guest_ok(a, 4u)) return;
+    uint8_t *p = g_tmnf_guest_base + a;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 static float d3dx_grf32(uint32_t a) {
     uint32_t b = d3dx_gr32(a);
@@ -6944,7 +6951,14 @@ static uint32_t d3dx_guest_matrix(const char *name, const uint32_t *args, int na
         memcpy(&x, &bx, 4u); memcpy(&y, &by, 4u); memcpy(&z, &bz, 4u);
         float m[16];
         tmnf_d3dx_matrix_translation(x, y, z, m);
-        if (out) for (int i = 0; i < 16; i++) d3dx_gwf32(out + (uint32_t)i * 4u, m[i]);
+        if (out) {
+            if (d3dx_guest_ok(out, 64u)) {
+                /* 0.16.44: one bounds check and one bulk copy for the matrix. */
+                memcpy(g_tmnf_guest_base + out, m, sizeof(m));
+            } else {
+                for (int i = 0; i < 16; i++) d3dx_gwf32(out + (uint32_t)i * 4u, m[i]);
+            }
+        }
         if (log && log_cap) {
             d3dx_log_append(log, log_cap, "(out=0x%08X, x=%.3f, y=%.3f, z=%.3f) -> 0x%08X", out, x, y, z, out);
         }

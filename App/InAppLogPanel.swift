@@ -39,9 +39,13 @@ struct InAppLogPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 12)
             } else {
+                // Only the newest lines are laid out. Passing the whole log to
+                // SwiftUI recreated and diffed every row (up to 20k) on each
+                // appended line, which stalled the display while playing.
+                let visible = Array(lines.suffix(200))
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        ForEach(Array(visible.enumerated()), id: \.offset) { _, line in
                             Text(line)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(TMNFTheme.textSecondary)
