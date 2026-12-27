@@ -355,8 +355,8 @@ static uint32_t g_scene_texture_cache_clock = 0u;
 
 #define SCENE_SHADER_PIPE_CACHE_SIZE 64u
 typedef struct {
-    const char *vs;
-    const char *fs;
+    char *vs;
+    char *fs;
     uint32_t state_key;
     uint32_t input_count;
     uint32_t input_regs[16];
@@ -932,17 +932,17 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     uint32_t state_key = scene_draw_state_key(dc);
     for (uint32_t i = 0u; i < SCENE_SHADER_PIPE_CACHE_SIZE; i++) {
         SceneShaderPipeCacheEntry *e = &g_shader_pipe_cache[i];
-        if (!e->pipeline || e->vs != sp->vertex_msl || e->fs != fsKey ||
-            e->state_key != state_key || e->input_count != sp->input_count) continue;
+        if (!e->pipeline || e->state_key != state_key || e->input_count != sp->input_count) continue;
         int same = 1;
         for (uint32_t k = 0u; k < sp->input_count; k++) {
             if (e->input_regs[k] != sp->input_regs[k]) { same = 0; break; }
         }
         if (!same) continue;
-        /* The pointer identity may be reused after a shader is released and
-         * another one gets the same allocation, so confirm the source text. */
+        /* Shader MSL buffers can be freed and reallocated at the same address,
+         * so the cache compares the source text itself. */
         if (strcmp(e->vs, sp->vertex_msl) != 0) continue;
-        if (fsKey && strcmp(e->fs, fsKey) != 0) continue;
+        if (e->fs && fsKey) { if (strcmp(e->fs, fsKey) != 0) continue; }
+        else if (e->fs || fsKey) continue;
         *out_pipe = (__bridge id<MTLRenderPipelineState>)e->pipeline;
         *out_fixed = e->fixed_fragment;
         return 1;
@@ -1016,11 +1016,22 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     if (!entry) {
         entry = &g_shader_pipe_cache[g_shader_pipe_cache_next % SCENE_SHADER_PIPE_CACHE_SIZE];
         g_shader_pipe_cache_next++;
-        if (entry->pipeline) scene_release_cached_object(entry->pipeline);
     }
+    char *vs_copy = strdup(sp->vertex_msl);
+    char *fs_copy = fsKey ? strdup(fsKey) : NULL;
+    if (!vs_copy || (fsKey && !fs_copy)) {
+        free(vs_copy);
+        free(fs_copy);
+        *out_pipe = pipe;
+        *out_fixed = fixed_fragment;
+        return 1;
+    }
+    if (entry->pipeline) scene_release_cached_object(entry->pipeline);
+    free(entry->vs);
+    free(entry->fs);
     memset(entry, 0, sizeof(*entry));
-    entry->vs = sp->vertex_msl;
-    entry->fs = fsKey;
+    entry->vs = vs_copy;
+    entry->fs = fs_copy;
     entry->state_key = state_key;
     entry->input_count = sp->input_count;
     for (uint32_t i = 0u; i < sp->input_count; i++) entry->input_regs[i] = sp->input_regs[i];
