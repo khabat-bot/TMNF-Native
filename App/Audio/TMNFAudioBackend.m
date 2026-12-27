@@ -43,6 +43,9 @@ int tmnf_audio_backend_start(void) {
         }
         b.engine = [[AVAudioEngine alloc] init];
         [b.idleSources removeAllObjects];
+        /* 0.16.50: build the source voices before the engine starts so the
+         * game never attaches or connects nodes to a running engine. */
+        [b prewarmVoicePool:TMNF_AUDIO_VOICE_PREWARM];
         AVAudioFormat *outputFormat = [b.engine.outputNode outputFormatForBus:0];
         double outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
         unsigned outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
@@ -340,18 +343,61 @@ void tmnf_audio_backend_pause(uint32_t source_id, int paused) {
     [b.lock unlock];
 }
 
+/* 0.16.50: returns a voice chain to the pre-warmed pool as soon as its OpenAL
+ * source stops, so the engine graph never changes during a race and the next
+ * play takes a connected chain instead of stopping/restarting AVAudioEngine
+ * (50-65 ms inside alSourcePlay in the 0.16.49 phone log). */
+static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
+    if (!b || !src) return;
+    @try {
+        [src.player stop];
+        [src.roundBuffers removeAllObjects];
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    src.generation += 1u;
+    src.looping = NO;
+    src.sourceId = 0u;
+    BOOL pooled = NO;
+    if (b.engine && src.connected && b.idleSources.count < TMNF_AUDIO_VOICE_POOL_MAX) {
+        @try {
+            [src.player reset];
+            src.player.volume = 1.0f;
+            src.player.pan = 0.0f;
+            src.varispeed.rate = 1.0f;
+            [b.idleSources addObject:src];
+            pooled = YES;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    if (!pooled) {
+        @try {
+            [src.player reset];
+            if (src.everAttached && b.engine) {
+                if (src.connected) {
+                    [b.engine disconnectNodeOutput:src.player];
+                    [b.engine disconnectNodeOutput:src.varispeed];
+                    src.connected = NO;
+                }
+                [b.engine detachNode:src.player];
+                [b.engine detachNode:src.varispeed];
+                src.everAttached = NO;
+            }
+        } @catch (NSException *ex) {
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] source free failed: %@", ex.reason ?: @"exception"]);
+        }
+    }
+}
+
 void tmnf_audio_backend_stop(uint32_t source_id) {
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
     [b.lock lock];
-    @try {
-        TmnfBackendSource *src = b.sources[@(source_id)];
-        if (src) {
-            src.generation += 1u;
-            [src.player stop];
-            [src.roundBuffers removeAllObjects];
-        }
-    } @catch (NSException *ex) {
-        (void)ex;
+    NSNumber *key = @(source_id);
+    TmnfBackendSource *src = b.sources[key];
+    if (src) {
+        [b.sources removeObjectForKey:key];
+        backend_release_voice(b, src);
     }
     [b.lock unlock];
 }
@@ -362,47 +408,8 @@ void tmnf_audio_backend_destroy_source(uint32_t source_id) {
     NSNumber *key = @(source_id);
     TmnfBackendSource *src = b.sources[key];
     if (src) {
-        @try {
-            [src.player stop];
-            [src.roundBuffers removeAllObjects];
-        } @catch (NSException *ex) {
-            (void)ex;
-        }
-        src.generation += 1u;
-        src.looping = NO;
         [b.sources removeObjectForKey:key];
-        /* 0.16.49: keep the attached, canonically-formatted node ready for the
-         * next source id. Reconnecting a node stopped and restarted the whole
-         * AVAudioEngine on the game thread (100 ms+ stalls in the phone log). */
-        BOOL reused = NO;
-        if (b.engine && src.connected && b.idleSources.count < 64) {
-            @try {
-                src.player.volume = 1.0f;
-                src.player.pan = 0.0f;
-                src.varispeed.rate = 1.0f;
-                [b.idleSources addObject:src];
-                reused = YES;
-            } @catch (NSException *ex) {
-                (void)ex;
-            }
-        }
-        if (!reused) {
-            @try {
-                [src.player reset];
-                if (src.everAttached && b.engine) {
-                    if (src.connected) {
-                        [b.engine disconnectNodeOutput:src.player];
-                        [b.engine disconnectNodeOutput:src.varispeed];
-                        src.connected = NO;
-                    }
-                    [b.engine detachNode:src.player];
-                    [b.engine detachNode:src.varispeed];
-                    src.everAttached = NO;
-                }
-            } @catch (NSException *ex) {
-                tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] source free failed: %@", ex.reason ?: @"exception"]);
-            }
-        }
+        backend_release_voice(b, src);
     }
     [b.lock unlock];
 }

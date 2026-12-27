@@ -38,10 +38,19 @@
 @property (nonatomic, strong) NSRecursiveLock *lock;
 @property (nonatomic, assign) BOOL running;
 
+/* 0.16.50: voices (player -> varispeed -> main mixer chains) are built
+ * before the engine starts, because attaching and connecting a node to a
+ * running AVAudioEngine leaves the new player unplayable until the engine is
+ * restarted. A source takes a voice from the pool when it plays and returns
+ * it when it stops, so the game never edits the graph. */
+#define TMNF_AUDIO_VOICE_PREWARM 48u
+#define TMNF_AUDIO_VOICE_POOL_MAX 64u
+
 + (instancetype)shared;
 - (TmnfBackendSource *)sourceForId:(uint32_t)sid create:(BOOL)create;
 - (AVAudioPCMBuffer *)bufferForClip:(const TmnfAudioClip *)clip;
 - (BOOL)connectSource:(TmnfBackendSource *)src format:(AVAudioFormat *)format;
+- (void)prewarmVoicePool:(NSUInteger)count;
 - (void)scheduleRoundForSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid generation:(uint32_t)gen;
 - (void)scheduleAppendedBuffer:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid generation:(uint32_t)gen;
 @end
