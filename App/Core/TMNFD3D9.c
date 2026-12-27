@@ -3913,8 +3913,16 @@ static void d3d9_emit_primitive(const D3D9DeviceState *d, uint32_t prim_type,
  * 16 slots ran out and CreateQuery then returned S_OK with a null out
  * pointer (the 0x98B7E8 null deref). Release frees the slot now and the
  * pool is large enough for a whole frame's queries (the low D3D9 object
- * region has room for 1024 queries before the D3DX buffer objects). */
-#define D3D9_MAX_QUERY 1024
+ * region has room for 1024 queries before the D3DX buffer objects).
+ * 0.16.52: 1024 was not enough. The 0.16.51 race log stopped at
+ * CDx9FlareOcc::IssueBegin (0x9849E0) after its CFastBuffer of queries grew
+ * to 1023 entries (one occlusion query per lens flare wheel slot, none
+ * released while the flare lives) and CDx9SyncGpu's EVENT queries came from
+ * the same pool: the 1024th CreateQuery filled the pool, the next one
+ * returned E_OUTOFMEMORY with a null query pointer and IssueBegin faulted
+ * reading [query] at 0x984AB2. 16384 slots (512 KB of guest objects below
+ * the heap at 0x02000000) leave room for thousands of live flares. */
+#define D3D9_MAX_QUERY 16384
 #define D3D9_QUERY_BASE (D3D9_STATEMB_BASE + D3D9_MAX_STATEMB * D3D9_RES_STRIDE)
 #define D3D9_TYPE_STATEMB 9u
 #define D3D9_TYPE_QUERY 10u
@@ -5421,6 +5429,12 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 g_d3d9_query[idx].obj = D3D9_QUERY_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(g_d3d9_query[idx].obj, D3D9_TYPE_QUERY, (uint32_t)idx);
                 obj = g_d3d9_query[idx].obj;
+            } else {
+                static int g_query_pool_full_logs = 0;
+                if (g_query_pool_full_logs < 4) {
+                    g_query_pool_full_logs++;
+                    log_line("D3D9 CreateQuery: pool full (%d queries live)\n", D3D9_MAX_QUERY);
+                }
             }
             if (out) gw32(out, obj);
             com_ret(c, 2u, obj ? 0u : 0x8007000Eu);

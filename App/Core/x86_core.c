@@ -67,6 +67,20 @@ static inline void try_recomp_osr(CpuState *c, uint32_t stop_eip, uint64_t stop_
     try_recomp_t(c, stop_eip, stop_insn, depth, OSR_THRESHOLD);
 }
 
+/* 0.16.52: the interpreter re-enters the JIT from inside a branch, call or
+ * ret instruction. When the JIT then raises a data fault, its eip already
+ * names the faulting guest instruction (the call/ret target's code); remember
+ * that so the post-instruction fixup in x86_interp_loop does not overwrite it
+ * with this instruction's start_eip. The 0.16.51 crash log reported the
+ * interpreter's GetCount `ret` at 0x81AF02 instead of the JIT's faulting
+ * 0x984AB2 because of this. */
+static inline void try_recomp_tail(CpuState *c, uint32_t stop_eip, uint64_t stop_insn,
+                                   int depth, uint16_t thresh, int *from_tail) {
+    if (c->stop_reason != STOP_LIMIT) return;
+    try_recomp_t(c, stop_eip, stop_insn, depth, thresh);
+    if (c->stop_reason == STOP_FAULT) *from_tail = 1;
+}
+
 /* Optional fast-path ALU dispatch for 8/16/32 bit (op 0..7 = ADD,OR,ADC,SBB,AND,SUB,XOR,CMP) */
 static inline uint8_t exec_alu8(CpuState *c, int op, uint8_t a, uint8_t b, int *write) {
     *write = 1;
@@ -643,6 +657,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
 
     while (c->insn_count < stop_insn && c->stop_reason == STOP_LIMIT) {
         uint32_t start_eip = c->eip;
+        int tail_recomp = 0;
         if (start_eip == stop_eip) return STOP_LIMIT;
         c->last_eip = start_eip;
 
@@ -819,7 +834,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             int8_t rel = fetchs8(c);
             if (eval_cc(c, op & 0xF)) {
                 c->eip += (uint32_t)(int32_t)rel;
-                if (rel < 0 && c->eip != stop_eip) try_recomp_osr(c, stop_eip, stop_insn, depth);
+                if (rel < 0 && c->eip != stop_eip)
+                    try_recomp_tail(c, stop_eip, stop_insn, depth, OSR_THRESHOLD, &tail_recomp);
             }
             break;
         }
@@ -1148,9 +1164,9 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             break;
         }
         case 0xC2: { uint16_t n = fetch16(c); c->eip = pop32(c); c->gpr[REG_ESP] += n;
-            if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
+            if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
         case 0xC3: c->eip = pop32(c);
-            if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break;
+            if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break;
         case 0xC6: { ModRM m = decode_modrm(c, seg_base); write_rm8(c, &m, fetch8(c)); break; }
         case 0xC7: {
             ModRM m = decode_modrm(c, seg_base);
@@ -1203,9 +1219,12 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
         case 0xE1: { int8_t rel = fetchs8(c); if (--c->gpr[REG_ECX] != 0 &&  (c->eflags & ZF_MASK)) c->eip += (uint32_t)(int32_t)rel; break; }
         case 0xE2: { int8_t rel = fetchs8(c); if (--c->gpr[REG_ECX] != 0) c->eip += (uint32_t)(int32_t)rel; break; }
         case 0xE3: { int8_t rel = fetchs8(c); if (c->gpr[REG_ECX] == 0) c->eip += (uint32_t)(int32_t)rel; break; }
-        case 0xE8: { int32_t rel = (int32_t)fetch32(c); push32(c, c->eip); c->eip += (uint32_t)rel; if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
-        case 0xE9: { int32_t rel = (int32_t)fetch32(c); c->eip += (uint32_t)rel; if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
-        case 0xEB: { int8_t  rel = fetchs8(c); c->eip += (uint32_t)(int32_t)rel; if (rel < 0 && c->eip != stop_eip) try_recomp_osr(c, stop_eip, stop_insn, depth); break; }
+        case 0xE8: { int32_t rel = (int32_t)fetch32(c); push32(c, c->eip); c->eip += (uint32_t)rel;
+            if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
+        case 0xE9: { int32_t rel = (int32_t)fetch32(c); c->eip += (uint32_t)rel;
+            if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
+        case 0xEB: { int8_t  rel = fetchs8(c); c->eip += (uint32_t)(int32_t)rel;
+            if (rel < 0 && c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, OSR_THRESHOLD, &tail_recomp); break; }
         case 0xF4: c->stop_reason = STOP_HLT; return STOP_HLT;
         case 0xF5: c->eflags ^= CF_MASK; break;
         case 0xF8: c->eflags &= ~CF_MASK; break;
@@ -1340,8 +1359,10 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                     if (op16) write_rm16(c, &m, dec_preserve_cf16(c, read_rm16(c, &m)));
                     else      write_rm32(c, &m, dec_preserve_cf32(c, read_rm32(c, &m)));
                     break;
-                case 2: { uint32_t target = read_rm32(c, &m); push32(c, c->eip); c->eip = target; if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
-                case 4: { c->eip = read_rm32(c, &m); if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
+                case 2: { uint32_t target = read_rm32(c, &m); push32(c, c->eip); c->eip = target;
+                    if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
+                case 4: { c->eip = read_rm32(c, &m);
+                    if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
                 case 6:
                     if (op16) push16(c, read_rm16(c, &m));
                     else      push32(c, read_rm32(c, &m));
@@ -1393,7 +1414,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                 int32_t rel = (int32_t)fetch32(c);
                 if (eval_cc(c, op2 & 0xF)) {
                     c->eip += (uint32_t)rel;
-                    if (rel < 0 && c->eip != stop_eip) try_recomp_osr(c, stop_eip, stop_insn, depth);
+                    if (rel < 0 && c->eip != stop_eip)
+                        try_recomp_tail(c, stop_eip, stop_insn, depth, OSR_THRESHOLD, &tail_recomp);
                 }
                 break;
             }
@@ -1593,7 +1615,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                 uint8_t hle_id = fetch8(c);
                 exec_hle_op(c, hle_id);
                 if (c->stop_reason == STOP_LIMIT && c->eip != stop_eip)
-                    try_recomp(c, stop_eip, stop_insn, depth);
+                    try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp);
                 break;
             }
 
@@ -1620,14 +1642,19 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
         if (__builtin_expect(x86_jit_retry_eip == start_eip && x86_jit_retry_eip != 0u, 0)) {
             x86_jit_retry_eip = 0u;
             if (c->stop_reason == STOP_LIMIT && c->eip != stop_eip)
-                try_recomp(c, stop_eip, stop_insn, depth);
+                try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp);
         }
 
         if (c->stop_reason != STOP_LIMIT) {
             /* 0.15.8: a data fault leaves eip after the decoded instruction.
              * Report the faulting instruction, as x86 does on a page fault,
-             * so the 16 bytes at eip are the instruction that faulted. */
-            if (c->stop_reason == STOP_FAULT && c->fault_kind == FAULT_DATA) c->eip = start_eip;
+             * so the 16 bytes at eip are the instruction that faulted.
+             * 0.16.52: not when the fault came from re-entering the JIT above:
+             * the JIT already set eip to its faulting instruction. */
+            if (c->stop_reason == STOP_FAULT && c->fault_kind == FAULT_DATA &&
+                !tail_recomp) {
+                c->eip = start_eip;
+            }
             return c->stop_reason;
         }
     }

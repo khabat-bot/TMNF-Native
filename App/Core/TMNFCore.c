@@ -28,6 +28,7 @@ uint32_t x86_run(uint32_t max_steps);
 
 uint8_t *g_tmnf_guest_base = NULL;
 uint32_t g_tmnf_guest_size = 0u;
+uint32_t g_tmnf_image_base = 0x00400000u;
 
 static TmnfCoreCallbacks g_callbacks;
 static uint8_t *g_test_memory = NULL;
@@ -832,12 +833,14 @@ static const TmnfFastHleSite kFastHleSites[] = {
     { 0x009c204bu, 0xdd0cec83u, 0xa2e82414u, 65u, 6u }, /* __CIsin_default (guarded) */
     { 0x009778f0u, 0x00d0ec81u, 0x05d90000u, 66u, 6u }, /* CLoadGeomDynaSpriteGen::LoadSprite */
     { 0x008e2640u, 0x5608ec83u, 0x247c8b57u, 67u, 5u }, /* GmIso4::NUScaleSetInverse */
-    { 0x008dfe20u, 0x8320ec83u, 0x13740039u, 68u, 5u }, /* GmFrustum::TestInter */
-    { 0x008f4650u, 0x5648ec83u, 0x4c8bf18bu, 69u, 5u }, /* GmFrustumLocated::TestInter */
+    { 0x008dfe20u, 0x8320ec83u, 0x13740039u, 68u, 6u }, /* GmFrustum::TestInter */
+    { 0x008f4650u, 0x5648ec83u, 0x4c8bf18bu, 69u, 6u }, /* GmFrustumLocated::TestInter */
     { 0x0095ab10u, 0x24748b56u, 0x7e8d5708u, 71u, 5u }, /* CVisionViewportDx9::ComputeDriverWorldMatrix */
     { 0x008e5230u, 0x0824448bu, 0x0424548bu, 72u, 8u }, /* GmBoxAligned::SetMult */
     { 0x008e5610u, 0xec83eed9u, 0x0c51d824u, 73u, 5u }, /* GmBoxAligned::Include */
     { 0x009c26ccu, 0xaff83d83u, 0x740000d7u, 74u, 7u }, /* __CIexp (guarded) */
+    /* 0.16.52: texture mipmap generation (the map-load bottleneck) */
+    { 0x00842a60u, 0x83ec8b55u, 0xec81f8e4u, 75u, 6u }, /* CPlugBitmap::ComputeMipMapLevel */
 };
 
 static int core_fast_hle_patch_site(uint8_t *memory, uint32_t memory_size,
@@ -942,6 +945,7 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     g_startup_result.imports_resolved = info.imports_resolved;
 
     tmnf_win32_set_image_base(info.image_base);
+    g_tmnf_image_base = info.image_base ? info.image_base : 0x00400000u;
     tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
 
     int fast_hle_sites = core_install_fast_hle(memory, memory_size, info.image_base);

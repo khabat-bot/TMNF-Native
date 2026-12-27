@@ -607,6 +607,457 @@ static void hle_crc32(CpuState *c) {
 #define HLE_GM_BOX_INCLUDE    73
 #define HLE_CRT_CIEXP         74
 
+/* 0.16.52: CPlugBitmap::ComputeMipMapLevel (0x00842A60). The texture loader
+ * builds every mip level of every texture through this function, a 4x4
+ * Gaussian-weighted downsample with a per-byte x87 multiply-add inner loop.
+ * The 0.16.51 map-load log showed load frames executing 600-700 million guest
+ * instructions each, almost all in that loop at 0x8431C0..0x843250 (the JIT
+ * emits ~27 arm64 instructions per guest instruction there), making map
+ * loading take 40-60 seconds. This handler reproduces the function in C:
+ * the same integer control flow, the same guest memory accesses and the same
+ * x87 operation sequence on the real CpuState FPU stack (via the fpu_* helpers
+ * from x86_fpu.h), so the pixels and FPU state are bit-identical to running
+ * the guest code. Anything outside the translated subset - the weight table
+ * not built yet, the 16-bit pixel path (format code 6), a zero or oversized
+ * bytes-per-pixel, bad guest pointers - declines before touching any state and
+ * the trampoline runs the original x86 function. */
+#define HLE_PLUG_MIPMAP_LEVEL 75
+
+/* x87 operation mirrors used by the ComputeMipMapLevel handler: each one
+ * performs exactly one x87 operation with the same double arithmetic as
+ * exec_fpu() in x86_fpu.h. hle_mm_r() rounds its argument through a volatile
+ * double so the compiler cannot fuse a multiply and an add into one FMA where
+ * x87 rounds both steps separately. */
+static inline double hle_mm_r(double v) { volatile double t = v; return t; }
+static inline void hle_mm_fxch(CpuState *c, int i) {
+    double t = fpu_get(c, 0);
+    fpu_set(c, 0, fpu_get(c, i));
+    fpu_set(c, i, t);
+}
+static inline void hle_mm_fld_st(CpuState *c, int i) { fpu_push(c, fpu_get(c, i)); }
+static inline void hle_mm_fstp_st(CpuState *c, int i) { fpu_set(c, i, fpu_get(c, 0)); fpu_pop(c); }
+static inline void hle_mm_fild_i32(CpuState *c, int32_t v) { fpu_push(c, (double)v); }
+static inline void hle_mm_fld_f32(CpuState *c, float v) { fpu_push(c, (double)v); }
+static inline float hle_mm_fstp_f32(CpuState *c) { return (float)fpu_pop(c); }
+static inline void hle_mm_fcomp_i(CpuState *c, int i) {
+    double a = fpu_get(c, 0), b = fpu_get(c, i);
+    fpu_set_cc(c, a, b);
+    fpu_pop(c);
+}
+static inline int hle_mm_ah5_parity_even(const CpuState *c) {
+    /* fnstsw ax; test ah,5; jp: ah bit0 is C0, bit2 is C2 */
+    uint32_t m = ((c->fpu_sw >> 8) & 0xFFu) & 5u;
+    return (__builtin_popcount(m) & 1) == 0;
+}
+static inline void hle_mm_fdiv_i(CpuState *c, int i) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) / fpu_get(c, i))); }        /* D8 F0+i: st0 /= st(i) */
+static inline void hle_mm_fsub_0i(CpuState *c, int i) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) - fpu_get(c, i))); }      /* D8 E0+i: st0 -= st(i) */
+static inline void hle_mm_fsub_i0(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, i) - fpu_get(c, 0))); }      /* DC E8+i: st(i) -= st0 */
+static inline void hle_mm_fsubrp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, 0) - fpu_get(c, i))); fpu_pop(c); } /* DE E0+i: st(i)=st0-st(i), pop */
+static inline void hle_mm_fdivrp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, 0) / fpu_get(c, i))); fpu_pop(c); } /* DE F0+i: st(i)=st0/st(i), pop */
+static inline void hle_mm_fdivp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, i) / fpu_get(c, 0))); fpu_pop(c); }  /* DE F8+i: st(i)/=st0, pop */
+static inline void hle_mm_fmulp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, i) * fpu_get(c, 0))); fpu_pop(c); }  /* DE C8+i: st(i)*=st0, pop */
+static inline void hle_mm_faddp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, i) + fpu_get(c, 0))); fpu_pop(c); }  /* DE C0+i: st(i)+=st0, pop */
+static inline void hle_mm_fmul_i(CpuState *c, int i) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) * fpu_get(c, i))); }        /* D8 C8+i: st0 *= st(i) */
+static inline void hle_mm_fadd_i(CpuState *c, int i) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) + fpu_get(c, i))); }        /* D8 C0+i: st0 += st(i) */
+static inline void hle_mm_fmul_f32(CpuState *c, float v) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) * (double)v)); }       /* D8 /1 m32 */
+static inline void hle_mm_fadd_f32(CpuState *c, float v) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) + (double)v)); }       /* D8 /0 m32 */
+
+/* TexelAddress (0x00840C70): wraps/mirrors/clamps one texel coordinate for
+ * the four addressing modes. */
+static inline uint32_t hle_mm_texel_address(uint32_t mode, int32_t coord, uint32_t size, uint32_t mask) {
+    if (coord < 0) {
+        switch (mode) {
+            case 0u: return ((uint32_t)coord + size * 8u) & mask;
+            case 1u: return (0u - (uint32_t)coord) & mask;
+            case 2u: return 0u;
+            case 3u: return (uint32_t)coord;
+            default: return 0u;
+        }
+    }
+    if (coord < (int32_t)size) return (uint32_t)coord;
+    switch (mode) {
+        case 0u: return (uint32_t)coord & mask;
+        case 1u: return (size * 8u - (uint32_t)coord - 1u) & mask;
+        case 2u: return mask;
+        default: return (uint32_t)coord;
+    }
+}
+
+static inline uint32_t hle_mm_u32(const uint8_t *base, uint32_t addr) {
+    uint32_t v;
+    __builtin_memcpy(&v, base + addr, 4u);
+    return v;
+}
+static inline float hle_mm_f32(const uint8_t *base, uint32_t addr) {
+    float v;
+    __builtin_memcpy(&v, base + addr, 4u);
+    return v;
+}
+static inline double hle_mm_f64(const uint8_t *base, uint32_t addr) {
+    double v;
+    __builtin_memcpy(&v, base + addr, 8u);
+    return v;
+}
+static inline double hle_mm_fild_u32(uint32_t v) {
+    double d = (double)(int32_t)v;
+    if ((int32_t)v < 0) d += 4294967296.0;  /* fild + fadd dword [0xc418d0] (2^32) */
+    return d;
+}
+/* The colour tail's output byte: fld v; fmul st(1) (* 127.0); fadd st(1)
+ * (+ 127.0); fistp qword with the rounding control set to truncate; low 32
+ * bits clamped to 0..254. */
+static inline uint32_t hle_mm_tail_byte(CpuState *c, float val) {
+    hle_mm_fld_f32(c, val);
+    hle_mm_fmul_i(c, 1);
+    hle_mm_fadd_i(c, 1);
+    int64_t iv = (int64_t)__builtin_trunc(fpu_pop(c));
+    uint32_t eax = (uint32_t)(uint64_t)iv;
+    if (eax == 0u) return 0u;
+    if (eax >= 0xfeu) return 0xfeu;
+    return eax;
+}
+
+static void hle_plug_mipmap_level(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t mem_limit = c->mem_limit;
+    if (!gb) return;
+#define MM_OK(a, n) ((uint64_t)(a) >= 0x1000ull && (uint64_t)(a) + (uint64_t)(n) <= (uint64_t)mem_limit)
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!MM_OK(esp, 20u)) return;
+    uint32_t ret_eip = hle_mm_u32(gb, esp);
+    uint32_t level   = hle_mm_u32(gb, esp + 4u);
+    uint32_t dst     = hle_mm_u32(gb, esp + 8u);
+    uint32_t src     = hle_mm_u32(gb, esp + 12u);
+    uint32_t this_ptr = c->gpr[REG_ECX];
+    uint32_t delta = g_tmnf_image_base - 0x00400000u;
+    uint32_t weights_va = 0x00d6e5f8u + delta;
+    uint32_t init_flag_va = 0x00d1163cu + delta;
+    uint32_t d127_va = 0x00b55d48u + delta;
+    uint32_t d255_va = 0x00b55d50u + delta;
+    uint32_t f1e10_va = 0x00d10dd4u + delta;
+    uint32_t f2p32_va = 0x00c418d0u + delta;
+    if (!MM_OK(weights_va, 64u) || !MM_OK(init_flag_va, 4u) || !MM_OK(d127_va, 16u) ||
+        !MM_OK(f1e10_va, 4u) || !MM_OK(f2p32_va, 4u)) return;
+    if (hle_mm_u32(gb, init_flag_va) != 0u) return; /* weight table not built yet */
+    if (!MM_OK(this_ptr, 0x74u)) return;
+    uint32_t img = hle_mm_u32(gb, this_ptr + 0x48u);
+    if (!MM_OK(img, 0x28u)) return;
+    uint32_t img_w = hle_mm_u32(gb, img + 0x18u);
+    uint32_t img_h = hle_mm_u32(gb, img + 0x1cu);
+    uint32_t fmtword = hle_mm_u32(gb, img + 0x24u);
+    uint32_t fmtcode = (fmtword >> 5) & 0xfu;
+    uint32_t bpp = (fmtword >> 2) & 7u;
+    if (fmtcode == 6u) return; /* 16-bit pixel path not translated */
+    if (bpp == 0u || bpp > 7u) return;
+    uint32_t maxdim = (img_w >= img_h) ? img_w : img_h;
+    if (maxdim == 0u) return;
+    uint32_t levels = 32u - (uint32_t)__builtin_clz(maxdim); /* bsr(max)+1 */
+    uint32_t sh = (level - 1u) & 31u;
+    uint32_t src_w = img_w >> sh;
+    if (src_w <= 1u) src_w = 1u;
+    uint32_t src_h = img_h >> sh;
+    if (src_h <= 1u) src_h = 1u;
+    uint32_t out_w = src_w >> 1;
+    if (out_w <= 1u) out_w = 1u;
+    uint32_t out_h = src_h >> 1;
+    if (out_h <= 1u) out_h = 1u;
+    uint32_t stride = src_w * bpp;
+    uint64_t src_bytes = (uint64_t)src_w * (uint64_t)src_h * (uint64_t)bpp;
+    uint64_t dst_bytes = (uint64_t)out_w * (uint64_t)out_h * (uint64_t)bpp;
+    /* Mode 3 returns the coordinate unmasked, so a tap can sit one texel
+     * before or after the level buffer (the 32-bit address arithmetic wraps
+     * like the guest's). Keep a margin around src so reads can never leave
+     * guest memory; anything else declines. */
+    uint64_t src_pad = (uint64_t)stride * 2u + 0x1000u;
+    if (!MM_OK(dst, dst_bytes + 4u) ||
+        (uint64_t)src < 0x1000ull + src_pad ||
+        (uint64_t)src + src_bytes + src_pad > (uint64_t)mem_limit) return;
+    uint32_t flags4c = hle_mm_u32(gb, this_ptr + 0x4cu);
+    uint32_t flags50 = hle_mm_u32(gb, this_ptr + 0x50u);
+    float f_this58 = hle_mm_f32(gb, this_ptr + 0x58u);
+    uint32_t mode_x = (flags4c >> 25) & 3u;
+    uint32_t mode_y = (flags4c >> 27) & 3u;
+    double c127 = hle_mm_f64(gb, d127_va);
+    double c255 = hle_mm_f64(gb, d255_va);
+    float c1e10 = hle_mm_f32(gb, f1e10_va);
+    double c2p32 = (double)hle_mm_f32(gb, f2p32_va);
+
+    /* f (0x842c1a..0x842ca4) and the dither bias (0x842ca8..0x842cd3). */
+    uint32_t tbl_count = hle_mm_u32(gb, this_ptr + 0x5cu);
+    float f_slot;
+    if (tbl_count > 0u) {
+        uint32_t tbl_data = hle_mm_u32(gb, this_ptr + 0x60u);
+        uint32_t idx = level;
+        if (idx > tbl_count - 1u) idx = tbl_count - 1u;
+        if (!MM_OK(tbl_data, (uint64_t)idx * 4u + 4u)) return;
+        f_slot = hle_mm_f32(gb, tbl_data + idx * 4u);
+    } else {
+        double a = hle_mm_fild_u32(levels - level - 1u);
+        double b = hle_mm_fild_u32(levels - 1u);
+        f_slot = (float)hle_mm_r(a / b);
+    }
+    double om_d = hle_mm_r(1.0 - (double)f_slot);
+    float om_slot = (float)om_d;
+    double db_d = hle_mm_r((double)om_slot * (double)f_this58);
+    db_d = hle_mm_r(db_d * c255);
+    float db_slot = (float)db_d;
+
+    fpu_push(c, c127); /* 0x842cfe: persistent 127.0 for the colour tail */
+
+    uint32_t dp_off = dst;
+    uint32_t border = ((flags50 >> 6) & 3u) + 1u;
+    int overlay_enabled = (flags50 & 0x00180000u) != 0u;
+    uint32_t col0 = (flags50 & 0x00080000u) ? 0u : 3u;
+    uint32_t col1 = (flags50 & 0x00100000u) ? 4u : 3u;
+    uint32_t col_end = (bpp <= col1) ? bpp : col1;
+    uint32_t fmt = flags4c & 0xffu;
+    uint32_t border_src = this_ptr + 0x6cu;
+
+    for (uint32_t y = 0; y < out_h; y++) {
+        for (uint32_t x = 0; x < out_w; x++) {
+            float temp[8];
+            for (uint32_t k = 0; k < bpp; k++) temp[k] = 0.0f;
+            if (mode_x == 0u && mode_y == 0u) {
+                uint32_t ybase = src_h + (y << 1) - 1u;
+                uint32_t xbase = src_w + (x << 1) - 1u;
+                for (uint32_t row = 0; row < 4u; row++) {
+                    uint32_t ycoord = (ybase + row) & (src_h - 1u);
+                    uint32_t rowaddr = src + ycoord * stride;
+                    for (uint32_t col = 0; col < 4u; col++) {
+                        float w = hle_mm_f32(gb, weights_va + (row * 4u + col) * 4u);
+                        uint32_t xcoord = (xbase + col) & (src_w - 1u);
+                        const uint8_t *px = gb + (uint32_t)(rowaddr + xcoord * bpp);
+                        for (uint32_t k = 0; k < bpp; k++) {
+                            /* byte * float is exact in double, so an FMA here
+                             * rounds the same as fild/fmul/fadd/fstp. */
+                            double acc = (double)temp[k] + (double)px[k] * (double)w;
+                            temp[k] = (float)acc;
+                        }
+                    }
+                }
+            } else {
+                fpu_pop(c); /* 0x843136 fstp st(0) */
+                for (uint32_t row = 0; row < 4u; row++) {
+                    uint32_t ycoord = hle_mm_texel_address(mode_y, (int32_t)((y << 1) - 1u + row),
+                                                           src_h, src_h - 1u);
+                    uint32_t rowaddr = src + ycoord * stride;
+                    for (uint32_t col = 0; col < 4u; col++) {
+                        float w = hle_mm_f32(gb, weights_va + (row * 4u + col) * 4u);
+                        uint32_t xcoord = hle_mm_texel_address(mode_x, (int32_t)((x << 1) - 1u + col),
+                                                               src_w, src_w - 1u);
+                        const uint8_t *px = gb + (uint32_t)(rowaddr + xcoord * bpp);
+                        for (uint32_t k = 0; k < bpp; k++) {
+                            double acc = (double)temp[k] + (double)px[k] * (double)w;
+                            temp[k] = (float)acc;
+                        }
+                    }
+                }
+                fpu_push(c, c127); /* 0x84327c fld qword [0xb55d48] */
+            }
+            /* 0x843075..0x8430a2: round the accumulators to bytes. */
+            fpu_pop(c); /* 0x84307b fstp st(0) */
+            for (uint32_t k = 0; k < bpp; k++) {
+                float vf = (float)(double)temp[k];
+                int32_t iv = (int32_t)fpu_round_mode(c, (double)vf);
+                gb[dp_off + k] = (uint8_t)(uint32_t)iv;
+            }
+            fpu_push(c, c127); /* 0x84309e fld qword [0xb55d48] */
+            /* 0x8430a4..0x843131: border colour on edge pixels. */
+            if (overlay_enabled) {
+                int interior = (y >= border) && (y < out_h - border) &&
+                               (x >= border) && (x < out_w - border);
+                if (!interior) {
+                    for (uint32_t k = col0; k < col_end; k++)
+                        gb[dp_off + k] = gb[border_src + k];
+                }
+            }
+            /* 0x843287..0x8432d1: alpha dither. */
+            if (bpp == 4u && (flags4c & 0x20000000u) != 0u) {
+                uint32_t av = gb[dp_off + 3u];
+                hle_mm_fild_i32(c, (int32_t)av);
+                hle_mm_fmul_f32(c, f_slot);
+                hle_mm_fadd_f32(c, db_slot);
+                int32_t iv = (int32_t)__builtin_trunc(fpu_pop(c));
+                gb[dp_off + 3u] = (uint8_t)(uint32_t)iv;
+            }
+            /* 0x8432d5..0x8435f2: colour channel normalisation tail. */
+            uint32_t p1 = 0u, p2 = 0u, p3 = 0u;
+            int do_colour = 1;
+            if (fmt == 0x0au || fmt == 0x1cu) { p1 = dp_off + 2u; p2 = dp_off + 1u; p3 = dp_off; }
+            else if (fmt == 0x14u) { p1 = dp_off + 2u; p2 = dp_off; p3 = dp_off + 3u; }
+            else if (fmt == 0x1bu) { p1 = dp_off + 3u; p2 = dp_off + 1u; p3 = dp_off; }
+            else do_colour = 0;
+            if (do_colour) {
+                float s68, s6c, s70, s10, s44, s48, s4c;
+                uint32_t si;
+                /* 0x843332..0x84336b: v = channel / 127 - 1 */
+                si = gb[p1];
+                hle_mm_fild_i32(c, (int32_t)si);
+                si = gb[p2];
+                hle_mm_fdiv_i(c, 1);
+                uint32_t cbyte = gb[p3];
+                fpu_push(c, 1.0);
+                hle_mm_fsub_i0(c, 1);
+                hle_mm_fxch(c, 1);
+                s68 = hle_mm_fstp_f32(c);
+                hle_mm_fild_i32(c, (int32_t)si);
+                si = cbyte;
+                hle_mm_fdiv_i(c, 2);
+                hle_mm_fsub_0i(c, 1);
+                s6c = hle_mm_fstp_f32(c);
+                hle_mm_fild_i32(c, (int32_t)si);
+                hle_mm_fdiv_i(c, 2);
+                hle_mm_fsubrp_i(c, 1);
+                s70 = hle_mm_fstp_f32(c);
+                /* 0x84336f..0x843395: squared length of (v1, v2, v3) */
+                hle_mm_fld_f32(c, s6c);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fld_f32(c, s68);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fld_f32(c, s70);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fld_st(c, 2);
+                hle_mm_fmulp_i(c, 3);
+                hle_mm_fld_st(c, 4);
+                hle_mm_fmulp_i(c, 5);
+                hle_mm_fxch(c, 2);
+                hle_mm_faddp_i(c, 4);
+                hle_mm_fld_st(c, 1);
+                hle_mm_fmulp_i(c, 2);
+                hle_mm_fxch(c, 3);
+                hle_mm_faddp_i(c, 1);
+                s10 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s10);
+                fpu_push(c, (double)c1e10);
+                hle_mm_fcomp_i(c, 1);
+                int jp = hle_mm_ah5_parity_even(c);
+                if (jp) {
+                    fpu_pop(c);
+                    hle_mm_fxch(c, 1);
+                    hle_mm_fxch(c, 3);
+                } else {
+                    hle_mm_fstp_st(c, 2);
+                    hle_mm_fstp_st(c, 2);
+                    hle_mm_fstp_st(c, 1);
+                    hle_mm_fstp_st(c, 1);
+                    /* call __CIsqrt */
+                    fpu_set(c, 0, __builtin_sqrt(fpu_get(c, 0)));
+                    s10 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s10);
+                    fpu_push(c, 1.0);
+                    hle_mm_fdivrp_i(c, 1);
+                    s10 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s10);
+                    hle_mm_fld_st(c, 0);
+                    hle_mm_fmul_f32(c, s68);
+                    s68 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s6c);
+                    hle_mm_fmul_i(c, 1);
+                    s6c = hle_mm_fstp_f32(c);
+                    hle_mm_fmul_f32(c, s70);
+                    s70 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s70);
+                    hle_mm_fld_f32(c, s6c);
+                    hle_mm_fld_f32(c, s68);
+                    fpu_push(c, c127);
+                }
+                /* 0x843407..0x843501: blend with the mip level's own mip
+                 * count ratio and normalise once more. */
+                hle_mm_fild_i32(c, (int32_t)level);
+                if ((int32_t)level < 0) hle_mm_fadd_f32(c, (float)c2p32);
+                uint32_t lm1 = levels - 1u;
+                hle_mm_fild_i32(c, (int32_t)lm1);
+                if ((int32_t)lm1 < 0) hle_mm_fadd_f32(c, (float)c2p32);
+                hle_mm_fdivp_i(c, 1);
+                s10 = hle_mm_fstp_f32(c);
+                hle_mm_fld_st(c, 1);
+                fpu_push(c, 0.0);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fsubrp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s44 = hle_mm_fstp_f32(c);
+                hle_mm_fsub_0i(c, 3);
+                s48 = hle_mm_fstp_f32(c);
+                hle_mm_fld_st(c, 3);
+                fpu_push(c, 1.0);
+                hle_mm_fsubrp_i(c, 1);
+                s4c = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s44);
+                hle_mm_fld_f32(c, s10);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fmulp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s44 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s48);
+                hle_mm_fmul_i(c, 1);
+                s48 = hle_mm_fstp_f32(c);
+                hle_mm_fmul_f32(c, s4c);
+                s4c = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s44);
+                hle_mm_faddp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s44 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s48);
+                hle_mm_faddp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s48 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s4c);
+                hle_mm_faddp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s4c = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s48);
+                hle_mm_fld_f32(c, s44);
+                hle_mm_fld_f32(c, s4c);
+                hle_mm_fld_st(c, 2);
+                hle_mm_fmulp_i(c, 3);
+                hle_mm_fld_st(c, 1);
+                hle_mm_fmulp_i(c, 2);
+                hle_mm_fxch(c, 2);
+                hle_mm_faddp_i(c, 1);
+                hle_mm_fld_st(c, 1);
+                hle_mm_fmulp_i(c, 2);
+                hle_mm_faddp_i(c, 1);
+                s10 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s10);
+                fpu_push(c, (double)c1e10);
+                hle_mm_fcomp_i(c, 1);
+                int jp2 = hle_mm_ah5_parity_even(c);
+                if (jp2) {
+                    fpu_pop(c);
+                } else {
+                    hle_mm_fstp_st(c, 1);
+                    fpu_set(c, 0, __builtin_sqrt(fpu_get(c, 0)));
+                    s10 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s10);
+                    fpu_push(c, 1.0);
+                    hle_mm_fdivrp_i(c, 1);
+                    s10 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s10);
+                    hle_mm_fld_st(c, 0);
+                    hle_mm_fmul_f32(c, s44);
+                    s44 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_st(c, 0);
+                    hle_mm_fmul_f32(c, s48);
+                    s48 = hle_mm_fstp_f32(c);
+                    hle_mm_fmul_f32(c, s4c);
+                    s4c = hle_mm_fstp_f32(c);
+                    fpu_push(c, c127);
+                }
+                /* 0x843519..0x8435f2: three bytes. */
+                gb[p1] = (uint8_t)hle_mm_tail_byte(c, s44);
+                gb[p2] = (uint8_t)hle_mm_tail_byte(c, s48);
+                gb[p3] = (uint8_t)hle_mm_tail_byte(c, s4c);
+            }
+            dp_off += bpp;
+        }
+    }
+    fpu_pop(c); /* 0x842f0b fstp st(0) */
+    c->gpr[REG_EAX] = dp_off - dst;
+    c->gpr[REG_ESP] = esp + 16u;
+    c->eip = ret_eip;
+#undef MM_OK
+}
+
 extern double js_now(void);
 
 /* Shared linear-memory D3D9 fast-state mirror at D3D9_STATE_ADDR (0x01920000) */
@@ -1916,6 +2367,7 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             }
             return;
         }
+        case HLE_PLUG_MIPMAP_LEVEL: hle_plug_mipmap_level(c); return;
         default:
             c->unimpl_opcode = 0x0F3Fu;
             c->stop_reason = STOP_UNIMPL;
