@@ -107,4 +107,11 @@ void x86_get_jit_hook(void **context, TmnfJitExecuteFn *execute, TmnfJitClearFn 
 int x86_jit_execute_hook(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth, uint16_t threshold);
 void x86_jit_clear_hook(void);
 
+/* 0.16.46: helpers the arm64 JIT calls from generated blocks for instructions
+ * it does not translate inline (SSE via exec_sse, and the 0F 3F HLE stubs). */
+void x86_exec_hle(CpuState *c, uint8_t id);
+int x86_jit_sse_step(CpuState *c, uint32_t op2, int prefix_simd, uint32_t seg);
+int x86_jit_string_step(CpuState *c, uint8_t op, int op16, int rep, uint32_t seg);
+int x86_jit_div_step(CpuState *c, uint8_t op, int op16, uint32_t seg);
+
 #endif

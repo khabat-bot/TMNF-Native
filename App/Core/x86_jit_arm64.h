@@ -16,7 +16,8 @@
  *
  * Everything the JIT does is exact against the interpreter in x86_core.c:
  * registers, flags (CF/PF/AF/ZF/SF/OF), memory, faults, calls and returns.
- * x87 FPU, SSE, HLE and string instructions are left to the interpreter.
+ * SSE, string and DIV/IDIV instructions and HLE stubs run through helpers
+ * called from the compiled blocks; the rest is left to the interpreter.
  *
  * When executable memory cannot be mapped (for example an iOS build without
  * a JIT entitlement) the JIT stays off and the interpreter runs unchanged.

@@ -2,17 +2,18 @@
  *
  * Implements the interpreter hook contract (x86_set_jit_hook): called at a
  * basic block entry, it looks up or compiles a native block for CpuState.eip
- * and runs it. Blocks cover the common integer instructions and end at a
- * control transfer or before any instruction the JIT does not translate
- * (x87 FPU, SSE, HLE, string ops, DIV/IDIV, rare opcodes). The interpreter
- * runs those instructions and the next branch/call re-enters the JIT.
+ * and runs it. Blocks cover the common integer instructions, call C helpers
+ * for SSE, string and DIV/IDIV instructions, and end at a control transfer or
+ * before any instruction the JIT does not translate (rare opcodes). The
+ * interpreter runs those instructions and the next branch/call re-enters the
+ * JIT.
  *
  * Register use inside generated code:
  *   x19  CpuState *c            x20  guest memory base
  *   x21  JitTables *            x22..x28 = EAX ECX EDX EBX ESP EBP ESI (w regs)
  *   guest EDI lives in CpuState.gpr[7] and is loaded/stored on use
  *   w9..w18 temporaries; w17 is the memory address temp, w18 is scratch
- *   a block makes no native calls
+ *   helper calls spill/reload the cached guest GPRs and preserve x19..x28
  *
  * Every exit stores the guest eip (and cached GPRs), adds the executed guest
  * instruction count to insn_count (and 4 per instruction to tsc), and returns
@@ -63,6 +64,7 @@ static void jit_test_logf(const char *fmt, ...) {
 
 void x86_init(uint32_t mem_limit);
 uint32_t x86_run(uint32_t max_steps);
+extern int js_dispatch_thunk(void);
 
 
 /* ---------------------------------------------------------------- offsets */
@@ -76,6 +78,7 @@ uint32_t x86_run(uint32_t max_steps);
 #define OFF_FAULTADR  ((uint32_t)offsetof(CpuState, fault_addr))
 #define OFF_INSNS     ((uint32_t)offsetof(CpuState, insn_count))
 #define OFF_TSC       ((uint32_t)offsetof(CpuState, tsc))
+#define OFF_XMM(r)    ((uint32_t)(offsetof(CpuState, xmm) + (size_t)(r) * 16u))
 
 /* exit codes returned in w0 */
 #define JEXIT_FALLTHROUGH 1u  /* eip set; dispatcher chains or returns to interpreter */
@@ -118,6 +121,7 @@ typedef struct JitTables {
     uint8_t *page_bitmap;       /* 288: self-modifying code page map */
     uint8_t *parity;            /* 296: PF_MASK per low byte value */
     uint32_t inval_seen;        /* 304: set by a translating store, read at the exit */
+    uint64_t insn_limit;        /* 312: stop_insn for self-loop budget checks */
 } JitTables;
 
 #define TBL_OFF_SUB      ((uint32_t)offsetof(JitTables, flags_sub))
@@ -129,6 +133,7 @@ typedef struct JitTables {
 #define TBL_OFF_BITMAP   ((uint32_t)offsetof(JitTables, page_bitmap))
 #define TBL_OFF_PARITY   ((uint32_t)offsetof(JitTables, parity))
 #define TBL_OFF_INVAL    ((uint32_t)offsetof(JitTables, inval_seen))
+#define TBL_OFF_INSN_LIMIT ((uint32_t)offsetof(JitTables, insn_limit))
 
 static JitTables g_tables;
 static uint8_t g_parity[256];
@@ -796,6 +801,15 @@ static uint32_t enc_fp_ldst(int is_load, int is_double, int rt, int rn, uint32_t
                       (((off >> (is_double ? 3u : 2u)) & 0xFFFu) << 10) |
                       ((uint32_t)rn << 5) | (uint32_t)rt);
 }
+/* 128-bit LDR/STR Qt, [Xn, #imm] (unsigned offset, imm scaled by 16). */
+static uint32_t enc_ldr_q_imm(int rt, int rn, uint32_t off) {
+    return 0x3DC00000u | (((off >> 4) & 0xFFFu) << 10) |
+           ((uint32_t)rn << 5) | (uint32_t)rt;
+}
+static uint32_t enc_str_q_imm(int rt, int rn, uint32_t off) {
+    return 0x3D800000u | (((off >> 4) & 0xFFFu) << 10) |
+           ((uint32_t)rn << 5) | (uint32_t)rt;
+}
 /* FP two-source arithmetic: FADD/FSUB/FMUL/FDIV/FCMP Dd, Dn, Dm */
 #define FP_FADD 0x1E602800u
 #define FP_FSUB 0x1E603800u
@@ -972,6 +986,8 @@ typedef struct Ctx {
     uint32_t insn_len;    /* byte length of the current instruction */
     uint32_t insn_index;  /* completed instructions before the current one */
     int op16, seg;
+    int prefix_simd;      /* 0 none, 1 0x66, 2 F3, 3 F2, like exec_sse */
+    int rep;              /* 0 none, 2 F2/REPNE, 3 F3/REP */
     int bad;              /* current instruction unsupported / decode error */
     int overrun;          /* emitter overflow */
     int fault_label;      /* current instruction fault stub label or -1 */
@@ -982,6 +998,7 @@ typedef struct Ctx {
     int nlabels;
     int label_pos[JIT_MAX_LABELS];
     int epilogue;         /* per-block epilogue label */
+    int loop_head;        /* label at the block body start for self-loops */
     int terminal;         /* current instruction ends the block */
     JitStub fault_stubs[JIT_MAX_STUBS];
     int nfault_stubs;
@@ -1282,6 +1299,11 @@ static void em_store_mem(Ctx *x, uint32_t size, int rs) {
         case 2: EM(x, enc_ldst_reg(1, 0, rs, C_BASE, TADDR, OPT_UXTW, 0)); break;
         default: EM(x, enc_ldst_reg(2, 0, rs, C_BASE, TADDR, OPT_UXTW, 2)); break;
     }
+    em_store_tail(x);
+}
+static void em_store_mem64(Ctx *x, int rs) {
+    em_check(x, 8);
+    EM(x, enc_ldst_reg(3, 0, rs, C_BASE, TADDR, OPT_UXTW, 0));
     em_store_tail(x);
 }
 
@@ -2309,6 +2331,261 @@ static void em_shift(Ctx *x, int op, int width) {
     bind_label(x, done);
 }
 
+/* 0.16.46: the hottest SSE moves (MOVUPS/MOVAPS/MOVDQU/MOVDQA and the
+ * MOVSS/MOVSD scalar forms) are emitted inline with 128-bit LDR/STR Q or
+ * 32/64-bit loads instead of calling the C helper. A load zeroes the
+ * destination before the fault check to match mem_r128/mem_rf32/64. */
+static int jit_sse_emit_fast(Ctx *x, uint8_t op2, const JitModRM *m) {
+    int p = x->prefix_simd;
+    if (m->is_reg && op2 >= 0x54 && op2 <= 0x57) {
+        if (op2 == 0x57 && m->rm == m->reg) {
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            return 1;
+        }
+        EM(x, enc_ldr64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        EM(x, enc_ldr64_imm(10, C_REGS, OFF_XMM(m->reg) + 8u));
+        EM(x, enc_ldr64_imm(11, C_REGS, OFF_XMM(m->rm)));
+        EM(x, enc_ldr64_imm(12, C_REGS, OFF_XMM(m->rm) + 8u));
+        if (op2 == 0x54) {
+            EM(x, enc_logical_reg(0, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(0, 0, 1, 10, 10, 12, 0, 0));
+        } else if (op2 == 0x55) {
+            EM(x, enc_logical_reg(0, 1, 1, 9, 11, 9, 0, 0));
+            EM(x, enc_logical_reg(0, 1, 1, 10, 12, 10, 0, 0));
+        } else if (op2 == 0x56) {
+            EM(x, enc_logical_reg(1, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(1, 0, 1, 10, 10, 12, 0, 0));
+        } else {
+            EM(x, enc_logical_reg(2, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(2, 0, 1, 10, 10, 12, 0, 0));
+        }
+        EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        EM(x, enc_str64_imm(10, C_REGS, OFF_XMM(m->reg) + 8u));
+        return 1;
+    }
+    int full_load = (op2 == 0x10 && p != 2 && p != 3) || op2 == 0x28 ||
+                    (op2 == 0x6F && (p == 1 || p == 2));
+    int full_store = (op2 == 0x11 && p != 2 && p != 3) || op2 == 0x29 ||
+                     (op2 == 0x7F && (p == 1 || p == 2));
+    if (full_load) {
+        if (m->is_reg) {
+            EM(x, enc_ldr_q_imm(0, C_REGS, OFF_XMM(m->rm)));
+            EM(x, enc_str_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+        } else {
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            em_ea(x, m, x->seg);
+            em_check(x, 16);
+            EM(x, enc_addsub_reg(0, 0, 1, 16, C_BASE, TADDR, 0, 0));
+            EM(x, enc_ldr_q_imm(0, 16, 0));
+            EM(x, enc_str_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (full_store) {
+        if (m->is_reg) {
+            EM(x, enc_ldr_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str_q_imm(0, C_REGS, OFF_XMM(m->rm)));
+        } else {
+            EM(x, enc_ldr_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+            em_ea(x, m, x->seg);
+            em_check(x, 16);
+            EM(x, enc_addsub_reg(0, 0, 1, 16, C_BASE, TADDR, 0, 0));
+            EM(x, enc_str_q_imm(0, 16, 0));
+            em_store_tail(x);
+        }
+        return 1;
+    }
+    if (op2 == 0x10 && p == 2) { /* MOVSS xmm, xmm/m32 */
+        if (m->is_reg) {
+            EM(x, enc_ldr32_imm(9, C_REGS, OFF_XMM(m->rm)));
+            EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->reg)));
+        } else {
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            em_ea(x, m, x->seg);
+            em_check(x, 4);
+            EM(x, enc_ldst_reg(2, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (op2 == 0x11 && p == 2) { /* MOVSS xmm/m32, xmm */
+        EM(x, enc_ldr32_imm(9, C_REGS, OFF_XMM(m->reg)));
+        if (m->is_reg) {
+            EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->rm)));
+        } else {
+            em_ea(x, m, x->seg);
+            em_store_mem(x, 4, 9);
+        }
+        return 1;
+    }
+    if (op2 == 0x10 && p == 3) { /* MOVSD xmm, xmm/m64 */
+        if (m->is_reg) {
+            EM(x, enc_ldr64_imm(9, C_REGS, OFF_XMM(m->rm)));
+            EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        } else {
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            em_ea(x, m, x->seg);
+            em_check(x, 8);
+            EM(x, enc_ldst_reg(3, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (op2 == 0x11 && p == 3) { /* MOVSD xmm/m64, xmm */
+        EM(x, enc_ldr64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        if (m->is_reg) {
+            EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->rm)));
+        } else {
+            em_ea(x, m, x->seg);
+            em_store_mem64(x, 9);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* 0.16.46: hot SSE instructions are handed to exec_sse from inside the
+ * compiled block through a small C helper. That keeps the block going across
+ * the SSE opcode instead of ending it and bouncing through the interpreter,
+ * while staying bit-exact with the interpreter's SSE implementation. */
+static int jit_sse_supported(uint8_t op2, int p) {
+    switch (op2) {
+        case 0x10: case 0x11: case 0x12: case 0x13:
+        case 0x14: case 0x15: case 0x16: case 0x17:
+        case 0x28: case 0x29: case 0x2A: case 0x2B:
+        case 0x2E: case 0x2F:
+        case 0x50: case 0x51: case 0x52: case 0x53:
+        case 0x54: case 0x55: case 0x56: case 0x57:
+        case 0x58: case 0x59: case 0x5A: case 0x5B:
+        case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+        case 0x62: case 0x6A: case 0x6E: case 0x6F:
+        case 0x70: case 0x77: case 0x7E: case 0x7F:
+        case 0xAE: case 0xC2: case 0xC6:
+        case 0xD4: case 0xD7: case 0xDB: case 0xDF:
+        case 0xE7: case 0xEB: case 0xEF: case 0xF4:
+        case 0xFA: case 0xFB: case 0xFE:
+            return 1;
+        case 0x2C: case 0x2D:
+            return p == 2 || p == 3;
+        case 0xD6:
+            return p == 1;
+        case 0x71: case 0x72: case 0x73:
+            return p == 1;
+        case 0x60: case 0x61: case 0x64: case 0x65: case 0x66:
+        case 0x68: case 0x69: case 0x6C: case 0x6D:
+        case 0x74: case 0x75: case 0x76:
+        case 0xD5: case 0xE5:
+        case 0xF8: case 0xF9: case 0xFC: case 0xFD:
+            return p == 1;
+        default:
+            return 0;
+    }
+}
+
+static int jit_sse_stores_mem(uint8_t op2, int prefix_simd, const JitModRM *m) {
+    if (op2 == 0x13 || op2 == 0x17 || op2 == 0x2B) return 1;
+    if (m->is_reg) return 0;
+    switch (op2) {
+        case 0x11: case 0x29: case 0x7F: case 0xD6: case 0xE7:
+            return 1;
+        case 0x7E:
+            return prefix_simd != 2;
+        case 0xAE:
+            return m->reg == 3;
+        default:
+            return 0;
+    }
+}
+
+static void emit_sse_helper(Ctx *x, uint8_t op2, uint32_t op_after, const JitModRM *m) {
+    int prefix = x->prefix_simd;
+    em_store_cached(x);
+    em_const32(x, 16, op_after);
+    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+    EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+    em_const32(x, 1, (uint32_t)op2);
+    em_const32(x, 2, (uint32_t)prefix);
+    em_const32(x, 3, (uint32_t)x->seg);
+    em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_sse_step);
+    EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+    for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+    int handled = new_label(x);
+    em_cbz_fix(x, 0, 1, 0, handled); /* cbnz w0, handled */
+    em_exit_to(x, x->epilogue, x->insn_start, x->insn_index, JEXIT_FALLTHROUGH);
+    bind_label(x, handled);
+    int ok = new_label(x);
+    EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+    em_cbz_fix(x, 0, 0, 9, ok); /* cbz w9, ok */
+    em_exit_to(x, x->epilogue, x->insn_start, x->insn_index + 1u, JEXIT_FAULT);
+    bind_label(x, ok);
+    if (jit_sse_stores_mem(op2, prefix, m)) {
+        em_ea(x, m, x->seg);
+        em_store_tail(x);
+    }
+}
+
+static void emit_string_helper(Ctx *x, uint8_t op, uint32_t after) {
+    em_store_cached(x);
+    em_const32(x, 16, after);
+    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+    EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+    em_const32(x, 1, (uint32_t)op);
+    em_const32(x, 2, (uint32_t)x->op16);
+    em_const32(x, 3, (uint32_t)x->rep);
+    em_const32(x, 4, (uint32_t)x->seg);
+    em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_string_step);
+    EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+    for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+    int ok = new_label(x);
+    EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+    em_cbz_fix(x, 0, 0, 9, ok); /* cbz w9, ok */
+    em_exit_to(x, x->epilogue, after, x->insn_index + 1u, JEXIT_FAULT);
+    bind_label(x, ok);
+}
+
+/* 0.16.46: a conditional branch back to the block's own entry is a tight
+ * guest loop. Stay inside the generated code: update the instruction/tsc
+ * counts and branch to the block body while the next iteration fits in the
+ * stop_insn budget, so no prologue/epilogue or C dispatch runs per iteration. */
+static void em_jcc_taken(Ctx *x, uint32_t taken, uint32_t count) {
+    if (taken == x->entry_eip && x->loop_head >= 0) {
+        em_update_counts(x, count);
+        EM(x, enc_ldr64_imm(9, C_REGS, OFF_INSNS));
+        EM(x, enc_ldr64_imm(10, C_TAB, TBL_OFF_INSN_LIMIT));
+        EM(x, enc_addsub_imm(0, 0, 1, 11, 9, count, 0)); /* x11 = insn_count + count */
+        EM(x, enc_addsub_reg(1, 1, 1, 31, 11, 10, 0, 0)); /* cmp x11, x10 */
+        em_bc_fix(x, COND_LS, x->loop_head);
+        em_const32(x, 16, taken);
+        EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+        EM(x, enc_movz(0, 0, JEXIT_FALLTHROUGH, 0));
+        em_b_fix(x, x->epilogue);
+    } else {
+        em_exit_to(x, x->epilogue, taken, count, JEXIT_FALLTHROUGH);
+    }
+}
+
+static void emit_div_helper(Ctx *x, uint8_t op, uint32_t op_after, uint32_t after) {
+    em_store_cached(x);
+    em_const32(x, 16, op_after);
+    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+    EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+    em_const32(x, 1, (uint32_t)op);
+    em_const32(x, 2, (uint32_t)x->op16);
+    em_const32(x, 3, (uint32_t)x->seg);
+    em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_div_step);
+    EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+    for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+    int ok = new_label(x);
+    EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+    em_cbz_fix(x, 0, 0, 9, ok); /* cbz w9, ok */
+    em_exit_to(x, x->epilogue, after, x->insn_index + 1u, JEXIT_FAULT);
+    bind_label(x, ok);
+}
+
 /* Translate one x86 instruction at x->ip. Returns 1 on success, 0 if the
  * instruction is unsupported/bad (caller stops the block before it). */
 static int translate_one(Ctx *x) {
@@ -2319,13 +2596,16 @@ static int translate_one(Ctx *x) {
     x->terminal = 0;
     x->op16 = 0;
     x->seg = 0;
+    x->prefix_simd = 0;
+    x->rep = 0;
     x->bad = 0;
 
     uint8_t op = 0;
     for (;;) {
         if (!jfetch8(x, &op)) return 0;
-        if (op == 0x66) { x->op16 = 1; continue; }
-        if (op == 0xF3 || op == 0xF2) continue;
+        if (op == 0x66) { x->op16 = 1; if (x->prefix_simd == 0) x->prefix_simd = 1; continue; }
+        if (op == 0xF3) { x->rep = 3; x->prefix_simd = 2; continue; }
+        if (op == 0xF2) { x->rep = 2; x->prefix_simd = 3; continue; }
         if (op == 0x64) { x->seg = 1; continue; }
         if (op == 0x65) { x->seg = 2; continue; }
         if (op == 0xF0 || op == 0x2E || op == 0x3E || op == 0x26 || op == 0x36 || op == 0x67) continue;
@@ -2468,7 +2748,7 @@ static int translate_one(Ctx *x) {
             em_eval_cc(x, op & 15);
             int lbl = new_label(x);
             em_cbz_fix(x, 0, 0, 16, lbl);
-            em_exit_to(x, x->epilogue, taken, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_jcc_taken(x, taken, x->insn_index + 1);
             bind_label(x, lbl);
             em_exit_to(x, x->epilogue, fall, x->insn_index + 1, JEXIT_FALLTHROUGH);
             x->terminal = 1;
@@ -2673,6 +2953,14 @@ static int translate_one(Ctx *x) {
             break;
         }
 
+        /* ---- 0xA4..0xAF: string instructions via the interpreter helper ---- */
+        case 0xA4: case 0xA5: case 0xA6: case 0xA7:
+        case 0xAA: case 0xAB: case 0xAC: case 0xAD:
+        case 0xAE: case 0xAF: {
+            emit_string_helper(x, op, x->ip);
+            break;
+        }
+
         /* ---- 0xA8/0xA9 TEST AL/eAX, imm ---- */
         case 0xA8: {
             uint8_t imm = fetch8v(x);
@@ -2818,11 +3106,12 @@ static int translate_one(Ctx *x) {
             break;
         }
 
-        /* ---- 0xF6/0xF7: group 3 (TEST/NOT/NEG/MUL/IMUL; DIV/IDIV to interpreter) ---- */
+        /* ---- 0xF6/0xF7: group 3 (TEST/NOT/NEG/MUL/IMUL; DIV/IDIV via helper) ---- */
         case 0xF6: {
+            uint32_t op_after = x->ip;
             JitModRM m = decode_modrm_c(x);
             if (x->bad) return 0;
-            if (m.reg >= 6) return 0;
+            if (m.reg >= 6) { emit_div_helper(x, 0xF6, op_after, x->ip); break; }
             if (m.reg <= 1) {
                 em_read_rm(x, &m, 8, WA);
                 uint8_t imm = fetch8v(x);
@@ -2866,9 +3155,10 @@ static int translate_one(Ctx *x) {
             break;
         }
         case 0xF7: {
+            uint32_t op_after = x->ip;
             JitModRM m = decode_modrm_c(x);
             if (x->bad) return 0;
-            if (m.reg >= 6) return 0;
+            if (m.reg >= 6) { emit_div_helper(x, 0xF7, op_after, x->ip); break; }
             if (m.reg <= 1) {
                 em_read_rm(x, &m, width, WA);
                 uint32_t imm = x->op16 ? fetch16v(x) : fetch32v(x);
@@ -3009,7 +3299,7 @@ static int translate_one(Ctx *x) {
                     em_eval_cc(x, op2 & 15);
                     int ft = new_label(x);
                     em_cbz_fix(x, 0, 0, 16, ft);
-                    em_exit_to(x, x->epilogue, taken, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_jcc_taken(x, taken, x->insn_index + 1);
                     bind_label(x, ft);
                     em_exit_to(x, x->epilogue, next, x->insn_index + 1, JEXIT_FALLTHROUGH);
                     x->terminal = 1;
@@ -3280,8 +3570,20 @@ static int translate_one(Ctx *x) {
                     st_gpr(x, r, WA);
                     break;
                 }
-                default:
-                    return 0;
+                default: {
+                    if (!jit_sse_supported(op2, x->prefix_simd)) return 0;
+                    uint32_t op_after = x->ip;
+                    JitModRM m = decode_modrm_c(x);
+                    if (x->bad) return 0;
+                    if (op2 == 0x70 || op2 == 0xC2 || op2 == 0xC6 ||
+                        op2 == 0x71 || op2 == 0x72 || op2 == 0x73) {
+                        (void)fetch8v(x);
+                        if (x->bad) return 0;
+                    }
+                    if (jit_sse_emit_fast(x, op2, &m)) break;
+                    emit_sse_helper(x, op2, op_after, &m);
+                    break;
+                }
             }
             break;
         }
@@ -3435,6 +3737,8 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     x.epilogue = new_label(&x);
     em_prologue(&x);
     if (x.a.err) return NULL;
+    x.loop_head = new_label(&x);
+    bind_label(&x, x.loop_head);
 
     int last_terminal = 0;
     int failed = 0;
@@ -3660,6 +3964,24 @@ static void jit_entry_mark_dead(uint32_t eip) {
     }
 }
 
+/* 0.16.46: string instructions and SSE are executed by C helpers from inside
+ * the compiled block. The helper receives the block's cached guest GPRs in
+ * CpuState and they are reloaded afterwards, so control can stay in the JIT
+ * across the instruction. */
+static int jit_try_hle_inline(CpuState *c, uint32_t eip) {
+    if (eip < 0x1000u || (uint64_t)eip + 3ULL > (uint64_t)c->mem_limit) return 0;
+    const uint8_t *p = (const uint8_t *)g_tmnf_guest_base + eip;
+    if (p[0] != 0x0Fu || p[1] != 0x3Fu) return 0;
+    uint8_t id = p[2];
+    c->last_eip = eip;
+    c->eip = eip + 3u;
+    c->tsc += 4u;
+    c->insn_count++;
+    x86_exec_hle(c, id);
+    J.stats.guest_instructions++;
+    return 1;
+}
+
 /* Upper bound on blocks run in one hook call, so a bad block or a tight
  * guest loop can never hold the game thread indefinitely. */
 #define JIT_MAX_BLOCKS_PER_HOOK 1024
@@ -3694,13 +4016,26 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         /* The frame stop (where the interpreter must return to the host):
          * never run a block past it. */
         if (eip == stop_eip) break;
-        if (eip >= THUNK_BASE_ADDR && eip < THUNK_END_ADDR) break;
         if (eip == HOST_RETURN_ADDR) break;
+        if (eip >= THUNK_BASE_ADDR && eip < THUNK_END_ADDR) {
+            c->thunk_id = (eip - THUNK_BASE_ADDR) / THUNK_STRIDE;
+            if (js_dispatch_thunk()) { c->stop_reason = STOP_YIELD; break; }
+            if (c->stop_reason != STOP_LIMIT) break;
+            blocks++;
+            if (blocks >= JIT_MAX_BLOCKS_PER_HOOK) break;
+            continue;
+        }
         jit_skip_init_once();
         if (eip >= g_jit_skip_lo && eip < g_jit_skip_hi) break;
         if (g_jit_only_set && (eip < g_jit_only_lo || eip >= g_jit_only_hi)) break;
         JitBlock *b = jit_lookup(eip);
         if (!b) {
+            if (jit_try_hle_inline(c, eip)) {
+                ran = 1;
+                if (c->stop_reason != STOP_LIMIT) break;
+                if (c->insn_count >= stop_insn) break;
+                continue;
+            }
             if (jit_entry_dead(eip)) {
                 x86_jit_retry_eip = eip;
                 stopped_no_block = 1;
@@ -3719,6 +4054,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         }
         if (c->insn_count + (uint64_t)b->insn_count > stop_insn) break;
         uint64_t before = c->insn_count;
+        g_tables.insn_limit = stop_insn;
         if (g_jit_blocks_total < 16u || (g_jit_blocks_total % 512u) == 0u) {
             jit_trace("block call", eip, (uint32_t)b->insn_count);
         }
@@ -3775,7 +4111,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         ran = 1;
         if (r == JEXIT_FAULT) {
             c->stop_reason = STOP_FAULT;
-            c->fault_kind = FAULT_DATA;
+            if (c->fault_kind != FAULT_DIV0) c->fault_kind = FAULT_DATA;
             J.stats.exit_fault++;
             break;
         }
@@ -4262,6 +4598,57 @@ static const uint8_t kCodeFpuSse[] = {
 static const JitTestInit kInitFpuSse = {
     { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
 
+/* 0.16.46: SSE and string instructions executed by the JIT's C helpers must
+ * match the interpreter exactly, including GPR/xmm/flag updates and memory. */
+static const uint8_t kCodeSseHelper[] = {
+    0xBF,0x00,0x80,0x40,0x00,       /* mov edi,0x00408000 */
+    0xB8,0x05,0x00,0x00,0x00,       /* mov eax,5 */
+    0xF3,0x0F,0x2A,0xC0,            /* cvtsi2ss xmm0,eax */
+    0x0F,0x11,0x07,                 /* movups [edi],xmm0 */
+    0x0F,0x57,0xC9,                 /* xorps xmm1,xmm1 */
+    0x0F,0x10,0x0F,                 /* movups xmm1,[edi] */
+    0xF3,0x0F,0x2C,0xC9,            /* cvttss2si ecx,xmm1 */
+    0x66,0x0F,0x7E,0xC2,            /* movd edx,xmm0 */
+    0x0F,0x2E,0xC8,                 /* ucomiss xmm1,xmm0 */
+    0x40,                           /* inc eax */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitSseHelper = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
+
+static const uint8_t kCodeStringRep[] = {
+    0xBE,0x00,0x80,0x40,0x00,       /* mov esi,0x00408000 */
+    0xBF,0x20,0x80,0x40,0x00,       /* mov edi,0x00408020 */
+    0xB9,0x04,0x00,0x00,0x00,       /* mov ecx,4 */
+    0xF3,0xA5,                      /* rep movsd */
+    0xB8,0x44,0x33,0x22,0x11,       /* mov eax,0x11223344 */
+    0xBF,0x30,0x80,0x40,0x00,       /* mov edi,0x00408030 */
+    0xB9,0x02,0x00,0x00,0x00,       /* mov ecx,2 */
+    0xF3,0xAB,                      /* rep stosd */
+    0xBF,0x10,0x80,0x40,0x00,       /* mov edi,0x00408010 */
+    0xB9,0x04,0x00,0x00,0x00,       /* mov ecx,4 */
+    0xF3,0xA5,                      /* rep movsd */
+    0xFC,                           /* cld */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitStringRep = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 4,
+    { { 0x00408000u, 0x11111111u }, { 0x00408004u, 0x22222222u },
+      { 0x00408008u, 0x33333333u }, { 0x0040800Cu, 0x44444444u } } };
+
+static const uint8_t kCodeDivHelper[] = {
+    0xB8,0x64,0x00,0x00,0x00,       /* mov eax,100 */
+    0x31,0xD2,                      /* xor edx,edx */
+    0xBB,0x07,0x00,0x00,0x00,       /* mov ebx,7 */
+    0xF7,0xF3,                      /* div ebx */
+    0xB8,0x85,0xFF,0xFF,0xFF,       /* mov eax,-123 */
+    0x99,                           /* cdq */
+    0xF7,0xFB,                      /* idiv ebx */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitDivHelper = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
+
 /* 0.16.43: the loader's mipmap inner loop: per byte fild/fmul/fadd/fstp in a
  * loop, plus the fcomp/fnstsw and fstp st(i) around it. Both runs must leave
  * the same fpu_st/fpu_top/fpu_sw and the same output floats. */
@@ -4519,6 +4906,9 @@ static const JitTest kTests[] = {
     { "shift-cl-zero", kCodeShiftCl0, sizeof(kCodeShiftCl0), &kInitShiftCl0, 32, 1, 0, 0 },
     { "adc-bp-16", kCodeAdcBp16, sizeof(kCodeAdcBp16), &kInitAdcBp16, 8, 1, 0, 0 },
     { "movzx-wmem", kCodeMovzxWMem, sizeof(kCodeMovzxWMem), &kInitMovzxWMem, 8, 1, 0, 0 },
+    { "sse-helper", kCodeSseHelper, sizeof(kCodeSseHelper), &kInitSseHelper, 64, 1, 0, 0 },
+    { "string-rep", kCodeStringRep, sizeof(kCodeStringRep), &kInitStringRep, 64, 1, 0, 0 },
+    { "div-helper", kCodeDivHelper, sizeof(kCodeDivHelper), &kInitDivHelper, 32, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {

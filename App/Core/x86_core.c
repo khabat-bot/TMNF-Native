@@ -386,12 +386,251 @@ void x86_exec_hle(CpuState *c, uint8_t id) {
     exec_hle_op(c, id);
 }
 
+int x86_jit_sse_step(CpuState *c, uint32_t op2, int prefix_simd, uint32_t seg) {
+    if (!c || op2 > 0xFFu) return 0;
+    uint32_t seg_base = seg == 1u ? c->fs_base : (seg == 2u ? c->gs_base : 0u);
+    return exec_sse(c, (uint8_t)op2, prefix_simd, seg_base);
+}
+
+/* 0.16.46: string instructions for compiled blocks. Same code as the
+ * interpreter's switch cases, so results and partial fault state match. */
+int x86_jit_string_step(CpuState *c, uint8_t op, int op16, int rep, uint32_t seg) {
+    if (!c) return 0;
+    uint32_t seg_base = seg == 1u ? c->fs_base : (seg == 2u ? c->gs_base : 0u);
+    switch (op) {
+        case 0xA4: { /* MOVSB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            if (rep && dir == 1 && seg_base == 0 && cnt > 0 &&
+                check_addr(c, c->gpr[REG_ESI], cnt) && check_addr(c, c->gpr[REG_EDI], cnt)) {
+                __builtin_memmove((void *)tmnf_guest_ptr(c->gpr[REG_EDI]), (const void *)tmnf_guest_ptr(c->gpr[REG_ESI]), cnt);
+                c->gpr[REG_ESI] += cnt; c->gpr[REG_EDI] += cnt; c->gpr[REG_ECX] = 0;
+            } else {
+                while (cnt--) {
+                    mem_w8(c, c->gpr[REG_EDI], mem_r8(c, c->gpr[REG_ESI] + seg_base));
+                    if (c->stop_reason != STOP_LIMIT) return 1;
+                    c->gpr[REG_ESI] += (uint32_t)dir; c->gpr[REG_EDI] += (uint32_t)dir;
+                }
+                if (rep) c->gpr[REG_ECX] = 0;
+            }
+            return 1;
+        }
+        case 0xA5: { /* MOVSW / MOVSD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            if (rep && dir > 0 && seg_base == 0 && cnt > 0 && cnt < 0x10000000u &&
+                check_addr(c, c->gpr[REG_ESI], cnt * sz) && check_addr(c, c->gpr[REG_EDI], cnt * sz)) {
+                uint32_t bytes = cnt * sz;
+                __builtin_memmove((void *)tmnf_guest_ptr(c->gpr[REG_EDI]), (const void *)tmnf_guest_ptr(c->gpr[REG_ESI]), bytes);
+                c->gpr[REG_ESI] += bytes; c->gpr[REG_EDI] += bytes; c->gpr[REG_ECX] = 0;
+            } else {
+                while (cnt--) {
+                    if (op16) mem_w16(c, c->gpr[REG_EDI], mem_r16(c, c->gpr[REG_ESI] + seg_base));
+                    else      mem_w32(c, c->gpr[REG_EDI], mem_r32(c, c->gpr[REG_ESI] + seg_base));
+                    if (c->stop_reason != STOP_LIMIT) return 1;
+                    c->gpr[REG_ESI] += (uint32_t)dir; c->gpr[REG_EDI] += (uint32_t)dir;
+                }
+                if (rep) c->gpr[REG_ECX] = 0;
+            }
+            return 1;
+        }
+        case 0xA6: { /* CMPSB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt) {
+                uint8_t a = mem_r8(c, c->gpr[REG_ESI] + seg_base);
+                uint8_t b = mem_r8(c, c->gpr[REG_EDI]);
+                if (c->stop_reason != STOP_LIMIT) return 1;
+                alu_sub8(c, a, b, 0);
+                c->gpr[REG_ESI] += (uint32_t)dir; c->gpr[REG_EDI] += (uint32_t)dir;
+                cnt--;
+                if (rep == 3 && !(c->eflags & ZF_MASK)) break;
+                if (rep == 2 &&  (c->eflags & ZF_MASK)) break;
+            }
+            if (rep) c->gpr[REG_ECX] = cnt;
+            return 1;
+        }
+        case 0xA7: { /* CMPSW / CMPSD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt) {
+                if (op16) alu_sub16(c, mem_r16(c, c->gpr[REG_ESI] + seg_base), mem_r16(c, c->gpr[REG_EDI]), 0);
+                else      alu_sub32(c, mem_r32(c, c->gpr[REG_ESI] + seg_base), mem_r32(c, c->gpr[REG_EDI]), 0);
+                if (c->stop_reason != STOP_LIMIT) return 1;
+                c->gpr[REG_ESI] += (uint32_t)dir; c->gpr[REG_EDI] += (uint32_t)dir;
+                cnt--;
+                if (rep == 3 && !(c->eflags & ZF_MASK)) break;
+                if (rep == 2 &&  (c->eflags & ZF_MASK)) break;
+            }
+            if (rep) c->gpr[REG_ECX] = cnt;
+            return 1;
+        }
+        case 0xAA: { /* STOSB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint8_t al = get_r8(c, 0);
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            if (rep && dir == 1 && cnt > 0 && check_addr(c, c->gpr[REG_EDI], cnt)) {
+                __builtin_memset((void *)tmnf_guest_ptr(c->gpr[REG_EDI]), al, cnt);
+                c->gpr[REG_EDI] += cnt; c->gpr[REG_ECX] = 0;
+            } else {
+                while (cnt--) {
+                    mem_w8(c, c->gpr[REG_EDI], al);
+                    if (c->stop_reason != STOP_LIMIT) return 1;
+                    c->gpr[REG_EDI] += (uint32_t)dir;
+                }
+                if (rep) c->gpr[REG_ECX] = 0;
+            }
+            return 1;
+        }
+        case 0xAB: { /* STOSW / STOSD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            if (rep && !op16 && dir > 0 && cnt > 0 && cnt < 0x10000000u && check_addr(c, c->gpr[REG_EDI], cnt * 4)) {
+                uint32_t *dst = (uint32_t *)tmnf_guest_ptr(c->gpr[REG_EDI]);
+                uint32_t eax = c->gpr[0];
+                for (uint32_t i = 0; i < cnt; i++) dst[i] = eax;
+                c->gpr[REG_EDI] += cnt * 4; c->gpr[REG_ECX] = 0;
+            } else {
+                while (cnt--) {
+                    if (op16) mem_w16(c, c->gpr[REG_EDI], get_r16(c, 0));
+                    else      mem_w32(c, c->gpr[REG_EDI], c->gpr[0]);
+                    if (c->stop_reason != STOP_LIMIT) return 1;
+                    c->gpr[REG_EDI] += (uint32_t)dir;
+                }
+                if (rep) c->gpr[REG_ECX] = 0;
+            }
+            return 1;
+        }
+        case 0xAC: { /* LODSB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt--) {
+                set_r8(c, 0, mem_r8(c, c->gpr[REG_ESI] + seg_base));
+                c->gpr[REG_ESI] += (uint32_t)dir;
+            }
+            if (rep) c->gpr[REG_ECX] = 0;
+            return 1;
+        }
+        case 0xAD: { /* LODSW / LODSD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt--) {
+                if (op16) set_r16(c, 0, mem_r16(c, c->gpr[REG_ESI] + seg_base));
+                else      c->gpr[0] = mem_r32(c, c->gpr[REG_ESI] + seg_base);
+                c->gpr[REG_ESI] += (uint32_t)dir;
+            }
+            if (rep) c->gpr[REG_ECX] = 0;
+            return 1;
+        }
+        case 0xAE: { /* SCASB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint8_t al = get_r8(c, 0);
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt) {
+                uint8_t b = mem_r8(c, c->gpr[REG_EDI]);
+                if (c->stop_reason != STOP_LIMIT) return 1;
+                alu_sub8(c, al, b, 0);
+                c->gpr[REG_EDI] += (uint32_t)dir;
+                cnt--;
+                if (rep == 3 && !(c->eflags & ZF_MASK)) break;
+                if (rep == 2 &&  (c->eflags & ZF_MASK)) break;
+            }
+            if (rep) c->gpr[REG_ECX] = cnt;
+            return 1;
+        }
+        case 0xAF: { /* SCASW / SCASD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt) {
+                if (op16) alu_sub16(c, get_r16(c, 0), mem_r16(c, c->gpr[REG_EDI]), 0);
+                else      alu_sub32(c, c->gpr[0], mem_r32(c, c->gpr[REG_EDI]), 0);
+                if (c->stop_reason != STOP_LIMIT) return 1;
+                c->gpr[REG_EDI] += (uint32_t)dir;
+                cnt--;
+                if (rep == 3 && !(c->eflags & ZF_MASK)) break;
+                if (rep == 2 &&  (c->eflags & ZF_MASK)) break;
+            }
+            if (rep) c->gpr[REG_ECX] = cnt;
+            return 1;
+        }
+        default:
+            return 0;
+    }
+}
+
+/* 0.16.46: DIV/IDIV (F6/F7 /6,/7) for compiled blocks, same results and
+ * DIV0 fault state as the interpreter cases. */
+int x86_jit_div_step(CpuState *c, uint8_t op, int op16, uint32_t seg) {
+    if (!c) return 0;
+    uint32_t seg_base = seg == 1u ? c->fs_base : (seg == 2u ? c->gs_base : 0u);
+    ModRM m = decode_modrm(c, seg_base);
+    if (op == 0xF6) {
+        uint8_t v = read_rm8(c, &m);
+        if (m.reg == 6) {
+            if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            uint16_t ax = get_r16(c, 0);
+            set_r8(c, 0, (uint8_t)(ax / v));
+            set_r8(c, 4, (uint8_t)(ax % v));
+            return 1;
+        }
+        if (m.reg == 7) {
+            int8_t d = (int8_t)v;
+            if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            int16_t ax = (int16_t)get_r16(c, 0);
+            set_r8(c, 0, (uint8_t)(int8_t)(ax / d));
+            set_r8(c, 4, (uint8_t)(int8_t)(ax % d));
+            return 1;
+        }
+        return 0;
+    }
+    if (op != 0xF7) return 0;
+    if (op16) {
+        uint16_t v = read_rm16(c, &m);
+        if (m.reg == 6) {
+            if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            uint32_t n = ((uint32_t)get_r16(c, REG_EDX) << 16) | get_r16(c, 0);
+            set_r16(c, 0, (uint16_t)(n / v)); set_r16(c, REG_EDX, (uint16_t)(n % v));
+            return 1;
+        }
+        if (m.reg == 7) {
+            int16_t d = (int16_t)v;
+            if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            int32_t n = (int32_t)(((uint32_t)get_r16(c, REG_EDX) << 16) | get_r16(c, 0));
+            set_r16(c, 0, (uint16_t)(int16_t)(n / d)); set_r16(c, REG_EDX, (uint16_t)(int16_t)(n % d));
+            return 1;
+        }
+        return 0;
+    } else {
+        uint32_t v = read_rm32(c, &m);
+        if (m.reg == 6) {
+            if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            uint64_t n = ((uint64_t)c->gpr[REG_EDX] << 32) | c->gpr[0];
+            c->gpr[0] = (uint32_t)(n / v); c->gpr[REG_EDX] = (uint32_t)(n % v);
+            return 1;
+        }
+        if (m.reg == 7) {
+            int32_t d = (int32_t)v;
+            if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            int64_t n = (int64_t)(((uint64_t)c->gpr[REG_EDX] << 32) | c->gpr[0]);
+            c->gpr[0] = (uint32_t)(int32_t)(n / d); c->gpr[REG_EDX] = (uint32_t)(int32_t)(n % d);
+            return 1;
+        }
+        return 0;
+    }
+}
+
 uint32_t x86_get_state_ptr(void) {
     return CPU_STATE_ADDR;
 }
 
 static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth) {
     if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth);
+    if (c->stop_reason != STOP_LIMIT) return c->stop_reason;
 
     while (c->insn_count < stop_insn && c->stop_reason == STOP_LIMIT) {
         uint32_t start_eip = c->eip;
