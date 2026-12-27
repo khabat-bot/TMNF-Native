@@ -11,6 +11,10 @@ static void *g_jit_hook_context = NULL;
 static TmnfJitExecuteFn g_jit_hook_execute = NULL;
 static TmnfJitClearFn g_jit_hook_clear = NULL;
 
+/* 0.16.55: test-only HLE handler for ids exec_hle_op does not know (see
+ * x86_core.h); set by the JIT self-test. */
+int (*g_x86_test_hle)(CpuState *c, uint8_t id) = NULL;
+
 /* 0.16.47: runtime interpreter opcode histogram for the frame log. Index
  * 0..255 is a one-byte opcode, 256+op2 is a 0x0F two-byte opcode. */
 static uint64_t g_interp_op_counts[X86_INTERP_OP_PROFILE_SIZE];

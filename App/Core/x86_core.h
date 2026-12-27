@@ -131,4 +131,9 @@ void x86_hle_plspot_stats(uint32_t out[6]);
 /* 0.16.54: the 0F 3F HLE opcode called from compiled blocks (x86_hle.h). */
 int x86_jit_hle_step(CpuState *c, uint32_t id);
 
+/* 0.16.55: test-only HLE handler for ids exec_hle_op does not know. The JIT
+ * self-test sets it to check that a 0F 3F handler which stops the run with its
+ * own eip (as D3D9 Present does) resumes at that eip. NULL when unused. */
+extern int (*g_x86_test_hle)(CpuState *c, uint8_t id);
+
 #endif

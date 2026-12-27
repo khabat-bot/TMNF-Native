@@ -4548,6 +4548,76 @@ int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_i
     return c.eip == 0x10000u; /* self-loop yielded */
 }
 
+/* 0.16.55: a 0F 3F fast-HLE handler that stops the run with its own eip, like
+ * D3D9 Present (STOP_YIELD and the guest return address). */
+static int jit_test_hle_yield_handler(CpuState *c, uint8_t id) {
+    if (id != 0xF0u || !c) return 0;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!g_tmnf_guest_base || esp < 0x1000u ||
+        (uint64_t)esp + 12u > (uint64_t)g_tmnf_guest_size) return 0;
+    uint32_t ret;
+    __builtin_memcpy(&ret, g_tmnf_guest_base + esp, 4u);
+    c->gpr[REG_EAX] = 0x11u;
+    c->gpr[REG_ESP] = esp + 12u; /* stdcall: return address + 2 args */
+    c->eip = ret;
+    c->stop_reason = STOP_YIELD;
+    return 1;
+}
+
+/* 0.16.55: calls a 0F 3F 0xF0 stub 20 times from a guest loop, so the last
+ * calls run from the compiled stub block, and checks that every STOP_YIELD
+ * reports the call's return address. Before 0.16.55 the compiled block's stop
+ * exit wrote the byte after the opcode (the stub's `ret`) over the handler's
+ * eip, so the resume ran the ret on the stack the handler had already popped.
+ * Returns 1 when every yield kept the handler's eip and the loop finished. */
+int x86_jit_arm64_test_hle_stop(uint32_t *out_yields) {
+    if (!g_tmnf_guest_base) return 0;
+    if (!jit_init() || !x86_jit_arm64_available()) return 0;
+    enum { kBase = 0x10000, kStub = 0x10100, kAfterCall = kBase + 14, kEnd = kBase + 20 };
+    /* mov ecx,20; L: push 0; push 0; call stub; add ebx,eax; dec ecx; jnz L; hlt */
+    static const uint8_t kCode[] = {
+        0xB9, 0x14, 0x00, 0x00, 0x00,
+        0x6A, 0x00, 0x6A, 0x00,
+        0xE8, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0xC3,
+        0x49,
+        0x75, 0xF2,
+        0xF4
+    };
+    static const uint8_t kStubCode[] = { 0x0F, 0x3F, 0xF0, 0xC3 };
+    uint8_t *mem = g_tmnf_guest_base;
+    if ((uint64_t)g_tmnf_guest_size <= (uint64_t)kStub + 8u) return 0;
+    int32_t rel = (int32_t)(kStub - kAfterCall);
+    __builtin_memcpy(mem + kBase, kCode, sizeof(kCode));
+    __builtin_memcpy(mem + kBase + 10u, &rel, 4u);
+    __builtin_memcpy(mem + kStub, kStubCode, sizeof(kStubCode));
+
+    x86_init((uint32_t)g_tmnf_guest_size);
+    CpuState *c = CPU;
+    c->gpr[REG_ESP] = 0x003FF000u;
+    c->gpr[REG_EBX] = 0u;
+    c->eip = (uint32_t)kBase;
+    int saved_enabled = J.enabled;
+    J.enabled = 1;
+    g_x86_test_hle = jit_test_hle_yield_handler;
+    int yields = 0;
+    uint32_t stop = STOP_LIMIT;
+    for (int round = 0; round < 64; round++) {
+        stop = x86_run(100000u);
+        if (stop != STOP_YIELD) break;
+        yields++;
+        if (c->eip != (uint32_t)kAfterCall) break;
+    }
+    g_x86_test_hle = NULL;
+    J.enabled = saved_enabled;
+    if (out_yields) *out_yields = (uint32_t)yields;
+    jit_test_logf("JITTEST hle_stop yields=%d stop=%u eip=0x%08X ebx=0x%08X ecx=0x%08X",
+                  yields, stop, c->eip, c->gpr[REG_EBX], c->gpr[REG_ECX]);
+    return stop == STOP_HLT && c->eip == (uint32_t)kEnd && yields == 20 &&
+           c->gpr[REG_EBX] == 20u * 0x11u && c->gpr[REG_ECX] == 0u &&
+           c->gpr[REG_ESP] == 0x003FF000u;
+}
+
 /* -------------------------------------------------------------- logging -- */
 static void jlog(char *log, size_t cap, int *pos, const char *s) {
     if (!log || cap == 0u || !pos) return;

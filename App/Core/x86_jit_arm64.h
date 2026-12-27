@@ -81,6 +81,10 @@ void x86_jit_arm64_set_log(TmnfJitLogFn fn);
 /* Test helpers (unit tests only). */
 void x86_jit_arm64_test_force_unavailable(int on);
 int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_insns);
+/* 0.16.55: the 0F 3F stop exit (a handler that yields with its own eip, as
+ * D3D9 Present does) on a stub called from a guest loop so it also runs from
+ * a compiled stub block. Returns 1 when every yield kept the handler's eip. */
+int x86_jit_arm64_test_hle_stop(uint32_t *out_yields);
 void x86_jit_arm64_test_trace_start(void);
 int x86_jit_arm64_test_trace_contains(const char *needle);
 int x86_jit_arm64_test_last_code(const uint8_t **out, uint32_t *len);

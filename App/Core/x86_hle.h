@@ -2637,6 +2637,9 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
         case HLE_PRECALC_LIGHTING_SPOT: hle_precalc_lighting_spot(c); return;
         case HLE_PRECALC_LIGHTING_SPOT_LOOP: hle_precalc_lighting_spot_loop(c); return;
         default:
+            /* 0.16.55: test-only handler (JIT self-test for a 0F 3F handler
+             * that stops the run with its own eip, like D3D9 Present). */
+            if (g_x86_test_hle && g_x86_test_hle(c, id)) return;
             c->unimpl_opcode = 0x0F3Fu;
             c->stop_reason = STOP_UNIMPL;
             return;
