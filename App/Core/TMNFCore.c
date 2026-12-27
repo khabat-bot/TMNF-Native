@@ -4,6 +4,7 @@
 #include "TMNFDInput8.h"
 #include "TMNFMetalRenderer.h"
 #include "TMNFWin32.h"
+#include "../Audio/TMNFAudio.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
 #include "x86_jit_arm64.h"
@@ -85,6 +86,7 @@ typedef struct {
     uint64_t thunk_us;
     uint64_t view_us;
     uint64_t insns;
+    uint64_t calls;
     unsigned jit_pct;
     uint32_t eip;
     /* 0.16.48: guest eips sampled once per 100k-instruction batch during the
@@ -159,6 +161,13 @@ static FrameLogTotals g_pf_totals;
 static double g_frame_last_present_s = 0.0;
 static uint64_t g_pf_insns = 0u;
 static uint64_t g_pf_jit_insns = 0u;
+static uint64_t g_pf_win32_calls = 0u;
+/* 0.16.49: audio churn counters (source start/stop, backend connects and
+ * engine restarts) per diagnostic window. */
+static uint64_t g_audio_diag_starts = 0u;
+static uint64_t g_audio_diag_stops = 0u;
+static uint32_t g_audio_diag_connects = 0u;
+static uint32_t g_audio_diag_restarts = 0u;
 static FrameLogSlowest g_frame_max_sample;
 
 static uint64_t frame_log_delta(uint64_t now, uint64_t before) {
@@ -200,6 +209,9 @@ static void frame_log_profile_reset(const CpuState *c) {
     g_pf_totals = g_frame_log_totals;
     g_pf_insns = g_frame_log_insns;
     g_pf_jit_insns = g_frame_log_jit_insns;
+    g_pf_win32_calls = (uint64_t)(uint32_t)ws.calls;
+    tmnf_audio_get_diag(&g_audio_diag_starts, &g_audio_diag_stops,
+                        &g_audio_diag_connects, &g_audio_diag_restarts);
     memset(&g_frame_max_sample, 0, sizeof(g_frame_max_sample));
     frame_samples_reset();
     x86_interp_op_profile_snapshot(g_frame_log_interp_ops);
@@ -377,7 +389,15 @@ int tmnf_core_dispatch_thunk(void *cpu, uint32_t thunk_id) {
 int js_dispatch_thunk(void) {
     if (!g_tmnf_guest_base) return 0;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
-    return tmnf_core_dispatch_thunk(c, c->thunk_id);
+    /* 0.16.49: tmnf_win32_thunk returns 1 when the import was handled, not
+     * when the host should yield. Treating "handled" as a yield forced every
+     * HeapAlloc/OpenAL/Win32 call out of the JIT and interpreter loop to the
+     * frame runner, then re-entered through try_recomp and the JIT hook. A
+     * yield is requested only when the thunk itself set STOP_YIELD (D3D9
+     * Present, thread exit); other non-limit reasons (STOP_UNIMPL) are
+     * inspected by the caller right after this call. */
+    (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+    return c->stop_reason == STOP_YIELD ? 1 : 0;
 }
 
 /* Re-entrant x86 call from a host callback (WndProc, qsort, timer, ...). */
@@ -1297,6 +1317,8 @@ static void frame_log_on_present(void) {
     uint64_t f_view = frame_log_delta(cur.view_us, g_pf_totals.view_us);
     uint64_t cur_insns = c ? c->insn_count : 0u;
     uint64_t f_insns = frame_log_delta(cur_insns, g_pf_insns);
+    uint64_t cur_calls = (uint64_t)(uint32_t)ws.calls;
+    uint64_t f_calls = frame_log_delta(cur_calls, g_pf_win32_calls);
     uint64_t f_jit_insns = frame_log_delta(js.guest_instructions, g_pf_jit_insns);
     unsigned f_jit_pct = f_insns > 0u ? (unsigned)((f_jit_insns * 100u) / f_insns) : 0u;
     if (frame_us > g_frame_max_sample.frame_us) {
@@ -1312,6 +1334,7 @@ static void frame_log_on_present(void) {
         s->thunk_us = f_thunk;
         s->view_us = f_view;
         s->insns = f_insns;
+        s->calls = f_calls;
         s->jit_pct = f_jit_pct;
         s->eip = c ? c->eip : 0u;
         frame_samples_top3(s);
@@ -1320,6 +1343,7 @@ static void frame_log_on_present(void) {
     g_pf_totals = cur;
     g_pf_insns = cur_insns;
     g_pf_jit_insns = js.guest_instructions;
+    g_pf_win32_calls = cur_calls;
 
     if ((g_frame_frames % 60u) != 0u) return;
 
@@ -1359,6 +1383,20 @@ static void frame_log_on_present(void) {
     }
     char interp[160];
     frame_log_top_interp_ops(interp, sizeof(interp), interp_ops);
+    uint64_t audio_starts_now = 0u, audio_stops_now = 0u;
+    uint32_t audio_connects_now = 0u, audio_restarts_now = 0u;
+    tmnf_audio_get_diag(&audio_starts_now, &audio_stops_now,
+                        &audio_connects_now, &audio_restarts_now);
+    uint64_t audio_starts_delta = frame_log_delta(audio_starts_now, g_audio_diag_starts);
+    uint64_t audio_stops_delta = frame_log_delta(audio_stops_now, g_audio_diag_stops);
+    uint32_t audio_connects_delta = audio_connects_now >= g_audio_diag_connects
+                                        ? audio_connects_now - g_audio_diag_connects : 0u;
+    uint32_t audio_restarts_delta = audio_restarts_now >= g_audio_diag_restarts
+                                        ? audio_restarts_now - g_audio_diag_restarts : 0u;
+    g_audio_diag_starts = audio_starts_now;
+    g_audio_diag_stops = audio_stops_now;
+    g_audio_diag_connects = audio_connects_now;
+    g_audio_diag_restarts = audio_restarts_now;
 
     startup_log_append("[game] frame %llu: draws=%u triangles=%u elapsed_ms=%llu "
                        "avg_us=%llu max_us=%llu guest_us=%llu outside_us=%llu "
@@ -1366,7 +1404,7 @@ static void frame_log_on_present(void) {
                        "win32_us=%llu view_us=%llu insns_per_frame=%llu jit_pct=%u "
                        "jit_blocks_pf=%llu jit_compiled_pf=%llu jit_ipb=%llu jit_unsup_pf=%llu "
                        "jit_budget_pf=%llu jit_flushes=%llu jit_inval_exits=%llu "
-                       "win32_per_frame=%llu unsup=%s interp=%s\n",
+                       "win32_per_frame=%llu audio=%llu/%llu/%u/%u unsup=%s interp=%s\n",
                        (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles,
                        (unsigned long long)tmnf_core_elapsed_ms(),
                        (unsigned long long)avg_us,
@@ -1390,6 +1428,10 @@ static void frame_log_on_present(void) {
                        (unsigned long long)flushes_delta,
                        (unsigned long long)inval_delta,
                        (unsigned long long)(calls_delta / nframes),
+                       (unsigned long long)audio_starts_delta,
+                       (unsigned long long)audio_stops_delta,
+                       (unsigned)audio_connects_delta,
+                       (unsigned)audio_restarts_delta,
                        unsup[0] ? unsup : "none",
                        interp);
 
@@ -1407,7 +1449,7 @@ static void frame_log_on_present(void) {
         }
         startup_log_append("[game] frame %llu slowest: frame_us=%llu guest_us=%llu outside_us=%llu "
                            "present_us=%llu pace_us=%llu metal_us=%llu d3d9_us=%llu draw_us=%llu "
-                           "win32_us=%llu view_us=%llu insns=%llu jit_pct=%u eip=0x%08X hot=%s\n",
+                           "win32_us=%llu view_us=%llu insns=%llu calls=%llu jit_pct=%u eip=0x%08X hot=%s\n",
                            (unsigned long long)g_frame_frames,
                            (unsigned long long)s->frame_us,
                            (unsigned long long)s->guest_us,
@@ -1420,6 +1462,7 @@ static void frame_log_on_present(void) {
                            (unsigned long long)s->thunk_us,
                            (unsigned long long)s->view_us,
                            (unsigned long long)s->insns,
+                           (unsigned long long)s->calls,
                            s->jit_pct,
                            s->eip,
                            hot);
@@ -1497,7 +1540,6 @@ static int game_frame_step_inner(uint32_t max_instructions) {
         uint32_t batch = remain > 100000ULL ? 100000u : (uint32_t)remain;
         if (batch == 0u) break;
         stop = x86_run(batch);
-        frame_sample_eip(c->eip);
         if (stop == STOP_YIELD) {
             if (c->eip == HOST_RETURN_ADDR) { result = TMNF_FRAME_RESULT_STOPPED; break; }
             if (tmnf_core_frame_stop_requested()) { result = TMNF_FRAME_RESULT_PRESENT; break; }
@@ -1508,6 +1550,10 @@ static int game_frame_step_inner(uint32_t max_instructions) {
         if (stop == STOP_LIMIT) {
             if (g_frame_abort) { result = TMNF_FRAME_RESULT_STOPPED; break; }
             if (tmnf_core_frame_stop_requested()) { result = TMNF_FRAME_RESULT_PRESENT; break; }
+            /* 0.16.49: only a full 100k-instruction batch boundary is a valid
+             * time sample now that handled thunks no longer yield; sampling
+             * after Present or another stop picked thunk return sites. */
+            frame_sample_eip(c->eip);
             c->stop_reason = STOP_LIMIT;
             continue;
         }

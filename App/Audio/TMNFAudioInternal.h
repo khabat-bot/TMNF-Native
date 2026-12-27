@@ -42,6 +42,9 @@ typedef struct {
     size_t size;
     int attached;
     int deletePending;
+    /* 0.16.49: bumped on alBufferData so the backend's converted-buffer cache
+     * never serves stale audio for a reused OpenAL buffer id. */
+    uint32_t revision;
 } TmnfAudioBuffer;
 
 typedef struct {
@@ -113,6 +116,7 @@ typedef struct {
     TmnfAudioListener listener;
     int win32Log;
     int engineRunning;
+    int sourceLogEvents;
     char log[TMNF_AUDIO_LOG_CAP];
     size_t logLen;
 } TmnfAudioState;
@@ -139,6 +143,9 @@ double tmnf_audio_source_duration(const TmnfAudioSource *s);
 
 void tmnf_audio_push_source(TmnfAudioSource *s);
 void tmnf_audio_push_all_sources(void);
+/* 0.16.49: atomic counters read by the frame log (TMNFCore). */
+void tmnf_audio_note_source_start(void);
+void tmnf_audio_note_source_stop(void);
 void tmnf_audio_impl_play(TmnfAudioSource *s);
 void tmnf_audio_impl_stop(TmnfAudioSource *s, int releaseBuffers);
 void tmnf_audio_impl_pause(TmnfAudioSource *s);

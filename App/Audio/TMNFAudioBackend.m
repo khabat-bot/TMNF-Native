@@ -42,6 +42,7 @@ int tmnf_audio_backend_start(void) {
             return 0;
         }
         b.engine = [[AVAudioEngine alloc] init];
+        [b.idleSources removeAllObjects];
         AVAudioFormat *outputFormat = [b.engine.outputNode outputFormatForBus:0];
         double outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
         unsigned outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
@@ -135,6 +136,7 @@ static int backend_ensure_engine_running(TmnfAudioBackend *b) {
             return 0;
         }
         b.running = YES;
+        tmnf_audio_note_backend_restart();
         tmnf_audio_backend_log(@"[audio] AVAudioEngine restarted");
         return 1;
     } @catch (NSException *ex) {
@@ -158,6 +160,8 @@ void tmnf_audio_backend_shutdown(void) {
             }
         }
         [b.sources removeAllObjects];
+        [b.idleSources removeAllObjects];
+        [b.clipCache removeAllObjects];
         if (b.engine) {
             @try {
                 [b.engine stop];
@@ -360,19 +364,45 @@ void tmnf_audio_backend_destroy_source(uint32_t source_id) {
     if (src) {
         @try {
             [src.player stop];
-            [src.player reset];
-            if (src.everAttached && b.engine) {
-                if (src.connected) {
-                    [b.engine disconnectNodeOutput:src.player];
-                    [b.engine disconnectNodeOutput:src.varispeed];
-                }
-                [b.engine detachNode:src.player];
-                [b.engine detachNode:src.varispeed];
-            }
+            [src.roundBuffers removeAllObjects];
         } @catch (NSException *ex) {
-            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] source free failed: %@", ex.reason ?: @"exception"]);
+            (void)ex;
         }
+        src.generation += 1u;
+        src.looping = NO;
         [b.sources removeObjectForKey:key];
+        /* 0.16.49: keep the attached, canonically-formatted node ready for the
+         * next source id. Reconnecting a node stopped and restarted the whole
+         * AVAudioEngine on the game thread (100 ms+ stalls in the phone log). */
+        BOOL reused = NO;
+        if (b.engine && src.connected && b.idleSources.count < 64) {
+            @try {
+                src.player.volume = 1.0f;
+                src.player.pan = 0.0f;
+                src.varispeed.rate = 1.0f;
+                [b.idleSources addObject:src];
+                reused = YES;
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+        if (!reused) {
+            @try {
+                [src.player reset];
+                if (src.everAttached && b.engine) {
+                    if (src.connected) {
+                        [b.engine disconnectNodeOutput:src.player];
+                        [b.engine disconnectNodeOutput:src.varispeed];
+                        src.connected = NO;
+                    }
+                    [b.engine detachNode:src.player];
+                    [b.engine detachNode:src.varispeed];
+                    src.everAttached = NO;
+                }
+            } @catch (NSException *ex) {
+                tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] source free failed: %@", ex.reason ?: @"exception"]);
+            }
+        }
     }
     [b.lock unlock];
 }

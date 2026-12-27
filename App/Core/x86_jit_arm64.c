@@ -4252,7 +4252,6 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (g_jit_blocks_total < 16u || (g_jit_blocks_total % 512u) == 0u) {
             jit_trace("block call", eip, (uint32_t)b->insn_count);
         }
-        J.stats.blocks_executed++;
         blocks++;
         uint32_t r;
 #ifndef X86_JIT_HOST_FREESTANDING

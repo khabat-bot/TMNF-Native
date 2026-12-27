@@ -96,6 +96,7 @@ void tmnf_audio_clear_log(void) {
     tmnf_audio_lock();
     g_audio.logLen = 0u;
     g_audio.log[0] = '\0';
+    g_audio.sourceLogEvents = 0;
     tmnf_audio_unlock();
 }
 
@@ -151,6 +152,37 @@ void tmnf_audio_set_alc_error(ALCenum err) {
 
 int tmnf_audio_engine_running(void) {
     return g_audio.engineRunning;
+}
+
+/* 0.16.49: lock-free diagnostics counters for the 60-frame game log. */
+static uint64_t g_diag_source_starts = 0u;
+static uint64_t g_diag_source_stops = 0u;
+static uint32_t g_diag_backend_connects = 0u;
+static uint32_t g_diag_engine_restarts = 0u;
+
+void tmnf_audio_note_source_start(void) {
+    __atomic_fetch_add(&g_diag_source_starts, 1u, __ATOMIC_RELAXED);
+}
+
+void tmnf_audio_note_source_stop(void) {
+    __atomic_fetch_add(&g_diag_source_stops, 1u, __ATOMIC_RELAXED);
+}
+
+void tmnf_audio_note_backend_connect(int restarted) {
+    __atomic_fetch_add(&g_diag_backend_connects, 1u, __ATOMIC_RELAXED);
+    if (restarted) __atomic_fetch_add(&g_diag_engine_restarts, 1u, __ATOMIC_RELAXED);
+}
+
+void tmnf_audio_note_backend_restart(void) {
+    __atomic_fetch_add(&g_diag_engine_restarts, 1u, __ATOMIC_RELAXED);
+}
+
+void tmnf_audio_get_diag(uint64_t *source_starts, uint64_t *source_stops,
+                         uint32_t *backend_connects, uint32_t *engine_restarts) {
+    if (source_starts) *source_starts = __atomic_load_n(&g_diag_source_starts, __ATOMIC_RELAXED);
+    if (source_stops) *source_stops = __atomic_load_n(&g_diag_source_stops, __ATOMIC_RELAXED);
+    if (backend_connects) *backend_connects = __atomic_load_n(&g_diag_backend_connects, __ATOMIC_RELAXED);
+    if (engine_restarts) *engine_restarts = __atomic_load_n(&g_diag_engine_restarts, __ATOMIC_RELAXED);
 }
 
 void tmnf_audio_shutdown(void) {

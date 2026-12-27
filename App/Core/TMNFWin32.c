@@ -209,6 +209,7 @@ static uint32_t g_alloc_call_eip = 0u;
 static const char *g_alloc_call_api = NULL;
 static int g_alloc_in_win32_call = 0;
 static uint32_t g_epoch_calls[WIN32_MAX_IMPORTS];
+static int g_slow_openal_logs = 0;
 static int g_alloc_site_last = -1;
 static void alloc_site_note(uint32_t req, uint32_t total) {
     uint32_t eip = g_alloc_in_win32_call ? g_alloc_call_eip : 0u;
@@ -7839,6 +7840,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_alloc_call_api = NULL;
     g_alloc_in_win32_call = 0;
     memset(g_epoch_calls, 0, sizeof(g_epoch_calls));
+    g_slow_openal_logs = 0;
     g_map_view_count = 0;
     g_va_logs = 0;
     g_vf_logs = 0;
@@ -8227,8 +8229,26 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     remember_fault_win32(call_no, thunk_id, caller_ret);
 
     if (imp->is_openal) {
-        if (imp->openal_get_error) handled = win_ret_cdecl(c, (uint32_t)alGetError());
-        else handled = (int)win_openal_dispatch(c, imp->name);
+        if (imp->openal_get_error) {
+            handled = win_ret_cdecl(c, (uint32_t)alGetError());
+        } else {
+            /* 0.16.49: the phone log had 100 ms+ win32_us spikes with no API
+             * name behind them (AVAudioEngine connect/restart blocking inside
+             * an OpenAL call). Time the calls that can reach the backend and
+             * log the slow ones; alGet* polls stay untimed on the hot path. */
+            int timed = (strncmp(imp->name, "alGet", 5) != 0 &&
+                         strncmp(imp->name, "alcGet", 6) != 0);
+            double started_ms = timed ? now_ms() : 0.0;
+            handled = (int)win_openal_dispatch(c, imp->name);
+            if (timed) {
+                double elapsed_ms = now_ms() - started_ms;
+                if (elapsed_ms >= 5.0 && g_slow_openal_logs < 64) {
+                    g_slow_openal_logs++;
+                    log_append("[win32] slow OpenAL %s %.1f ms ret=0x%08X\n",
+                               imp->name, elapsed_ms, c->gpr[REG_EAX]);
+                }
+            }
+        }
     } else if (!imp->def) {
         g_missing_calls++;
         g_missing_total++;
