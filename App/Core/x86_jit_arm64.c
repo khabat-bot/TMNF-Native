@@ -1634,6 +1634,14 @@ static void em_fpu_fcmov(Ctx *x, int rm, uint32_t mask, int when_set) {
     bind_label(x, skip);
 }
 
+/* 0.16.53: the x87 constants below are emitted as their exact IEEE-754 bit
+ * patterns, matching the double literals in x86_fpu.h. */
+static uint64_t f64_bits(double v) {
+    uint64_t u = 0u;
+    __builtin_memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
 /* Translate one x87 instruction (op 0xD8..0xDF) exactly like exec_fpu() in
  * x86_fpu.h. Returns 1 when emitted, 0 to leave the instruction to the
  * interpreter, which ends the block before it. */
@@ -1716,6 +1724,12 @@ static int translate_x87(Ctx *x, uint8_t op) {
         if (reg == 4) {
             if (rm == 0) { em_fpu_get(x, 0, 0); EM(x, enc_fneg_d(0, 0)); em_fpu_put(x, 0, 0); return 1; }
             if (rm == 1) { em_fpu_get(x, 0, 0); EM(x, enc_fabs_d(0, 0)); em_fpu_put(x, 0, 0); return 1; }
+            if (rm == 4) { /* FTST: compare ST(0) with +0.0 */
+                em_fpu_get(x, 0, 0);
+                EM(x, enc_fmov_d_x(1, 31));
+                em_fpu_set_cc(x, 0, 1);
+                return 1;
+            }
             return 0;
         }
         if (reg == 5) {
@@ -1724,17 +1738,45 @@ static int translate_x87(Ctx *x, uint8_t op) {
                 EM(x, enc_fmov_d_x(0, 9));
             } else if (rm == 6) {
                 EM(x, enc_fmov_d_x(0, 31));             /* FLDZ */
+            } else if (rm == 1) { /* FLDL2T */
+                em_const64(x, 9, f64_bits(3.32192809488736234787));
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 2) { /* FLDL2E */
+                em_const64(x, 9, f64_bits(1.44269504088896340736));
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 3) { /* FLDPI */
+                em_const64(x, 9, f64_bits(3.14159265358979323846));
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 4) { /* FLDLG2 */
+                em_const64(x, 9, f64_bits(0.30102999566398119521));
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 5) { /* FLDLN2 */
+                em_const64(x, 9, f64_bits(0.69314718055994530942));
+                EM(x, enc_fmov_d_x(0, 9));
             } else {
                 return 0;
             }
             em_fpu_push(x, 0);
             return 1;
         }
-        if (reg == 7 && rm == 2) { /* FSQRT */
-            em_fpu_get(x, 0, 0);
-            EM(x, enc_fsqrt_d(0, 0));
-            em_fpu_put(x, 0, 0);
-            return 1;
+        if (reg == 6) {
+            if (rm == 6) { em_fpu_top_add(x, -1); return 1; } /* FDECSTP */
+            if (rm == 7) { em_fpu_top_add(x, 1); return 1; }  /* FINCSTP */
+            return 0;
+        }
+        if (reg == 7) {
+            if (rm == 2) { /* FSQRT */
+                em_fpu_get(x, 0, 0);
+                EM(x, enc_fsqrt_d(0, 0));
+                em_fpu_put(x, 0, 0);
+                return 1;
+            }
+            if (rm == 4) { /* FRNDINT */
+                em_fpu_get(x, 0, 0);
+                em_fpu_round(x, 0);
+                em_fpu_put(x, 0, 0);
+                return 1;
+            }
         }
         return 0;
     }

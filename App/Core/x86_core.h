@@ -119,4 +119,10 @@ int x86_jit_div_step(CpuState *c, uint8_t op, int op16, uint32_t seg);
 #define X86_INTERP_OP_PROFILE_SIZE 512u
 void x86_interp_op_profile_snapshot(uint64_t *out);
 
+/* 0.16.53: ComputeMipMapLevel fast HLE counters (calls, ran, declined by
+ * weights, 16-bit format, bounds, other), for the frame log. */
+void x86_hle_mipmap_stats(uint32_t out[6]);
+/* 0.16.53: 0xD9 x87 forms the interpreter ran, indexed by ModRM byte. */
+void x86_x87_d9_profile_snapshot(uint32_t *out);
+
 #endif

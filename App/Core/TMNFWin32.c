@@ -176,6 +176,9 @@ typedef struct {
     WinHeapFreeBlock *blocks;
     int count;
     int cap;
+    /* 0.16.53: upper bound on the largest block in this class, so a request
+     * larger than the class can skip it without scanning its list. */
+    uint32_t max_total;
 } WinHeapClass;
 static WinHeapClass g_heap_free_cls[WIN32_HEAP_CLASSES];
 static int heap_free_class_of(uint32_t total) {
@@ -308,6 +311,17 @@ int tmnf_win32_heap_report(char *out, size_t cap) {
     int n = snprintf(out, cap, "calls=%s allocs=[%s]",
                      calls[0] ? calls : "none", sites);
     return n < 0 ? 0 : n;
+}
+/* 0.16.53: the Win32 calls of the last 60-frame window for the frame log, so
+ * a loading log shows which API the game hammers (HeapAlloc/HeapFree or the
+ * file calls) even when no frame is long enough for a "frame running long"
+ * report. Clears the per-import counters. */
+int tmnf_win32_calls_report(char *out, size_t cap, int max_calls) {
+    if (!out || cap == 0u) return 0;
+    out[0] = '\0';
+    epoch_calls_report(out, cap, max_calls);
+    memset(g_epoch_calls, 0, sizeof(g_epoch_calls));
+    return (int)strlen(out);
 }
 /* 0.16.17: heap blocks are zeroed on every allocation, even without
  * HEAP_ZERO_MEMORY. The old bump arena always handed out zeroed memory (guest
@@ -735,17 +749,27 @@ static uint64_t filetime_now(void) {
 }
 
 static void write_system_time(uint32_t p) {
+    /* 0.16.53: the map loader called GetLocalTime and FileTimeToSystemTime
+     * hundreds of times a second; cache the broken-down time for the current
+     * second instead of calling time() and gmtime_r() on every call. */
+    static time_t cached_t = 0;
+    static int cached_ok = 0;
+    static struct tm cached_tm;
     time_t t = time(NULL);
-    struct tm tmv;
-    gmtime_r(&t, &tmv);
+    if (!cached_ok || t != cached_t) {
+        if (gmtime_r(&t, &cached_tm) == NULL) return;
+        cached_t = t;
+        cached_ok = 1;
+    }
+    const struct tm *tmv = &cached_tm;
     if (!gw_valid(p, 16u)) return;
-    gw16(p + 0u, (uint16_t)(tmv.tm_year + 1900));
-    gw16(p + 2u, (uint16_t)(tmv.tm_mon + 1));
-    gw16(p + 4u, (uint16_t)tmv.tm_wday);
-    gw16(p + 6u, (uint16_t)tmv.tm_mday);
-    gw16(p + 8u, (uint16_t)tmv.tm_hour);
-    gw16(p + 10u, (uint16_t)tmv.tm_min);
-    gw16(p + 12u, (uint16_t)tmv.tm_sec);
+    gw16(p + 0u, (uint16_t)(tmv->tm_year + 1900));
+    gw16(p + 2u, (uint16_t)(tmv->tm_mon + 1));
+    gw16(p + 4u, (uint16_t)tmv->tm_wday);
+    gw16(p + 6u, (uint16_t)tmv->tm_mday);
+    gw16(p + 8u, (uint16_t)tmv->tm_hour);
+    gw16(p + 10u, (uint16_t)tmv->tm_min);
+    gw16(p + 12u, (uint16_t)tmv->tm_sec);
     gw16(p + 14u, 0u);
 }
 
@@ -813,7 +837,10 @@ static int win_global_memory_status_ex(CpuState *c) {
 }
 
 static void heap_freelist_reset(void) {
-    for (int c = 0; c < WIN32_HEAP_CLASSES; c++) g_heap_free_cls[c].count = 0;
+    for (int c = 0; c < WIN32_HEAP_CLASSES; c++) {
+        g_heap_free_cls[c].count = 0;
+        g_heap_free_cls[c].max_total = 0u;
+    }
 }
 
 static int heap_free_grow(WinHeapClass *cl) {
@@ -833,6 +860,7 @@ static int heap_free_add(uint32_t addr, uint32_t total) {
     cl->blocks[cl->count].addr = addr;
     cl->blocks[cl->count].total = total;
     cl->count++;
+    if (total > cl->max_total) cl->max_total = total;
     return 1;
 }
 
@@ -909,17 +937,21 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
     uint32_t block_total = 16u + total;
     if (block_total < total) return 0u;
     int best_cls = -1, best = -1;
-    uint32_t best_total = 0u;
     for (int c = heap_free_class_of(block_total); c < WIN32_HEAP_CLASSES && best < 0; c++) {
         WinHeapClass *cl = &g_heap_free_cls[c];
+        if (cl->count <= 0) { cl->max_total = 0u; continue; }
+        if (cl->max_total < block_total) continue;
+        uint32_t seen_max = 0u;
         for (int i = 0; i < cl->count; i++) {
-            if (cl->blocks[i].total < block_total) continue;
-            if (best < 0 || cl->blocks[i].total < best_total) {
+            uint32_t t = cl->blocks[i].total;
+            if (t > seen_max) seen_max = t;
+            if (t >= block_total) {
                 best = i;
                 best_cls = c;
-                best_total = cl->blocks[i].total;
+                break;
             }
         }
+        if (best < 0) cl->max_total = seen_max;
     }
     uint32_t hdr = 0u;
     if (best >= 0) {
@@ -939,6 +971,7 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
                 rc->blocks[rc->count].addr = rem_hdr;
                 rc->blocks[rc->count].total = rem;
                 rc->count++;
+                if (rem > rc->max_total) rc->max_total = rem;
                 hdr = base;
             }
         } else {
@@ -1943,10 +1976,37 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
     rel[used] = '\0';
 }
 
-static void fs_ci_lookup(const char *dir, const char *want, char *out, size_t out_cap) {
-    if (!out || out_cap == 0u) return;
-    snprintf(out, out_cap, "%s", want ? want : "");
-    if (!dir || !want || !*want) return;
+/* 0.16.53: the 0.16.52 map-load log showed the game making thousands of Win32
+ * file calls per second (CreateFileW, GetFileAttributesW, FindFirstFileW,
+ * GetFileTime) while every lookup walked the path component by component and
+ * opened and read each directory on the phone's filesystem with opendir and
+ * readdir. fs_resolve_host now tries the exact path with one stat() first
+ * (the usual case for files the game enumerated itself) and only falls back
+ * to a cached directory listing when a component's case does not match. The
+ * game folders do not change while a map loads; the cache is cleared whenever
+ * a file or directory is created, deleted or renamed. */
+#define FS_DIRCACHE_MAX 24
+#define FS_DIRCACHE_MAX_NAMES 4096
+#define FS_DIRCACHE_NAME_LEN 72
+typedef struct {
+    uint8_t used;
+    int count;          /* -1: listing was too large to cache (scan live) */
+    int off;
+    uint32_t age;
+    char path[512];
+} FsDirCacheEntry;
+static FsDirCacheEntry g_fs_dir_cache[FS_DIRCACHE_MAX];
+static char g_fs_dir_names[FS_DIRCACHE_MAX_NAMES][FS_DIRCACHE_NAME_LEN];
+static int g_fs_dir_names_used = 0;
+static uint32_t g_fs_dir_cache_age = 0u;
+
+static void fs_dir_cache_clear(void) {
+    for (int i = 0; i < FS_DIRCACHE_MAX; i++) g_fs_dir_cache[i].used = 0;
+    g_fs_dir_names_used = 0;
+    g_fs_dir_cache_age = 0u;
+}
+
+static void fs_ci_lookup_scan(const char *dir, const char *want, char *out, size_t out_cap) {
     DIR *d = opendir(dir);
     if (!d) return;
     char exact[300];
@@ -1967,6 +2027,63 @@ static void fs_ci_lookup(const char *dir, const char *want, char *out, size_t ou
     closedir(d);
     if (exact[0]) snprintf(out, out_cap, "%s", exact);
     else if (fuzzy[0]) snprintf(out, out_cap, "%s", fuzzy);
+}
+
+static int fs_dir_cache_slot(const char *dir) {
+    int free_slot = -1;
+    for (int i = 0; i < FS_DIRCACHE_MAX; i++) {
+        FsDirCacheEntry *e = &g_fs_dir_cache[i];
+        if (e->used) {
+            if (strcmp(e->path, dir) == 0) { e->age = ++g_fs_dir_cache_age; return i; }
+        } else if (free_slot < 0) {
+            free_slot = i;
+        }
+    }
+    if (free_slot < 0) {
+        int oldest = 0;
+        for (int i = 1; i < FS_DIRCACHE_MAX; i++)
+            if (g_fs_dir_cache[i].age < g_fs_dir_cache[oldest].age) oldest = i;
+        free_slot = oldest;
+    }
+    if (g_fs_dir_names_used + 128 > FS_DIRCACHE_MAX_NAMES) fs_dir_cache_clear();
+    FsDirCacheEntry *e = &g_fs_dir_cache[free_slot];
+    e->used = 1;
+    e->count = 0;
+    e->off = g_fs_dir_names_used;
+    e->age = ++g_fs_dir_cache_age;
+    snprintf(e->path, sizeof(e->path), "%s", dir);
+    DIR *d = opendir(dir);
+    if (!d) return free_slot; /* missing directory: empty listing */
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        size_t len = strlen(de->d_name);
+        if (len >= FS_DIRCACHE_NAME_LEN || g_fs_dir_names_used >= FS_DIRCACHE_MAX_NAMES) {
+            e->count = -1; /* partial listing: lookups scan live instead */
+            break;
+        }
+        memcpy(g_fs_dir_names[g_fs_dir_names_used], de->d_name, len + 1u);
+        g_fs_dir_names_used++;
+        e->count++;
+    }
+    closedir(d);
+    return free_slot;
+}
+
+static void fs_ci_lookup(const char *dir, const char *want, char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return;
+    snprintf(out, out_cap, "%s", want ? want : "");
+    if (!dir || !want || !*want) return;
+    int slot = fs_dir_cache_slot(dir);
+    FsDirCacheEntry *e = &g_fs_dir_cache[slot];
+    if (e->count < 0) { fs_ci_lookup_scan(dir, want, out, out_cap); return; }
+    const char *fuzzy = NULL;
+    for (int i = 0; i < e->count; i++) {
+        const char *n = g_fs_dir_names[e->off + i];
+        if (strcmp(n, want) == 0) { snprintf(out, out_cap, "%s", n); return; }
+        if (!fuzzy && strcasecmp(n, want) == 0) fuzzy = n;
+    }
+    if (fuzzy) snprintf(out, out_cap, "%s", fuzzy);
 }
 
 /* Existing unpacked game files (GameData/Packs/Skins/Videos and root files)
@@ -2000,6 +2117,18 @@ static int fs_resolve_host(const char *winpath, char *host, size_t host_cap,
     host[root_len] = '\0';
     size_t used = root_len;
     if (!rel[0]) return 1;
+    /* 0.16.53: exact-case fast path: one stat() resolves the common case
+     * without the per-component directory scans below. */
+    {
+        size_t rel_len = strlen(rel);
+        if (root_len + 1u + rel_len < host_cap) {
+            host[root_len] = '/';
+            memcpy(host + root_len + 1u, rel, rel_len + 1u);
+            struct stat st;
+            if (stat(host, &st) == 0) return 1;
+            host[root_len] = '\0';
+        }
+    }
     const char *p = rel;
     while (*p) {
         const char *slash = strchr(p, '/');
@@ -2018,7 +2147,9 @@ static int fs_resolve_host(const char *winpath, char *host, size_t host_cap,
             snprintf(host + used + 1u, host_cap - used - 1u, "%s", use);
             struct stat st;
             int exists = (stat(host, &st) == 0);
-            if (!exists && !last && create_dirs) mkdir(host, 0755);
+            if (!exists && !last && create_dirs) {
+                if (mkdir(host, 0755) == 0) fs_dir_cache_clear();
+            }
             used = strlen(host);
         }
         if (!slash) break;
@@ -2282,7 +2413,7 @@ static int win_create_directory_w(CpuState *c) {
     if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 1)) { g_last_error = 3u; return win_ret(c, 2u, 0u); }
     struct stat st;
     if (stat(path, &st) == 0) return win_ret(c, 2u, S_ISDIR(st.st_mode) ? 1u : 0u);
-    if (mkdir(path, 0755) == 0) return win_ret(c, 2u, 1u);
+    if (mkdir(path, 0755) == 0) { fs_dir_cache_clear(); return win_ret(c, 2u, 1u); }
     g_last_error = (errno == EEXIST) ? 183u : 5u;
     return win_ret(c, 2u, 0u);
 }
@@ -2294,6 +2425,7 @@ static int win_delete_file_w(CpuState *c) {
     if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
     if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
     if (remove(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    fs_dir_cache_clear();
     return win_ret(c, 1u, 1u);
 }
 static int win_delete_file_a(CpuState *c) {
@@ -2304,6 +2436,7 @@ static int win_delete_file_a(CpuState *c) {
     if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
     if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
     if (remove(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    fs_dir_cache_clear();
     return win_ret(c, 1u, 1u);
 }
 static int win_get_file_time(CpuState *c) {
@@ -3127,6 +3260,7 @@ static int win_remove_directory_common(CpuState *c, int wide) {
     if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
     if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
     if (rmdir(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    fs_dir_cache_clear();
     return win_ret(c, 1u, 1u);
 }
 static int win_remove_directory_w(CpuState *c) { return win_remove_directory_common(c, 1); }
@@ -3137,7 +3271,7 @@ static int win_create_directory_a(CpuState *c) {
     if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 1)) { g_last_error = 3u; return win_ret(c, 2u, 0u); }
     struct stat st;
     if (stat(path, &st) == 0) return win_ret(c, 2u, S_ISDIR(st.st_mode) ? 1u : 0u);
-    if (mkdir(path, 0755) == 0) return win_ret(c, 2u, 1u);
+    if (mkdir(path, 0755) == 0) { fs_dir_cache_clear(); return win_ret(c, 2u, 1u); }
     g_last_error = (errno == EEXIST) ? 183u : 5u;
     return win_ret(c, 2u, 0u);
 }
@@ -3162,6 +3296,7 @@ static int win_copy_file_w(CpuState *c) {
     char buf[8192]; size_t n;
     while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
     fclose(in); fclose(out);
+    fs_dir_cache_clear();
     return win_ret(c, 3u, 1u);
 }
 static int win_move_file_common(CpuState *c, int ex) {
@@ -3184,6 +3319,7 @@ static int win_move_file_common(CpuState *c, int ex) {
     }
     int ok = (rename(src, dst) == 0);
     if (!ok) g_last_error = 2u;
+    if (ok) fs_dir_cache_clear();
     return win_ret(c, nargs, ok ? 1u : 0u);
 }
 static int win_move_file_w(CpuState *c) { return win_move_file_common(c, 0); }
@@ -7825,6 +7961,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_fault_call_count = 0; g_fault_call_next = 0;
     g_last_error = 0;
     g_last_read_image[0] = '\0';
+    fs_dir_cache_clear();
     memset(g_tls_used, 0, sizeof(g_tls_used));
     memset(g_tls, 0, sizeof(g_tls));
     memset(g_fls_used, 0, sizeof(g_fls_used));

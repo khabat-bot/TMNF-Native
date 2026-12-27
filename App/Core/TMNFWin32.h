@@ -55,6 +55,9 @@ uint32_t tmnf_win32_heap_available(void);
  * a phone log shows what a long frame runs and what holds the heap. Clears the
  * window. Returns the length written to out. */
 int tmnf_win32_heap_report(char *out, size_t cap);
+/* 0.16.53: top Win32 imports called since the last report (counts per import),
+ * for the 60-frame frame-log profile line. Clears the per-import counters. */
+int tmnf_win32_calls_report(char *out, size_t cap, int max_calls);
 /* Guest heap cursor, for self-tests that swap in their own guest memory.
  * rewind(0) starts at WIN32_HEAP_START; a saved mark restores the cursor. */
 uint32_t tmnf_win32_heap_mark(void);

@@ -143,6 +143,87 @@ static void frame_samples_top3(FrameLogSlowest *s) {
     }
 }
 
+/* 0.16.53: eip samples over a whole 60-frame log window (one per 100k
+ * instruction batch), separate from the single slowest frame's table above.
+ * The 0.16.52 log showed map loading burning billions of guest instructions
+ * in frames that were each too short to report "frame running long"; this
+ * table names the eips that dominate any busy window in the 60-frame log. */
+static FrameSampleSlot g_prof_samples[FRAME_SAMPLE_SETS * 2u];
+
+static void prof_samples_reset(void) {
+    memset(g_prof_samples, 0, sizeof(g_prof_samples));
+}
+
+static void prof_sample_eip(uint32_t eip) {
+    if (eip == 0u) return;
+    uint32_t set = ((eip >> 2) * 2654435761u) >> 25;
+    FrameSampleSlot *a = &g_prof_samples[(set & (FRAME_SAMPLE_SETS - 1u)) * 2u];
+    FrameSampleSlot *b = a + 1u;
+    if (a->eip == eip) {
+        if (a->count != 0xFFFFFFFFu) a->count++;
+        return;
+    }
+    if (b->eip == eip) {
+        if (b->count != 0xFFFFFFFFu) b->count++;
+        return;
+    }
+    if (a->count == 0u) { a->eip = eip; a->count = 1u; return; }
+    if (b->count == 0u) { b->eip = eip; b->count = 1u; return; }
+    FrameSampleSlot *victim = (a->count <= b->count) ? a : b;
+    victim->eip = eip;
+    victim->count = 1u;
+}
+
+static void prof_samples_report(char *out, size_t cap, int max_n) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    size_t used = 0u;
+    for (int k = 0; k < max_n; k++) {
+        int best = -1;
+        for (unsigned i = 0; i < FRAME_SAMPLE_SETS * 2u; i++) {
+            if (g_prof_samples[i].count == 0u) continue;
+            if (best < 0 || g_prof_samples[i].count > g_prof_samples[best].count) best = (int)i;
+        }
+        if (best < 0) break;
+        int n = snprintf(out + used, used < cap ? cap - used : 0u, "%s0x%08X:%u",
+                         k ? "," : "", g_prof_samples[best].eip, g_prof_samples[best].count);
+        if (n < 0) break;
+        used += (size_t)n;
+        g_prof_samples[best].count = 0u;
+        if (used + 1u >= cap) break;
+    }
+    if (used == 0u) snprintf(out, cap, "none");
+}
+
+static uint32_t g_frame_log_d9_forms[256];
+
+static void frame_log_d9_forms(char *out, size_t cap, int max_n) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    uint32_t cur[256], delta[256];
+    x86_x87_d9_profile_snapshot(cur);
+    for (int i = 0; i < 256; i++) {
+        delta[i] = cur[i] - g_frame_log_d9_forms[i];
+        g_frame_log_d9_forms[i] = cur[i];
+    }
+    size_t used = 0u;
+    for (int k = 0; k < max_n; k++) {
+        int best = -1;
+        uint32_t bestv = 0u;
+        for (int i = 0; i < 256; i++) {
+            if (delta[i] > bestv) { bestv = delta[i]; best = i; }
+        }
+        if (best < 0) break;
+        int n = snprintf(out + used, used < cap ? cap - used : 0u, "%s0x%02X:%u",
+                         k ? "," : "", (unsigned)best, (unsigned)bestv);
+        if (n < 0) break;
+        used += (size_t)n;
+        delta[best] = 0u;
+        if (used + 1u >= cap) break;
+    }
+    if (used == 0u) snprintf(out, cap, "none");
+}
+
 /* 0.16.45: per-60-frame performance counters for the frame log. */
 static uint64_t g_guest_us_total = 0u;
 static uint64_t g_thunk_us_total = 0u;
@@ -215,12 +296,15 @@ static void frame_log_profile_reset(const CpuState *c) {
                         &g_audio_diag_connects, &g_audio_diag_restarts);
     memset(&g_frame_max_sample, 0, sizeof(g_frame_max_sample));
     frame_samples_reset();
+    prof_samples_reset();
     x86_interp_op_profile_snapshot(g_frame_log_interp_ops);
+    x86_x87_d9_profile_snapshot(g_frame_log_d9_forms);
 }
 
 static void frame_runner_reset_state(void);
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c);
 static void frame_report_reset(const CpuState *c);
+static void prof_samples_reset(void);
 
 void tmnf_core_request_frame_stop(void) { g_frame_stop_requested = 1; }
 void tmnf_core_clear_frame_stop(void) { g_frame_stop_requested = 0; }
@@ -1474,6 +1558,24 @@ static void frame_log_on_present(void) {
                        unsup[0] ? unsup : "none",
                        interp);
 
+    char prof[192];
+    prof_samples_report(prof, sizeof(prof), 6);
+    prof_samples_reset();
+    char pcall[160];
+    pcall[0] = '\0';
+    tmnf_win32_calls_report(pcall, sizeof(pcall), 4);
+    char d9forms[96];
+    frame_log_d9_forms(d9forms, sizeof(d9forms), 4);
+    startup_log_append("[game] frame %llu profile: insns=%llu jit_pct=%u top_eips=%s top_calls=%s top_d9=%s\n",
+                       (unsigned long long)g_frame_frames, (unsigned long long)insns, jit_pct,
+                       prof, pcall[0] ? pcall : "none", d9forms);
+    if (g_frame_frames <= 300u) {
+        uint32_t ms[6];
+        x86_hle_mipmap_stats(ms);
+        startup_log_append("[game] hle mipmap: calls=%u ran=%u declined=(weights=%u fmt16=%u bounds=%u other=%u)\n",
+                           ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
+    }
+
     if (g_frame_max_sample.frame_us > 0u &&
         (g_frame_max_sample.frame_us > avg_us + avg_us / 2u ||
          g_frame_max_sample.frame_us > 40000u)) {
@@ -1593,6 +1695,7 @@ static int game_frame_step_inner(uint32_t max_instructions) {
              * time sample now that handled thunks no longer yield; sampling
              * after Present or another stop picked thunk return sites. */
             frame_sample_eip(c->eip);
+            prof_sample_eip(c->eip);
             c->stop_reason = STOP_LIMIT;
             continue;
         }

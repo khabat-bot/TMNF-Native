@@ -717,13 +717,19 @@ static inline uint32_t hle_mm_tail_byte(CpuState *c, float val) {
     return eax;
 }
 
+/* 0.16.53: counters for the frame log: calls, ran, declined by invalid
+ * weights, declined by the 16-bit format, declined by a bad pointer/size and
+ * declined for another reason. */
+static uint32_t g_hle_mm_stats[6];
+
 static void hle_plug_mipmap_level(CpuState *c) {
     uint8_t *gb = g_tmnf_guest_base;
     uint32_t mem_limit = c->mem_limit;
-    if (!gb) return;
+    g_hle_mm_stats[0]++;
+    if (!gb) { g_hle_mm_stats[5]++; return; }
 #define MM_OK(a, n) ((uint64_t)(a) >= 0x1000ull && (uint64_t)(a) + (uint64_t)(n) <= (uint64_t)mem_limit)
     uint32_t esp = c->gpr[REG_ESP];
-    if (!MM_OK(esp, 20u)) return;
+    if (!MM_OK(esp, 20u)) { g_hle_mm_stats[5]++; return; }
     uint32_t ret_eip = hle_mm_u32(gb, esp);
     uint32_t level   = hle_mm_u32(gb, esp + 4u);
     uint32_t dst     = hle_mm_u32(gb, esp + 8u);
@@ -731,26 +737,41 @@ static void hle_plug_mipmap_level(CpuState *c) {
     uint32_t this_ptr = c->gpr[REG_ECX];
     uint32_t delta = g_tmnf_image_base - 0x00400000u;
     uint32_t weights_va = 0x00d6e5f8u + delta;
-    uint32_t init_flag_va = 0x00d1163cu + delta;
     uint32_t d127_va = 0x00b55d48u + delta;
     uint32_t d255_va = 0x00b55d50u + delta;
     uint32_t f1e10_va = 0x00d10dd4u + delta;
     uint32_t f2p32_va = 0x00c418d0u + delta;
-    if (!MM_OK(weights_va, 64u) || !MM_OK(init_flag_va, 4u) || !MM_OK(d127_va, 16u) ||
-        !MM_OK(f1e10_va, 4u) || !MM_OK(f2p32_va, 4u)) return;
-    if (hle_mm_u32(gb, init_flag_va) != 0u) return; /* weight table not built yet */
-    if (!MM_OK(this_ptr, 0x74u)) return;
+    if (!MM_OK(weights_va, 64u) || !MM_OK(d127_va, 16u) ||
+        !MM_OK(f1e10_va, 4u) || !MM_OK(f2p32_va, 4u)) { g_hle_mm_stats[4]++; return; }
+    /* 0.16.53: the 0.16.52 phone log still ran the mipmap loop in guest code
+     * (frame 60 slowest frame: 551M instructions hot at 0x8432xx), so the old
+     * gate on the init flag at 0xd1163c was rejecting calls in the game. Test
+     * the weight table itself instead: the 4x4 Gaussian weights are finite,
+     * of moderate size and normalised (the sum is about 1). While the table
+     * is still zero the original function builds it; once it is filled the
+     * fast path runs. */
+    {
+        double wsum = 0.0;
+        int wok = 1;
+        for (int wi = 0; wi < 16; wi++) {
+            float w = hle_mm_f32(gb, weights_va + (uint32_t)wi * 4u);
+            if (!(w == w) || w < -8.0f || w > 16.0f) { wok = 0; break; }
+            wsum += (double)w;
+        }
+        if (!wok || wsum < 0.25 || wsum > 4.0) { g_hle_mm_stats[2]++; return; }
+    }
+    if (!MM_OK(this_ptr, 0x74u)) { g_hle_mm_stats[4]++; return; }
     uint32_t img = hle_mm_u32(gb, this_ptr + 0x48u);
-    if (!MM_OK(img, 0x28u)) return;
+    if (!MM_OK(img, 0x28u)) { g_hle_mm_stats[4]++; return; }
     uint32_t img_w = hle_mm_u32(gb, img + 0x18u);
     uint32_t img_h = hle_mm_u32(gb, img + 0x1cu);
     uint32_t fmtword = hle_mm_u32(gb, img + 0x24u);
     uint32_t fmtcode = (fmtword >> 5) & 0xfu;
     uint32_t bpp = (fmtword >> 2) & 7u;
-    if (fmtcode == 6u) return; /* 16-bit pixel path not translated */
-    if (bpp == 0u || bpp > 7u) return;
+    if (fmtcode == 6u) { g_hle_mm_stats[3]++; return; } /* 16-bit pixel path not translated */
+    if (bpp == 0u || bpp > 7u) { g_hle_mm_stats[4]++; return; }
     uint32_t maxdim = (img_w >= img_h) ? img_w : img_h;
-    if (maxdim == 0u) return;
+    if (maxdim == 0u) { g_hle_mm_stats[4]++; return; }
     uint32_t levels = 32u - (uint32_t)__builtin_clz(maxdim); /* bsr(max)+1 */
     uint32_t sh = (level - 1u) & 31u;
     uint32_t src_w = img_w >> sh;
@@ -771,7 +792,7 @@ static void hle_plug_mipmap_level(CpuState *c) {
     uint64_t src_pad = (uint64_t)stride * 2u + 0x1000u;
     if (!MM_OK(dst, dst_bytes + 4u) ||
         (uint64_t)src < 0x1000ull + src_pad ||
-        (uint64_t)src + src_bytes + src_pad > (uint64_t)mem_limit) return;
+        (uint64_t)src + src_bytes + src_pad > (uint64_t)mem_limit) { g_hle_mm_stats[4]++; return; }
     uint32_t flags4c = hle_mm_u32(gb, this_ptr + 0x4cu);
     uint32_t flags50 = hle_mm_u32(gb, this_ptr + 0x50u);
     float f_this58 = hle_mm_f32(gb, this_ptr + 0x58u);
@@ -789,7 +810,7 @@ static void hle_plug_mipmap_level(CpuState *c) {
         uint32_t tbl_data = hle_mm_u32(gb, this_ptr + 0x60u);
         uint32_t idx = level;
         if (idx > tbl_count - 1u) idx = tbl_count - 1u;
-        if (!MM_OK(tbl_data, (uint64_t)idx * 4u + 4u)) return;
+        if (!MM_OK(tbl_data, (uint64_t)idx * 4u + 4u)) { g_hle_mm_stats[4]++; return; }
         f_slot = hle_mm_f32(gb, tbl_data + idx * 4u);
     } else {
         double a = hle_mm_fild_u32(levels - level - 1u);
@@ -1055,6 +1076,7 @@ static void hle_plug_mipmap_level(CpuState *c) {
     c->gpr[REG_EAX] = dp_off - dst;
     c->gpr[REG_ESP] = esp + 16u;
     c->eip = ret_eip;
+    g_hle_mm_stats[1]++;
 #undef MM_OK
 }
 

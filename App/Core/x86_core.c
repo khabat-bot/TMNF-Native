@@ -409,6 +409,20 @@ void x86_exec_hle(CpuState *c, uint8_t id) {
     exec_hle_op(c, id);
 }
 
+void x86_hle_mipmap_stats(uint32_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_hle_mm_stats[i];
+}
+
+/* 0.16.53: which 0xD9 (x87) forms the interpreter still runs because the JIT
+ * does not translate them, indexed by the ModRM byte. The frame log reports
+ * the top ones so the next log shows which x87 form to add to the JIT. */
+static uint32_t g_x87_d9_forms[256];
+void x86_x87_d9_profile_snapshot(uint32_t *out) {
+    if (!out) return;
+    __builtin_memcpy(out, g_x87_d9_forms, sizeof(g_x87_d9_forms));
+}
+
 int x86_jit_sse_step(CpuState *c, uint32_t op2, int prefix_simd, uint32_t seg) {
     if (!c || op2 > 0xFFu) return 0;
     uint32_t seg_base = seg == 1u ? c->fs_base : (seg == 2u ? c->gs_base : 0u);
@@ -1208,6 +1222,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
 
         /* x87 FPU */
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+            if (op == 0xD9 && g_tmnf_guest_base && c->eip < c->mem_limit)
+                g_x87_d9_forms[g_tmnf_guest_base[c->eip]]++;
             if (!exec_fpu(c, op, seg_base)) {
                 c->eip = start_eip; c->unimpl_eip = start_eip; c->unimpl_opcode = op;
                 c->stop_reason = STOP_UNIMPL; return STOP_UNIMPL;
