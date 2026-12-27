@@ -365,6 +365,7 @@ typedef struct {
 static SceneShaderPipeCacheEntry g_shader_pipe_cache[SCENE_SHADER_PIPE_CACHE_SIZE];
 static uint32_t g_shader_pipe_cache_next = 0u;
 
+#define SCENE_TARGET_SLOTS 4u
 static id<MTLBuffer> g_scene_frame_vb[SCENE_TARGET_SLOTS];
 static size_t g_scene_frame_vb_cap[SCENE_TARGET_SLOTS];
 static id<MTLCommandBuffer> g_scene_frame_cmd[SCENE_TARGET_SLOTS];
@@ -407,7 +408,6 @@ typedef struct {
 } SceneSamplerEntry;
 static SceneSamplerEntry g_sampler_cache[SCENE_SAMPLER_SLOTS];
 
-#define SCENE_TARGET_SLOTS 4u
 typedef struct {
     uint32_t w, h;
     void *color;
