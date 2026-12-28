@@ -6,16 +6,19 @@ notes live in [docs/agents/](docs/agents/).
 
 ## What this repo is
 
-- Native iOS port of TrackMania Nations Forever 2.11.26 (`TmForever.exe`).
-  iOS 16.4+, iPhone, no web view. SwiftUI shell, C/Objective-C core, Metal
+- Native iOS emulator app that runs the original Windows game, `TmForever.exe`
+  (TrackMania Nations Forever 2.11.26), on the iPhone. It uses a 32-bit x86
+  interpreter and an arm64 JIT, and its own C code for the Windows, DirectX 9
+  and audio calls. iOS 16.4+, iPhone. SwiftUI shell, C/Objective-C core, Metal
   renderer, AVAudioEngine audio.
-- Built on the browser port [tmnf-wasm](https://github.com/rstreefland/tmnf-wasm)
-  by **rstreefland** (Rhys Streefland). `vendor/tmnf-wasm/` is a source-only
+- The x86 core, the x86 translator and the Windows side come from the browser
+  version [tmnf-wasm](https://github.com/rstreefland/tmnf-wasm) by
+  **rstreefland** (Rhys Streefland). `vendor/tmnf-wasm/` is a source-only
   reference copy (see `vendor/tmnf-wasm/UPSTREAM.md`); it is not built into the
   app. Keep the credit to rstreefland in the human docs.
 - Never commit game files, `TmForever.exe`, installers, Steam content,
   passwords or tokens. The user imports their own game files at runtime; they
-  stay in app-private storage with no Files-app/VFS exposure.
+  stay in the app's private storage.
 - Current version: **0.16.43** (build 73). It is set in `project.yml`
   (`MARKETING_VERSION`, `CURRENT_PROJECT_VERSION`, and the Info.plist
   properties `CFBundleShortVersionString` / `CFBundleVersion`) and checked in
@@ -25,8 +28,8 @@ notes live in [docs/agents/](docs/agents/).
 
 | Page | Content |
 | --- | --- |
-| [docs/agents/architecture.md](docs/agents/architecture.md) | Original design decision doc: routes A/B/B-fed, Swift/workflow reuse from old `TMNF-iOS`, next slices. |
-| [docs/agents/status-history.md](docs/agents/status-history.md) | Round-by-round fix/feature history (steps 15.0 to 16.43), moved from README.md. |
+| [docs/agents/architecture.md](docs/agents/architecture.md) | Current design: x86 interpreter and arm64 JIT, Windows/DirectX 9/audio layers, components, reference mapping. |
+| [docs/agents/status-history.md](docs/agents/status-history.md) | Round-by-round fix and feature history (steps 15.0 to 16.43). |
 | [docs/agents/core.md](docs/agents/core.md) | x86 core, arm64 JIT, hook contract, stop-code/exit-code details, executable memory, JIT tests, debugging, host env vars, logs. |
 | [docs/agents/audio.md](docs/agents/audio.md) | OpenAL 1.1 on AVAudioEngine, limits, stubs, self test. |
 | [docs/agents/input.md](docs/agents/input.md) | On-screen controls, cursor mode, keyboard, `GameInputRouter` bridge. |

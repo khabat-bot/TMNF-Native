@@ -1,10 +1,10 @@
 # TMNF-Native
 
-TMNF-Native is a native iOS app that runs **TrackMania Nations Forever 2.11.26** on iPhone. It has no web view.
+TMNF-Native is a native iOS **emulator app**. It runs the original Windows game, `TmForever.exe` (**TrackMania Nations Forever 2.11.26**), on the iPhone. It uses a 32-bit x86 interpreter and an arm64 JIT, and its own C code for the Windows, DirectX 9 and audio calls.
 
-The emulator behind it is the browser port [tmnf-wasm](https://github.com/rstreefland/tmnf-wasm) by **rstreefland** (Rhys Streefland). He wrote the x86 core, the x86 translator and the Windows side. This repo moves that work from the browser into a native app. All credit for that work goes to him.
+The x86 core, the x86 translator and the Windows side come from [tmnf-wasm](https://github.com/rstreefland/tmnf-wasm) by **rstreefland** (Rhys Streefland), the browser version of the emulator. All credit for that work goes to him.
 
-The game itself is **not** in this repo. You must own TrackMania Nations Forever on Steam and import your own `TmForever.exe` or game files. No game files or Steam content are stored here.
+The game itself is **not** in this repo. You must own TrackMania Nations Forever on Steam and import your own `TmForever.exe` or game files. The repo does not include game files or Steam content.
 
 Version: **0.16.43** (build 73)
 
@@ -38,13 +38,13 @@ You need an iPhone with iOS 16.4 or newer, a free Apple ID, and your own game fi
 - Game menus and frames render through Metal, including translated D3D9 shaders.
 - On-screen touch controls, cursor mode (like a laptop touchpad), and an on-screen keyboard. The control layout, size, fade and position can be edited and are saved.
 - The game screen: Start/Stop, and a Menu with Edit controls, Frame rate, Game files, Steam, Log, Diagnostics and Sound. Frame rate cap and an optional FPS overlay are available.
-- Game files import (installer, `TmForever.exe`, or folder) into app-private storage. The Files app cannot see these files.
+- Game files import (installer, `TmForever.exe`, or folder) into the app's private storage.
 - The native arm64 JIT when the app is launched through StikDebug, with a slower interpreter fallback.
 - Audio is implemented (OpenAL on AVAudioEngine), with a 440 Hz sound test in the app.
 
 ## What is not done yet
 
-- **Online play is not supported.** The current network path is offline; network calls fail cleanly.
+- **Online play is not supported.** The game runs offline.
 - **Steam "playing" status is not connected yet.** A Steam sign-in sheet exists, but the game does not send playing status when it starts.
 - Only boot to the main menu, profile creation, and loading a challenge are reported in the docs. Full gameplay is not confirmed yet.
 - The app is not on the App Store. Only the unsigned IPA build is provided.

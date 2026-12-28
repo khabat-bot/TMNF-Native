@@ -1,6 +1,6 @@
 # Native audio layer (OpenAL 1.1 on AVAudioEngine)
 
-`App/Audio/` is a native OpenAL 1.1 implementation for the iOS port. The game's OpenAL calls (`TmForever.exe` imports `OpenAL32.dll` directly) go to the C entry points in `TMNFAudio.h`; PCM is played through `AVAudioEngine`.
+`App/Audio/` is the native OpenAL 1.1 implementation for TMNF-Native. The game's OpenAL calls (`TmForever.exe` imports `OpenAL32.dll` directly) go to the C entry points in `TMNFAudio.h`; PCM is played through `AVAudioEngine`.
 
 ## How the Win32 layer calls in
 
@@ -8,7 +8,7 @@
 - `alGetProcAddress`/`alcGetProcAddress` return NULL, so the game only uses the functions it imports statically (the list is the one in `TMNFAudio.h`).
 - `App/TMNFNative-Bridging-Header.h` includes `Audio/TMNFAudio.h`, so Swift code can call the `tmnf_audio_*` helpers.
 - Log lines: every audio line is kept in `tmnf_audio_last_log()` and, with `tmnf_audio_set_win32_log(1)` (the default), also passed to `tmnf_win32_log_line()`, so engine start/stop, source start/stop and errors appear in the existing app log panel.
-- Self test without the game: `tmnf_audio_self_test_run()` generates a 0.25 s 440 Hz tone, copies it into a buffer, plays it on a source and logs `Audio PASS: buffer=.. samples=.. format=.. rate=.. duration=.. engine=running|silent`. From Swift use `AudioSelfTestRunner.run()` in `AudioSelfTest.swift`; `AppTests/AudioSelfTestTests.swift` runs it in the simulator test step. To show the result in the UI, call `AudioSelfTestRunner.run()` from the app shell and show `summary` and `logLines` (not wired here because startup files belong to the input work).
+- Self test without the game: `tmnf_audio_self_test_run()` generates a 0.25 s 440 Hz tone, copies it into a buffer, plays it on a source and logs `Audio PASS: buffer=.. samples=.. format=.. rate=.. duration=.. engine=running|silent`. From Swift use `AudioSelfTestRunner.run()` in `AudioSelfTest.swift`; `AppTests/AudioSelfTestTests.swift` runs it in the simulator test step, and the game screen Sound button calls it.
 
 ## Behaviour
 

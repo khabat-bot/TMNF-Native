@@ -1,14 +1,14 @@
 # How TMNF-Native works
 
-TMNF-Native is a native iPhone app that runs TrackMania Nations Forever 2.11.26 (`TmForever.exe`). It has no web view and no browser runtime.
+TMNF-Native is a native iPhone **emulator app**. It runs the original Windows game, `TmForever.exe` (TrackMania Nations Forever 2.11.26), on the iPhone. It uses a 32-bit x86 interpreter and an arm64 JIT, and its own C code for the Windows, DirectX 9 and audio calls.
 
 ## The pieces
 
-- **x86 emulator.** The game is a 32-bit Windows program, so the app runs it through an x86 emulator. That work comes from [tmnf-wasm](https://github.com/rstreefland/tmnf-wasm) by **rstreefland** (Rhys Streefland). Credit for the x86 core, the x86 translator and the Windows side goes to him.
-- **Interpreter and JIT.** The app starts with a C interpreter that runs the Windows program on the iPhone. Hot blocks can run as native ARM64 code through a JIT. The JIT only works when StikDebug starts the app (StikDebug attaches a debugger that allows executable memory). Without StikDebug, the interpreter runs instead.
-- **Windows layer.** A small layer replaces the Windows functions the game calls (files, memory, time, input, and more). Game files live in the app's private storage, not in the Files app.
-- **Graphics.** The game's Direct3D 9 calls are translated to Metal. Shaders are translated to Metal shaders.
-- **Audio.** The game's OpenAL calls go to a native audio layer built on AVAudioEngine.
+- **x86 emulator.** The game is a 32-bit Windows program. The app runs it through an x86 emulator. The x86 core, the x86 translator and the Windows side come from [tmnf-wasm](https://github.com/rstreefland/tmnf-wasm) by **rstreefland** (Rhys Streefland). All credit for that work goes to him.
+- **Interpreter and JIT.** The app starts with a C interpreter. Hot blocks can run as native ARM64 code through a JIT. The JIT only works when StikDebug starts the app (StikDebug attaches a debugger that allows executable memory). Without StikDebug, the interpreter runs instead.
+- **Windows layer.** The app has its own C code for the Windows functions the game calls (files, memory, time, input, and more). Game files live in the app's private storage.
+- **Graphics.** The app has its own C code for Direct3D 9. It translates the game's Direct3D 9 calls to Metal and the game's shaders to Metal shaders.
+- **Audio.** The app has its own C code for the game's OpenAL calls, built on AVAudioEngine.
 - **Controls and UI.** A SwiftUI game screen shows the game, touch buttons, a cursor mode, an on-screen keyboard, and a Menu for settings, game files, logs and diagnostics.
 
 ## What you need to run it
@@ -17,7 +17,7 @@ TMNF-Native is a native iPhone app that runs TrackMania Nations Forever 2.11.26 
 - Your own TrackMania Nations Forever game files. None are included in this repo.
 - A free Apple ID to sign the unsigned IPA. Free signing lasts 7 days, then you must sign again.
 
-The game is offline today: online play and Steam playing status are not finished.
+The game runs offline today: online play and Steam playing status are not finished.
 
 ## More technical detail
 
