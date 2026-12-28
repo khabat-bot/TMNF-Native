@@ -714,20 +714,6 @@ static uint32_t win32_mouse_buttons_wp(void) {
     return wp;
 }
 
-static void win32_post_input_msg(uint32_t msg, uint32_t wp, uint32_t lp) {
-    if (g_input_msg_count >= WIN32_INPUT_MSGS) {
-        g_input_msg_head = (g_input_msg_head + 1) % WIN32_INPUT_MSGS;
-        g_input_msg_count--;
-    }
-    int idx = (g_input_msg_head + g_input_msg_count) % WIN32_INPUT_MSGS;
-    g_input_msgs[idx].hwnd = g_main_hwnd;
-    g_input_msgs[idx].msg = msg;
-    g_input_msgs[idx].wp = wp;
-    g_input_msgs[idx].lp = lp;
-    g_input_msgs[idx].ts = now_ms();
-    g_input_msg_count++;
-}
-
 static void win32_set_cursor_locked(int32_t x, int32_t y) {
     if (x < 0) x = 0;
     if (x > WIN32_CLIENT_W - 1) x = WIN32_CLIENT_W - 1;
