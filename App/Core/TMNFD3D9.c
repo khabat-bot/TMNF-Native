@@ -1852,7 +1852,6 @@ static uint8_t *d3d9_cube_rgba_ensure(D3D9Texture *t) {
         cb->rgba = (uint8_t *)malloc(total);
         if (!cb->rgba) return NULL;
         memset(cb->rgba, 255, total);
-        for (int f = 0; f < 6; f++) cb->face_dirty[f] = 0u;
         if (t->rgba_revision == 0u) t->rgba_revision = ++g_d3d9_rgba_revision_seq;
     }
     int changed = 0;
