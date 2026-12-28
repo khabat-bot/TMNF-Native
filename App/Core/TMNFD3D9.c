@@ -9723,7 +9723,9 @@ int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
             memset(a, 0, sizeof(a));
             a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 1u; a[4] = 3u; a[5] = 21u;
             uint32_t hr_rt = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
-            format_ok = (hr_ds != 0u && hr_tex == 0u && hr_rt != 0u) ? 1 : 0;
+            /* 0.16.59: 2D colour render targets are supported now, so
+             * CheckDeviceFormat reports them available. */
+            format_ok = (hr_ds != 0u && hr_tex == 0u && hr_rt == 0u) ? 1 : 0;
 
             stage = "SamplerAniso";
             memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 5u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);
