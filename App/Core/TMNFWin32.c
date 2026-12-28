@@ -630,10 +630,21 @@ static double now_ms(void) {
 
 /* ---- 0.16.24: touch/on-screen input state ------------------------------ */
 
-/* The game window client area (GetClientRect) is 800x600 and the menu is
- * drawn in that space; the client cursor stays inside it. */
-#define WIN32_CLIENT_W 800
-#define WIN32_CLIENT_H 600
+/* The game window client area (GetClientRect) follows the selected D3D9
+ * display mode (800x600 by default); the menu is drawn in that space and the
+ * client cursor stays inside it. */
+#define WIN32_CLIENT_W win32_client_w()
+#define WIN32_CLIENT_H win32_client_h()
+
+static int32_t win32_client_w(void) {
+    uint32_t w = tmnf_d3d9_display_width();
+    return (int32_t)(w ? w : 800u);
+}
+
+static int32_t win32_client_h(void) {
+    uint32_t h = tmnf_d3d9_display_height();
+    return (int32_t)(h ? h : 600u);
+}
 
 static uint32_t win32_mouse_lparam(int32_t x, int32_t y) {
     return (((uint32_t)y & 0xFFFFu) << 16) | ((uint32_t)x & 0xFFFFu);
@@ -2495,12 +2506,12 @@ static int win_create_window(CpuState *c) {
 }
 static int win_get_window_rect(CpuState *c) {
     uint32_t p = arg(c, 1);
-    if (p) { gw32(p, 0u); gw32(p + 4u, 0u); gw32(p + 8u, 800u); gw32(p + 12u, 600u); }
+    if (p) { gw32(p, 0u); gw32(p + 4u, 0u); gw32(p + 8u, (uint32_t)WIN32_CLIENT_W); gw32(p + 12u, (uint32_t)WIN32_CLIENT_H); }
     return win_ret(c, 2u, 1u);
 }
 static int win_get_client_rect(CpuState *c) {
     uint32_t p = arg(c, 1);
-    if (p) { gw32(p, 0u); gw32(p + 4u, 0u); gw32(p + 8u, 800u); gw32(p + 12u, 600u); }
+    if (p) { gw32(p, 0u); gw32(p + 4u, 0u); gw32(p + 8u, (uint32_t)WIN32_CLIENT_W); gw32(p + 12u, (uint32_t)WIN32_CLIENT_H); }
     return win_ret(c, 2u, 1u);
 }
 static int win_peek_message_w(CpuState *c) {
@@ -2544,7 +2555,7 @@ static int win_message_box_a(CpuState *c) {
 }
 static int win_get_system_metrics(CpuState *c) {
     uint32_t idx = arg(c, 0);
-    uint32_t r = idx == 0u ? 800u : (idx == 1u ? 600u : 0u);
+    uint32_t r = idx == 0u ? (uint32_t)WIN32_CLIENT_W : (idx == 1u ? (uint32_t)WIN32_CLIENT_H : 0u);
     return win_ret(c, 1u, r);
 }
 
@@ -3675,8 +3686,8 @@ static uint32_t g_gdi_bits_size = 0u;
 static int win_gdi_get_device_caps(CpuState *c) {
     uint32_t idx = arg(c, 1);
     uint32_t r = 0u;
-    if (idx == 8u) r = 800u;
-    else if (idx == 10u) r = 600u;
+    if (idx == 8u) r = (uint32_t)WIN32_CLIENT_W;
+    else if (idx == 10u) r = (uint32_t)WIN32_CLIENT_H;
     else if (idx == 12u) r = 32u;
     else if (idx == 14u) r = 1u;
     else if (idx == 88u) r = 32u;
@@ -3686,7 +3697,7 @@ static int win_gdi_create_dib_section(CpuState *c) {
     uint32_t bi = arg(c, 1);
     int32_t w = (int32_t)gr32(bi + 4u), h = (int32_t)gr32(bi + 8u);
     uint16_t bpp = gr16(bi + 14u);
-    if (w <= 0) w = 800; if (h <= 0) h = 600;
+    if (w <= 0) w = WIN32_CLIENT_W; if (h <= 0) h = WIN32_CLIENT_H;
     if (w > 4096) w = 4096; if (h > 4096) h = 4096;
     uint32_t bytes = (uint32_t)w * (uint32_t)h * (uint32_t)(bpp >= 24 ? 4 : (bpp / 8 ? bpp / 8 : 1));
     if (bytes > 64u * 1024u * 1024u) bytes = 64u * 1024u * 1024u;

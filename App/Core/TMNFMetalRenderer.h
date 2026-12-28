@@ -104,11 +104,27 @@ typedef struct TmnfMetalDrawCall {
     uint32_t alpha_func;
     /* 0.16.16: mid-frame D3D9 Clear marker (0 = a normal draw). A marker ends
      * the current pass and starts the next one on the same targets, clearing
-     * the colour (flags & 1) and/or depth (flags & 2). */
+     * the colour (flags & 1) and/or depth (flags & 2) and/or stencil (flags & 4). */
     uint32_t is_clear;
     uint32_t clear_flags;
     uint32_t clear_color;
     float clear_z;
+    uint32_t clear_stencil;
+    /* 0.16.57: 1-based slot in the scene's occlusion_queries list when the draw
+     * runs inside a D3D9 occlusion query (0 = no query). */
+    uint32_t occlusion_query;
+    /* 0.16.57: D3DRS_DEPTHBIAS (195) and D3DRS_SLOPESCALEDEPTHBIAS (175). */
+    float depth_bias;
+    float slope_depth_bias;
+    /* 0.16.57: D3DRS_STENCILENABLE (52) .. STENCILWRITEMASK (59). */
+    uint32_t stencil_enable;
+    uint32_t stencil_func;
+    uint32_t stencil_ref;
+    uint32_t stencil_mask;
+    uint32_t stencil_write_mask;
+    uint32_t stencil_fail;
+    uint32_t stencil_zfail;
+    uint32_t stencil_pass;
 } TmnfMetalDrawCall;
 
 typedef struct TmnfMetalScene {
@@ -117,6 +133,13 @@ typedef struct TmnfMetalScene {
     float clear_color[4];
     uint32_t draw_count;
     const TmnfMetalDrawCall *draws;
+    /* 0.16.57: occlusion query objects (guest ids and per-create serials) whose
+     * draws carry occlusion_query slot numbers. The renderer counts the samples
+     * that pass the depth/stencil tests and reports them back through
+     * tmnf_metal_collect_occlusion_results a few frames later. */
+    uint32_t occlusion_count;
+    const uint32_t *occlusion_queries;
+    const uint32_t *occlusion_serials;
 } TmnfMetalScene;
 
 #define TMNF_BLEND_ENABLE        0x00000001u
@@ -130,9 +153,13 @@ typedef struct TmnfMetalScene {
 #define TMNF_SAMPLER_MAG(s)      ((uint32_t)(((s) >> 8) & 0xFu))
 #define TMNF_SAMPLER_MIN(s)      ((uint32_t)(((s) >> 12) & 0xFu))
 #define TMNF_SAMPLER_MIP(s)      ((uint32_t)(((s) >> 16) & 0xFu))
-#define TMNF_SAMPLER_PACK_MIP(u, v, mag, min, mip) \
+#define TMNF_SAMPLER_ANISO(s)    ((uint32_t)(((s) >> 20) & 0x1Fu))
+#define TMNF_SAMPLER_PACK_MIP_ANISO(u, v, mag, min, mip, aniso) \
     ((uint32_t)(((u) & 0xFu) | (((v) & 0xFu) << 4) | (((mag) & 0xFu) << 8) | \
-                (((min) & 0xFu) << 12) | (((mip) & 0xFu) << 16)))
+                (((min) & 0xFu) << 12) | (((mip) & 0xFu) << 16) | \
+                (((aniso) & 0x1Fu) << 20)))
+#define TMNF_SAMPLER_PACK_MIP(u, v, mag, min, mip) \
+    TMNF_SAMPLER_PACK_MIP_ANISO((u), (v), (mag), (min), (mip), 0u)
 #define TMNF_SAMPLER_PACK(u, v, mag, min) \
     TMNF_SAMPLER_PACK_MIP((u), (v), (mag), (min), 2u)
 
@@ -170,5 +197,12 @@ uint64_t tmnf_metal_view_present_us_total(void);
 int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap);
 int tmnf_metal_has_latest(void);
 void tmnf_metal_clear_latest(void);
+/* 0.16.57: drained occlusion query sample counts (one per submitted query,
+ * with the query object id and its create serial), and a wait for all
+ * in-flight scene command buffers (diagnostics and self-tests). */
+int tmnf_metal_collect_occlusion_results(uint32_t *queries, uint32_t *serials,
+                                         uint32_t *counts, uint32_t max_results,
+                                         uint32_t *out_count);
+void tmnf_metal_wait_idle(void);
 
 #endif

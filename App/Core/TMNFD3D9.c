@@ -206,26 +206,120 @@ static void d3d9_create_device(CpuState *c) {
     d3d9_create_device_impl(c);
 }
 
+static uint32_t g_d3d9_display_w = 800u;
+static uint32_t g_d3d9_display_h = 600u;
+
+void tmnf_d3d9_set_display_mode(uint32_t width, uint32_t height) {
+    if (width < 320u || width > 4096u || height < 200u || height > 4096u) return;
+    /* Direct3D 9 / TmForever.exe requires even dimensions (odd sizes fall
+     * back to the previous mode). */
+    width &= ~1u;
+    height &= ~1u;
+    if (width < 320u) width = 320u;
+    if (height < 200u) height = 200u;
+    g_d3d9_display_w = width;
+    g_d3d9_display_h = height;
+}
+
+uint32_t tmnf_d3d9_display_width(void) { return g_d3d9_display_w; }
+uint32_t tmnf_d3d9_display_height(void) { return g_d3d9_display_h; }
+
+static void gwf32(uint32_t a, float v);
+
 static void d3d9_fill_caps(uint32_t p) {
     if (!guest_ok(p, 304u)) return;
     gzero(p, 304u);
     gw32(p + 0u, 1u);          // DeviceType = HAL
-    gw32(p + 8u, 0x00020000u); // Caps
-    gw32(p + 28u, 0x001BBEF0u);
-    gw32(p + 32u, 0x000FCCF2u);
-    gw32(p + 36u, 0x07732191u);
-    gw32(p + 88u, 4096u);
-    gw32(p + 92u, 4096u);
-    gw32(p + 108u, 16u);
-    // Report the fixed pixel combiner's actual limits. Zero forces the guest
-    // to split even a diffuse * texture material across separate draws.
-    gw32(p + 144u, 0x0000BFFFu); // D3DTOP 1..14 and BLENDCURRENTALPHA (16)
+    gw32(p + 4u, 0u);          // AdapterOrdinal
+    gw32(p + 8u, 0x00020000u); // Caps = READ_SCANLINE
+    gw32(p + 12u, 0x60020000u);// Caps2 = DYNAMICTEXTURES | CANAUTOGENMIPMAP | FULLSCREENGAMMA
+    gw32(p + 16u, 0x000003A0u);// Caps3
+    gw32(p + 20u, 0x80000001u);// PresentationIntervals = IMMEDIATE | ONE
+    gw32(p + 24u, 1u);         // CursorCaps = COLOR
+    gw32(p + 28u, 0x001BBEF0u);// DevCaps
+    gw32(p + 32u, 0x000FCCF2u);// PrimitiveMiscCaps
+    gw32(p + 36u, 0x07732191u);// RasterCaps (anisotropy, depth bias, scissor, ztest)
+    gw32(p + 40u, 0x000000FFu);// ZCmpCaps
+    gw32(p + 44u, 0x00003FFFu);// SrcBlendCaps
+    gw32(p + 48u, 0x00003FFFu);// DestBlendCaps
+    gw32(p + 52u, 0x000000FFu);// AlphaCmpCaps
+    gw32(p + 56u, 0x00084208u);// ShadeCaps
+    /* PERSPECTIVE | ALPHA | TEXREPEATNOTSCALEDBYSIZE | PROJECTED | MIPMAP.
+     * Cube maps, volume maps and palettes are not implemented by the Metal
+     * renderer, so the guest is not told they are. */
+    gw32(p + 60u, 0x00004445u);// TextureCaps
+    gw32(p + 64u, 0x03030700u);// TextureFilterCaps (point/linear/anisotropic)
+    gw32(p + 68u, 0x03030700u);// CubeTextureFilterCaps
+    gw32(p + 72u, 0x03030700u);// VolumeTextureFilterCaps
+    gw32(p + 76u, 0x0000003Fu);// TextureAddressCaps (wrap/mirror/clamp/border/mirroronce)
+    gw32(p + 80u, 0x0000003Fu);// VolumeTextureAddressCaps
+    gw32(p + 84u, 0x0000001Fu);// LineCaps
+    gw32(p + 88u, 4096u);      // MaxTextureWidth
+    gw32(p + 92u, 4096u);      // MaxTextureHeight
+    gw32(p + 96u, 512u);       // MaxVolumeExtent
+    gw32(p + 100u, 8192u);     // MaxTextureRepeat
+    gw32(p + 104u, 4096u);     // MaxTextureAspectRatio
+    gw32(p + 108u, 16u);       // MaxAnisotropy
+    gwf32(p + 112u, 1e10f);    // MaxVertexW
+    gwf32(p + 116u, -8192.0f); // GuardBandLeft
+    gwf32(p + 120u, -8192.0f); // GuardBandTop
+    gwf32(p + 124u, 8192.0f);  // GuardBandRight
+    gwf32(p + 128u, 8192.0f);  // GuardBandBottom
+    gwf32(p + 132u, 0.0f);     // ExtentsAdjust
+    gw32(p + 136u, 0x000000FFu);// StencilCaps (all ops, single sided)
+    gw32(p + 140u, 0x00180008u);// FVFCaps (8 texcoords)
+    gw32(p + 144u, 0x0000BFFFu);// TextureOpCaps: D3DTOP 1..14 and BLENDCURRENTALPHA (16)
     gw32(p + 148u, TMNF_FIXED_MAX_STAGES); // MaxTextureBlendStages
     gw32(p + 152u, TMNF_FIXED_MAX_STAGES); // MaxSimultaneousTextures
-    gw32(p + 196u, 0xFFFE0200u); // VS 2.0
-    gw32(p + 200u, 256u);
-    gw32(p + 204u, 0xFFFF0200u); // PS 2.0
-    gw32(p + 228u, 1u);          // NumSimultaneousRTs
+    gw32(p + 156u, 0x0000013Fu);// VertexProcessingCaps
+    gw32(p + 160u, 8u);        // MaxActiveLights
+    gw32(p + 164u, 6u);        // MaxUserClipPlanes
+    gw32(p + 168u, 4u);        // MaxVertexBlendMatrices
+    gw32(p + 172u, 256u);      // MaxVertexBlendMatrixIndex
+    gwf32(p + 176u, 64.0f);    // MaxPointSize
+    gw32(p + 180u, 1048576u);  // MaxPrimitiveCount
+    gw32(p + 184u, 1048576u);  // MaxVertexIndex
+    gw32(p + 188u, 16u);       // MaxStreams
+    gw32(p + 192u, 256u);      // MaxStreamStride
+    gw32(p + 196u, 0xFFFE0200u);// VertexShaderVersion (vs_2_0)
+    gw32(p + 200u, 256u);      // MaxVertexShaderConst
+    gw32(p + 204u, 0xFFFF0200u);// PixelShaderVersion (ps_2_0)
+    gwf32(p + 208u, 65535.0f); // PixelShader1xMaxValue
+    gw32(p + 212u, 0x00000051u);// DevCaps2
+    gwf32(p + 216u, 1.0f);
+    gwf32(p + 220u, 1.0f);
+    gw32(p + 228u, 1u);        // NumSimultaneousRTs
+    gw32(p + 232u, 0x03000300u);// StretchRectFilterCaps
+    gw32(p + 236u, 1u); gw32(p + 240u, 24u); gw32(p + 244u, 32u); gw32(p + 248u, 4u); // VS20Caps
+    gw32(p + 252u, 0x1Fu); gw32(p + 256u, 24u); gw32(p + 260u, 32u); gw32(p + 264u, 512u); // PS20Caps
+    gw32(p + 272u, 512u);      // MaxVShaderInstructionsExecuted
+    gw32(p + 276u, 512u);      // MaxPShaderInstructionsExecuted
+    gw32(p + 280u, 512u);      // MaxVertexShader30InstructionSlots
+    gw32(p + 284u, 512u);      // MaxPixelShader30InstructionSlots
+}
+
+/* Standard display modes the guest can pick from, below the current device
+ * resolution (the current mode is always index 0). */
+static const uint16_t kD3d9StdModes[][2] = {
+    { 640, 480 }, { 800, 600 }, { 1024, 768 },
+    { 1280, 720 }, { 1280, 800 }, { 1280, 960 }, { 1280, 1024 },
+    { 1366, 768 }, { 1440, 900 }, { 1512, 946 },
+    { 1600, 900 }, { 1600, 1200 }, { 1680, 1050 }, { 1728, 1080 },
+    { 1920, 1080 }, { 1920, 1200 },
+    { 2560, 1080 }, { 2560, 1440 }, { 2560, 1600 },
+    { 2880, 1800 }, { 3024, 1890 }, { 3440, 1440 }, { 3456, 2160 }, { 3840, 2160 },
+};
+
+static uint32_t d3d9_mode_list(uint32_t out_w[32], uint32_t out_h[32]) {
+    uint32_t n = 0u;
+    if (n < 32u) { out_w[n] = g_d3d9_display_w; out_h[n] = g_d3d9_display_h; n++; }
+    for (size_t i = 0u; i < sizeof(kD3d9StdModes) / sizeof(kD3d9StdModes[0]) && n < 32u; i++) {
+        uint32_t w = kD3d9StdModes[i][0], h = kD3d9StdModes[i][1];
+        if (w > g_d3d9_display_w || h > g_d3d9_display_h) continue;
+        if (w == g_d3d9_display_w && h == g_d3d9_display_h) continue;
+        out_w[n] = w; out_h[n] = h; n++;
+    }
+    return n;
 }
 
 static int d3d9_dispatch_impl(CpuState *c, uint32_t this_ptr, uint32_t slot);
@@ -433,6 +527,20 @@ typedef struct {
     uint32_t clear_flags;
     uint32_t clear_color;
     float clear_z;
+    uint32_t clear_stencil;
+    /* 0.16.57: 1-based occlusion query slot (0 = none), depth bias and
+     * stencil state for the Metal pass. */
+    uint32_t occlusion_query;
+    float depth_bias;
+    float slope_depth_bias;
+    uint32_t stencil_enable;
+    uint32_t stencil_func;
+    uint32_t stencil_ref;
+    uint32_t stencil_mask;
+    uint32_t stencil_write_mask;
+    uint32_t stencil_fail;
+    uint32_t stencil_zfail;
+    uint32_t stencil_pass;
     /* 0.16.21: per-draw screen/uv bounds kept for the steady-frame diagnostic. */
     int has_bounds;
     float pos_min[2], pos_max[2];
@@ -476,6 +584,11 @@ typedef struct {
     uint32_t ps_const_serial;
     float material[17];
     int material_set;
+    /* 0.16.57: occlusion query currently between Issue(BEGIN) and Issue(END)
+     * and its 1-based slot in the current frame's query list. */
+    uint32_t active_query_obj;
+    uint32_t active_query_serial;
+    uint32_t active_query_slot;
 } D3D9DeviceState;
 
 static D3D9Texture g_d3d9_tex[D3D9_MAX_TEX];
@@ -503,6 +616,12 @@ static uint32_t g_d3d9_snap_vs_count = 0u, g_d3d9_snap_ps_count = 0u;
 static D3D9FrameDraw *g_d3d9_frame_draws = NULL;
 static uint32_t g_d3d9_frame_draw_count = 0;
 static uint32_t g_d3d9_frame_draw_cap = 0;
+/* 0.16.57: occlusion queries submitted in the frame being collected. */
+#define D3D9_MAX_FRAME_QUERIES 256u
+static uint32_t g_d3d9_frame_query_objs[D3D9_MAX_FRAME_QUERIES];
+static uint32_t g_d3d9_frame_query_serials[D3D9_MAX_FRAME_QUERIES];
+static uint32_t g_d3d9_frame_query_count = 0u;
+static uint32_t g_d3d9_query_serial_seq = 0u;
 static TmnfMetalDrawCall *g_d3d9_metal_draws = NULL;
 static uint32_t g_d3d9_metal_draw_cap = 0;
 static TmnfMetalShaderPipeline *g_d3d9_metal_shaders = NULL;
@@ -807,6 +926,7 @@ static void d3d9_free_resources(void) {
     g_d3d9_frame_draw_count = 0;
     g_d3d9_frame_shader_float_count = 0;
     g_d3d9_frame_const_float_count = 0;
+    g_d3d9_frame_query_count = 0u;
     g_d3d9_snap_vs_valid = 0;
     g_d3d9_snap_ps_valid = 0;
     g_d3d9_textures_created = 0;
@@ -852,10 +972,10 @@ static void d3d9_reset_state(void) {
     g_d3d9_last_triangles = 0u;
     g_d3d9_last_present_ok = 0;
     memset(&g_d3d9_dev, 0, sizeof(g_d3d9_dev));
-    g_d3d9_dev.width = 800;
-    g_d3d9_dev.height = 600;
-    g_d3d9_dev.scissor[2] = 800;
-    g_d3d9_dev.scissor[3] = 600;
+    g_d3d9_dev.width = g_d3d9_display_w;
+    g_d3d9_dev.height = g_d3d9_display_h;
+    g_d3d9_dev.scissor[2] = (int32_t)g_d3d9_display_w;
+    g_d3d9_dev.scissor[3] = (int32_t)g_d3d9_display_h;
     g_d3d9_dev.scissor_set = 1;
     g_d3d9_dev.dev_ptr = D3D9_DEV_OBJ;
     g_d3d9_dev.d3d_ptr = D3D9_OBJ;
@@ -872,6 +992,12 @@ static void d3d9_reset_state(void) {
     g_d3d9_dev.render_state[23] = 4u;  /* ZFUNC LESSEQUAL */
     g_d3d9_dev.render_state[25] = 8u;  /* ALPHAFUNC ALWAYS */
     g_d3d9_dev.render_state[27] = 0u;  /* ALPHABLENDENABLE FALSE */
+    g_d3d9_dev.render_state[53] = 1u;  /* STENCILFAIL KEEP */
+    g_d3d9_dev.render_state[54] = 1u;  /* STENCILZFAIL KEEP */
+    g_d3d9_dev.render_state[55] = 1u;  /* STENCILPASS KEEP */
+    g_d3d9_dev.render_state[56] = 8u;  /* STENCILFUNC ALWAYS */
+    g_d3d9_dev.render_state[58] = 0xFFFFFFFFu; /* STENCILMASK */
+    g_d3d9_dev.render_state[59] = 0xFFFFFFFFu; /* STENCILWRITEMASK */
     g_d3d9_dev.render_state[60] = 0xFFFFFFFFu; /* TEXTUREFACTOR */
     g_d3d9_dev.render_state[168] = 0xFu; /* COLORWRITEENABLE */
     g_d3d9_dev.render_state[171] = 1u; /* BLENDOP ADD */
@@ -886,6 +1012,7 @@ static void d3d9_reset_state(void) {
         g_d3d9_dev.sampler_state[s][5] = 2u; /* MAGFILTER LINEAR */
         g_d3d9_dev.sampler_state[s][6] = 2u; /* MINFILTER LINEAR */
         g_d3d9_dev.sampler_state[s][7] = 0u; /* MIPFILTER NONE (treated as linear) */
+        g_d3d9_dev.sampler_state[s][10] = 1u; /* MAXANISOTROPY */
     }
     for (int s = 0; s < 5; s++) {
         g_d3d9_dev.vs_sampler_state[s][1] = 1u;
@@ -894,6 +1021,7 @@ static void d3d9_reset_state(void) {
         g_d3d9_dev.vs_sampler_state[s][5] = 2u;
         g_d3d9_dev.vs_sampler_state[s][6] = 2u;
         g_d3d9_dev.vs_sampler_state[s][7] = 0u;
+        g_d3d9_dev.vs_sampler_state[s][10] = 1u;
     }
     for (int s = 0; s < 8; s++) {
         for (int t = 0; t < 32; t++) g_d3d9_dev.tex_stage_state[s][t] = 0xFFFFFFFFu;
@@ -2131,8 +2259,8 @@ static void d3d9_create_device_impl(CpuState *c) {
         w = gr32(pp + 0u);
         h = gr32(pp + 4u);
     }
-    if (w == 0u || w > 4096u) w = 800u;
-    if (h == 0u || h > 4096u) h = 600u;
+    if (w == 0u || w > 4096u) w = g_d3d9_display_w;
+    if (h == 0u || h > 4096u) h = g_d3d9_display_h;
     d3d9_reset_state();
     D3D9DeviceState *d = &g_d3d9_dev;
     d->active = 1;
@@ -2343,6 +2471,18 @@ typedef struct {
     int has_bounds;
     float pos_min[2], pos_max[2];
     float uv_min[2], uv_max[2];
+    /* 0.16.57: 1-based occlusion query slot, depth bias and stencil state. */
+    uint32_t occlusion_query;
+    float depth_bias;
+    float slope_depth_bias;
+    uint32_t stencil_enable;
+    uint32_t stencil_func;
+    uint32_t stencil_ref;
+    uint32_t stencil_mask;
+    uint32_t stencil_write_mask;
+    uint32_t stencil_fail;
+    uint32_t stencil_zfail;
+    uint32_t stencil_pass;
 } D3D9DrawCtx;
 
 static uint32_t d3d9_pack_sampler_state(const uint32_t row[16]) {
@@ -2351,12 +2491,14 @@ static uint32_t d3d9_pack_sampler_state(const uint32_t row[16]) {
     uint32_t mag = row[5] & 0xFu;
     uint32_t minf = row[6] & 0xFu;
     uint32_t mip = row[7] & 0xFu;
+    uint32_t aniso = row[10] & 0x1Fu;
+    if (aniso > 16u) aniso = 16u;
     if (addr_u == 0u) addr_u = 1u;
     if (addr_v == 0u) addr_v = 1u;
     if (mag == 0u) mag = 2u;
     if (minf == 0u) minf = 2u;
     if (mip == 0u) mip = 2u;
-    return TMNF_SAMPLER_PACK_MIP(addr_u, addr_v, mag, minf, mip);
+    return TMNF_SAMPLER_PACK_MIP_ANISO(addr_u, addr_v, mag, minf, mip, aniso);
 }
 
 /* Maps a vertex shader input register to the vertex declaration element with
@@ -2611,6 +2753,25 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
         ctx->scissor[3] = (float)d->height;
     }
     ctx->color_write_mask = d->render_state[168] & 0xFu;
+    /* 0.16.57: depth bias (D3DRS_DEPTHBIAS=195, D3DRS_SLOPESCALEDEPTHBIAS=175)
+     * and stencil test state (D3DRS_STENCILENABLE=52 .. STENCILWRITEMASK=59). */
+    {
+        uint32_t rb = d->render_state[195];
+        uint32_t rslope = d->render_state[175];
+        float bias_f = 0.0f, slope_f = 0.0f;
+        if (rb != 0u && rb != 0x80000000u) memcpy(&bias_f, &rb, 4u);
+        if (rslope != 0u && rslope != 0x80000000u) memcpy(&slope_f, &rslope, 4u);
+        ctx->depth_bias = bias_f;
+        ctx->slope_depth_bias = slope_f;
+    }
+    ctx->stencil_enable = d->render_state[52] != 0u ? 1u : 0u;
+    ctx->stencil_func = d->render_state[56] ? d->render_state[56] : 8u;
+    ctx->stencil_ref = d->render_state[57] & 0xFFu;
+    ctx->stencil_mask = d->render_state[58] ? d->render_state[58] : 0xFFFFFFFFu;
+    ctx->stencil_write_mask = d->render_state[59] ? d->render_state[59] : 0xFFFFFFFFu;
+    ctx->stencil_fail = d->render_state[53] ? d->render_state[53] : 1u;
+    ctx->stencil_zfail = d->render_state[54] ? d->render_state[54] : 1u;
+    ctx->stencil_pass = d->render_state[55] ? d->render_state[55] : 1u;
 
     /* 0.16.7: when the game sets a vertex shader, run it through the Metal
      * shader pipeline (translated SM2 bytecode) instead of the fixed-function
@@ -3143,6 +3304,21 @@ static int d3d9_frame_reserve_draws(uint32_t extra) {
     return 1;
 }
 
+/* 0.16.57: registers the occlusion query that is currently open (between
+ * Issue(BEGIN) and Issue(END)) in the frame's query list and returns its
+ * 1-based slot, or 0 when no query is open. */
+static uint32_t d3d9_active_query_frame_slot(void) {
+    D3D9DeviceState *d = &g_d3d9_dev;
+    if (!d->active_query_obj) return 0u;
+    if (d->active_query_slot) return d->active_query_slot;
+    if (g_d3d9_frame_query_count >= D3D9_MAX_FRAME_QUERIES) return 0u;
+    uint32_t slot = g_d3d9_frame_query_count++;
+    g_d3d9_frame_query_objs[slot] = d->active_query_obj;
+    g_d3d9_frame_query_serials[slot] = d->active_query_serial;
+    d->active_query_slot = slot + 1u;
+    return d->active_query_slot;
+}
+
 static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
                                    uint32_t first_vertex, uint32_t vertex_count,
                                    uint32_t shader_first_float) {
@@ -3174,6 +3350,17 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
     fd->scissor_enable = ctx->scissor_enable;
     memcpy(fd->scissor, ctx->scissor, sizeof(fd->scissor));
     fd->color_write_mask = ctx->color_write_mask;
+    fd->depth_bias = ctx->depth_bias;
+    fd->slope_depth_bias = ctx->slope_depth_bias;
+    fd->stencil_enable = ctx->stencil_enable;
+    fd->stencil_func = ctx->stencil_func;
+    fd->stencil_ref = ctx->stencil_ref;
+    fd->stencil_mask = ctx->stencil_mask;
+    fd->stencil_write_mask = ctx->stencil_write_mask;
+    fd->stencil_fail = ctx->stencil_fail;
+    fd->stencil_zfail = ctx->stencil_zfail;
+    fd->stencil_pass = ctx->stencil_pass;
+    fd->occlusion_query = d3d9_active_query_frame_slot();
     if (ctx->has_bounds) {
         fd->has_bounds = 1;
         memcpy(fd->pos_min, ctx->pos_min, sizeof(fd->pos_min));
@@ -3214,7 +3401,7 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
  * D3D9 clears the render target, not the draw list: the marker splits the
  * Metal frame into passes so earlier draws stay and the clear applies to what
  * follows (the game clears depth between the 3D planet scene and the 2D UI). */
-static void d3d9_append_clear_marker(uint32_t flags, uint32_t color, float z) {
+static void d3d9_append_clear_marker(uint32_t flags, uint32_t color, float z, uint32_t stencil) {
     if (flags == 0u || !d3d9_frame_reserve_draws(1u)) return;
     D3D9FrameDraw *fd = &g_d3d9_frame_draws[g_d3d9_frame_draw_count++];
     memset(fd, 0, sizeof(*fd));
@@ -3222,6 +3409,7 @@ static void d3d9_append_clear_marker(uint32_t flags, uint32_t color, float z) {
     fd->clear_flags = flags;
     fd->clear_color = color;
     fd->clear_z = z;
+    fd->clear_stencil = stencil;
 }
 
 /* 0.16.16: once per run, when the steady menu frame has been collected, log a
@@ -4013,7 +4201,16 @@ typedef struct {
     D3D9StateSnapshot *snap;
     uint8_t *changed; /* per-field flags for Begin/EndStateBlock blocks */
 } D3D9StateBlock;
-typedef struct { int used; int refs; uint32_t obj; uint32_t qtype; } D3D9Query;
+typedef struct {
+    int used;
+    int refs;
+    uint32_t obj;
+    uint32_t qtype;
+    /* 0.16.57: occlusion query results are delivered asynchronously from the
+     * Metal renderer; serial tells a reused slot's old result apart. */
+    uint32_t serial;
+    uint32_t last_val;
+} D3D9Query;
 static D3D9StateBlock g_d3d9_sb[D3D9_MAX_STATEMB];
 static D3D9Query g_d3d9_query[D3D9_MAX_QUERY];
 static int g_d3d9_sb_recording = 0;
@@ -4212,17 +4409,43 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
         if (slot == 1u) { q->refs++; com_ret(c, 0u, (uint32_t)q->refs); return 1; }
         if (slot == 2u) {
             if (q->refs > 0) q->refs--;
-            if (q->refs == 0) q->used = 0;
+            if (q->refs == 0) {
+                if (g_d3d9_dev.active_query_obj == this_ptr) {
+                    g_d3d9_dev.active_query_obj = 0u;
+                    g_d3d9_dev.active_query_slot = 0u;
+                }
+                q->used = 0;
+            }
             com_ret(c, 0u, (uint32_t)q->refs);
             return 1;
         }
         if (slot == 3u) { uint32_t out = com_arg(c, 0); if (out) gw32(out, D3D9_DEV_OBJ); com_ret(c, 1u, 0u); return 1; }
         if (slot == 4u) { com_ret(c, 0u, q->qtype); return 1; }
         if (slot == 5u) { com_ret(c, 0u, 4u); return 1; }
-        if (slot == 6u) { com_ret(c, 1u, 0u); return 1; }
+        if (slot == 6u) {
+            uint32_t flags = com_arg(c, 0);
+            if (q->qtype == 9u) {
+                if (flags & 2u) { /* D3DISSUE_BEGIN */
+                    g_d3d9_dev.active_query_obj = this_ptr;
+                    g_d3d9_dev.active_query_serial = q->serial;
+                    g_d3d9_dev.active_query_slot = 0u;
+                    (void)d3d9_active_query_frame_slot();
+                } else if (flags & 1u) { /* D3DISSUE_END */
+                    if (g_d3d9_dev.active_query_obj == this_ptr) {
+                        (void)d3d9_active_query_frame_slot();
+                        g_d3d9_dev.active_query_obj = 0u;
+                        g_d3d9_dev.active_query_serial = 0u;
+                        g_d3d9_dev.active_query_slot = 0u;
+                    }
+                }
+            }
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
         if (slot == 7u) {
             uint32_t p = com_arg(c, 0), sz = com_arg(c, 1);
-            if (p && sz >= 4u) gw32(p, 1u);
+            uint32_t val = (q->qtype == 9u) ? q->last_val : 1u;
+            if (p && sz >= 4u) gw32(p, val);
             com_ret(c, 3u, 0u);
             return 1;
         }
@@ -4258,8 +4481,33 @@ static void d3d9_clear_frame(void) {
     g_d3d9_frame_draw_count = 0;
     g_d3d9_frame_shader_float_count = 0;
     g_d3d9_frame_const_float_count = 0;
+    g_d3d9_frame_query_count = 0u;
+    g_d3d9_dev.active_query_slot = 0u;
     g_d3d9_snap_vs_valid = 0;
     g_d3d9_snap_ps_valid = 0;
+}
+
+/* 0.16.57: takes any finished occlusion query results from the Metal renderer
+ * and stores the sample counts on the D3D9 query objects. The renderer keeps
+ * the results for a few frames; GetData returns the last known value until a
+ * new result arrives, like the browser port's non-stalling query path. */
+static void d3d9_collect_occlusion_results(void) {
+    for (;;) {
+        uint32_t qobjs[64], qserials[64], counts[64];
+        uint32_t n = 0u;
+        if (!tmnf_metal_collect_occlusion_results(qobjs, qserials, counts, 64u, &n) || n == 0u) break;
+        for (uint32_t i = 0u; i < n; i++) {
+            uint32_t obj = qobjs[i];
+            if (obj < D3D9_QUERY_BASE) continue;
+            uint32_t off = obj - D3D9_QUERY_BASE;
+            if (off % D3D9_RES_STRIDE) continue;
+            uint32_t idx = off / D3D9_RES_STRIDE;
+            if (idx >= D3D9_MAX_QUERY) continue;
+            D3D9Query *q = &g_d3d9_query[idx];
+            if (!q->used || q->obj != obj || q->serial != qserials[i]) continue;
+            q->last_val = counts[i];
+        }
+    }
 }
 
 static void d3d9_fill_shader_texture(TmnfMetalShaderTexture *out, uint32_t tex_obj) {
@@ -4283,6 +4531,7 @@ static int d3d9_present_device(void) {
     uint64_t present_started_us = d3d9_now_us();
     if (present_started_us >= pace_started_us)
         g_d3d9_pace_us_total += present_started_us - pace_started_us;
+    d3d9_collect_occlusion_results();
     d3d9_log_menu_frame_table();
     d3d9_log_steady_frame_table();
     d3d9_log_steady_detail();
@@ -4322,6 +4571,17 @@ static int d3d9_present_device(void) {
         mc->scissor_enable = fd->scissor_enable;
         memcpy(mc->scissor, fd->scissor, sizeof(mc->scissor));
         mc->color_write_mask = fd->color_write_mask;
+        mc->depth_bias = fd->depth_bias;
+        mc->slope_depth_bias = fd->slope_depth_bias;
+        mc->stencil_enable = fd->stencil_enable;
+        mc->stencil_func = fd->stencil_func;
+        mc->stencil_ref = fd->stencil_ref;
+        mc->stencil_mask = fd->stencil_mask;
+        mc->stencil_write_mask = fd->stencil_write_mask;
+        mc->stencil_fail = fd->stencil_fail;
+        mc->stencil_zfail = fd->stencil_zfail;
+        mc->stencil_pass = fd->stencil_pass;
+        mc->occlusion_query = fd->occlusion_query;
         mc->alpha_ref = fd->fixed_pixel.alpha_ref;
         mc->alpha_test = fd->fixed_pixel.alpha_test;
         mc->alpha_func = fd->fixed_pixel.alpha_func;
@@ -4330,6 +4590,7 @@ static int d3d9_present_device(void) {
             mc->clear_flags = fd->clear_flags;
             mc->clear_color = fd->clear_color;
             mc->clear_z = fd->clear_z;
+            mc->clear_stencil = fd->clear_stencil;
             continue;
         }
         if (fd->use_shader) {
@@ -4414,6 +4675,9 @@ static int d3d9_present_device(void) {
     scene.clear_color[3] = (float)((cc >> 24) & 0xFFu) / 255.0f;
     scene.draw_count = dc;
     scene.draws = g_d3d9_metal_draws;
+    scene.occlusion_count = g_d3d9_frame_query_count;
+    scene.occlusion_queries = g_d3d9_frame_query_objs;
+    scene.occlusion_serials = g_d3d9_frame_query_serials;
     char metal_log[512];
     metal_log[0] = '\0';
     uint8_t *rb = NULL;
@@ -4839,17 +5103,18 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             uint32_t flags = com_arg(c, 2);
             uint32_t color = com_arg(c, 3);
             float z = grf32(c->gpr[REG_ESP] + 8u + 4u * 4u);
+            uint32_t stencil = com_arg(c, 5);
             if (g_d3d9_clear_logs < 24 || g_d3d9_present_count == 24) {
                 g_d3d9_clear_logs++;
-                log_line("D3D9 Clear(flags=0x%X color=0x%08X z=%.3f) draws_so_far=%u p=%d\n",
-                         flags, color, z, g_d3d9_frame_draw_count, g_d3d9_present_count);
+                log_line("D3D9 Clear(flags=0x%X color=0x%08X z=%.3f stencil=%u) draws_so_far=%u p=%d\n",
+                         flags, color, z, stencil, g_d3d9_frame_draw_count, g_d3d9_present_count);
             }
             if (g_d3d9_frame_draw_count == 0u) {
                 /* Start-of-frame clear: becomes the Metal pass clear. */
                 if (flags & 1u) d->clear_color = color;
             } else if (flags != 0u) {
                 /* Mid-frame clear: keep earlier draws and split the Metal frame. */
-                d3d9_append_clear_marker(flags, color, z);
+                d3d9_append_clear_marker(flags, color, z, stencil);
             }
             com_ret(c, 6u, 0u);
             return 1;
@@ -5426,6 +5691,8 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 g_d3d9_query[idx].used = 1;
                 g_d3d9_query[idx].refs = 1;
                 g_d3d9_query[idx].qtype = qtype;
+                g_d3d9_query[idx].serial = ++g_d3d9_query_serial_seq;
+                g_d3d9_query[idx].last_val = 1u;
                 g_d3d9_query[idx].obj = D3D9_QUERY_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(g_d3d9_query[idx].obj, D3D9_TYPE_QUERY, (uint32_t)idx);
                 obj = g_d3d9_query[idx].obj;
@@ -5469,37 +5736,67 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
         case 5u: {
             uint32_t p = com_arg(c, 2);
             uint32_t adapter = com_arg(c, 0);
-            if (p) gzero(p, 1100u);
-            log_line("D3D9 IDirect3D9::GetAdapterIdentifier(adapter=%u) -> ok\n", adapter);
+            if (p && guest_ok(p, 1100u)) {
+                gzero(p, 1100u);
+                /* 0.16.57: report a 2006 high-end GPU (GeForce 7600 GT, the
+                 * same preset the browser port uses for PC2 High) so the game
+                 * does not fall back to its lowest texture/shader quality tier
+                 * when it reads GfxDevicePerfs.txt. */
+                static const char drv[] = "nvd3d9wrap.dll";
+                static const char desc[] = "NVIDIA GeForce 7600 GT";
+                static const char devname[] = "\\\\.\\DISPLAY1";
+                for (size_t i = 0u; i < sizeof(drv); i++) gw8(p + (uint32_t)i, (uint8_t)drv[i]);
+                for (size_t i = 0u; i < sizeof(desc); i++) gw8(p + 512u + (uint32_t)i, (uint8_t)desc[i]);
+                for (size_t i = 0u; i < sizeof(devname); i++) gw8(p + 1024u + (uint32_t)i, (uint8_t)devname[i]);
+                gw32(p + 1056u, 0x0006000Eu); /* DriverVersion low */
+                gw32(p + 1060u, 0x000A23F0u); /* DriverVersion high */
+                gw32(p + 1064u, 0x10DEu);     /* VendorId NVIDIA */
+                gw32(p + 1068u, 0x0391u);     /* DeviceId GeForce 7600 GT */
+                gw32(p + 1072u, 0u);          /* SubSysId */
+                gw32(p + 1076u, 1u);          /* Revision */
+            }
+            log_line("D3D9 IDirect3D9::GetAdapterIdentifier(adapter=%u) -> NVIDIA GeForce 7600 GT (PC2 High)\n", adapter);
             com_ret(c, 3u, 0u);
             return 1;
         }
         case 6u: {
             uint32_t adapter = com_arg(c, 0), fmt = com_arg(c, 1);
-            log_line("D3D9 IDirect3D9::GetAdapterModeCount(adapter=%u, format=%u) -> 1\n", adapter, fmt);
-            com_ret(c, 2u, 1u);
+            uint32_t mw[32], mh[32];
+            uint32_t n = d3d9_mode_list(mw, mh);
+            log_line("D3D9 IDirect3D9::GetAdapterModeCount(adapter=%u, format=%u) -> %u (first %ux%u)\n",
+                     adapter, fmt, n, mw[0], mh[0]);
+            com_ret(c, 2u, n);
             return 1;
         }
         case 7u: {
             uint32_t adapter = com_arg(c, 0), fmt = com_arg(c, 1), mode = com_arg(c, 2), p = com_arg(c, 3);
-            if (mode == 0u && p) {
-                gw32(p + 0u, 800u);
-                gw32(p + 4u, 600u);
-                gw32(p + 8u, 60u);
-                gw32(p + 12u, fmt ? fmt : 22u);
+            uint32_t mw[32], mh[32];
+            uint32_t n = d3d9_mode_list(mw, mh);
+            if (mode < n) {
+                if (p && guest_ok(p, 16u)) {
+                    gw32(p + 0u, mw[mode]);
+                    gw32(p + 4u, mh[mode]);
+                    gw32(p + 8u, 60u);
+                    gw32(p + 12u, fmt ? fmt : 22u);
+                }
+                log_line("D3D9 IDirect3D9::EnumAdapterModes(adapter=%u, format=%u, mode=%u) -> %ux%u@60\n",
+                         adapter, fmt, mode, mw[mode], mh[mode]);
+                com_ret(c, 4u, 0u);
+            } else {
+                log_line("D3D9 IDirect3D9::EnumAdapterModes(adapter=%u, format=%u, mode=%u) -> 0x8876086C\n",
+                         adapter, fmt, mode);
+                com_ret(c, 4u, 0x8876086Cu);
             }
-            log_line("D3D9 IDirect3D9::EnumAdapterModes(adapter=%u, format=%u, mode=%u) -> %s\n",
-                     adapter, fmt, mode, mode == 0u ? "800x600@60" : "0x8876086C");
-            com_ret(c, 4u, mode == 0u ? 0u : 0x8876086Cu);
             return 1;
         }
         case 8u: {
             uint32_t adapter = com_arg(c, 0), p = com_arg(c, 1);
-            if (p) {
-                gw32(p + 0u, 800u); gw32(p + 4u, 600u);
+            if (p && guest_ok(p, 16u)) {
+                gw32(p + 0u, g_d3d9_display_w); gw32(p + 4u, g_d3d9_display_h);
                 gw32(p + 8u, 60u); gw32(p + 12u, 22u);
             }
-            log_line("D3D9 IDirect3D9::GetAdapterDisplayMode(adapter=%u) -> 800x600@60\n", adapter);
+            log_line("D3D9 IDirect3D9::GetAdapterDisplayMode(adapter=%u) -> %ux%u@60\n",
+                     adapter, g_d3d9_display_w, g_d3d9_display_h);
             com_ret(c, 2u, 0u);
             return 1;
         }
@@ -5510,16 +5807,35 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
             return 1;
         }
         case 10u: {
-            uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1), fmt = com_arg(c, 2);
-            if (!g_d3d9_probe_logs[0]++) log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, type=%u, format=%u) -> ok\n", adapter, devtype, fmt);
-            com_ret(c, 6u, 0u);
+            uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1);
+            uint32_t usage = com_arg(c, 3), rtype = com_arg(c, 4), fmt = com_arg(c, 5);
+            uint32_t hr = 0u;
+            /* 0.16.57: the Metal renderer has no offscreen render targets,
+             * depth textures or float targets yet, so reject them here and
+             * let the game use its baked lightmaps and 8-bit main target
+             * instead of unsupported shadow-map/HDR paths. Volume textures
+             * and vendor depth FourCCs are unsupported too. */
+            if (rtype == 4u) hr = 0x8876086Au;
+            else if (fmt == 0x5A544E49u || fmt == 0x36314644u || fmt == 0x34324644u ||
+                     fmt == 0x5A574152u || fmt == 0x4C4C554Eu) hr = 0x8876086Au;
+            else if ((usage & 2u) && (rtype == 3u || rtype == 5u)) hr = 0x8876086Au;
+            else if ((usage & 1u) && fmt >= 111u && fmt <= 116u) hr = 0x8876086Au;
+            if (!g_d3d9_probe_logs[0]++ || hr != 0u) {
+                log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, format=%u, usage=%u, rtype=%u, check=%u) -> %s\n",
+                         adapter, com_arg(c, 2), usage, rtype, fmt,
+                         hr ? "not available" : "ok");
+            }
+            com_ret(c, 6u, hr);
             return 1;
         }
         case 11u: {
             uint32_t q = com_arg(c, 5);
+            uint32_t ms = com_arg(c, 4);
             if (q) gw32(q, 1u);
-            if (!g_d3d9_probe_logs[1]++) log_line("D3D9 IDirect3D9::CheckDeviceMultiSampleType -> ok (quality levels 1)\n");
-            com_ret(c, 6u, 0u);
+            uint32_t hr = ms <= 1u ? 0u : 0x8876086Au;
+            if (!g_d3d9_probe_logs[1]++) log_line("D3D9 IDirect3D9::CheckDeviceMultiSampleType(type=%u) -> %s\n",
+                                                  ms, hr ? "not available" : "ok (quality levels 1)");
+            com_ret(c, 6u, hr);
             return 1;
         }
         case 12u: if (!g_d3d9_probe_logs[2]++) log_line("D3D9 IDirect3D9::CheckDepthStencilMatch -> ok\n"); com_ret(c, 5u, 0u); return 1;
@@ -8445,6 +8761,409 @@ done:
                  record_api_ok, record_draw_ok, pixel_ok, reuse_ok,
                  p_capture[0], p_capture[1], p_capture[2], p_capture[3],
                  p_record[0], p_record[1], p_record[2], p_record[3], stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.16.57: graphics quality self-tests. */
+
+static void d3d9_test_put_xyz_color(uint32_t base, const float v[3][3], uint32_t color) {
+    for (int i = 0; i < 3; i++) {
+        gwf32(base + (uint32_t)i * 16u + 0u, v[i][0]);
+        gwf32(base + (uint32_t)i * 16u + 4u, v[i][1]);
+        gwf32(base + (uint32_t)i * 16u + 8u, v[i][2]);
+        gw32(base + (uint32_t)i * 16u + 12u, color);
+    }
+}
+
+static int d3d9_test_contains(const uint8_t *buf, size_t len, const char *needle) {
+    size_t n = strlen(needle);
+    if (!buf || n == 0u || n > len) return 0;
+    for (size_t i = 0u; i + n <= len; i++) {
+        if (memcmp(buf + i, needle, n) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Checks the display mode, the high-tier GPU adapter identifier, the display
+ * mode list the game enumerates, the expanded D3DCAPS9 quality caps, the
+ * rejection of unsupported offscreen depth/float targets, and anisotropic
+ * sampler state packing (D3DSAMP_MAXANISOTROPY -> TMNF sampler aniso bits). */
+int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    uint32_t saved_dw = tmnf_d3d9_display_width();
+    uint32_t saved_dh = tmnf_d3d9_display_height();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 graphics self-test FAIL: no guest memory");
+        return 0;
+    }
+    int display_ok = 0, adapter_ok = 0, modes_ok = 0, caps_ok = 0, format_ok = 0, aniso_ok = 0;
+    const char *stage = "display";
+    d3d9_init_if_needed();
+    tmnf_d3d9_set_display_mode(1280u, 590u);
+    display_ok = (tmnf_d3d9_display_width() == 1280u && tmnf_d3d9_display_height() == 590u) ? 1 : 0;
+    if (display_ok) {
+        gzero(0x00310000u, 0x400u);
+        uint32_t a[8];
+        uint32_t outDev = 0x00310000u, pp = 0x00311000u;
+        uint32_t ident = 0x00330000u, mode = 0x00331000u, dm = 0x00331020u;
+        uint32_t caps = 0x00332000u;
+        gzero(ident, 1100u);
+        gzero(mode, 16u);
+        gzero(dm, 16u);
+        gzero(caps, 304u);
+        memset(a, 0, sizeof(a));
+        a[0] = 0u; a[1] = 0u; a[2] = ident;
+        stage = "GetAdapterIdentifier";
+        (void)d3d9_st_call(D3D9_OBJ, 5u, a, 3);
+        adapter_ok = (gr32(ident + 1064u) == 0x10DEu && gr32(ident + 1068u) == 0x0391u &&
+                      d3d9_test_contains(guest_base() + ident + 512u, 512u, "NVIDIA GeForce 7600 GT")) ? 1 : 0;
+
+        stage = "Modes";
+        memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 22u;
+        uint32_t count = d3d9_st_call(D3D9_OBJ, 6u, a, 2);
+        modes_ok = 0;
+        if (count > 1u) {
+            memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 22u; a[2] = 0u; a[3] = mode;
+            uint32_t hr0 = d3d9_st_call(D3D9_OBJ, 7u, a, 4);
+            uint32_t w0 = gr32(mode + 0u), h0 = gr32(mode + 4u);
+            gzero(mode, 16u);
+            memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 22u; a[2] = 1u; a[3] = mode;
+            (void)d3d9_st_call(D3D9_OBJ, 7u, a, 4);
+            uint32_t w1 = gr32(mode + 0u), h1 = gr32(mode + 4u);
+            modes_ok = (hr0 == 0u && w0 == 1280u && h0 == 590u && w1 > 0u && h1 > 0u &&
+                        !(w1 == w0 && h1 == h0)) ? 1 : 0;
+            memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = dm;
+            (void)d3d9_st_call(D3D9_OBJ, 8u, a, 2);
+            modes_ok = modes_ok && gr32(dm + 0u) == 1280u && gr32(dm + 4u) == 590u;
+        }
+        stage = "CreateDevice";
+        gw32(pp + 0u, 64u);
+        gw32(pp + 4u, 64u);
+        memset(a, 0, sizeof(a));
+        a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+        (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+        uint32_t dev = gr32(outDev);
+        if (dev == D3D9_DEV_OBJ) {
+            stage = "Caps";
+            memset(a, 0, sizeof(a)); a[0] = caps;
+            (void)d3d9_st_call(dev, 7u, a, 1);
+            caps_ok = (gr32(caps + 0u) == 1u &&
+                       gr32(caps + 64u) == 0x03030700u &&
+                       gr32(caps + 108u) == 16u &&
+                       (gr32(caps + 60u) & 0x4000u) != 0u &&
+                       (gr32(caps + 60u) & 0x800u) == 0u &&
+                       gr32(caps + 136u) == 0xFFu &&
+                       (gr32(caps + 36u) & 0x06000000u) == 0x06000000u &&
+                       gr32(caps + 144u) == 0xBFFFu &&
+                       gr32(caps + 148u) == 4u && gr32(caps + 152u) == 4u &&
+                       gr32(caps + 196u) == 0xFFFE0200u &&
+                       gr32(caps + 204u) == 0xFFFF0200u) ? 1 : 0;
+
+            stage = "CheckDeviceFormat";
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 2u; a[4] = 3u; a[5] = 75u;
+            uint32_t hr_ds = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 0u; a[4] = 3u; a[5] = 21u;
+            uint32_t hr_tex = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
+            format_ok = (hr_ds != 0u && hr_tex == 0u) ? 1 : 0;
+
+            stage = "SamplerAniso";
+            memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 5u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);
+            memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 6u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);
+            memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 10u; a[2] = 8u; (void)d3d9_st_call(dev, 69u, a, 3);
+            uint32_t packed = d3d9_pack_sampler_state(g_d3d9_dev.sampler_state[0]);
+            aniso_ok = (TMNF_SAMPLER_ANISO(packed) == 8u &&
+                        TMNF_SAMPLER_MAG(packed) == 3u &&
+                        TMNF_SAMPLER_MIN(packed) == 3u) ? 1 : 0;
+        }
+    }
+    int pass = (display_ok && adapter_ok && modes_ok && caps_ok && format_ok && aniso_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 graphics self-test %s: display_ok=%d adapter_ok=%d modes_ok=%d caps_ok=%d "
+                 "format_ok=%d aniso_ok=%d mode=%ux%u stage=%s",
+                 pass ? "PASS" : "FAIL", display_ok, adapter_ok, modes_ok, caps_ok,
+                 format_ok, aniso_ok, tmnf_d3d9_display_width(), tmnf_d3d9_display_height(), stage);
+    }
+    d3d9_reset_state();
+    tmnf_d3d9_set_display_mode(saved_dw, saved_dh);
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.16.57: real occlusion queries. A red occluder covers the screen at z=0.3.
+ * Query 1 draws a full-screen triangle in front of it (z=0.1) and must count
+ * samples; query 2 draws one behind it (z=0.8) and must report 0, which is
+ * what hides lens flares placed behind walls. */
+int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 occlusion self-test FAIL: no guest memory");
+        return 0;
+    }
+    int setup_ok = 0, visible_ok = 0, hidden_ok = 0;
+    uint32_t visible_count = 0u, hidden_count = 0u;
+    uint8_t p_center[4] = {0,0,0,0};
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[8];
+    uint32_t outDev = 0x00310000u, pp = 0x00311000u, outQ1 = 0x00310010u, outQ2 = 0x00310014u;
+    uint32_t qval = 0x00310020u;
+    gzero(0x00310000u, 0x400u);
+    gw32(pp + 0u, 64u);
+    gw32(pp + 4u, 64u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    stage = "States";
+    memset(a, 0, sizeof(a)); a[0] = 0x042u; (void)d3d9_st_call(dev, 89u, a, 1); /* FVF XYZ|DIFFUSE */
+    memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);   /* CULLNONE */
+    memset(a, 0, sizeof(a)); a[0] = 7u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);    /* ZENABLE */
+    memset(a, 0, sizeof(a)); a[0] = 14u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);   /* ZWRITE */
+    memset(a, 0, sizeof(a)); a[0] = 23u; a[1] = 4u; (void)d3d9_st_call(dev, 57u, a, 2);   /* ZFUNC LESSEQUAL */
+    memset(a, 0, sizeof(a)); a[0] = 27u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);   /* blend off */
+    memset(a, 0, sizeof(a)); a[0] = 168u; a[1] = 0xFu; (void)d3d9_st_call(dev, 57u, a, 2); /* color write */
+
+    stage = "Queries";
+    memset(a, 0, sizeof(a)); a[0] = 9u; a[1] = outQ1; (void)d3d9_st_call(dev, 118u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 9u; a[1] = outQ2; (void)d3d9_st_call(dev, 118u, a, 2);
+    uint32_t q1 = gr32(outQ1), q2 = gr32(outQ2);
+    if (!q1 || !q2) goto done;
+
+    uint32_t vbuf_front = 0x00321000u, vbuf_behind = 0x00321100u, vbuf_occ = 0x00321200u;
+    static const float full_front[3][3] = { { -1.0f, -1.0f, 0.1f }, { 3.0f, -1.0f, 0.1f }, { -1.0f, 3.0f, 0.1f } };
+    static const float full_behind[3][3] = { { -1.0f, -1.0f, 0.8f }, { 3.0f, -1.0f, 0.8f }, { -1.0f, 3.0f, 0.8f } };
+    static const float full_occ[3][3] = { { -1.0f, -1.0f, 0.3f }, { 3.0f, -1.0f, 0.3f }, { -1.0f, 3.0f, 0.3f } };
+    d3d9_test_put_xyz_color(vbuf_front, full_front, 0xFFFF0000u);
+    d3d9_test_put_xyz_color(vbuf_behind, full_behind, 0xFF0000FFu);
+    d3d9_test_put_xyz_color(vbuf_occ, full_occ, 0xFFFF0000u);
+
+    stage = "Occluder";
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 0u; a[2] = 3u; a[3] = 0xFF000000u; a[4] = 0x3F800000u; a[5] = 0u;
+    (void)d3d9_st_call(dev, 43u, a, 6);
+    (void)d3d9_st_call(dev, 41u, NULL, 0);
+    memset(a, 0, sizeof(a));
+    a[0] = 4u; a[1] = 1u; a[2] = vbuf_occ; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    memset(a, 0, sizeof(a)); a[0] = 14u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2); /* ZWRITE off */
+    memset(a, 0, sizeof(a)); a[0] = 168u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2); /* color write off */
+
+    stage = "QueryVisible";
+    memset(a, 0, sizeof(a)); a[0] = 2u; (void)d3d9_st_call(q1, 6u, a, 1); /* BEGIN */
+    memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 1u; a[2] = vbuf_front; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    memset(a, 0, sizeof(a)); a[0] = 1u; (void)d3d9_st_call(q1, 6u, a, 1); /* END */
+
+    stage = "QueryHidden";
+    memset(a, 0, sizeof(a)); a[0] = 2u; (void)d3d9_st_call(q2, 6u, a, 1); /* BEGIN */
+    memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 1u; a[2] = vbuf_behind; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    memset(a, 0, sizeof(a)); a[0] = 1u; (void)d3d9_st_call(q2, 6u, a, 1); /* END */
+    memset(a, 0, sizeof(a)); a[0] = 168u; a[1] = 0xFu; (void)d3d9_st_call(dev, 57u, a, 2);
+    (void)d3d9_st_call(dev, 42u, NULL, 0);
+    setup_ok = 1;
+
+    stage = "Present";
+    if (!d3d9_present_capture_center(dev, p_center)) goto done;
+    tmnf_metal_wait_idle();
+    d3d9_collect_occlusion_results();
+    memset(a, 0, sizeof(a)); a[0] = qval; a[1] = 4u; a[2] = 0u;
+    (void)d3d9_st_call(q1, 7u, a, 3);
+    visible_count = gr32(qval);
+    memset(a, 0, sizeof(a)); a[0] = qval; a[1] = 4u; a[2] = 0u;
+    (void)d3d9_st_call(q2, 7u, a, 3);
+    hidden_count = gr32(qval);
+    visible_ok = visible_count > 0u ? 1 : 0;
+    hidden_ok = hidden_count == 0u ? 1 : 0;
+
+done:
+    int pass = (setup_ok && visible_ok && hidden_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 occlusion self-test %s: setup_ok=%d visible_ok=%d hidden_ok=%d "
+                 "visible=%u hidden=%u center=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, visible_ok, hidden_ok,
+                 visible_count, hidden_count, p_center[0], p_center[1], p_center[2], p_center[3], stage);
+    }
+    d3d9_reset_state();
+    if (temp) {
+        g_tmnf_guest_base = saved_base;
+        g_tmnf_guest_size = saved_size;
+        tmnf_win32_heap_rewind(saved_heap);
+        free(temp);
+    }
+    return pass;
+}
+
+/* 0.16.57: depth bias and stencil state.
+ * A) a coplanar blue triangle with a negative D3DRS_DEPTHBIAS must pass over
+ *    the red triangle drawn first at the same z (decal without z-fighting);
+ * B) a stencil write on the left half of the screen (color writes off) makes a
+ *    green triangle with STENCILFUNC EQUAL/REF 1 cover only that half. */
+int tmnf_d3d9_graphics_state_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    uint8_t *saved_base = g_tmnf_guest_base;
+    uint32_t saved_size = g_tmnf_guest_size;
+    uint32_t saved_heap = tmnf_win32_heap_mark();
+    const uint32_t temp_size = 128u * 1024u * 1024u;
+    uint8_t *temp = (uint8_t *)calloc(1u, temp_size);
+    if (temp) {
+        g_tmnf_guest_base = temp;
+        g_tmnf_guest_size = temp_size;
+        tmnf_win32_heap_rewind(0u);
+    } else if (!g_tmnf_guest_base) {
+        if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 graphics state self-test FAIL: no guest memory");
+        return 0;
+    }
+    int setup_ok = 0, bias_ok = 0, stencil_ok = 0;
+    uint8_t p_center[4] = {0,0,0,0}, p_left[4] = {0,0,0,0}, p_right[4] = {0,0,0,0};
+    const char *stage = "init";
+    d3d9_init_if_needed();
+    (void)tmnf_d3d9_direct3d_create9(0x20u);
+    uint32_t a[8];
+    uint32_t outDev = 0x00310000u, pp = 0x00311000u;
+    gzero(0x00310000u, 0x400u);
+    gw32(pp + 0u, 64u);
+    gw32(pp + 4u, 64u);
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 1u; a[2] = 0u; a[3] = 0x40u; a[4] = pp; a[5] = outDev;
+    stage = "CreateDevice";
+    (void)d3d9_st_call(D3D9_OBJ, 16u, a, 6);
+    uint32_t dev = gr32(outDev);
+    if (dev != D3D9_DEV_OBJ) goto done;
+
+    stage = "States";
+    memset(a, 0, sizeof(a)); a[0] = 0x042u; (void)d3d9_st_call(dev, 89u, a, 1); /* FVF XYZ|DIFFUSE */
+    memset(a, 0, sizeof(a)); a[0] = 22u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);   /* CULLNONE */
+    memset(a, 0, sizeof(a)); a[0] = 7u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);    /* ZENABLE */
+    memset(a, 0, sizeof(a)); a[0] = 14u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2);   /* ZWRITE */
+    memset(a, 0, sizeof(a)); a[0] = 23u; a[1] = 4u; (void)d3d9_st_call(dev, 57u, a, 2);   /* ZFUNC LESSEQUAL */
+    memset(a, 0, sizeof(a)); a[0] = 27u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);   /* blend off */
+    memset(a, 0, sizeof(a)); a[0] = 168u; a[1] = 0xFu; (void)d3d9_st_call(dev, 57u, a, 2); /* color write */
+    memset(a, 0, sizeof(a)); a[0] = 52u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);   /* stencil off */
+
+    uint32_t vbuf_red = 0x00321000u, vbuf_blue = 0x00321100u;
+    static const float full_tri[3][3] = { { -1.0f, -1.0f, 0.5f }, { 3.0f, -1.0f, 0.5f }, { -1.0f, 3.0f, 0.5f } };
+    d3d9_test_put_xyz_color(vbuf_red, full_tri, 0xFFFF0000u);
+    d3d9_test_put_xyz_color(vbuf_blue, full_tri, 0xFF0000FFu);
+
+    /* A: depth bias decal over a coplanar surface. */
+    stage = "DepthBias";
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 0u; a[2] = 3u; a[3] = 0xFF000000u; a[4] = 0x3F800000u; a[5] = 0u;
+    (void)d3d9_st_call(dev, 43u, a, 6);
+    (void)d3d9_st_call(dev, 41u, NULL, 0);
+    memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 1u; a[2] = vbuf_red; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    memset(a, 0, sizeof(a)); a[0] = 14u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2); /* ZWRITE off */
+    float neg = -0.001f;
+    uint32_t neg_bits = 0u;
+    memcpy(&neg_bits, &neg, 4u);
+    memset(a, 0, sizeof(a)); a[0] = 195u; a[1] = neg_bits; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 1u; a[2] = vbuf_blue; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    memset(a, 0, sizeof(a)); a[0] = 195u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);
+    (void)d3d9_st_call(dev, 42u, NULL, 0);
+    setup_ok = 1;
+    stage = "PresentBias";
+    if (!d3d9_present_capture_center(dev, p_center)) goto done;
+    bias_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 0, 255, 255) ? 1 : 0;
+
+    /* B: stencil mask restricts the green draw to the left half. */
+    stage = "StencilMask";
+    memset(a, 0, sizeof(a)); a[0] = 14u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2); /* ZWRITE off */
+    memset(a, 0, sizeof(a)); a[0] = 168u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2); /* color write off */
+    memset(a, 0, sizeof(a)); a[0] = 52u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2); /* stencil on */
+    memset(a, 0, sizeof(a)); a[0] = 56u; a[1] = 8u; (void)d3d9_st_call(dev, 57u, a, 2); /* ALWAYS */
+    memset(a, 0, sizeof(a)); a[0] = 57u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2); /* ref 1 */
+    memset(a, 0, sizeof(a)); a[0] = 58u; a[1] = 0xFFu; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 59u; a[1] = 0xFFu; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 55u; a[1] = 3u; (void)d3d9_st_call(dev, 57u, a, 2); /* REPLACE */
+    uint32_t vbuf_left = 0x00321200u;
+    static const float left_tris[6][3] = {
+        { -1.0f, -1.0f, 0.2f }, { 0.0f, -1.0f, 0.2f }, { -1.0f, 1.0f, 0.2f },
+        { -1.0f, 1.0f, 0.2f }, { 0.0f, 1.0f, 0.2f }, { 0.0f, -1.0f, 0.2f },
+    };
+    for (int i = 0; i < 6; i++) {
+        gwf32(vbuf_left + (uint32_t)i * 16u + 0u, left_tris[i][0]);
+        gwf32(vbuf_left + (uint32_t)i * 16u + 4u, left_tris[i][1]);
+        gwf32(vbuf_left + (uint32_t)i * 16u + 8u, left_tris[i][2]);
+        gw32(vbuf_left + (uint32_t)i * 16u + 12u, 0xFFFFFFFFu);
+    }
+    memset(a, 0, sizeof(a));
+    a[0] = 0u; a[1] = 0u; a[2] = 7u; a[3] = 0xFF000000u; a[4] = 0x3F800000u; a[5] = 0u;
+    (void)d3d9_st_call(dev, 43u, a, 6); /* mid-frame clear color+depth+stencil */
+    (void)d3d9_st_call(dev, 41u, NULL, 0);
+    memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 2u; a[2] = vbuf_left; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    memset(a, 0, sizeof(a)); a[0] = 168u; a[1] = 0xFu; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 56u; a[1] = 3u; (void)d3d9_st_call(dev, 57u, a, 2); /* EQUAL */
+    memset(a, 0, sizeof(a)); a[0] = 55u; a[1] = 1u; (void)d3d9_st_call(dev, 57u, a, 2); /* KEEP */
+    uint32_t vbuf_green = 0x00321300u;
+    d3d9_test_put_xyz_color(vbuf_green, full_tri, 0xFF00FF00u);
+    memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 1u; a[2] = vbuf_green; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    (void)d3d9_st_call(dev, 42u, NULL, 0);
+    stage = "PresentStencil";
+    if (!d3d9_present_capture_center(dev, p_center)) goto done;
+    {
+        const uint8_t *pl = d3d9_pixel_ptr(g_d3d9_capture, g_d3d9_capture_w, 16u, 32u);
+        const uint8_t *pr = d3d9_pixel_ptr(g_d3d9_capture, g_d3d9_capture_w, 48u, 32u);
+        if (pl) memcpy(p_left, pl, 4u);
+        if (pr) memcpy(p_right, pr, 4u);
+    }
+    stencil_ok = (d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 16u, 32u, 0, 255, 0, 255) &&
+                  d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 48u, 32u, 0, 0, 0, 255)) ? 1 : 0;
+
+done:
+    int pass = (setup_ok && bias_ok && stencil_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3D9 graphics state self-test %s: setup_ok=%d bias_ok=%d stencil_ok=%d "
+                 "bias=(%u,%u,%u,%u) left=(%u,%u,%u,%u) right=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, bias_ok, stencil_ok,
+                 p_center[0], p_center[1], p_center[2], p_center[3],
+                 p_left[0], p_left[1], p_left[2], p_left[3],
+                 p_right[0], p_right[1], p_right[2], p_right[3], stage);
     }
     d3d9_reset_state();
     if (temp) {

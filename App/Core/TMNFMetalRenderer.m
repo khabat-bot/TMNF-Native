@@ -125,7 +125,7 @@ const TmnfRenderTestResult *tmnf_metal_self_test_run(void) {
     pdesc.fragmentFunction = psFn;
     pdesc.vertexDescriptor = vd;
     pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:pdesc error:&error];
     if (!pipeline) {
         metal_log("Metal pipeline FAIL: %s\n", error ? [[error localizedDescription] UTF8String] : "unknown");
@@ -160,7 +160,7 @@ const TmnfRenderTestResult *tmnf_metal_self_test_run(void) {
         metal_log("Metal FAIL: render target texture\n");
         return &g_result;
     }
-    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                          width:16 height:16 mipmapped:NO];
     depthDesc.usage = MTLTextureUsageRenderTarget;
     depthDesc.storageMode = MTLStorageModePrivate;
@@ -204,6 +204,10 @@ const TmnfRenderTestResult *tmnf_metal_self_test_run(void) {
     rp.depthAttachment.loadAction = MTLLoadActionClear;
     rp.depthAttachment.storeAction = MTLStoreActionDontCare;
     rp.depthAttachment.clearDepth = 1.0;
+    rp.stencilAttachment.texture = depthTex;
+    rp.stencilAttachment.loadAction = MTLLoadActionClear;
+    rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    rp.stencilAttachment.clearStencil = 0;
 
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
     if (!enc) {
@@ -405,8 +409,18 @@ typedef struct {
 } SceneFixedPipeEntry;
 static SceneFixedPipeEntry g_scene_fixed_pipes[SCENE_FIXED_PIPE_SLOTS];
 
+/* 0.16.57: D3D9 depth/stencil state cache. The key includes the stencil test
+ * fields as well as depth test/write/func, so the encoder can switch between
+ * stencilled and plain draws without recreating the state. */
 #define SCENE_DEPTH_STATE_SLOTS 256u
-static void *g_depth_state_cache[SCENE_DEPTH_STATE_SLOTS];
+typedef struct {
+    uint8_t valid;
+    uint32_t depth_test, depth_write, depth_func;
+    uint32_t stencil_enable, stencil_func, stencil_mask, stencil_write_mask;
+    uint32_t stencil_fail, stencil_zfail, stencil_pass;
+    void *state;
+} SceneDepthStateEntry;
+static SceneDepthStateEntry g_depth_state_cache[SCENE_DEPTH_STATE_SLOTS];
 
 #define SCENE_SAMPLER_SLOTS 128u
 typedef struct {
@@ -416,15 +430,132 @@ typedef struct {
 } SceneSamplerEntry;
 static SceneSamplerEntry g_sampler_cache[SCENE_SAMPLER_SLOTS];
 
+/* 0.16.57: occlusion query visibility results. Every draw that belongs to a
+ * query gets its own 8-byte visibility slot (the draw index in the scene), and
+ * the counts are summed per query when the command buffer completes. */
+#define SCENE_VIS_MAX_DRAWS 2048u
+#define SCENE_OCC_MAX 512u
+#define SCENE_OCC_RESULT_QUEUE 1024u
 typedef struct {
     uint32_t w, h;
     void *color;
     void *depth;
+    void *visibility;          /* MTLBuffer, shared storage, 8 bytes per draw */
+    uint32_t vis_cap;
+    uint32_t vis_pending;
+    uint32_t vis_draws;
+    uint32_t occ_count;
+    uint32_t occ_objs[SCENE_OCC_MAX];
+    uint32_t occ_serials[SCENE_OCC_MAX];
+    uint16_t vis_draw_query[SCENE_VIS_MAX_DRAWS]; /* 1-based query slot, 0 none */
 } SceneTargetSlot;
 static SceneTargetSlot g_scene_targets[SCENE_TARGET_SLOTS];
 
+typedef struct {
+    uint32_t query, serial, count;
+} SceneOccResult;
+static SceneOccResult g_occ_results[SCENE_OCC_RESULT_QUEUE];
+static uint32_t g_occ_result_head = 0u;
+static uint32_t g_occ_result_tail = 0u;
+
 static void scene_release_cached_object(void *ptr) {
     if (ptr) CFRelease((CFTypeRef)ptr);
+}
+
+/* 0.16.57: occlusion query result queue helpers. */
+static void scene_push_occ_result(uint32_t query, uint32_t serial, uint32_t count) {
+    uint32_t used = g_occ_result_head - g_occ_result_tail;
+    if (used >= SCENE_OCC_RESULT_QUEUE) g_occ_result_tail = g_occ_result_head - (SCENE_OCC_RESULT_QUEUE - 1u);
+    SceneOccResult *r = &g_occ_results[g_occ_result_head % SCENE_OCC_RESULT_QUEUE];
+    r->query = query;
+    r->serial = serial;
+    r->count = count;
+    g_occ_result_head++;
+}
+
+/* Takes the visibility results of one frame slot once its command buffer has
+ * finished. Returns 1 and fills out when results were pending and ready. */
+static int scene_take_slot_occlusion(uint32_t slot, SceneOccResult *out, uint32_t max,
+                                     uint32_t *out_count) {
+    if (slot >= SCENE_TARGET_SLOTS || !out_count) return 0;
+    *out_count = 0u;
+    SceneTargetSlot *ts = &g_scene_targets[slot];
+    if (!ts->vis_pending) return 0;
+    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)g_scene_frame_cmd[slot];
+    if (cmd && cmd.status != MTLCommandBufferStatusCompleted && cmd.status != MTLCommandBufferStatusError)
+        return 0;
+    if (cmd && cmd.status == MTLCommandBufferStatusError) {
+        ts->vis_pending = 0u;
+        ts->vis_draws = 0u;
+        ts->occ_count = 0u;
+        return 0;
+    }
+    uint32_t qcount = ts->occ_count > SCENE_OCC_MAX ? SCENE_OCC_MAX : ts->occ_count;
+    uint64_t totals[SCENE_OCC_MAX];
+    for (uint32_t q = 0u; q < qcount; q++) totals[q] = 0u;
+    id<MTLBuffer> vis = (__bridge id<MTLBuffer>)ts->visibility;
+    if (vis && ts->vis_draws > 0u && qcount > 0u) {
+        const uint64_t *vals = (const uint64_t *)vis.contents;
+        uint32_t draws = ts->vis_draws > SCENE_VIS_MAX_DRAWS ? SCENE_VIS_MAX_DRAWS : ts->vis_draws;
+        for (uint32_t i = 0u; i < draws; i++) {
+            uint32_t q = ts->vis_draw_query[i];
+            if (q >= 1u && q <= qcount) totals[q - 1u] += vals[i];
+        }
+    }
+    uint32_t n = 0u;
+    for (uint32_t q = 0u; q < qcount; q++) {
+        if (!out || n >= max) {
+            scene_push_occ_result(ts->occ_objs[q], ts->occ_serials[q],
+                                  totals[q] > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)totals[q]);
+            continue;
+        }
+        out[n].query = ts->occ_objs[q];
+        out[n].serial = ts->occ_serials[q];
+        out[n].count = totals[q] > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)totals[q];
+        n++;
+    }
+    ts->vis_pending = 0u;
+    ts->vis_draws = 0u;
+    ts->occ_count = 0u;
+    *out_count = n;
+    return 1;
+}
+
+int tmnf_metal_collect_occlusion_results(uint32_t *queries, uint32_t *serials,
+                                         uint32_t *counts, uint32_t max_results,
+                                         uint32_t *out_count) {
+    if (out_count) *out_count = 0u;
+    if (!queries || !serials || !counts || max_results == 0u) return 0;
+    uint32_t n = 0u;
+    while (g_occ_result_tail != g_occ_result_head && n < max_results) {
+        SceneOccResult *r = &g_occ_results[g_occ_result_tail % SCENE_OCC_RESULT_QUEUE];
+        queries[n] = r->query;
+        serials[n] = r->serial;
+        counts[n] = r->count;
+        n++;
+        g_occ_result_tail++;
+    }
+    for (uint32_t slot = 0u; slot < SCENE_TARGET_SLOTS && n < max_results; slot++) {
+        SceneOccResult tmp[SCENE_OCC_MAX];
+        uint32_t got = 0u;
+        if (!scene_take_slot_occlusion(slot, tmp, SCENE_OCC_MAX, &got)) continue;
+        for (uint32_t i = 0u; i < got && n < max_results; i++) {
+            queries[n] = tmp[i].query;
+            serials[n] = tmp[i].serial;
+            counts[n] = tmp[i].count;
+            n++;
+        }
+    }
+    if (out_count) *out_count = n;
+    return n > 0u ? 1 : 0;
+}
+
+void tmnf_metal_wait_idle(void) {
+    for (uint32_t slot = 0u; slot < SCENE_TARGET_SLOTS; slot++) {
+        id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)g_scene_frame_cmd[slot];
+        if (cmd && cmd.status != MTLCommandBufferStatusCompleted && cmd.status != MTLCommandBufferStatusError)
+            [cmd waitUntilCompleted];
+    }
 }
 
 /* 0.16.5: latest rendered game scene, kept for the app's MTKView draw. */
@@ -729,7 +860,7 @@ static uint32_t scene_draw_state_key(const TmnfMetalDrawCall *dc) {
 static void scene_apply_pipeline_state(MTLRenderPipelineDescriptor *pd,
                                        const TmnfMetalDrawCall *dc) {
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
     uint32_t bs = dc->blend_state;
     if (bs & TMNF_BLEND_ENABLE) {
@@ -912,6 +1043,16 @@ static id<MTLSamplerState> scene_shader_sampler(uint32_t packed, int has_mips) {
     uint32_t mipRaw = TMNF_SAMPLER_MIP(packed);
     sd.magFilter = (magRaw == 1u) ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
     sd.minFilter = (minRaw == 1u) ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
+    /* 0.16.57: anisotropic filtering up to 16x (the game's D3DSAMP_MAXANISOTROPY
+     * when set, 16x for smooth filtering otherwise when either filter is linear;
+     * nearest-filtered textures keep 1x). Slanted road and wall textures stay
+     * sharp instead of collapsing to the lowest mip level. */
+    uint32_t aniso = TMNF_SAMPLER_ANISO(packed);
+    if (magRaw == 1u || minRaw == 1u) aniso = 1u;
+    else if (aniso <= 1u) aniso = 16u;
+    if (aniso < 1u) aniso = 1u;
+    if (aniso > 16u) aniso = 16u;
+    sd.maxAnisotropy = aniso;
     if (has_mips && mipRaw != 0u) {
         sd.mipFilter = (mipRaw == 1u) ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
     } else {
@@ -929,22 +1070,85 @@ static id<MTLSamplerState> scene_shader_sampler(uint32_t packed, int has_mips) {
     return samp;
 }
 
+static MTLStencilOperation scene_stencil_op(uint32_t op) {
+    switch (op) {
+        case 2u: return MTLStencilOperationZero;
+        case 3u: return MTLStencilOperationReplace;
+        case 4u: return MTLStencilOperationIncrementClamp;
+        case 5u: return MTLStencilOperationDecrementClamp;
+        case 6u: return MTLStencilOperationInvert;
+        case 7u: return MTLStencilOperationIncrementWrap;
+        case 8u: return MTLStencilOperationDecrementWrap;
+        default: return MTLStencilOperationKeep;
+    }
+}
+
 static id<MTLDepthStencilState> scene_depth_state(const TmnfMetalDrawCall *dc) {
-    uint32_t key = (dc->depth_test ? 1u : 0u) | ((dc->depth_write ? 1u : 0u) << 1) |
-                   ((dc->depth_func & 0xFu) << 4);
-    if (key < SCENE_DEPTH_STATE_SLOTS && g_depth_state_cache[key])
-        return (__bridge id<MTLDepthStencilState>)g_depth_state_cache[key];
+    uint32_t dtest = dc->depth_test ? 1u : 0u;
+    uint32_t dwrite = (dc->depth_test && dc->depth_write) ? 1u : 0u;
+    uint32_t dfunc = dc->depth_func ? (dc->depth_func & 0xFu) : 4u;
+    uint32_t sen = dc->stencil_enable ? 1u : 0u;
+    uint32_t sfunc = dc->stencil_func ? (dc->stencil_func & 0xFu) : 8u;
+    uint32_t smask = dc->stencil_mask ? dc->stencil_mask : 0xFFFFFFFFu;
+    uint32_t swmask = dc->stencil_write_mask ? dc->stencil_write_mask : 0xFFFFFFFFu;
+    uint32_t sfail = dc->stencil_fail ? dc->stencil_fail : 1u;
+    uint32_t szfail = dc->stencil_zfail ? dc->stencil_zfail : 1u;
+    uint32_t spass = dc->stencil_pass ? dc->stencil_pass : 1u;
+    uint32_t hash = dtest | (dwrite << 1) | (dfunc << 2) | (sen << 6) | (sfunc << 7) |
+                    ((smask & 0xFFu) << 11) | ((swmask & 0xFFu) << 19);
+    hash ^= (sfail & 0xFu) * 2654435761u;
+    hash ^= (szfail & 0xFu) * 2246822519u;
+    hash ^= (spass & 0xFu) * 3266489917u;
+    uint32_t slot = (hash ^ (hash >> 13)) & (SCENE_DEPTH_STATE_SLOTS - 1u);
+    SceneDepthStateEntry *ce = &g_depth_state_cache[slot];
+    if (ce->valid && ce->state &&
+        ce->depth_test == dtest && ce->depth_write == dwrite && ce->depth_func == dfunc &&
+        ce->stencil_enable == sen && ce->stencil_func == sfunc &&
+        ce->stencil_mask == smask && ce->stencil_write_mask == swmask &&
+        ce->stencil_fail == sfail && ce->stencil_zfail == szfail && ce->stencil_pass == spass) {
+        return (__bridge id<MTLDepthStencilState>)ce->state;
+    }
     MTLDepthStencilDescriptor *dd = [[MTLDepthStencilDescriptor alloc] init];
-    if (dc->depth_test) {
-        dd.depthCompareFunction = scene_compare_func(dc->depth_func);
-        dd.depthWriteEnabled = dc->depth_write ? YES : NO;
+    if (dtest) {
+        dd.depthCompareFunction = scene_compare_func(dfunc);
+        dd.depthWriteEnabled = dwrite ? YES : NO;
     } else {
         dd.depthCompareFunction = MTLCompareFunctionAlways;
         dd.depthWriteEnabled = NO;
     }
+    MTLStencilDescriptor *sd = [[MTLStencilDescriptor alloc] init];
+    if (sen) {
+        sd.stencilCompareFunction = scene_compare_func(sfunc);
+        sd.stencilFailureOperation = scene_stencil_op(sfail);
+        sd.depthFailureOperation = scene_stencil_op(szfail);
+        sd.depthStencilPassOperation = scene_stencil_op(spass);
+        sd.readMask = smask & 0xFFu;
+        sd.writeMask = swmask & 0xFFu;
+    } else {
+        sd.stencilCompareFunction = MTLCompareFunctionAlways;
+        sd.stencilFailureOperation = MTLStencilOperationKeep;
+        sd.depthFailureOperation = MTLStencilOperationKeep;
+        sd.depthStencilPassOperation = MTLStencilOperationKeep;
+        sd.readMask = 0u;
+        sd.writeMask = 0u;
+    }
+    dd.frontFaceStencil = sd;
+    dd.backFaceStencil = sd;
     id<MTLDepthStencilState> ds = [g_scene_device newDepthStencilStateWithDescriptor:dd];
-    if (ds && key < SCENE_DEPTH_STATE_SLOTS)
-        g_depth_state_cache[key] = (__bridge_retained void *)ds;
+    if (!ds) return nil;
+    if (ce->state) scene_release_cached_object(ce->state);
+    ce->valid = 1u;
+    ce->depth_test = dtest;
+    ce->depth_write = dwrite;
+    ce->depth_func = dfunc;
+    ce->stencil_enable = sen;
+    ce->stencil_func = sfunc;
+    ce->stencil_mask = smask;
+    ce->stencil_write_mask = swmask;
+    ce->stencil_fail = sfail;
+    ce->stencil_zfail = szfail;
+    ce->stencil_pass = spass;
+    ce->state = (__bridge_retained void *)ds;
     return ds;
 }
 
@@ -953,6 +1157,13 @@ static void scene_apply_encoder_state(id<MTLRenderCommandEncoder> enc,
                                       uint32_t scene_w, uint32_t scene_h) {
     id<MTLDepthStencilState> ds = scene_depth_state(dc);
     if (ds) [enc setDepthStencilState:ds];
+    if (dc->stencil_enable) [enc setStencilReferenceValue:(dc->stencil_ref & 0xFFu)];
+    /* 0.16.57: D3D9 depth bias (D3DRS_DEPTHBIAS in depth-range units) mapped
+     * to Metal's minimum-resolvable-difference units. */
+    float db = dc->depth_bias;
+    if (db != 0.0f) db *= 16777215.0f;
+    float ss = dc->slope_depth_bias;
+    [enc setDepthBias:db slopeScale:ss clamp:0.0f];
     uint32_t cull = dc->cull_mode ? dc->cull_mode : 3u;
     [enc setFrontFacingWinding:MTLWindingClockwise];
     if (cull == 1u) [enc setCullMode:MTLCullModeNone];
@@ -1216,7 +1427,7 @@ static int scene_get_targets(uint32_t slot, uint32_t w, uint32_t h, id<MTLTextur
     desc.storageMode = MTLStorageModePrivate;
     id<MTLTexture> color = [g_scene_device newTextureWithDescriptor:desc];
     if (!color) return 0;
-    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                          width:w
                                                                                         height:h
                                                                                      mipmapped:NO];
@@ -1253,6 +1464,13 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         if (prev_cmd.status != MTLCommandBufferStatusCompleted &&
             prev_cmd.status != MTLCommandBufferStatusError) {
             [prev_cmd waitUntilCompleted];
+        }
+        SceneOccResult drained[SCENE_OCC_MAX];
+        uint32_t drained_count = 0u;
+        if (scene_take_slot_occlusion(slot, drained, SCENE_OCC_MAX, &drained_count)) {
+            for (uint32_t k = 0u; k < drained_count; k++) {
+                scene_push_occ_result(drained[k].query, drained[k].serial, drained[k].count);
+            }
         }
         g_scene_frame_cmd[slot] = nil;
         if (prev_cmd.status == MTLCommandBufferStatusError) {
@@ -1308,6 +1526,41 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         scene_log(log, log_cap, "Metal scene FAIL: render target");
         return 0;
     }
+    SceneTargetSlot *ts = &g_scene_targets[slot];
+    ts->vis_pending = 0u;
+    ts->vis_draws = 0u;
+    ts->occ_count = 0u;
+    uint32_t occ_count = 0u;
+    id<MTLBuffer> vis_buf = nil;
+    if (scene->occlusion_count > 0u && scene->occlusion_queries && scene->occlusion_serials) {
+        occ_count = scene->occlusion_count > SCENE_OCC_MAX ? SCENE_OCC_MAX : scene->occlusion_count;
+        for (uint32_t q = 0u; q < occ_count; q++) {
+            ts->occ_objs[q] = scene->occlusion_queries[q];
+            ts->occ_serials[q] = scene->occlusion_serials[q];
+        }
+        uint32_t tracked = scene->draw_count > SCENE_VIS_MAX_DRAWS ? SCENE_VIS_MAX_DRAWS : scene->draw_count;
+        for (uint32_t i = 0u; i < tracked; i++) {
+            uint32_t q = scene->draws[i].occlusion_query;
+            ts->vis_draw_query[i] = (q >= 1u && q <= occ_count) ? (uint16_t)q : 0u;
+        }
+        ts->vis_draws = tracked;
+        ts->occ_count = occ_count;
+        if (tracked > 0u) {
+            NSUInteger need = (NSUInteger)tracked * 8u;
+            if (!ts->visibility || ts->vis_cap < need) {
+                id<MTLBuffer> nb = [g_scene_device newBufferWithLength:need options:MTLResourceStorageModeShared];
+                if (nb) {
+                    if (ts->visibility) scene_release_cached_object(ts->visibility);
+                    ts->visibility = (__bridge_retained void *)nb;
+                    ts->vis_cap = (uint32_t)need;
+                }
+            }
+            if (ts->visibility) {
+                vis_buf = (__bridge id<MTLBuffer>)ts->visibility;
+                if (vis_buf.contents) memset(vis_buf.contents, 0, need);
+            }
+        }
+    }
     id<MTLCommandBuffer> cmd = [g_scene_queue commandBuffer];
     BOOL has_clear_markers = NO;
     for (uint32_t i = 0u; i < scene->draw_count; i++) {
@@ -1323,10 +1576,16 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
     rp.depthAttachment.loadAction = MTLLoadActionClear;
     rp.depthAttachment.storeAction = has_clear_markers ? MTLStoreActionStore : MTLStoreActionDontCare;
     rp.depthAttachment.clearDepth = 1.0;
+    rp.stencilAttachment.texture = depthTex;
+    rp.stencilAttachment.loadAction = MTLLoadActionClear;
+    rp.stencilAttachment.storeAction = has_clear_markers ? MTLStoreActionStore : MTLStoreActionDontCare;
+    rp.stencilAttachment.clearStencil = 0;
+    rp.visibilityResultBuffer = vis_buf;
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
     if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: encoder"); return 0; }
     uint32_t triangles = 0u;
     size_t vb_cursor = 0u;
+    uint32_t cur_occ = 0u;
     for (uint32_t i = 0u; i < scene->draw_count; i++) {
         const TmnfMetalDrawCall *dc = &scene->draws[i];
         /* 0.16.16: D3D9 Clear in the middle of a frame ends this pass and starts
@@ -1357,9 +1616,29 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                 rp2.depthAttachment.loadAction = MTLLoadActionLoad;
             }
             rp2.depthAttachment.storeAction = MTLStoreActionStore;
+            rp2.stencilAttachment.texture = depthTex;
+            if (dc->clear_flags & 4u) {
+                rp2.stencilAttachment.loadAction = MTLLoadActionClear;
+                rp2.stencilAttachment.clearStencil = dc->clear_stencil & 0xFFu;
+            } else {
+                rp2.stencilAttachment.loadAction = MTLLoadActionLoad;
+            }
+            rp2.stencilAttachment.storeAction = MTLStoreActionStore;
+            rp2.visibilityResultBuffer = vis_buf;
             enc = [cmd renderCommandEncoderWithDescriptor:rp2];
             if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: clear pass encoder"); return 0; }
+            cur_occ = 0u;
             continue;
+        }
+        if (occ_count > 0u && vis_buf && i < ts->vis_draws) {
+            uint32_t want_occ = ts->vis_draw_query[i];
+            if (want_occ != cur_occ) {
+                if (want_occ)
+                    [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)i * 8u];
+                else
+                    [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+                cur_occ = want_occ;
+            }
         }
         if (dc->shader) {
             if (dc->shader->vertex_count < 3u) continue;
@@ -1423,6 +1702,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         if (cmd.error) {
             scene_log(log, log_cap, "Metal scene FAIL: command buffer: %s",
                       [[cmd.error localizedDescription] UTF8String]);
+            ts->vis_pending = 0u;
             g_scene_frame_next++;
             return 0;
         }
@@ -1430,6 +1710,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
     } else {
         g_scene_frame_cmd[slot] = cmd;
     }
+    if (occ_count > 0u) ts->vis_pending = 1u;
     g_scene_frame_next++;
     NSLock *latest_lock = scene_latest_lock();
     [latest_lock lock];
