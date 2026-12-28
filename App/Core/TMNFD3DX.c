@@ -782,6 +782,8 @@ int tmnf_d3dx_assemble_shader(const char *src, uint32_t len,
             break;
         }
         if (op == 37 && a.major >= 3) np = 4; /* SM3 SINCOS has four parameters */
+        /* ps_1_4 texld has two operands (dst, texcoord); ps_2_0+ adds the sampler. */
+        if (op == 66 && strcmp(mn, "texld") == 0 && a.is_ps && a.major == 1 && a.minor == 4) np = 2;
         uint32_t inst = (uint32_t)op | ((uint32_t)np << 24);
         if (is_if || is_breakc) {
             if (cmp < 0) {
@@ -835,7 +837,7 @@ int tmnf_d3dx_assemble_shader(const char *src, uint32_t len,
 #define HLSL_MAX_TOKENS 16384
 #define HLSL_MAX_MACROS 32
 #define HLSL_MAX_STRUCTS 16
-#define HLSL_MAX_FIELDS 16
+#define HLSL_MAX_FIELDS 32
 #define HLSL_MAX_SAMPLERS 16
 #define HLSL_MAX_GLOBALS 32
 #define HLSL_MAX_FUNCS 8
@@ -849,7 +851,7 @@ int tmnf_d3dx_assemble_shader(const char *src, uint32_t len,
 
 typedef struct { char name[32]; char value[96]; } HMacro;
 typedef struct { char text[64]; int kind; int line; } HTok; /* 1 word/num, 2 punct */
-typedef struct { char name[40]; int width; char sem[32]; } HField;
+typedef struct { char name[40]; int width; char sem[32]; int array_count; int elem; } HField;
 typedef struct { char name[40]; int nfields; HField fields[HLSL_MAX_FIELDS]; } HStruct;
 typedef struct { char name[40]; int index; } HSampler;
 typedef struct {
@@ -1497,6 +1499,25 @@ static int h_eval_const_atom(HlslCtx *h, int *p, int end, float *out) {
             (*p)++;
             return 1;
         }
+        HGlobal *g = h_find_global(h, h->toks[i].text);
+        if (g && g->has_def && g->array_count == 0) {
+            int comp = 0;
+            int j = i + 1;
+            if (j + 1 < end && h_punct(&h->toks[j], ".") && h->toks[j + 1].kind == 1) {
+                const char *sw = h->toks[j + 1].text;
+                int c = -1;
+                if (sw[0] == 'x' || sw[0] == 'X' || sw[0] == 'r' || sw[0] == 'R') c = 0;
+                else if (sw[0] == 'y' || sw[0] == 'Y' || sw[0] == 'g' || sw[0] == 'G') c = 1;
+                else if (sw[0] == 'z' || sw[0] == 'Z' || sw[0] == 'b' || sw[0] == 'B') c = 2;
+                else if (sw[0] == 'w' || sw[0] == 'W' || sw[0] == 'a' || sw[0] == 'A') c = 3;
+                if (c >= 0) { comp = c; j += 2; }
+            }
+            int width = g->width > 0 ? g->width : 1;
+            if (comp >= width) comp = width - 1;
+            *out = g->def[comp];
+            *p = j;
+            return 1;
+        }
     }
     return 0;
 }
@@ -1573,6 +1594,58 @@ static int h_const_brace_list(HTok *toks, int start, int end,
 
 /* ---- Top-level HLSL parser ---------------------------------------------- */
 
+static int h_parse_const_index(HlslCtx *h, int *out);
+
+/* Struct field arrays (float2 TcSamples[4] : TEXCOORD0) become one field per
+ * element with consecutive semantic indices, the way D3DX presents them. */
+static void h_field_sem_expand(const char *base, int add, char *out, size_t cap) {
+    if (!base || !base[0]) { if (cap) out[0] = '\0'; return; }
+    size_t n = strlen(base);
+    size_t digits = 0u;
+    while (digits < n && isdigit((unsigned char)base[n - digits - 1u])) digits++;
+    if (digits == 0u) {
+        snprintf(out, cap, "%s%d", base, add);
+        return;
+    }
+    int val = atoi(base + n - digits) + add;
+    size_t prefix = n - digits;
+    if (prefix >= cap) prefix = cap - 1u;
+    memcpy(out, base, prefix);
+    snprintf(out + prefix, cap - prefix, "%d", val);
+}
+
+/* Resolves a struct field reference at h->pos, after the field name has been
+ * consumed, including an optional [index] on an array field. */
+static int h_struct_field_parse_ref(HlslCtx *h, HStruct *st, const char *fname, int *out_field) {
+    int first = -1;
+    for (int f = 0; f < st->nfields; f++) {
+        if (strcasecmp(st->fields[f].name, fname) == 0) { first = f; break; }
+    }
+    if (first < 0) return h_fail(h, "unknown field '%s'", fname);
+    int is_array = st->fields[first].array_count > 1;
+    if (h_accept_punct(h, "[")) {
+        int idx = 0;
+        if (!h_parse_const_index(h, &idx)) return 0;
+        if (!is_array) {
+            if (idx != 0) return h_fail(h, "field '%s' is not an array", fname);
+            *out_field = first;
+            return 1;
+        }
+        if (idx < 0 || idx >= st->fields[first].array_count)
+            return h_fail(h, "field array index out of range");
+        for (int f = first; f < st->nfields; f++) {
+            if (strcasecmp(st->fields[f].name, fname) == 0 && st->fields[f].elem == idx) {
+                *out_field = f;
+                return 1;
+            }
+        }
+        return h_fail(h, "field array element missing");
+    }
+    if (is_array) return h_fail(h, "array field '%s' needs an index", fname);
+    *out_field = first;
+    return 1;
+}
+
 static int h_parse_struct(HlslCtx *h) {
     h->pos++; /* struct */
     const HTok *nt = h_at(h, 0);
@@ -1593,21 +1666,42 @@ static int h_parse_struct(HlslCtx *h) {
         h->pos++;
         const HTok *fn = h_at(h, 0);
         if (!fn || fn->kind != 1) return h_fail(h, "expected a field name in struct");
-        if (st->nfields >= HLSL_MAX_FIELDS) return h_fail(h, "too many struct fields");
-        HField *f = &st->fields[st->nfields++];
-        memset(f, 0, sizeof(*f));
-        snprintf(f->name, sizeof(f->name), "%s", fn->text);
-        f->width = width;
+        char fname[40];
+        snprintf(fname, sizeof(fname), "%s", fn->text);
         h->pos++;
-        if (h_accept_punct(h, "[")) { while (h_at(h, 0) && !h_punct(h_at(h, 0), "]")) h->pos++; h_accept_punct(h, "]"); }
+        int array_count = 1;
+        if (h_accept_punct(h, "[")) {
+            const HTok *an = h_at(h, 0);
+            if (!an || an->kind != 1) return h_fail(h, "expected a struct field array size");
+            int n = atoi(an->text);
+            h->pos++;
+            while (h_at(h, 0) && !h_punct(h_at(h, 0), "]")) h->pos++;
+            if (!h_accept_punct(h, "]")) return h_fail(h, "expected ']' after struct field array size");
+            if (n <= 0 || n > HLSL_MAX_ARRAY) return h_fail(h, "bad struct field array size");
+            array_count = n;
+        }
+        char sem[32] = "";
         if (h_accept_punct(h, ":")) {
             const HTok *sm = h_at(h, 0);
             if (!sm || sm->kind != 1) return h_fail(h, "expected a semantic after ':'");
-            snprintf(f->sem, sizeof(f->sem), "%s", sm->text);
+            snprintf(sem, sizeof(sem), "%s", sm->text);
             h->pos++;
         }
+        if (st->nfields + array_count > HLSL_MAX_FIELDS) return h_fail(h, "too many struct fields");
+        for (int e = 0; e < array_count; e++) {
+            HField *f = &st->fields[st->nfields++];
+            memset(f, 0, sizeof(*f));
+            snprintf(f->name, sizeof(f->name), "%s", fname);
+            f->width = width;
+            f->array_count = array_count;
+            f->elem = e;
+            if (array_count > 1 || (sem[0] && !isdigit((unsigned char)sem[strlen(sem) - 1])))
+                h_field_sem_expand(sem, array_count > 1 ? e : 0, f->sem, sizeof(f->sem));
+            else
+                snprintf(f->sem, sizeof(f->sem), "%s", sem);
+        }
         if (!h_accept_punct(h, ";") && !h_punct(h_at(h, 0), "}"))
-            return h_fail(h, "expected ';' after struct field '%s'", f->name);
+            return h_fail(h, "expected ';' after struct field '%s'", fname);
     }
     if (!h_accept_punct(h, "}")) return h_fail(h, "missing '}' in struct");
     h_accept_punct(h, ";");
@@ -2679,16 +2773,14 @@ static int h_parse_primary(HlslCtx *h, HVal *out) {
         if (li >= 0 && h->vars[li].is_struct) {
             const char *fname = h_at(h, 1)->text;
             HStruct *st = &h->structs[h->vars[li].struct_idx];
-            for (int f = 0; f < st->nfields; f++) {
-                if (strcasecmp(st->fields[f].name, fname) == 0) {
-                    h->pos += 2;
-                    snprintf(out->base, sizeof(out->base), "r%d", h->vars[li].field_reg[f]);
-                    strcpy(out->swz, "xyzw");
-                    out->width = st->fields[f].width;
-                    out->neg = 0;
-                    return 1;
-                }
-            }
+            h->pos += 2;
+            int fidx = -1;
+            if (!h_struct_field_parse_ref(h, st, fname, &fidx)) return 0;
+            snprintf(out->base, sizeof(out->base), "r%d", h->vars[li].field_reg[fidx]);
+            strcpy(out->swz, "xyzw");
+            out->width = st->fields[fidx].width;
+            out->neg = 0;
+            return 1;
         }
         char key[80];
         snprintf(key, sizeof(key), "%s.%s", word, h_at(h, 1)->text);
@@ -2696,6 +2788,16 @@ static int h_parse_primary(HlslCtx *h, HVal *out) {
             h->pos += 2;
             out->neg = 0;
             return 1;
+        }
+        if (h_punct(h_at(h, 2), "[") && h_at(h, 3) && h_at(h, 3)->kind == 1 &&
+            isdigit((unsigned char)h_at(h, 3)->text[0]) && h_punct(h_at(h, 4), "]")) {
+            char key2[112];
+            snprintf(key2, sizeof(key2), "%s[%s]", key, h_at(h, 3)->text);
+            if (h_access_lookup(h, key2, out)) {
+                h->pos += 5;
+                out->neg = 0;
+                return 1;
+            }
         }
     }
     int li = h_find_local(h, word);
@@ -3372,13 +3474,12 @@ static int h_parse_statement(HlslCtx *h) {
         if (!h_accept_punct(h, ".")) return h_fail(h, "expected a field name after '%s'", name);
         const HTok *ft = h_at(h, 0);
         if (!ft || ft->kind != 1) return h_fail(h, "expected a field name after '%s'", name);
+        char fname[40];
+        snprintf(fname, sizeof(fname), "%s", ft->text);
+        h->pos++;
         HStruct *st = &h->structs[lv->struct_idx];
         int found = -1;
-        for (int f = 0; f < st->nfields; f++) {
-            if (strcasecmp(st->fields[f].name, ft->text) == 0) { found = f; break; }
-        }
-        if (found < 0) return h_fail(h, "unknown field '%s'", ft->text);
-        h->pos++;
+        if (!h_struct_field_parse_ref(h, st, fname, &found)) return 0;
         dest_reg = lv->field_reg[found];
         dest_width = st->fields[found].width;
         if (h_accept_punct(h, ".")) {
@@ -3789,7 +3890,10 @@ static int h_build_inputs(HlslCtx *h, HFunc *fn) {
             for (int f = 0; f < st->nfields; f++) {
                 if (!p->type_name[0]) continue;
                 char key[96];
-                snprintf(key, sizeof(key), "%s.%s", p->type_name, st->fields[f].name);
+                if (st->fields[f].array_count > 1)
+                    snprintf(key, sizeof(key), "%s.%s[%d]", p->type_name, st->fields[f].name, st->fields[f].elem);
+                else
+                    snprintf(key, sizeof(key), "%s.%s", p->type_name, st->fields[f].name);
                 if (!h_map_semantic(h, st->fields[f].sem, st->fields[f].width, key)) return 0;
             }
         } else {
@@ -3871,9 +3975,15 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
                 if (i == fi) continue;
                 if (strcasecmp(h.funcs[i].name, h.toks[b + 1].text) != 0) continue;
                 if (h.funcs[i].nparams != fn->nparams) continue;
-                if (h.funcs[i].nparams > 0 &&
-                    strcasecmp(h.funcs[i].params[0].type_name, h.toks[b + 3].text) != 0)
-                    continue;
+                if (h.funcs[i].nparams > 0) {
+                    HParam *cp = &fn->params[0];
+                    HParam *tp = &h.funcs[i].params[0];
+                    if (strcasecmp(cp->type_name, h.toks[b + 3].text) != 0) continue;
+                    if (cp->is_struct != tp->is_struct) continue;
+                    if (cp->is_struct) {
+                        if (strcasecmp(cp->sem, tp->sem) != 0) continue;
+                    } else if (cp->width != tp->width) continue;
+                }
                 next_fi = i;
                 if (strcasecmp(h.funcs[i].profile, prof) == 0 || !h.funcs[i].profile[0]) break;
             }

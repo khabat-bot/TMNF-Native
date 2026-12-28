@@ -13455,3 +13455,107 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
     free(mem);
     return pass;
 }
+
+
+/* 0.16.58: HLSL wrapper functions whose parameter name differs from the
+ * called function's, struct fields with array dimensions (float2 TcSamples[4]
+ * : TEXCOORD0 becoming four consecutive TEXCOORD outputs), constant locals
+ * initialized from a global vector component, and ps_1_4 texld's two
+ * operands. These were the shader failures logged while starting a map. */
+static int t_d3dx_sem_has(const TmnfD3dxSemantic *sem, uint32_t n,
+                          uint32_t usage, uint32_t index) {
+    for (uint32_t i = 0u; i < n; i++) {
+        if (sem[i].usage == usage && sem[i].usage_index == index) return 1;
+    }
+    return 0;
+}
+
+int tmnf_win32_d3dx_hlsl_wrapper_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    static uint32_t tokens[4096];
+    uint32_t count = 0u;
+    char elog[256];
+    int wrapper_ok = 0, vsarray_ok = 0, vsoutputs_ok = 0, ps14_ok = 0;
+
+    static const char ps_src[] =
+        "struct PS_INPUT { float2 TcCopy : TEXCOORD0; };\n"
+        "struct PS_OUTPUT { float4 Color : COLOR0; };\n"
+        "sampler2D MapCopy;\n"
+        "float4 HdrExp = float4(1, 0.5, 0.5, 1);\n"
+        "PS_OUTPUT Main(const PS_INPUT v) {\n"
+        "    PS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "    const float Radius = HdrExp.x;\n"
+        "    const float2 Offset01 = HdrExp.yz;\n"
+        "    float2 tc = v.TcCopy - Offset01;\n"
+        "    Output.Color = tex2D(MapCopy, tc) * Radius;\n"
+        "    return Output;\n"
+        "}\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT p) {return Main(p);}\n";
+    elog[0] = '\0';
+    int ok = tmnf_d3dx_compile_hlsl_to_tokens(ps_src, (uint32_t)strlen(ps_src),
+                                              "psMain", "ps_2_0", tokens, 4096u,
+                                              &count, elog, sizeof(elog));
+    if (ok && count > 1u && tokens[0] == 0xFFFF0200u) {
+        TmnfD3dxSemantic sem[16];
+        uint32_t n = 16u;
+        if (tmnf_d3dx_shader_output_semantics(tokens, count, sem, &n) && n >= 1u)
+            wrapper_ok = t_d3dx_sem_has(sem, n, 10u, 0u) ? 1 : 0;
+    }
+
+    static const char vs_src[] =
+        "struct VS_INPUT {\n"
+        "    float4 Position : POSITION0;\n"
+        "    float4 TexCoord0 : TEXCOORD0;\n"
+        "};\n"
+        "struct VS_OUTPUT {\n"
+        "    float4 Position : POSITION0;\n"
+        "    float2 TcSamples[4] : TEXCOORD0;\n"
+        "};\n"
+        "const float4x4 GbxVisualPrCamera;\n"
+        "const float4x2 GbxVTexCoordToTexCoord0;\n"
+        "const float4x2 GbxVTexCoordToTexCoord1;\n"
+        "const float4x2 GbxVTexCoordToTexCoord2;\n"
+        "const float4x2 GbxVTexCoordToTexCoord3;\n"
+        "VS_OUTPUT Main(const VS_INPUT v) {\n"
+        "    VS_OUTPUT Output = (VS_OUTPUT)0;\n"
+        "    Output.Position = mul(v.Position, GbxVisualPrCamera);\n"
+        "    Output.TcSamples[0] = mul(v.TexCoord0, GbxVTexCoordToTexCoord0);\n"
+        "    Output.TcSamples[1] = mul(v.TexCoord0, GbxVTexCoordToTexCoord1);\n"
+        "    Output.TcSamples[2] = mul(v.TexCoord0, GbxVTexCoordToTexCoord2);\n"
+        "    Output.TcSamples[3] = mul(v.TexCoord0, GbxVTexCoordToTexCoord3);\n"
+        "    return Output;\n"
+        "}\n"
+        "vs_1_1 VS_OUTPUT vsMain(const VS_INPUT v) {return Main(v);}\n";
+    count = 0u;
+    elog[0] = '\0';
+    ok = tmnf_d3dx_compile_hlsl_to_tokens(vs_src, (uint32_t)strlen(vs_src),
+                                          "vsMain", "vs_1_1", tokens, 4096u,
+                                          &count, elog, sizeof(elog));
+    if (ok && count > 1u && tokens[0] == 0xFFFE0101u) {
+        vsarray_ok = 1;
+        TmnfD3dxSemantic sem[16];
+        uint32_t n = 16u;
+        if (tmnf_d3dx_shader_output_semantics(tokens, count, sem, &n) &&
+            n == 5u && t_d3dx_sem_has(sem, n, 0u, 0u) &&
+            t_d3dx_sem_has(sem, n, 5u, 0u) && t_d3dx_sem_has(sem, n, 5u, 1u) &&
+            t_d3dx_sem_has(sem, n, 5u, 2u) && t_d3dx_sem_has(sem, n, 5u, 3u)) {
+            vsoutputs_ok = 1;
+        }
+    }
+
+    static const char ps14_src[] = "ps_1_4\ntexld r0, t0\nmov r0.rgb, r0\n";
+    count = 0u;
+    elog[0] = '\0';
+    ok = tmnf_d3dx_assemble_shader(ps14_src, (uint32_t)strlen(ps14_src),
+                                   tokens, 4096u, &count, elog, sizeof(elog));
+    ps14_ok = (ok && count > 1u && tokens[0] == 0xFFFF0104u) ? 1 : 0;
+
+    int pass = (wrapper_ok && vsarray_ok && vsoutputs_ok && ps14_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX hlsl wrapper self-test %s: wrapper_ok=%d vsarray_ok=%d "
+                 "vsoutputs_ok=%d ps14_ok=%d",
+                 pass ? "PASS" : "FAIL", wrapper_ok, vsarray_ok, vsoutputs_ok, ps14_ok);
+    }
+    return pass;
+}
