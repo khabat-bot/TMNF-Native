@@ -5,9 +5,6 @@ view and a safe-area aware overlay on top. The overlay has the touch controls,
 the cursor layer and the on-screen keyboard from `App/Input/`, plus a small top
 bar, the edit bar, the log panel and the 440 Hz sound test button.
 
-The Win32 call layer, the D3D9/Metal renderer, the audio layer and the input
-layer are not changed.
-
 ## Files
 
 - `GameScreenView.swift` — the screen and the overlay layout.
@@ -100,24 +97,22 @@ if let model = GameScreenBridge.shared.model {
 }
 ```
 
-## What is not wired yet
+## Wiring
 
-- **Game loop.** Wired (0.16.5): the Start pill runs the real startup entry
-  once through `GameSession` (`StartupRunner.runAtLaunch()` on the game queue),
-  then the C frame runner keeps the imported game running after its first
-  Present until Stop, a fault, or the game exiting. The log panel receives the
-  frame-loop start/stop lines, the Present lines and a frame line every 60
-  frames (draws, triangles).
-- **Metal present.** Wired (0.16.5): `GameMetalCoordinator` presents the latest
-  scene rendered by D3D9 Present into its `MTKView` on every display-link tick
-  (aspect fit); before a game frame exists it clears to the dark placeholder.
-  `rendererDelegate` remains the optional hook for a custom `MTKViewDelegate`.
-- **Input sink.** Wired: `GameInputBridge` (`App/Game/`) feeds key scan
-  codes, typed text, normalized pointer positions and mouse buttons to
-  `tmnf_dinput8_*` while the session runs, and releases everything on Stop.
-- **Old screen.** While the flag is on, `ContentView` (import and log screen,
-  startup check and Metal triangle self test) is not shown. It stays in the
-  project unchanged.
+- **Game loop.** The Start pill runs the startup entry once through
+  `GameSession` (`StartupRunner.runAtLaunch()` on the game queue), then the C
+  frame runner keeps the imported game running after its first Present until
+  Stop, a fault, or the game exiting. The log panel receives the frame-loop
+  start/stop lines, the Present lines and a frame line every 60 frames (draws,
+  triangles).
+- **Metal present.** `GameMetalCoordinator` presents the latest scene rendered
+  by D3D9 Present into its `MTKView` on every display-link tick (aspect fit).
+  `rendererDelegate` is the optional hook for a custom `MTKViewDelegate`.
+- **Input sink.** `GameInputBridge` (`App/Game/`) feeds key scan codes, typed
+  text, normalized pointer positions and mouse buttons to `tmnf_dinput8_*`
+  while the session runs, and releases everything on Stop.
+- **Root screen.** While the flag is on, the root view shows `GameScreenView`.
+  `ContentView` is the import and log screen.
 
 ## Switch off
 

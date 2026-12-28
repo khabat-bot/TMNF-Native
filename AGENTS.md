@@ -34,7 +34,7 @@ notes live in [docs/agents/](docs/agents/).
 | [docs/agents/audio.md](docs/agents/audio.md) | OpenAL 1.1 on AVAudioEngine, limits, stubs, self test. |
 | [docs/agents/input.md](docs/agents/input.md) | On-screen controls, cursor mode, keyboard, `GameInputRouter` bridge. |
 | [docs/agents/screen.md](docs/agents/screen.md) | Game screen shell, Metal view, top bar, log panel, `GameScreenModel`. |
-| [docs/agents/steam.md](docs/agents/steam.md) | Steam presence: sign-in, Steam Guard, CM connection, Keychain, log lines, not-wired list. |
+| [docs/agents/steam.md](docs/agents/steam.md) | Steam presence: sign-in, Steam Guard, CM connection, Keychain, log lines, current state. |
 | [docs/agents/ui-design-rules.md](docs/agents/ui-design-rules.md) | UI rules for the app screens (touch targets, layout, colours, menu/editor behaviour). |
 
 Read the matching page before you change that subsystem.

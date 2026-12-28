@@ -1,14 +1,14 @@
 # Steam presence
 
 `App/Steam/` lets the game show "playing TrackMania Nations Forever" on a
-**separate Steam account**. The old app (`khabat-bot/TMNF-iOS`) had this
-working; this is a new, smaller implementation of the same flow for this port.
+**separate Steam account**. This is a new, smaller implementation of that flow
+for this app.
 
 Credit: the protocol flow, message field numbers and reconnection behaviour
 follow the SwiftSteam code in Madeira (github.com/willfaust/Madeira, by
 Jfishin and 125hz; connection recovery adapted there from kuscholar/iDeck) as
 used by the old app, and the presence message of rstreefland's tmnf-wasm. The
-code here is written for this port; no GPL-only file is copied.
+code here is written for this app; no GPL-only file is copied.
 
 ## What the API is
 
@@ -122,7 +122,8 @@ and Steam Guard codes are never logged.
 3. **Steam Guard code** when Steam asks for it (email or Steam mobile app
    code), or approval in the Steam mobile app.
 
-Nothing needs the user right now; the presence is not started by the app yet.
+The game screen has a Steam sign-in sheet. The presence is not started by the
+app yet.
 
 ## Safety notes
 
@@ -155,11 +156,10 @@ when approved, the poll times out with a clear line, the runtime shows
 wrong code, the log lines hold no password, tokens or code, and the
 reconnect loop waits 30 seconds and stops after 5 tries.
 
-## Not wired yet
+## Current state
 
-- No screen uses the API yet (the game screen top bar and a credential panel
-  can call it later).
-- The game layer does not call `steam_presence_set_game` when the game runs;
-  the game start command is still not wired in `App/Screen/`.
-- Live Steam sign-in (real account, Steam Guard, CM servers) is not tested
-  here and needs a real device and a real separate account.
+- The game screen Menu has a Steam sign-in sheet that uses this API.
+- The game layer does not call `steam_presence_set_game` when the game runs
+  yet.
+- Live Steam sign-in (real account, Steam Guard, CM servers) needs a real
+  device and a real separate account.

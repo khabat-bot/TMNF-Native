@@ -1,13 +1,12 @@
 # Input layer: on-screen controls, keyboard and cursor mode
 
-This folder is a self-contained input and UI layer for TMNF-Native. It has no
-web view and no third-party code. It does not touch the interpreter, the Win32
-call layer, the DirectInput layer, the Metal renderer or the game loop. It only
-reports what the user does through `GameInputRouter`, and the game layer
-decides how to use it.
+`App/Input/` is the input and UI layer for TMNF-Native. It reports what the
+user does through `GameInputRouter`. The game layer
+(`App/Game/GameInputBridge.swift`) turns those events into DirectInput and
+Win32 input state.
 
-All files are under `App/Input/` and are picked up by the existing
-`project.yml` (`sources: - App`) with no project change.
+All files are under `App/Input/` and are included by `project.yml`
+(`sources: - App`).
 
 ## Files
 
@@ -39,8 +38,7 @@ All files are under `App/Input/` and are picked up by the existing
 ## How the game layer hooks in
 
 The game layer implements `GameInputDelegate` (or sets the closures on
-`GameInputRouter`) and adds the overlay over the game view. No file outside
-`App/Input/` is changed by this folder.
+`GameInputRouter`) and adds the overlay over the game view.
 
 ```swift
 @StateObject private var inputModel = InputOverlayModel()
@@ -89,28 +87,13 @@ Notes for the bridge:
   sees the key down for at least one frame.
 * `GameInputRouter` keeps `heldKeys`, `pointerPosition` and `isDown(_:)` for
   polling. Copy what you need into the game layer's own state.
-* The input layer reports only key and mouse *state and position*. It does not
-  call `tmnf_core_*`, `tmnf_win32_*`, `tmnf_dinput8_*` or the Metal renderer.
-  Connecting these events to the existing stubs (for example `GetAsyncKeyState`,
-  `GetKeyState`, `GetKeyboardState`, `win_cursor_pos`, `SetCursorPos` and the
-  DirectInput `GetDeviceState` slots) is the job of the game layer.
+* The input layer reports only key and mouse *state and position*. The game
+  layer connects these events to the existing stubs (for example
+  `GetAsyncKeyState`, `GetKeyState`, `GetKeyboardState`, `win_cursor_pos`,
+  `SetCursorPos` and the DirectInput `GetDeviceState` slots).
 * Call `inputRouter.releaseAll()` when the game view disappears or the app goes
   to the background, so no key stays held.
 
 ## Storage and privacy
 
-* The button layout is stored in `UserDefaults` inside the app container
-  (app-private storage). No files are written to the Files app and no folder is
-  exposed.
-* No web view and no network code.
-* This folder adds no game files, no installers and no Steam content. The
-  emulator credit for rstreefland (tmnf-wasm) stays in the top-level README.
-
-## What is not in this folder
-
-* No change to the app version (0.6.0 is owned by the game layer work).
-* No change to `ContentView.swift`, `StartupBridge.swift`, `TMNFWin32.*`,
-  `TMNFDInput8.*`, `TMNFCore.*`, `x86_*` or the renderer.
-* No fake link to the interpreter or the renderer: to see the overlay in the
-  app, add the `ZStack`/overlay shown above in the game screen, and implement
-  the delegate in the game layer.
+* The button layout is stored in `UserDefaults` inside the app container.
