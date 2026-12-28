@@ -481,7 +481,7 @@ static int scene_take_slot_occlusion(uint32_t slot, SceneOccResult *out, uint32_
     *out_count = 0u;
     SceneTargetSlot *ts = &g_scene_targets[slot];
     if (!ts->vis_pending) return 0;
-    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)g_scene_frame_cmd[slot];
+    id<MTLCommandBuffer> cmd = g_scene_frame_cmd[slot];
     if (cmd && cmd.status != MTLCommandBufferStatusCompleted && cmd.status != MTLCommandBufferStatusError)
         return 0;
     if (cmd && cmd.status == MTLCommandBufferStatusError) {
@@ -552,7 +552,7 @@ int tmnf_metal_collect_occlusion_results(uint32_t *queries, uint32_t *serials,
 
 void tmnf_metal_wait_idle(void) {
     for (uint32_t slot = 0u; slot < SCENE_TARGET_SLOTS; slot++) {
-        id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)g_scene_frame_cmd[slot];
+        id<MTLCommandBuffer> cmd = g_scene_frame_cmd[slot];
         if (cmd && cmd.status != MTLCommandBufferStatusCompleted && cmd.status != MTLCommandBufferStatusError)
             [cmd waitUntilCompleted];
     }
