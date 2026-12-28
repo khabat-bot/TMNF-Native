@@ -1116,8 +1116,13 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
 
     tmnf_core_clear_frame_stop();
     uint64_t start_insn = c->insn_count;
-    const uint64_t budget = 150ULL * 1000ULL * 1000ULL;
-    const double deadline = core_now_seconds() + 15.0;
+    /* 0.16.59: menu/resource initialization before the first Present can take
+     * more than the old 150M instructions on a full install; the earlier cap
+     * stopped startup before CreateDevice and left the game screen blank.
+     * Reaching Present stops this loop early, so the higher cap only applies
+     * when startup never reaches a frame. */
+    const uint64_t budget = 400ULL * 1000ULL * 1000ULL;
+    const double deadline = core_now_seconds() + 30.0;
     uint32_t stop = STOP_LIMIT;
     int time_capped = 0;
 
@@ -1196,7 +1201,7 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
     }
     if (time_capped) {
-        startup_log_append("Startup time cap reached (15s); stopping the frame runner for this import\n");
+        startup_log_append("Startup time cap reached (30s); stopping the frame runner for this import\n");
     }
     tmnf_d3d9_log_missing_summary();
     tmnf_win32_log_summary();
