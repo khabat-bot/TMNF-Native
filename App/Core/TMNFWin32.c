@@ -11264,7 +11264,7 @@ int tmnf_win32_d3dx_resource_self_test(char *log, size_t log_cap) {
     a[0] = device; a[1] = 64u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = pp;
     hr = win_self_call(&c, th_cube, a, 7);
     if (!t_d3dx_esp(&c, 7u)) esp_ok = 0;
-    cube_ok = (hr == 0x80004001u && gr32(pp) == 0u) ? 1 : 0;
+    cube_ok = (hr == 0u && gr32(pp) != 0u) ? 1 : 0;
     memset(a, 0, sizeof(a));
     gw32(pp, 0xDEADBEEFu);
     a[0] = device; a[1] = 4u; a[2] = 4u; a[3] = 4u; a[4] = 1u; a[5] = 0u;

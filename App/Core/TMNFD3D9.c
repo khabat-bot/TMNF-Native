@@ -6688,7 +6688,8 @@ int tmnf_d3d9_device_dispatch_self_test(char *log, size_t log_cap) {
             eax != 0x80004001u || esp != e + 44u || gr32(out) != 0u) creates_ok = 0;
         gw32(out, 0xDEADBEEFu); memset(a, 0, sizeof(a)); a[5] = out;
         if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 25u, a, 7u, &eax, &esp) ||
-            eax != 0x80004001u || esp != e + 36u || gr32(out) != 0u) creates_ok = 0;
+            eax != 0u || esp != e + 36u || gr32(out) == 0u ||
+            gr32(gr32(out) + 8u) != D3D9_TYPE_CUBE) creates_ok = 0;
 
         gw32(out, 0u); memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = out;
         if (!d3d9_test_call(&c, D3D9_DEV_OBJ, 59u, a, 2u, &eax, &esp) ||
@@ -7965,14 +7966,14 @@ int tmnf_d3d9_multistage_self_test(char *log, size_t log_cap) {
     stage = "Caps";
     memset(a, 0, sizeof(a)); a[1] = 1u; a[2] = caps;
     (void)d3d9_st_call(D3D9_OBJ, 14u, a, 3);
-    caps_ok = gr32(caps + 144u) == 0xBFFFu && gr32(caps + 148u) == 4u &&
-              gr32(caps + 152u) == 4u;
+    caps_ok = gr32(caps + 144u) == 0xBFFFu && gr32(caps + 148u) == 8u &&
+              gr32(caps + 152u) == 8u;
     gzero(caps, 304u);
     memset(a, 0, sizeof(a)); a[0] = caps;
     (void)d3d9_st_call(dev, 7u, a, 1);
     caps_ok = caps_ok && gr32(caps) == 1u && gr32(caps + 196u) == 0xFFFE0200u &&
               gr32(caps + 204u) == 0xFFFF0200u && gr32(caps + 144u) == 0xBFFFu &&
-              gr32(caps + 148u) == 4u && gr32(caps + 152u) == 4u;
+              gr32(caps + 148u) == 8u && gr32(caps + 152u) == 8u;
 
     uint32_t tex[3] = { 0u, 0u, 0u };
     uint32_t fill[3] = { 0xFFFFFFFFu, 0xFF808080u, 0xFF808080u };
