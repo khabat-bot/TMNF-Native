@@ -932,6 +932,7 @@ static uint32_t d3d9_guest_alloc(uint32_t size) {
 
 static void d3d9_free_d3dx_buffers(void);
 static void d3d9_free_extra_objects(void);
+static void d3d9_cube_free_storage(D3D9Texture *t, int free_guest);
 
 static void d3d9_free_resources(void) {
     for (int i = 0; i < D3D9_MAX_TEX; i++) {
