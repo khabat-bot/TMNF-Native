@@ -918,6 +918,11 @@ typedef struct {
     char key[80];
     char base[16];
     int width;
+    /* 0.16.58: only inputs the shader body reads get a dcl token, like
+     * D3DXCompileShader's own dead-input removal. Unused input struct
+     * fields must not add to the material's geometry requirement. */
+    int used;
+    char dcl[48];
 } HAccess;
 typedef struct {
     int reg_type;
@@ -1100,6 +1105,7 @@ static HGlobal *h_find_global(HlslCtx *h, const char *name) {
 static int h_access_lookup(HlslCtx *h, const char *key, HVal *out) {
     for (int i = 0; i < h->naccess; i++) {
         if (strcasecmp(h->access[i].key, key) == 0) {
+            h->access[i].used = 1;
             snprintf(out->base, sizeof(out->base), "%s", h->access[i].base);
             strcpy(out->swz, "xyzw");
             out->width = h->access[i].width > 0 ? h->access[i].width : 1;
@@ -3907,8 +3913,7 @@ static int h_map_vs_semantic(HlslCtx *h, const char *sem, int width, const char 
     snprintf(ac->key, sizeof(ac->key), "%s", key);
     snprintf(ac->base, sizeof(ac->base), "%s", base);
     ac->width = width > 0 ? width : 1;
-    if (!strstr(h->dcls, dcl))
-        h_buf_append(h, h->dcls, &h->dcls_used, (int)sizeof(h->dcls), "%s", dcl);
+    snprintf(ac->dcl, sizeof(ac->dcl), "%s", dcl);
     return 1;
 }
 static int h_vs_output_reg(const char *sem, char *name, size_t cap) {
@@ -3969,9 +3974,7 @@ static int h_map_semantic(HlslCtx *h, const char *sem, int width, const char *ke
     snprintf(ac->key, sizeof(ac->key), "%s", key);
     snprintf(ac->base, sizeof(ac->base), "%s", base);
     ac->width = width > 0 ? width : 1;
-    if (dcl[0] && !strstr(h->dcls, dcl)) {
-        h_buf_append(h, h->dcls, &h->dcls_used, (int)sizeof(h->dcls), "%s", dcl);
-    }
+    snprintf(ac->dcl, sizeof(ac->dcl), "%s", dcl);
     return 1;
 }
 static int h_build_inputs(HlslCtx *h, HFunc *fn) {
@@ -4158,9 +4161,21 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
         if (is_pixel) verline = (prof[2] == '.') ? "ps.2.0" : "ps_2_0";
         else if (major == 1) verline = (prof[2] == '.') ? "vs.1.1" : "vs_1_1";
         else verline = (prof[2] == '.') ? "vs.2.0" : "vs_2_0";
-        int asm_len = snprintf(asm_text, asm_cap, "%s\n%s%s%s",
+        char used_dcls[4096];
+        int used_dcls_len = 0;
+        used_dcls[0] = '\0';
+        for (int i = 0; i < h.naccess; i++) {
+            const HAccess *ac = &h.access[i];
+            if (!ac->used || !ac->dcl[0]) continue;
+            if (strstr(used_dcls, ac->dcl)) continue;
+            int n = snprintf(used_dcls + used_dcls_len,
+                             sizeof(used_dcls) - (size_t)used_dcls_len, "%s", ac->dcl);
+            if (n < 0 || (size_t)used_dcls_len + (size_t)n >= sizeof(used_dcls)) break;
+            used_dcls_len += n;
+        }
+        int asm_len = snprintf(asm_text, asm_cap, "%s\n%s%s%s%s",
                                verline,
-                               h.dcls, h.defs, h.ins);
+                               used_dcls, h.dcls, h.defs, h.ins);
         if (asm_len < 0 || (size_t)asm_len >= asm_cap) {
             free(asm_text);
             if (log && log_cap) snprintf(log, log_cap, "hlsl error: generated assembly too long");
