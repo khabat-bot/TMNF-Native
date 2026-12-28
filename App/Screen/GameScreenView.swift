@@ -90,8 +90,8 @@ struct GameOverlayView: View {
             }
             .overlay(alignment: .topTrailing) {
                 if model.showLog {
-                    InAppLogPanel(
-                        lines: model.logLines,
+                    GameLogOverlay(
+                        log: model.log,
                         onCopy: { model.copyLog() },
                         onExport: { model.exportLog() }
                     )
@@ -139,6 +139,19 @@ struct GameOverlayView: View {
         )
         .frame(width: width)
         .position(x: x, y: y)
+    }
+}
+
+/// Log card overlay that observes the throttled log store, so log lines do
+/// not invalidate the top bar or the menu when the panel is hidden.
+private struct GameLogOverlay: View {
+    @ObservedObject var log: GameLogStore
+    let onCopy: () -> Void
+    let onExport: () -> Void
+
+    var body: some View {
+        InAppLogPanel(lines: log.lines, onCopy: onCopy, onExport: onExport)
+            .onAppear { log.publishNow() }
     }
 }
 

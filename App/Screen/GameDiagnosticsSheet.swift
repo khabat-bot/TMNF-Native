@@ -6,6 +6,7 @@ import SwiftUI
 struct GameDiagnosticsSheet: View {
     @ObservedObject var model: GameScreenModel
     @ObservedObject var chrome: GameChromeModel
+    @ObservedObject var log: GameLogStore
 
     var body: some View {
         TMNFSheetScaffold(title: "Diagnostics") {
@@ -24,7 +25,7 @@ struct GameDiagnosticsSheet: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 TMNFSectionHeader(title: "Recent log")
-                let tail = Array(model.logLines.suffix(40))
+                let tail = Array(log.lines.suffix(40))
                 if tail.isEmpty {
                     Text("No log lines yet.")
                         .font(.caption.monospaced())
@@ -43,5 +44,6 @@ struct GameDiagnosticsSheet: View {
             }
             .tmnfCard()
         }
+        .onAppear { log.publishNow() }
     }
 }

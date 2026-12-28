@@ -55,7 +55,7 @@ struct GameTopBar: View {
             })
         }
         .sheet(isPresented: $showDiagnostics) {
-            GameDiagnosticsSheet(model: model, chrome: chrome)
+            GameDiagnosticsSheet(model: model, chrome: chrome, log: model.log)
         }
         .fullScreenCover(
             isPresented: Binding(
