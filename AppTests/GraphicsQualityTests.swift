@@ -20,6 +20,7 @@ final class GraphicsQualityTests: XCTestCase {
         XCTAssertTrue(log.contains("caps_ok=1"), log)
         XCTAssertTrue(log.contains("format_ok=1"), log)
         XCTAssertTrue(log.contains("aniso_ok=1"), log)
+        XCTAssertTrue(log.contains("cube_ok=1"), log)
     }
 
     func testOcclusionQueryHidesGeometryBehindWalls() {

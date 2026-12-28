@@ -5387,25 +5387,64 @@ static int d3dx_decode_dxt(const uint8_t *src, uint32_t src_size, uint32_t w, ui
     return 1;
 }
 
-static int d3dx_decode_dds(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
-                           uint32_t *w_out, uint32_t *h_out) {
+static uint32_t d3dx_dds_level_bytes(uint32_t w, uint32_t h, uint32_t fmt) {
+    if (w == 0u) w = 1u;
+    if (h == 0u) h = 1u;
+    if (fmt == D3DX_FMT_DXT1) return ((w + 3u) >> 2) * ((h + 3u) >> 2) * 8u;
+    if (fmt == D3DX_FMT_DXT3 || fmt == D3DX_FMT_DXT5 ||
+        fmt == 0x32545844u || fmt == 0x34545844u) {
+        return ((w + 3u) >> 2) * ((h + 3u) >> 2) * 16u;
+    }
+    uint32_t bpp = (fmt == 20u) ? 3u : ((fmt == 23u) ? 2u : 4u);
+    return ((w * bpp + 3u) & ~3u) * h;
+}
+
+/* Decodes one face/mip level of a DDS image (cubemaps store all mip levels of
+ * each face contiguously, then the next face). */
+static int d3dx_decode_dds_face(const uint8_t *d, uint32_t n, uint32_t face,
+                                uint32_t level, uint8_t **rgba_out,
+                                uint32_t *w_out, uint32_t *h_out) {
     TmnfD3dxImageInfo info;
     if (!d3dx_dds_info(d, n, &info)) return 0;
-    uint32_t w = info.width, h = info.height;
+    uint32_t full_w = info.width, full_h = info.height;
+    uint32_t mips = info.mip_levels ? info.mip_levels : 1u;
+    if (mips > 16u) mips = 16u;
+    uint32_t caps2 = d3dx_rd32le(d + 112u);
+    int is_cube = (caps2 & 0x200u) != 0u;
+    if (!is_cube) face = 0u;
+    else if (face > 5u) face = 0u;
+    if (level >= mips) level = 0u;
+    uint64_t face_size = 0u;
+    for (uint32_t m = 0u; m < mips; m++) {
+        uint32_t mw = full_w >> m; if (mw == 0u) mw = 1u;
+        uint32_t mh = full_h >> m; if (mh == 0u) mh = 1u;
+        face_size += (uint64_t)d3dx_dds_level_bytes(mw, mh, info.format);
+    }
+    uint64_t off = 128u;
+    if (is_cube) off += (uint64_t)face * face_size;
+    for (uint32_t m = 0u; m < level; m++) {
+        uint32_t mw = full_w >> m; if (mw == 0u) mw = 1u;
+        uint32_t mh = full_h >> m; if (mh == 0u) mh = 1u;
+        off += (uint64_t)d3dx_dds_level_bytes(mw, mh, info.format);
+    }
+    if (off >= (uint64_t)n) return 0;
+    uint32_t w = full_w >> level; if (w == 0u) w = 1u;
+    uint32_t h = full_h >> level; if (h == 0u) h = 1u;
     if ((uint64_t)w * h > 64ULL * 1024ULL * 1024ULL) return 0;
+    const uint8_t *src = d + (uint32_t)off;
+    uint32_t src_size = n - (uint32_t)off;
     uint8_t *out = (uint8_t *)malloc((size_t)w * h * 4u);
     if (!out) return 0;
-    const uint8_t *src = d + 128u;
-    uint32_t src_size = n - 128u;
     uint32_t rmask = d3dx_rd32le(d + 92u), gmask = d3dx_rd32le(d + 96u);
     uint32_t bmask = d3dx_rd32le(d + 100u), amask = d3dx_rd32le(d + 104u);
+    int ok = 1;
     if (info.format == D3DX_FMT_DXT1 || info.format == D3DX_FMT_DXT3 || info.format == D3DX_FMT_DXT5 ||
         info.format == 0x32545844u || info.format == 0x34545844u) {
-        if (!d3dx_decode_dxt(src, src_size, w, h, info.format, out)) { free(out); return 0; }
+        ok = d3dx_decode_dxt(src, src_size, w, h, info.format, out);
     } else if (info.format == 20u) {
         uint32_t stride = ((w * 3u + 3u) & ~3u);
-        if ((uint64_t)stride * h > src_size) { free(out); return 0; }
-        for (uint32_t y = 0u; y < h; y++) {
+        if ((uint64_t)stride * h > src_size) ok = 0;
+        else for (uint32_t y = 0u; y < h; y++) {
             const uint8_t *row = src + (size_t)y * stride;
             uint8_t *dst = out + (size_t)y * w * 4u;
             for (uint32_t x = 0u; x < w; x++) {
@@ -5416,9 +5455,10 @@ static int d3dx_decode_dds(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
             }
         }
     } else if (info.format == 23u) {
-        if ((uint64_t)w * h * 2u > src_size) { free(out); return 0; }
-        for (uint32_t y = 0u; y < h; y++) {
-            const uint8_t *row = src + (size_t)y * w * 2u;
+        uint32_t stride = ((w * 2u + 3u) & ~3u);
+        if ((uint64_t)stride * h > src_size) ok = 0;
+        else for (uint32_t y = 0u; y < h; y++) {
+            const uint8_t *row = src + (size_t)y * stride;
             uint8_t *dst = out + (size_t)y * w * 4u;
             for (uint32_t x = 0u; x < w; x++) {
                 uint16_t v = d3dx_rd16le(row + x * 2u);
@@ -5430,7 +5470,8 @@ static int d3dx_decode_dds(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
             }
         }
     } else {
-        if ((uint64_t)w * h * 4u > src_size) { free(out); return 0; }
+        uint32_t stride = w * 4u;
+        if ((uint64_t)stride * h > src_size) ok = 0;
         int rshift = 0, gshift = 0, bshift = 0, ashift = 0;
         while (rshift < 32 && ((rmask >> rshift) & 1u) == 0u) rshift++;
         while (gshift < 32 && ((gmask >> gshift) & 1u) == 0u) gshift++;
@@ -5444,7 +5485,7 @@ static int d3dx_decode_dds(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
         if (rbits == 0) { rshift = 16; rbits = 8; rmask = 0x00FF0000u; }
         if (gbits == 0) { gshift = 8; gbits = 8; gmask = 0x0000FF00u; }
         if (bbits == 0) { bshift = 0; bbits = 8; bmask = 0x000000FFu; }
-        for (uint32_t y = 0u; y < h; y++) {
+        if (ok) for (uint32_t y = 0u; y < h; y++) {
             const uint8_t *row = src + (size_t)y * w * 4u;
             uint8_t *dst = out + (size_t)y * w * 4u;
             for (uint32_t x = 0u; x < w; x++) {
@@ -5462,6 +5503,7 @@ static int d3dx_decode_dds(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
             }
         }
     }
+    if (!ok) { free(out); return 0; }
     *rgba_out = out; *w_out = w; *h_out = h;
     return 1;
 }
@@ -5571,9 +5613,24 @@ int tmnf_d3dx_decode_image(const void *data, uint32_t size, uint8_t **rgba,
     if (d3dx_png_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_png(d, size, rgba, width, height);
     if (d3dx_bmp_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_bmp(d, size, rgba, width, height);
     if (d3dx_jpg_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_jpg(d, size, rgba, width, height);
-    if (d3dx_dds_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_dds(d, size, rgba, width, height);
+    if (d3dx_dds_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_dds_face(d, size, 0u, 0u, rgba, width, height);
     if (d3dx_tga_info(d, size, &(TmnfD3dxImageInfo){0})) return d3dx_decode_tga(d, size, rgba, width, height);
     return 0;
+}
+
+/* Decodes an image file for a destination surface: for DDS cubemaps and mip
+ * chains the face/level comes from the surface's cube container and mip
+ * level, so each face gets its own pixels instead of face 0 of level 0. */
+static int d3dx_decode_image_for_surface(uint32_t surf, const void *data, uint32_t size,
+                                         uint8_t **rgba, uint32_t *width, uint32_t *height) {
+    if (!data || size < 4u) return 0;
+    const uint8_t *d = (const uint8_t *)data;
+    if (d3dx_dds_info(d, size, &(TmnfD3dxImageInfo){0})) {
+        uint32_t face = 0u, level = 0u;
+        (void)tmnf_d3d9_get_surface_cube_info(surf, &face, &level);
+        return d3dx_decode_dds_face(d, size, face, level, rgba, width, height);
+    }
+    return tmnf_d3dx_decode_image(data, size, rgba, width, height);
 }
 
 /* ---- Image encoders ----------------------------------------------------- */
@@ -7091,7 +7148,7 @@ static uint32_t d3dx_guest_surface_from_file_mem(const uint32_t *args, int nargs
     if (!d3dx_guest_ok(data_ptr, size)) return D3DX_HR_D3DXERR_INVALIDDATA;
     uint8_t *rgba = NULL;
     uint32_t w = 0u, h = 0u;
-    if (!tmnf_d3dx_decode_image(g_tmnf_guest_base + data_ptr, size, &rgba, &w, &h)) {
+    if (!d3dx_decode_image_for_surface(surf, g_tmnf_guest_base + data_ptr, size, &rgba, &w, &h)) {
         if (log && log_cap) {
             d3dx_log_append(log, log_cap, "(surf=0x%08X, data=0x%08X, size=%u) -> D3DXERR_INVALIDDATA",
                             surf, data_ptr, size);
@@ -8486,7 +8543,7 @@ uint32_t tmnf_d3dx_guest_dispatch(const char *name, const uint32_t *args, int na
         TmnfD3dxImageInfo srcinfo;
         int have_info = tmnf_d3dx_get_image_info(data, size, &srcinfo);
         uint8_t *rgba = NULL; uint32_t w = 0u, h = 0u;
-        int ok = tmnf_d3dx_decode_image(data, size, &rgba, &w, &h);
+        int ok = d3dx_decode_image_for_surface(surf, data, size, &rgba, &w, &h);
         free(data);
         if (!ok) {
             if (log && log_cap) d3dx_log_append(log, log_cap, "(file=0x%08X) -> D3DXERR_INVALIDDATA", D3DX_ARG(3));

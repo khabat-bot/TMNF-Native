@@ -2040,6 +2040,17 @@ int tmnf_d3d9_set_surface_rgba(uint32_t surf_obj, const uint8_t *rgba,
     return 1;
 }
 
+int tmnf_d3d9_get_surface_cube_info(uint32_t surf_obj, uint32_t *face, uint32_t *level) {
+    D3D9Surface *s = d3d9_surf_from_obj(surf_obj);
+    if (!s) return 0;
+    if (level) *level = s->level;
+    if (!s->container_obj) return 0;
+    D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
+    if (!t || !t->is_cube || !t->cube) return 0;
+    if (face) *face = s->face;
+    return 1;
+}
+
 int tmnf_d3d9_surface_rgba_override(uint32_t surf_obj, const uint8_t **rgba,
                                     uint32_t *width, uint32_t *height) {
     if (!rgba || !width || !height) return 0;
@@ -2233,7 +2244,7 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                     uint32_t level = com_arg(c, 1);
                     uint32_t locked = com_arg(c, 2);
                     if (face >= 6u || level >= t->levels || level >= D3D9_MAX_LEVELS) {
-                        com_ret(c, 4u, 0x8876086Cu);
+                        com_ret(c, 5u, 0x8876086Cu);
                         return 1;
                     }
                     uint32_t data = d3d9_cube_ensure_face_level(t, face, level);
@@ -2247,7 +2258,7 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                         gw32(locked + 0u, pitch);
                         gw32(locked + 4u, data);
                     }
-                    com_ret(c, 4u, data ? 0u : 0x8007000Eu);
+                    com_ret(c, 5u, data ? 0u : 0x8007000Eu);
                     return 1;
                 }
                 uint32_t level = com_arg(c, 0);
@@ -9199,6 +9210,7 @@ int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
         return 0;
     }
     int display_ok = 0, adapter_ok = 0, modes_ok = 0, caps_ok = 0, format_ok = 0, aniso_ok = 0;
+    int cube_ok = 0;
     const char *stage = "display";
     d3d9_init_if_needed();
     tmnf_d3d9_set_display_mode(1280u, 590u);
@@ -9280,15 +9292,78 @@ int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
             aniso_ok = (TMNF_SAMPLER_ANISO(packed) == 8u &&
                         TMNF_SAMPLER_MAG(packed) == 3u &&
                         TMNF_SAMPLER_MIN(packed) == 3u) ? 1 : 0;
+
+            stage = "CubeTexture";
+            uint32_t outCube = 0x00310100u, cubeDesc = 0x00310110u;
+            uint32_t outCubeSurf = 0x00310140u, cubeLocked = 0x00310150u;
+            gzero(0x00310100u, 0x80u);
+            gzero(cubeDesc, 32u);
+            memset(a, 0, sizeof(a));
+            a[0] = 4u; a[1] = 2u; a[2] = 0u; a[3] = 21u; a[4] = 0u; a[5] = outCube; a[6] = 0u;
+            uint32_t hr_cube = d3d9_st_call(dev, 25u, a, 7);
+            uint32_t cube = gr32(outCube);
+            cube_ok = (hr_cube == 0u && cube != 0u) ? 1 : 0;
+            if (cube_ok) {
+                memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = cubeDesc;
+                uint32_t hr_desc = d3d9_st_call(cube, 17u, a, 2);
+                cube_ok = (hr_desc == 0u && gr32(cubeDesc) == 21u &&
+                           gr32(cubeDesc + 4u) == 5u &&
+                           gr32(cubeDesc + 24u) == 2u && gr32(cubeDesc + 28u) == 2u) ? 1 : 0;
+            }
+            if (cube_ok) {
+                memset(a, 0, sizeof(a)); a[0] = 2u; a[1] = 1u; a[2] = outCubeSurf;
+                uint32_t hr_surf = d3d9_st_call(cube, 18u, a, 3);
+                uint32_t cube_surf = gr32(outCubeSurf);
+                uint32_t cf = 99u, cl = 99u;
+                cube_ok = (hr_surf == 0u && cube_surf != 0u &&
+                           tmnf_d3d9_get_surface_cube_info(cube_surf, &cf, &cl) &&
+                           cf == 2u && cl == 1u) ? 1 : 0;
+                if (cube_surf) {
+                    memset(a, 0, sizeof(a)); a[0] = cube_surf;
+                    (void)d3d9_st_call(cube_surf, 2u, a, 0);
+                }
+            }
+            if (cube_ok) {
+                memset(a, 0, sizeof(a));
+                a[0] = 3u; a[1] = 0u; a[2] = cubeLocked; a[3] = 0u; a[4] = 0u;
+                uint32_t hr_lock = d3d9_st_call(cube, 19u, a, 5);
+                uint32_t ptr = gr32(cubeLocked + 4u);
+                uint32_t pitch = gr32(cubeLocked);
+                cube_ok = (hr_lock == 0u && ptr != 0u && pitch == 16u) ? 1 : 0;
+                if (ptr && pitch >= 16u) {
+                    for (uint32_t y = 0u; y < 4u; y++)
+                        for (uint32_t x = 0u; x < 4u; x++)
+                            gw32(ptr + y * pitch + x * 4u, 0xFF806040u);
+                }
+                if (ptr) {
+                    memset(a, 0, sizeof(a)); a[0] = 3u; a[1] = 0u;
+                    (void)d3d9_st_call(cube, 20u, a, 2);
+                }
+                D3D9Texture *cube_tex = d3d9_tex_from_obj(cube);
+                if (cube_ok && cube_tex && cube_tex->cube) {
+                    uint8_t *crgba = d3d9_cube_rgba_ensure(cube_tex);
+                    size_t off = (size_t)3u * 4u * 4u * 4u;
+                    cube_ok = (crgba && crgba[off + 0u] == 0x80u &&
+                               crgba[off + 1u] == 0x60u &&
+                               crgba[off + 2u] == 0x40u) ? 1 : 0;
+                } else {
+                    cube_ok = 0;
+                }
+            }
+            if (cube) {
+                memset(a, 0, sizeof(a));
+                (void)d3d9_st_call(cube, 2u, a, 0);
+            }
         }
     }
-    int pass = (display_ok && adapter_ok && modes_ok && caps_ok && format_ok && aniso_ok) ? 1 : 0;
+    int pass = (display_ok && adapter_ok && modes_ok && caps_ok && format_ok && aniso_ok && cube_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3D9 graphics self-test %s: display_ok=%d adapter_ok=%d modes_ok=%d caps_ok=%d "
-                 "format_ok=%d aniso_ok=%d mode=%ux%u stage=%s",
+                 "format_ok=%d aniso_ok=%d cube_ok=%d mode=%ux%u stage=%s",
                  pass ? "PASS" : "FAIL", display_ok, adapter_ok, modes_ok, caps_ok,
-                 format_ok, aniso_ok, tmnf_d3d9_display_width(), tmnf_d3d9_display_height(), stage);
+                 format_ok, aniso_ok, cube_ok,
+                 tmnf_d3d9_display_width(), tmnf_d3d9_display_height(), stage);
     }
     d3d9_reset_state();
     tmnf_d3d9_set_display_mode(saved_dw, saved_dh);

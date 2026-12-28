@@ -73,6 +73,9 @@ uint64_t tmnf_d3d9_draw_us_total(void);
 /* Creates an ID3DXBuffer object holding a copy of data (for D3DXAssembleShader
  * and the D3DX buffer APIs). Returns the guest object address, or 0. */
 uint32_t tmnf_d3d9_d3dx_create_buffer(const void *data, uint32_t size);
+/* 0.16.58: returns 1 and the face/mip level when surf belongs to a cube
+ * texture, so D3DXLoadSurfaceFromFileInMemory can pick the right DDS face. */
+int tmnf_d3d9_get_surface_cube_info(uint32_t surf_obj, uint32_t *face, uint32_t *level);
 /* 0.16.57: the display mode the emulated Direct3D device advertises and
  * renders at. Set from the device screen before the game starts; the default
  * is 800x600. Width and height are rounded to even values. */
