@@ -872,7 +872,7 @@ static void scene_apply_pipeline_state(MTLRenderPipelineDescriptor *pd,
         ca.rgbBlendOperation = scene_blend_op(dc->blend_op_rgb ? dc->blend_op_rgb : 1u);
         ca.alphaBlendOperation = scene_blend_op(dc->blend_op_alpha ? dc->blend_op_alpha : (dc->blend_op_rgb ? dc->blend_op_rgb : 1u));
     }
-    uint32_t m = dc->color_write_mask ? dc->color_write_mask : 0xFu;
+    uint32_t m = dc->color_write_mask & 0xFu;
     MTLColorWriteMask wm = MTLColorWriteMaskNone;
     if (m & 1u) wm |= MTLColorWriteMaskRed;
     if (m & 2u) wm |= MTLColorWriteMaskGreen;

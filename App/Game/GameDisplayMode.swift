@@ -24,7 +24,7 @@ enum GameDisplayMode {
     /// Portrait-native screen bounds and tablet flag (main thread only).
     static func deviceMetrics() -> (bounds: CGSize, isPad: Bool) {
         let work: () -> (CGSize, Bool) = {
-            (UIScreen.main.nativeBounds, UIDevice.current.userInterfaceIdiom == .pad)
+            (UIScreen.main.nativeBounds.size, UIDevice.current.userInterfaceIdiom == .pad)
         }
         if Thread.isMainThread { return work() }
         return DispatchQueue.main.sync(execute: work)
