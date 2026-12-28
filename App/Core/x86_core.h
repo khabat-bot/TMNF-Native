@@ -128,6 +128,11 @@ void x86_x87_d9_profile_snapshot(uint32_t *out);
 /* 0.16.54: PrecalcLighting_Spot fast HLE counters (calls, ran, loop calls,
  * loop vertices, loop ran, declined), for the frame log. */
 void x86_hle_plspot_stats(uint32_t out[6]);
+/* 0.16.56: leaf fast-HLE counters (compare, idx_wchar, idx_dword, idx_gxcolor,
+ * find, ischecksumnull) and BlowfishCBC_Read counters (calls, ran, refills,
+ * bytes, declined), for the frame log. */
+void x86_hle_leaf_stats(uint32_t out[6]);
+void x86_hle_bcbc_stats(uint32_t out[5]);
 /* 0.16.54: the 0F 3F HLE opcode called from compiled blocks (x86_hle.h). */
 int x86_jit_hle_step(CpuState *c, uint32_t id);
 

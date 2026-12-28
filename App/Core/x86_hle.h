@@ -747,9 +747,7 @@ static void hle_plug_mipmap_level(CpuState *c) {
      * (frame 60 slowest frame: 551M instructions hot at 0x8432xx), so the old
      * gate on the init flag at 0xd1163c was rejecting calls in the game. Test
      * the weight table itself instead: the 4x4 Gaussian weights are finite,
-     * of moderate size and normalised (the sum is about 1). While the table
-     * is still zero the original function builds it; once it is filled the
-     * fast path runs. */
+     * of moderate size and normalised (the sum is about 1). */
     {
         double wsum = 0.0;
         int wok = 1;
@@ -758,7 +756,31 @@ static void hle_plug_mipmap_level(CpuState *c) {
             if (!(w == w) || w < -8.0f || w > 16.0f) { wok = 0; break; }
             wsum += (double)w;
         }
-        if (!wok || wsum < 0.25 || wsum > 4.0) { g_hle_mm_stats[2]++; return; }
+        if (!wok || wsum < 0.25 || wsum > 4.0) {
+            /* 0.16.56: the first mipmap call of the session was declined here
+             * because the guest builds the weight table on that call (flag
+             * 0xd1163c, 0x842ab6..0x842ba6). The declined call then ran the
+             * whole per-byte loop in guest x87: the 0.16.55 log's slowest
+             * frame, 2.49 s / 551M instructions hot at 0x843238..0x84324F.
+             * Build the table here instead. The 16 values are the guest init
+             * loop's own output (exp(-1.501*((i-1.5)^2+(j-1.5)^2)) through
+             * the CRT __CIexp, normalised by the float sum, stored as float)
+             * captured once from TmForever.exe in the host harness. The
+             * guest clears the init flag as it fills the table; mirror that. */
+            uint32_t flag_va = 0x00d1163cu + delta;
+            if (!MM_OK(flag_va, 4u) || hle_mm_u32(gb, flag_va) == 0u) { g_hle_mm_stats[2]++; return; }
+            static const uint32_t kInitWeights[16] = {
+                0x3a12d802u, 0x3c38b579u, 0x3c38b579u, 0x3a12d802u,
+                0x3c38b579u, 0x3e685679u, 0x3e685679u, 0x3c38b579u,
+                0x3c38b579u, 0x3e685679u, 0x3e685679u, 0x3c38b579u,
+                0x3a12d802u, 0x3c38b579u, 0x3c38b579u, 0x3a12d802u,
+            };
+            for (uint32_t wi = 0; wi < 16u; wi++) {
+                __builtin_memcpy(gb + weights_va + wi * 4u, &kInitWeights[wi], 4u);
+            }
+            uint32_t zero = 0u;
+            __builtin_memcpy(gb + flag_va, &zero, 4u);
+        }
     }
     if (!MM_OK(this_ptr, 0x74u)) { g_hle_mm_stats[4]++; return; }
     uint32_t img = hle_mm_u32(gb, this_ptr + 0x48u);
@@ -1529,6 +1551,321 @@ static void hle_stricmp(CpuState *c) {
     c->gpr[REG_EAX] = (uint32_t)diff;
     c->gpr[REG_ESP] = esp + 4u;
     c->eip = ret_eip;
+}
+
+/* =========================================================================
+ * 0.16.56: small leaf functions of the map-load windows.
+ *
+ * The 0.16.55 log spent most of the level-load time in a few tiny functions
+ * the game calls from its Gbx/object/string loops: the CFastBuffer<>
+ * operator[] getters (3-4 guest instructions, called once per element from
+ * the caller's loop), CFastBuffer<>::Find (a linear scan run on every
+ * CSystemFile::Read), CFastString::Compare (a byte-at-a-time compare) and
+ * CSystemPackDesc::IsChecksumNull. With the JIT's per-instruction cost the
+ * call itself dwarfed the work. Each is patched at its function entry like
+ * the other fast-HLE sites, so every caller gets the C version; every
+ * handler validates its pointers first and declines (returns without changing
+ * anything) on anything unexpected so the trampoline runs the original code.
+ * ========================================================================= */
+#define HLE_FASTBUF_IDX_WCHAR   78 /* CFastBuffer<wchar_t>::operator[] 0x0042dd60 */
+#define HLE_FASTBUF_IDX_DWORD   79 /* CFastBuffer<4-byte>::operator[]  0x0069c730 */
+#define HLE_FASTBUF_IDX_GXCOLOR 80 /* CFastBuffer<GxColor>::operator[]  0x004d4780 */
+#define HLE_FASTBUF_FIND_MATID  81 /* CFastBuffer<EPlugSurfaceMaterialId>::Find 0x004171a0 */
+#define HLE_CFASTSTRING_COMPARE 82 /* CFastString::Compare 0x008fed50 */
+#define HLE_SYSPACKDESC_ISNULL  83 /* CSystemPackDesc::IsChecksumNull 0x00442210 */
+#define HLE_BLOWFISH_CBC_READ   84 /* CClassicBufferCrypted::BlowfishCBC_Read 0x00910be0 */
+
+/* leaf handler counters for the frame log:
+ * 0 compare, 1 idx_wchar, 2 idx_dword, 3 idx_gxcolor, 4 find, 5 isnull */
+static uint32_t g_hle_leaf_stats[6];
+/* BlowfishCBC_Read counters: 0 calls, 1 ran, 2 refills, 3 bytes, 4 declined */
+static uint32_t g_hle_bcbc_stats[5];
+
+static inline int hle_leaf_ok(uint32_t a, uint64_t n, uint32_t mem_limit) {
+    return (uint64_t)a >= 0x1000ull && (uint64_t)a + n <= (uint64_t)mem_limit &&
+           (uint64_t)a + n <= 0xFFFFFFFFull;
+}
+static inline uint32_t hle_leaf_u32(const uint8_t *base, uint32_t a) {
+    uint32_t v;
+    __builtin_memcpy(&v, base + a, 4u);
+    return v;
+}
+static inline void hle_leaf_w32(uint8_t *base, uint32_t a, uint32_t v) {
+    __builtin_memcpy(base + a, &v, 4u);
+}
+
+/* CFastBuffer<T>::operator[]: mov eax,[ecx+4]; mov ecx,[esp+4];
+ * lea eax,[eax+ecx*(2|4|16)]; ret 4. shift is 1, 2 or 4 (log2 of sizeof T). */
+static void hle_fastbuf_index(CpuState *c, int stat, uint32_t shift) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 8u, ml) || !hle_leaf_ok(self, 8u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t idx = hle_leaf_u32(gb, esp + 4u);
+    uint32_t data = hle_leaf_u32(gb, self + 4u);
+    c->gpr[REG_EAX] = data + (idx << shift);
+    c->gpr[REG_ESP] = esp + 8u;
+    c->eip = ret_eip;
+    g_hle_leaf_stats[stat]++;
+}
+
+/* CFastBuffer<EPlugSurfaceMaterialId>::Find: linear scan of a dword array,
+ * returns the index or 0xFFFFFFFF (ret 4). */
+static void hle_fastbuf_find_matid(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 8u, ml) || !hle_leaf_ok(self, 8u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t arg = hle_leaf_u32(gb, esp + 4u);
+    if (!hle_leaf_ok(arg, 4u, ml)) return;
+    uint32_t count = hle_leaf_u32(gb, self);
+    uint32_t data = hle_leaf_u32(gb, self + 4u);
+    if (count != 0u && !hle_leaf_ok(data, (uint64_t)count * 4u, ml)) return;
+    uint32_t key = hle_leaf_u32(gb, arg);
+    uint32_t res = 0xFFFFFFFFu;
+    if (count != 0u) {
+        const uint8_t *p = gb + data;
+        for (uint32_t i = 0; i < count; i++) {
+            if (hle_leaf_u32(p, i * 4u) == key) { res = i; break; }
+        }
+    }
+    c->gpr[REG_EAX] = res;
+    c->gpr[REG_ESP] = esp + 8u;
+    c->eip = ret_eip;
+    g_hle_leaf_stats[4]++;
+}
+
+/* CFastString::Compare(const SStringParam& other, unsigned count) (ret 8).
+ * this: +0 length, +4 char* data. other: +0 char* data, +4 length.
+ * count == 0: NUL-terminated byte compare, -1/0/1.
+ * count != 0: -1 if count exceeds either length, else _strncmp (which stops
+ * at a NUL and returns the unsigned byte difference). */
+static void hle_cfaststring_compare(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 12u, ml) || !hle_leaf_ok(self, 8u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t other = hle_leaf_u32(gb, esp + 4u);
+    uint32_t count = hle_leaf_u32(gb, esp + 8u);
+    if (!hle_leaf_ok(other, 8u, ml)) return;
+    uint32_t this_len = hle_leaf_u32(gb, self);
+    uint32_t this_data = hle_leaf_u32(gb, self + 4u);
+    uint32_t other_len = hle_leaf_u32(gb, other + 4u);
+    uint32_t other_data = hle_leaf_u32(gb, other);
+    int32_t res = 0;
+    if (count == 0u) {
+        if (!hle_leaf_ok(this_data, 1u, ml) || !hle_leaf_ok(other_data, 1u, ml)) return;
+        const uint8_t *a = gb + this_data, *b = gb + other_data;
+        uint64_t alim = (uint64_t)ml - this_data, blim = (uint64_t)ml - other_data;
+        uint64_t i = 0;
+        for (;;) {
+            if (i >= alim || i >= blim) return; /* no terminator: let the guest run */
+            uint8_t ca = a[i], cb = b[i];
+            if (ca != cb) { res = (ca < cb) ? -1 : 1; break; }
+            if (ca == 0u) { res = 0; break; }
+            i++;
+        }
+    } else if (count > this_len || count > other_len) {
+        res = -1;
+    } else {
+        if (!hle_leaf_ok(this_data, count, ml) || !hle_leaf_ok(other_data, count, ml)) return;
+        const uint8_t *a = gb + this_data, *b = gb + other_data;
+        res = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t ca = a[i], cb = b[i];
+            if (ca == 0u || cb == 0u || ca != cb) { res = (int32_t)ca - (int32_t)cb; break; }
+        }
+    }
+    c->gpr[REG_EAX] = (uint32_t)res;
+    c->gpr[REG_ESP] = esp + 12u;
+    c->eip = ret_eip;
+    g_hle_leaf_stats[0]++;
+}
+
+/* CSystemPackDesc::IsChecksumNull(const SNat128&) (0x00442210, cdecl): 1 when
+ * the 16 bytes equal the null-checksum template at 0x00d55a00, else 0. */
+static void hle_syspackdesc_ischecksum_null(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_leaf_ok(esp, 8u, ml)) return;
+    uint32_t arg = hle_leaf_u32(gb, esp + 4u);
+    uint32_t delta = g_tmnf_image_base - 0x00400000u;
+    uint32_t tmpl = 0x00d55a00u + delta;
+    if (!hle_leaf_ok(arg, 16u, ml) || !hle_leaf_ok(tmpl, 16u, ml)) return;
+    uint32_t res = 1u;
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (hle_leaf_u32(gb, arg + i * 4u) != hle_leaf_u32(gb, tmpl + i * 4u)) { res = 0u; break; }
+    }
+    c->gpr[REG_EAX] = res;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = hle_leaf_u32(gb, esp);
+    g_hle_leaf_stats[5]++;
+}
+
+/* One Blowfish block on a P/S key schedule in guest memory (same rounds and
+ * word arithmetic as hle_blowfish_doblock / CClassicCrypto_BlowFish::DoBlock). */
+static inline void hle_blowfish_words(const uint8_t *crypto, uint32_t L, uint32_t R,
+                                      uint32_t *out_lo, uint32_t *out_hi) {
+    const uint8_t *P  = crypto;
+    const uint8_t *S0 = crypto + 0x0048u;
+    const uint8_t *S1 = crypto + 0x0448u;
+    const uint8_t *S2 = crypto + 0x0848u;
+    const uint8_t *S3 = crypto + 0x0c48u;
+    uint32_t l = L ^ hle_leaf_u32(P, 0u);
+    uint32_t r = R;
+    for (int i = 1; i <= 15; i += 2) {
+        uint32_t fL = ((hle_leaf_u32(S0, (l >> 24) * 4u) + hle_leaf_u32(S1, ((l >> 16) & 0xFFu) * 4u)) ^
+                       hle_leaf_u32(S2, ((l >> 8) & 0xFFu) * 4u)) + hle_leaf_u32(S3, (l & 0xFFu) * 4u);
+        r ^= fL ^ hle_leaf_u32(P, (uint32_t)i * 4u);
+        uint32_t fR = ((hle_leaf_u32(S0, (r >> 24) * 4u) + hle_leaf_u32(S1, ((r >> 16) & 0xFFu) * 4u)) ^
+                       hle_leaf_u32(S2, ((r >> 8) & 0xFFu) * 4u)) + hle_leaf_u32(S3, (r & 0xFFu) * 4u);
+        l ^= fR ^ hle_leaf_u32(P, (uint32_t)(i + 1) * 4u);
+    }
+    *out_lo = r ^ hle_leaf_u32(P, 17u * 4u);
+    *out_hi = l;
+}
+
+/* CClassicBufferCrypted::BlowfishCBC_Read (0x00910be0, __thiscall, ret 8).
+ *
+ * The 0.16.55 log's load windows (frames 601-720) ran ~1.8 billion guest
+ * instructions each in its byte-copy loop (0x00910C8F..0x00910CB0: ten guest
+ * instructions per byte, with the 0x100-byte refill doing ReadAll and 32
+ * Blowfish blocks). This handler reproduces the function in C. For a refill
+ * it needs the underlying buffer's Read; it takes the full path only when
+ * that buffer is a CSystemFileMemMapped (the pack-file reader CPlugFilePack
+ * wraps in CClassicBufferCrypted, vtable 0x00baeda0), whose Read it mirrors
+ * (copy the clamped range from the mapped view, advance +0x14, update the
+ * 0xd5574c byte counter). For any other underlying buffer it still handles a
+ * call whose bytes are already in the 0x100-byte buffer and declines the
+ * rest, before touching any state, so the trampoline runs the guest code. */
+static void hle_blowfish_cbc_read(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t ml = c->mem_limit;
+    g_hle_bcbc_stats[0]++;
+    if (!gb) { g_hle_bcbc_stats[4]++; return; }
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 12u, ml) || !hle_leaf_ok(self, 0x154u, ml)) { g_hle_bcbc_stats[4]++; return; }
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t dst = hle_leaf_u32(gb, esp + 4u);
+    uint32_t len = hle_leaf_u32(gb, esp + 8u);
+    uint32_t avail = hle_leaf_u32(gb, self + 0x150u);
+    if (avail > 0x100u) { g_hle_bcbc_stats[4]++; return; }
+    if (len != 0u && !hle_leaf_ok(dst, len, ml)) { g_hle_bcbc_stats[4]++; return; }
+    if (len == 0u) {
+        c->gpr[REG_EAX] = 0u;
+        c->gpr[REG_ESP] = esp + 12u;
+        c->eip = ret_eip;
+        g_hle_bcbc_stats[1]++;
+        return;
+    }
+    if (len <= 0x100u - avail) {
+        __builtin_memcpy(gb + dst, gb + self + 0x50u + avail, len);
+        hle_leaf_w32(gb, self + 0x150u, avail + len);
+        c->gpr[REG_EAX] = len;
+        c->gpr[REG_ESP] = esp + 12u;
+        c->eip = ret_eip;
+        g_hle_bcbc_stats[1]++;
+        g_hle_bcbc_stats[3] += len;
+        return;
+    }
+    uint32_t delta = g_tmnf_image_base - 0x00400000u;
+    uint32_t und = hle_leaf_u32(gb, self + 0x0cu);
+    uint32_t cipher = hle_leaf_u32(gb, self + 0x30u);
+    if (!hle_leaf_ok(und, 0x28u, ml) || !hle_leaf_ok(cipher, 0x104cu, ml)) { g_hle_bcbc_stats[4]++; return; }
+    if (hle_leaf_u32(gb, und) != 0x00baeda0u + delta) { g_hle_bcbc_stats[4]++; return; }
+    uint32_t uoff = hle_leaf_u32(gb, und + 0x14u);
+    uint32_t usize = hle_leaf_u32(gb, und + 0x18u);
+    uint32_t umap = hle_leaf_u32(gb, und + 0x24u);
+    uint32_t g_cnt_va = 0x00d5574cu + delta;
+    uint32_t g_flag_va = 0x00d54254u + delta;
+    uint32_t g_sect_va = 0x00d55718u + delta;
+    if (!hle_leaf_ok(g_cnt_va, 4u, ml) || !hle_leaf_ok(g_flag_va, 4u, ml) ||
+        !hle_leaf_ok(g_sect_va, 4u, ml)) { g_hle_bcbc_stats[4]++; return; }
+    if (uoff > usize || (usize != 0u && !hle_leaf_ok(umap, usize, ml))) {
+        g_hle_bcbc_stats[4]++;
+        return;
+    }
+    uint32_t av = avail;
+    uint32_t written = 0u;
+    uint32_t refills = 0u;
+    while (written < len) {
+        if (av < 0x100u) {
+            uint32_t chunk = 0x100u - av;
+            uint32_t left = len - written;
+            if (chunk > left) chunk = left;
+            __builtin_memcpy(gb + dst + written, gb + self + 0x50u + av, chunk);
+            av += chunk;
+            written += chunk;
+            continue;
+        }
+        /* Refill: ReadAll@CClassicBuffer(self+0xc, self+0x50, 0x100) through
+         * CSystemFileMemMapped::Read. */
+        uint32_t got = 0u;
+        int ok = 1;
+        while (got < 0x100u) {
+            hle_leaf_w32(gb, g_flag_va, 1u);
+            uint32_t o = hle_leaf_u32(gb, und + 0x14u);
+            uint32_t want = 0x100u - got;
+            uint32_t n;
+            if ((uint32_t)(o + want) <= usize) n = want;
+            else if (usize <= o) n = 0u;
+            else n = usize - o;
+            if (n == 0u) { ok = 0; break; }
+            __builtin_memcpy(gb + self + 0x50u + got, gb + umap + o, n);
+            hle_leaf_w32(gb, und + 0x14u, o + n);
+            uint32_t cnt = hle_leaf_u32(gb, g_cnt_va) + n;
+            if (cnt > 0x40000u && hle_leaf_u32(gb, g_sect_va) == 0u) cnt = 0u;
+            hle_leaf_w32(gb, g_cnt_va, cnt);
+            got += n;
+        }
+        if (!ok) {
+            hle_leaf_w32(gb, self + 0x150u, av);
+            c->gpr[REG_EAX] = written;
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            g_hle_bcbc_stats[1]++;
+            g_hle_bcbc_stats[2] += refills;
+            g_hle_bcbc_stats[3] += written;
+            return;
+        }
+        refills++;
+        uint32_t chain_lo = hle_leaf_u32(gb, self + 0x38u) ^ hle_leaf_u32(gb, self + 0x40u);
+        uint32_t chain_hi = hle_leaf_u32(gb, self + 0x3cu) ^ hle_leaf_u32(gb, self + 0x44u);
+        for (uint32_t bi = 0u; bi < 32u; bi++) {
+            uint32_t blo = hle_leaf_u32(gb, self + 0x50u + bi * 8u);
+            uint32_t bhi = hle_leaf_u32(gb, self + 0x50u + bi * 8u + 4u);
+            uint32_t dlo, dhi;
+            hle_blowfish_words(gb + cipher, blo, bhi, &dlo, &dhi);
+            hle_leaf_w32(gb, self + 0x50u + bi * 8u, dlo ^ chain_lo);
+            hle_leaf_w32(gb, self + 0x50u + bi * 8u + 4u, dhi ^ chain_hi);
+            chain_lo = blo;
+            chain_hi = bhi;
+        }
+        hle_leaf_w32(gb, self + 0x38u, chain_lo);
+        hle_leaf_w32(gb, self + 0x3cu, chain_hi);
+        hle_leaf_w32(gb, self + 0x40u, 0u);
+        hle_leaf_w32(gb, self + 0x44u, 0u);
+        av = 0u;
+    }
+    hle_leaf_w32(gb, self + 0x150u, av);
+    c->gpr[REG_EAX] = len;
+    c->gpr[REG_ESP] = esp + 12u;
+    c->eip = ret_eip;
+    g_hle_bcbc_stats[1]++;
+    g_hle_bcbc_stats[2] += refills;
+    g_hle_bcbc_stats[3] += len;
 }
 
 static inline void exec_hle_op(CpuState *c, uint8_t id) {
@@ -2636,6 +2973,13 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
         case HLE_PLUG_MIPMAP_LEVEL: hle_plug_mipmap_level(c); return;
         case HLE_PRECALC_LIGHTING_SPOT: hle_precalc_lighting_spot(c); return;
         case HLE_PRECALC_LIGHTING_SPOT_LOOP: hle_precalc_lighting_spot_loop(c); return;
+        case HLE_FASTBUF_IDX_WCHAR:   hle_fastbuf_index(c, 1, 1u); return;
+        case HLE_FASTBUF_IDX_DWORD:   hle_fastbuf_index(c, 2, 2u); return;
+        case HLE_FASTBUF_IDX_GXCOLOR: hle_fastbuf_index(c, 3, 4u); return;
+        case HLE_FASTBUF_FIND_MATID:  hle_fastbuf_find_matid(c); return;
+        case HLE_CFASTSTRING_COMPARE: hle_cfaststring_compare(c); return;
+        case HLE_SYSPACKDESC_ISNULL:  hle_syspackdesc_ischecksum_null(c); return;
+        case HLE_BLOWFISH_CBC_READ:   hle_blowfish_cbc_read(c); return;
         default:
             /* 0.16.55: test-only handler (JIT self-test for a 0F 3F handler
              * that stops the run with its own eip, like D3D9 Present). */

@@ -199,6 +199,9 @@ static uint32_t g_frame_log_d9_forms[256];
 /* 0.16.54: last PrecalcLighting_Spot HLE counters reported, for the window
  * deltas of the frame log. */
 static uint32_t g_frame_log_pls[6];
+/* 0.16.56: leaf fast-HLE and BlowfishCBC_Read counter baselines. */
+static uint32_t g_frame_log_leaf[6];
+static uint32_t g_frame_log_bcbc[5];
 
 static void frame_log_d9_forms(char *out, size_t cap, int max_n) {
     if (!out || cap == 0u) return;
@@ -303,6 +306,8 @@ static void frame_log_profile_reset(const CpuState *c) {
     x86_interp_op_profile_snapshot(g_frame_log_interp_ops);
     x86_x87_d9_profile_snapshot(g_frame_log_d9_forms);
     x86_hle_plspot_stats(g_frame_log_pls);
+    x86_hle_leaf_stats(g_frame_log_leaf);
+    x86_hle_bcbc_stats(g_frame_log_bcbc);
 }
 
 static void frame_runner_reset_state(void);
@@ -932,6 +937,15 @@ static const TmnfFastHleSite kFastHleSites[] = {
     /* 0.16.54: per-vertex spot lighting (the rest of the map-load window) */
     { 0x005609d0u, 0x530cec83u, 0x18245c8bu, 76u, 8u }, /* CHmsZoneVPacker::PrecalcLighting_Spot */
     { 0x00561d3du, 0xffec8ee8u, 0x01c683ffu, 77u, 5u }, /* its call inside the octree vertex loop */
+    /* 0.16.56: the leaf functions the map-load windows spent most of their
+     * time in (see the handler comment in x86_hle.h) */
+    { 0x0042dd60u, 0x8b04418bu, 0x8d04244cu, 78u, 7u }, /* CFastBuffer<wchar_t>::operator[] */
+    { 0x0069c730u, 0x8b04418bu, 0x8d04244cu, 79u, 7u }, /* CFastBuffer<4-byte>::operator[] */
+    { 0x004d4780u, 0x0424448bu, 0x0304e0c1u, 80u, 7u }, /* CFastBuffer<GxColor>::operator[] */
+    { 0x004171a0u, 0xc033118bu, 0x7656d285u, 81u, 6u }, /* CFastBuffer<EPlugSurfaceMaterialId>::Find */
+    { 0x008fed50u, 0x0824448bu, 0x3275c085u, 82u, 6u }, /* CFastString::Compare */
+    { 0x00442210u, 0x0424448bu, 0x0d3b088bu, 83u, 6u }, /* CSystemPackDesc::IsChecksumNull */
+    { 0x00910be0u, 0x5314ec83u, 0xf18b5655u, 84u, 5u }, /* CClassicBufferCrypted::BlowfishCBC_Read */
 };
 
 static int core_fast_hle_patch_site(uint8_t *memory, uint32_t memory_size,
@@ -1594,6 +1608,34 @@ static void frame_log_on_present(void) {
         if (any) {
             startup_log_append("[game] hle spot: calls=%u ran=%u loops=%u loop_verts=%u loop_ran=%u declined=%u\n",
                                pd[0], pd[1], pd[2], pd[3], pd[4], pd[5]);
+        }
+    }
+    {
+        uint32_t ls[6], ld[6];
+        int any = 0;
+        x86_hle_leaf_stats(ls);
+        for (int i = 0; i < 6; i++) {
+            ld[i] = ls[i] - g_frame_log_leaf[i];
+            g_frame_log_leaf[i] = ls[i];
+            if (ld[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle leaf: cmp=%u idxw=%u idx4=%u idx16=%u find=%u isnull=%u\n",
+                               ld[0], ld[1], ld[2], ld[3], ld[4], ld[5]);
+        }
+    }
+    {
+        uint32_t bs[5], bd[5];
+        int any = 0;
+        x86_hle_bcbc_stats(bs);
+        for (int i = 0; i < 5; i++) {
+            bd[i] = bs[i] - g_frame_log_bcbc[i];
+            g_frame_log_bcbc[i] = bs[i];
+            if (bd[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle cbc: calls=%u ran=%u refills=%u bytes=%u declined=%u\n",
+                               bd[0], bd[1], bd[2], bd[3], bd[4]);
         }
     }
 

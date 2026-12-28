@@ -423,6 +423,17 @@ void x86_hle_plspot_stats(uint32_t out[6]) {
     for (int i = 0; i < 6; i++) out[i] = g_hle_pls_stats[i];
 }
 
+/* 0.16.56: counters for the leaf fast-HLE handlers and BlowfishCBC_Read. */
+void x86_hle_leaf_stats(uint32_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_hle_leaf_stats[i];
+}
+
+void x86_hle_bcbc_stats(uint32_t out[5]) {
+    if (!out) return;
+    for (int i = 0; i < 5; i++) out[i] = g_hle_bcbc_stats[i];
+}
+
 /* 0.16.54: 0F 3F <id> executed from inside a compiled block (inline call of
  * the same exec_hle_op() the interpreter uses). */
 int x86_jit_hle_step(CpuState *c, uint32_t id) {
