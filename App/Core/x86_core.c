@@ -434,6 +434,17 @@ void x86_hle_bcbc_stats(uint32_t out[5]) {
     for (int i = 0; i < 5; i++) out[i] = g_hle_bcbc_stats[i];
 }
 
+/* 0.16.58: counters for the fid/leaf getters and the zlib inflate handler. */
+void x86_hle_fid_stats(uint32_t out[8]) {
+    if (!out) return;
+    for (int i = 0; i < 8; i++) out[i] = g_hle_fid_stats[i];
+}
+
+void x86_hle_zlib_stats(uint32_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_hle_zlib_stats[i];
+}
+
 /* 0.16.54: 0F 3F <id> executed from inside a compiled block (inline call of
  * the same exec_hle_op() the interpreter uses). */
 int x86_jit_hle_step(CpuState *c, uint32_t id) {

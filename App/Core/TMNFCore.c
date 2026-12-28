@@ -202,6 +202,9 @@ static uint32_t g_frame_log_pls[6];
 /* 0.16.56: leaf fast-HLE and BlowfishCBC_Read counter baselines. */
 static uint32_t g_frame_log_leaf[6];
 static uint32_t g_frame_log_bcbc[5];
+/* 0.16.58: fid/leaf getter and zlib inflate counter baselines. */
+static uint32_t g_frame_log_fid[8];
+static uint32_t g_frame_log_zlib[6];
 
 static void frame_log_d9_forms(char *out, size_t cap, int max_n) {
     if (!out || cap == 0u) return;
@@ -308,6 +311,8 @@ static void frame_log_profile_reset(const CpuState *c) {
     x86_hle_plspot_stats(g_frame_log_pls);
     x86_hle_leaf_stats(g_frame_log_leaf);
     x86_hle_bcbc_stats(g_frame_log_bcbc);
+    x86_hle_fid_stats(g_frame_log_fid);
+    x86_hle_zlib_stats(g_frame_log_zlib);
 }
 
 static void frame_runner_reset_state(void);
@@ -946,6 +951,20 @@ static const TmnfFastHleSite kFastHleSites[] = {
     { 0x008fed50u, 0x0824448bu, 0x3275c085u, 82u, 6u }, /* CFastString::Compare */
     { 0x00442210u, 0x0424448bu, 0x0d3b088bu, 83u, 6u }, /* CSystemPackDesc::IsChecksumNull */
     { 0x00910be0u, 0x5314ec83u, 0xf18b5655u, 84u, 5u }, /* CClassicBufferCrypted::BlowfishCBC_Read */
+    /* 0.16.58: remaining load-window leaf getters and the game's zlib inflate */
+    { 0x0081af00u, 0xccc3018bu, 0xccccccccu, 85u, 5u }, /* CFastBuffer<T>::GetCount */
+    { 0x009353f0u, 0x0304418bu, 0xc2042444u, 86u, 10u }, /* CFastBuffer<USSkinIndex>::operator[] */
+    { 0x005cf2e0u, 0x0424448bu, 0x8d04498bu, 87u, 7u }, /* CFastBuffer<VGxVertex>::operator[] */
+    { 0x006f6510u, 0x0424448bu, 0x0305e0c1u, 88u, 7u }, /* CFastBuffer<VGxVertex2>::operator[] */
+    { 0x008c06b0u, 0x0424448bu, 0x00a4c069u, 89u, 10u }, /* CFastBuffer<USVisualLocation>::operator[] */
+    { 0x004171d0u, 0x0824448bu, 0xf18b5056u, 90u, 6u }, /* CFastBufferCat::GetElemInCat */
+    { 0x004287c0u, 0xe90cc183u, 0x00273f68u, 91u, 8u }, /* CFastBufferCat::GetElemInAll */
+    { 0x00428510u, 0x8b04518bu, 0x83042444u, 92u, 7u }, /* SParam_Fids::Compare */
+    { 0x00917610u, 0x0424548bu, 0xd13bc933u, 96u, 6u }, /* _inflateReset */
+    { 0x00917670u, 0x0c24448bu, 0x3bff3357u, 93u, 5u }, /* _inflateInit2_ */
+    { 0x00917740u, 0x0c24448bu, 0x08244c8bu, 94u, 8u }, /* _inflateInit_ */
+    { 0x00917870u, 0x0424448bu, 0x852cec83u, 95u, 7u }, /* _inflate */
+    { 0x00918e60u, 0x24748b56u, 0x74f68508u, 97u, 5u }, /* _inflateEnd */
 };
 
 static int core_fast_hle_patch_site(uint8_t *memory, uint32_t memory_size,
@@ -1636,6 +1655,34 @@ static void frame_log_on_present(void) {
         if (any) {
             startup_log_append("[game] hle cbc: calls=%u ran=%u refills=%u bytes=%u declined=%u\n",
                                bd[0], bd[1], bd[2], bd[3], bd[4]);
+        }
+    }
+    {
+        uint32_t fs[8], fd[8];
+        int any = 0;
+        x86_hle_fid_stats(fs);
+        for (int i = 0; i < 8; i++) {
+            fd[i] = fs[i] - g_frame_log_fid[i];
+            g_frame_log_fid[i] = fs[i];
+            if (fd[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle fid: getcnt=%u idxskin=%u idxvert=%u idxvert2=%u idxvis=%u cat=%u all=%u cmp=%u\n",
+                               fd[0], fd[1], fd[2], fd[3], fd[4], fd[5], fd[6], fd[7]);
+        }
+    }
+    {
+        uint32_t zs[6], zd[6];
+        int any = 0;
+        x86_hle_zlib_stats(zs);
+        for (int i = 0; i < 6; i++) {
+            zd[i] = zs[i] - g_frame_log_zlib[i];
+            g_frame_log_zlib[i] = zs[i];
+            if (zd[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle zlib: calls=%u inits=%u ends=%u in=%u out=%u declined=%u\n",
+                               zd[0], zd[1], zd[2], zd[3], zd[4], zd[5]);
         }
     }
 
