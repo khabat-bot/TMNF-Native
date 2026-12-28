@@ -470,7 +470,7 @@ static void scene_release_cached_object(void *ptr) {
  * The game renders shadow maps and other off-screen passes into these with
  * SetRenderTarget and samples them later with SetTexture; they survive across
  * frames so a shadow map rendered before the main pass stays valid. */
-#define SCENE_RT_CACHE_SLOTS 32u
+#define SCENE_RT_CACHE_SLOTS 64u
 typedef struct {
     uint32_t obj;
     uint32_t w, h;
