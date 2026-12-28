@@ -9055,7 +9055,7 @@ int tmnf_d3d9_graphics_state_self_test(char *log, size_t log_cap) {
         return 0;
     }
     int setup_ok = 0, bias_ok = 0, stencil_ok = 0;
-    uint8_t p_center[4] = {0,0,0,0}, p_left[4] = {0,0,0,0}, p_right[4] = {0,0,0,0};
+    uint8_t p_bias[4] = {0,0,0,0}, p_center[4] = {0,0,0,0}, p_left[4] = {0,0,0,0}, p_right[4] = {0,0,0,0};
     const char *stage = "init";
     d3d9_init_if_needed();
     (void)tmnf_d3d9_direct3d_create9(0x20u);
@@ -9105,7 +9105,7 @@ int tmnf_d3d9_graphics_state_self_test(char *log, size_t log_cap) {
     (void)d3d9_st_call(dev, 42u, NULL, 0);
     setup_ok = 1;
     stage = "PresentBias";
-    if (!d3d9_present_capture_center(dev, p_center)) goto done;
+    if (!d3d9_present_capture_center(dev, p_bias)) goto done;
     bias_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 0, 255, 255) ? 1 : 0;
 
     /* B: stencil mask restricts the green draw to the left half. */
@@ -9161,7 +9161,7 @@ done:
                  "D3D9 graphics state self-test %s: setup_ok=%d bias_ok=%d stencil_ok=%d "
                  "bias=(%u,%u,%u,%u) left=(%u,%u,%u,%u) right=(%u,%u,%u,%u) stage=%s",
                  pass ? "PASS" : "FAIL", setup_ok, bias_ok, stencil_ok,
-                 p_center[0], p_center[1], p_center[2], p_center[3],
+                 p_bias[0], p_bias[1], p_bias[2], p_bias[3],
                  p_left[0], p_left[1], p_left[2], p_left[3],
                  p_right[0], p_right[1], p_right[2], p_right[3], stage);
     }
