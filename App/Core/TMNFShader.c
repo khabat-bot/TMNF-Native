@@ -78,6 +78,7 @@ static int sm1_param_count(int op, int major, int minor) {
         case 4: case 18: case 80: case 88: case 90: return 4;
         case 65: return 1;
         case 66: return major >= 2 ? 3 : (minor >= 4 ? 2 : 1);
+        case 63: return 2;
         case 41: case 45: return 2;
         case 40: case 27: case 38: return 1;
         case 44: case 42: case 43: case 29: case 39: return 0;
@@ -117,7 +118,10 @@ static int texld_sampler_index(const uint32_t *tokens, uint32_t count, uint32_t 
     }
     if (p >= end) return 0;
     uint32_t dst = tokens[p];
-    if (reg_type(dst) == 3) return reg_num(dst);
+    int rt = reg_type(dst);
+    /* ps_1_4 samples the texture stage named by the destination register
+     * (texld rN), while ps_1_1..1_3 sample the stage of tex tN. */
+    if (rt == 0 || rt == 3) return reg_num(dst);
     return 0;
 }
 
@@ -190,6 +194,25 @@ int tmnf_shader_analyze(const uint32_t *tokens, uint32_t count, int is_pixel,
                 int rt = reg_type(tokens[t]);
                 int rn = reg_num(tokens[t]);
                 if (rt == 1 && rn >= 0 && rn < 16) info->used_input_mask |= 1u << rn;
+            }
+        }
+        /* Track the highest float constant register this shader reads so the
+         * D3D9 present path snapshots and uploads only that prefix per draw
+         * instead of the full 256/224-register file. DEF/DEFI/DEFB payloads
+         * are literal bits, not operands, so only their first operand counts. */
+        if (op != 48 && op != 47) {
+            uint32_t full = is_pixel ? 224u : 256u;
+            uint32_t scan_end = next;
+            if (op == 81) scan_end = idx + 1u; /* dst c# only */
+            for (uint32_t t = idx; t < scan_end; t++) {
+                uint32_t tok = tokens[t];
+                if (reg_type(tok) != 2) continue;
+                int rn = reg_num(tok);
+                if ((tok & 0x00002000u) != 0u) {
+                    info->const_count = full;
+                } else if (rn >= 0 && (uint32_t)rn < full && (uint32_t)rn + 1u > info->const_count) {
+                    info->const_count = (uint32_t)rn + 1u;
+                }
             }
         }
         idx = next;
@@ -310,8 +333,8 @@ static void src_expr(ShaderCtx *ctx, uint32_t tok, uint32_t rel, int has_rel,
         case 5: snprintf(out, cap, "(-((%s) * float4(2.0) - float4(1.0)))", expr); break;
         case 6: snprintf(out, cap, "(float4(1.0) - (%s))", expr); break;
         case 7: snprintf(out, cap, "((%s) * float4(2.0))", expr); break;
-        case 8: snprintf(out, cap, "((%s) / (((%s).z == 0.0) ? 1e-6 : (%s).z))", expr, name, name); break;
-        case 9: snprintf(out, cap, "((%s) / (((%s).w == 0.0) ? 1e-6 : (%s).w))", expr, name, name); break;
+        case 8: snprintf(out, cap, "((%s) / (((%s).z == 0.0) ? 1.0 : (%s).z))", expr, name, name); break;
+        case 9: snprintf(out, cap, "((%s) / (((%s).w == 0.0) ? 1.0 : (%s).w))", expr, name, name); break;
         case 11: snprintf(out, cap, "abs(%s)", expr); break;
         case 12: snprintf(out, cap, "(-abs(%s))", expr); break;
         default: snprintf(out, cap, "%s", expr); break;
@@ -689,7 +712,8 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             ok = 0;
             break;
         }
-        if (op == 0 || op == 31 || op == 81 || op == 48 || op == 47) { p = end; continue; }
+        if (op == 0 || op == 31 || op == 81 || op == 48 || op == 47 ||
+            (inst & 0xFFFFu) == 0xFFFDu) { p = end; continue; }
         if (op == 42) { append_text(out_msl, out_cap, &used, "    } else {\n"); p = end; continue; }
         if (op == 43) { append_text(out_msl, out_cap, &used, "    }\n"); p = end; continue; }
         if (op == 40) { append_text(out_msl, out_cap, &used, "    if (true) {\n"); p = end; continue; }
@@ -814,6 +838,16 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             p = end;
             continue;
         }
+        if (op == 63) { /* TEXCRD (ps_1_4): copy a texture coordinate register */
+            if (p + 1u > end) { p = end; continue; }
+            uint32_t dst = tokens[p];
+            uint32_t pos = p + 1u;
+            char coord[1024];
+            read_src(&ctx, tokens, count, &pos, end, coord, sizeof(coord));
+            emit_assign(&ctx, out_msl, out_cap, &used, dst, coord, log, log_cap, &ok);
+            p = end;
+            continue;
+        }
         if (op == 66) { /* TEXLD / TEXLDP / TEXLDB / TEX */
             if (ctx.major >= 2) {
                 if (p + 1u > end) { p = end; continue; }
@@ -853,11 +887,20 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                 uint32_t dst = tokens[p];
                 int sn = reg_num(dst);
                 if (!valid_ps_sampler(sn)) sn = 0;
-                char tc[32];
-                texcoord_name(sn, tc, sizeof(tc));
-                char expr[256];
+                char coord[1024];
+                if (ctx.minor >= 4 && p + 1u < end) {
+                    /* ps_1_4: texld rN, src samples stage N using the source
+                     * operand (tM, or a temp register with _dz/_dw projection). */
+                    uint32_t pos = p + 1u;
+                    read_src(&ctx, tokens, count, &pos, end, coord, sizeof(coord));
+                } else {
+                    char tc[32];
+                    texcoord_name(sn, tc, sizeof(tc));
+                    snprintf(coord, sizeof(coord), "%s", tc);
+                }
+                char expr[2200];
                 snprintf(expr, sizeof(expr), "u_samp%d.sample(u_samp%d_sampler, (%s).%s)",
-                         sn, sn, tc, shader_sampler_is_cube(&ctx, sn) ? "xyz" : "xy");
+                         sn, sn, coord, shader_sampler_is_cube(&ctx, sn) ? "xyz" : "xy");
                 emit_assign(&ctx, out_msl, out_cap, &used, dst, expr, log, log_cap, &ok);
             }
             p = end;

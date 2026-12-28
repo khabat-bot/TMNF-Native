@@ -3688,18 +3688,27 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
         fd->shader_vs_cube_mask = ctx->vs_cube_mask;
         fd->shader_ps_cube_mask = ctx->ps_cube_mask;
         uint32_t coff = 0u, cc = 0u;
-        if (d3d9_frame_snapshot_consts(d->vs_const_f, 256u * 4u, d->vs_const_serial,
-                                       0, &coff, &cc)) {
-            fd->shader_has_vs_consts = 1;
-            fd->shader_vs_const_offset = coff;
-            fd->shader_vs_const_count = cc;
+        if (ctx->vs_shader) {
+            uint32_t regs = ctx->vs_shader->info.const_count;
+            if (regs > 256u) regs = 256u;
+            if (regs > 0u &&
+                d3d9_frame_snapshot_consts(d->vs_const_f, regs * 4u, d->vs_const_serial,
+                                           0, &coff, &cc)) {
+                fd->shader_has_vs_consts = 1;
+                fd->shader_vs_const_offset = coff;
+                fd->shader_vs_const_count = cc;
+            }
         }
-        if (ctx->ps_msl &&
-            d3d9_frame_snapshot_consts(d->ps_const_f, 224u * 4u, d->ps_const_serial,
-                                       1, &coff, &cc)) {
-            fd->shader_has_ps_consts = 1;
-            fd->shader_ps_const_offset = coff;
-            fd->shader_ps_const_count = cc;
+        if (ctx->ps_msl && ctx->ps_shader) {
+            uint32_t regs = ctx->ps_shader->info.const_count;
+            if (regs > 224u) regs = 224u;
+            if (regs > 0u &&
+                d3d9_frame_snapshot_consts(d->ps_const_f, regs * 4u, d->ps_const_serial,
+                                           1, &coff, &cc)) {
+                fd->shader_has_ps_consts = 1;
+                fd->shader_ps_const_offset = coff;
+                fd->shader_ps_const_count = cc;
+            }
         }
     }
 }
@@ -6222,6 +6231,7 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
             else if (fmt == 0x5A544E49u || fmt == 0x36314644u || fmt == 0x34324644u ||
                      fmt == 0x5A574152u || fmt == 0x4C4C554Eu) hr = 0x8876086Au;
             else if ((usage & 2u) && (rtype == 3u || rtype == 5u)) hr = 0x8876086Au;
+            else if ((usage & 1u) && (rtype == 3u || rtype == 5u)) hr = 0x8876086Au;
             else if ((usage & 1u) && fmt >= 111u && fmt <= 116u) hr = 0x8876086Au;
             if (!g_d3d9_probe_logs[0]++ || hr != 0u) {
                 log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, format=%u, usage=%u, rtype=%u, check=%u) -> %s\n",
@@ -8114,6 +8124,7 @@ int tmnf_d3d9_shader_translation_self_test(char *log, size_t log_cap) {
     elog[0] = '\0';
     int ps_ok = 0, vs_ok = 0, sampler_ok = 0, fog_uniform_ok = 0, alpha_test_ok = 0;
     int uv1_ok = 0, ops_ok = 0, input_mask_ok = 0;
+    int ps14_ok = 0, ps14_sampler_ok = 0;
     const char *stage = "init";
 
     static const char ps_asm[] =
@@ -8147,6 +8158,39 @@ int tmnf_d3d9_shader_translation_self_test(char *log, size_t log_cap) {
     ops_ok = (strstr(msl, "mix(") != NULL && strstr(msl, "pow(") != NULL &&
               strstr(msl, "dot((") != NULL && strstr(msl, "?") != NULL) ? 1 : 0;
 
+    /* 0.16.59: ps_1_4 texture addressing. texld samples the destination
+     * register's stage using its source operand (tN or a temp with _dz), and
+     * texcrd copies a texture coordinate into a temp register. Every sampled
+     * stage must be declared in the Metal function signature. */
+    static const char ps14_asm[] =
+        "ps_1_4\n"
+        "texld r0, t0\n"
+        "texld r1, t1\n"
+        "texcrd r2.xyz, t2\n"
+        "mad r2.xy, r0, c0.x, r2\n"
+        "texld r2, r2_dz\n"
+        "lrp r0, r1.b, r2, r0\n"
+        "mul r0, r0, v0\n";
+    n = 0u;
+    stage = "ps14_assemble";
+    if (!tmnf_d3dx_assemble_shader(ps14_asm, (uint32_t)strlen(ps14_asm), toks, 4096u, &n,
+                                   elog, sizeof(elog))) {
+        goto done;
+    }
+    TmnfShaderInfo p14info;
+    if (!tmnf_shader_analyze(toks, n, 1, &p14info)) goto done;
+    ps14_sampler_ok = ((p14info.used_sampler_mask & 0x7u) == 0x7u) ? 1 : 0;
+    msl[0] = '\0';
+    slog[0] = '\0';
+    stage = "ps14_translate";
+    if (!tmnf_translate_dx9_shader(toks, n, 1, msl, sizeof(msl), slog, sizeof(slog))) goto done;
+    ps14_ok = (strstr(msl, "texture2d<float> u_samp1") != NULL &&
+               strstr(msl, "texture2d<float> u_samp2") != NULL &&
+               strstr(msl, "r2.x = (t2).x;") != NULL &&
+               strstr(msl, "u_samp2.sample(u_samp2_sampler, (((r2)") != NULL &&
+               strstr(msl, "unimpl dx9 op 63") == NULL &&
+               strstr(msl, "in.color") != NULL) ? 1 : 0;
+
     static const char vs_asm[] =
         "vs_2_0\n"
         "dcl_position v0\n"
@@ -8174,13 +8218,14 @@ int tmnf_d3d9_shader_translation_self_test(char *log, size_t log_cap) {
 
 done:
     int pass = (ps_ok && vs_ok && sampler_ok && fog_uniform_ok && alpha_test_ok &&
-                uv1_ok && ops_ok && input_mask_ok) ? 1 : 0;
+                uv1_ok && ops_ok && input_mask_ok && ps14_ok && ps14_sampler_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3D9 shader translation self-test %s: ps_ok=%d vs_ok=%d sampler_ok=%d "
-                 "fog_uniform_ok=%d alpha_test_ok=%d uv1_ok=%d ops_ok=%d input_mask_ok=%d stage=%s",
+                 "fog_uniform_ok=%d alpha_test_ok=%d uv1_ok=%d ops_ok=%d input_mask_ok=%d "
+                 "ps14_ok=%d ps14_sampler_ok=%d stage=%s",
                  pass ? "PASS" : "FAIL", ps_ok, vs_ok, sampler_ok, fog_uniform_ok,
-                 alpha_test_ok, uv1_ok, ops_ok, input_mask_ok, stage);
+                 alpha_test_ok, uv1_ok, ops_ok, input_mask_ok, ps14_ok, ps14_sampler_ok, stage);
     }
     return pass;
 }
@@ -9290,7 +9335,10 @@ int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
             memset(a, 0, sizeof(a));
             a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 0u; a[4] = 3u; a[5] = 21u;
             uint32_t hr_tex = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
-            format_ok = (hr_ds != 0u && hr_tex == 0u) ? 1 : 0;
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 1u; a[4] = 3u; a[5] = 21u;
+            uint32_t hr_rt = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
+            format_ok = (hr_ds != 0u && hr_tex == 0u && hr_rt != 0u) ? 1 : 0;
 
             stage = "SamplerAniso";
             memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 5u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);

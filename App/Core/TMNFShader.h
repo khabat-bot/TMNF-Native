@@ -25,6 +25,9 @@ typedef struct TmnfShaderInfo {
     uint8_t vs_out_usage[16];
     uint8_t vs_out_usage_index[16];
     uint8_t vs_out_valid[16];
+    /* Highest constant register referenced by the shader, plus one (0 when
+     * none are read). Registers after this are never uploaded per draw. */
+    uint32_t const_count;
 } TmnfShaderInfo;
 
 int tmnf_shader_analyze(const uint32_t *tokens, uint32_t count, int is_pixel,
