@@ -519,6 +519,7 @@ typedef struct {
     TmnfShaderInfo info;
     int xlate_state; /* 0 untried, 1 ok, -1 failed */
     char *msl;
+    uint64_t msl_hash;
 } D3D9Shader;
 
 typedef struct {
@@ -578,6 +579,10 @@ typedef struct {
     uint32_t rt_obj;
     uint32_t rt_w;
     uint32_t rt_h;
+    /* 0.16.59: content hashes of the translated shader sources for the Metal
+     * pipeline cache. */
+    uint64_t shader_vs_hash;
+    uint64_t shader_ps_hash;
     /* 0.16.59: converted shader vertex data from the persistent cache, so
      * the frame buffer copy is skipped entirely on a cache hit. */
     const float *shader_vertices_direct;
@@ -968,6 +973,12 @@ static int d3d9_shader_ensure_msl(D3D9Shader *s, int is_pixel) {
     }
     s->msl = buf;
     s->xlate_state = 1;
+    {
+        uint64_t h = 1469598103934665603ULL;
+        for (const unsigned char *p = (const unsigned char *)buf; *p; p++)
+            h = (h ^ *p) * 1099511628211ULL;
+        s->msl_hash = h ? h : 1ULL;
+    }
     /* 0.16.18: log the translated Metal source once per shader kind so the
      * phone log shows how the game's vertex shader constants and texture
      * coordinate outputs were translated. */
@@ -3825,6 +3836,8 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
         fd->use_shader = 1u;
         fd->shader_vs_msl = ctx->vs_msl;
         fd->shader_ps_msl = ctx->ps_msl;
+        fd->shader_vs_hash = ctx->vs_shader ? ctx->vs_shader->msl_hash : 0u;
+        fd->shader_ps_hash = ctx->ps_shader && ctx->ps_msl ? ctx->ps_shader->msl_hash : 0u;
         fd->shader_input_count = ctx->shader_input_count;
         for (uint32_t i = 0u; i < ctx->shader_input_count && i < 16u; i++) {
             fd->shader_input_regs[i] = ctx->shader_inputs[i].reg;
@@ -5445,6 +5458,8 @@ static int d3d9_present_device(void) {
             memset(sp, 0, sizeof(*sp));
             sp->vertex_msl = fd->shader_vs_msl;
             sp->fragment_msl = fd->shader_ps_msl;
+            sp->vs_hash = fd->shader_vs_hash;
+            sp->fs_hash = fd->shader_ps_hash;
             sp->input_count = fd->shader_input_count;
             for (uint32_t k = 0u; k < fd->shader_input_count && k < 16u; k++) {
                 sp->input_regs[k] = fd->shader_input_regs[k];

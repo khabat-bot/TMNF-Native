@@ -67,6 +67,10 @@ typedef struct TmnfMetalFixedPixel {
 typedef struct TmnfMetalShaderPipeline {
     const char *vertex_msl;
     const char *fragment_msl; /* NULL = fixed-function pixel stage */
+    /* 0.16.59: content hashes of the MSL sources so the pipeline cache can
+     * match entries without strcmp on multi-kilobyte shader text each draw. */
+    uint64_t vs_hash;
+    uint64_t fs_hash;
     uint32_t input_regs[16];
     uint32_t input_count;
     const float *vertices; /* input_count float4s per vertex */

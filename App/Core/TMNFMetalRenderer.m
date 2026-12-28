@@ -364,6 +364,8 @@ typedef struct {
     uint32_t state_key;
     uint32_t input_count;
     uint32_t input_regs[16];
+    uint64_t vs_hash;
+    uint64_t fs_hash;
     void *pipeline;
     int fixed_fragment;
 } SceneShaderPipeCacheEntry;
@@ -1367,19 +1369,24 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     if (!sp || !sp->vertex_msl || sp->input_count == 0u || sp->input_count > 16u) return 0;
     const char *fsKey = (sp->fragment_msl && sp->fragment_msl[0]) ? sp->fragment_msl : NULL;
     uint32_t state_key = scene_draw_state_key(dc);
+    uint64_t vs_hash = sp->vs_hash, fs_hash = sp->fs_hash;
+    if (vs_hash == 0u) {
+        for (const unsigned char *p = (const unsigned char *)sp->vertex_msl; *p; p++)
+            vs_hash = (vs_hash ^ *p) * 1099511628211ULL;
+    }
+    if (fsKey && fs_hash == 0u) {
+        for (const unsigned char *p = (const unsigned char *)fsKey; *p; p++)
+            fs_hash = (fs_hash ^ *p) * 1099511628211ULL;
+    }
     for (uint32_t i = 0u; i < SCENE_SHADER_PIPE_CACHE_SIZE; i++) {
         SceneShaderPipeCacheEntry *e = &g_shader_pipe_cache[i];
         if (!e->pipeline || e->state_key != state_key || e->input_count != sp->input_count) continue;
+        if (e->vs_hash != vs_hash || e->fs_hash != fs_hash) continue;
         int same = 1;
         for (uint32_t k = 0u; k < sp->input_count; k++) {
             if (e->input_regs[k] != sp->input_regs[k]) { same = 0; break; }
         }
         if (!same) continue;
-        /* Shader MSL buffers can be freed and reallocated at the same address,
-         * so the cache compares the source text itself. */
-        if (strcmp(e->vs, sp->vertex_msl) != 0) continue;
-        if (e->fs && fsKey) { if (strcmp(e->fs, fsKey) != 0) continue; }
-        else if (e->fs || fsKey) continue;
         *out_pipe = (__bridge id<MTLRenderPipelineState>)e->pipeline;
         *out_fixed = e->fixed_fragment;
         return 1;
@@ -1472,6 +1479,8 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     entry->state_key = state_key;
     entry->input_count = sp->input_count;
     for (uint32_t i = 0u; i < sp->input_count; i++) entry->input_regs[i] = sp->input_regs[i];
+    entry->vs_hash = vs_hash;
+    entry->fs_hash = fs_hash;
     entry->pipeline = (__bridge_retained void *)pipe;
     entry->fixed_fragment = fixed_fragment;
     *out_pipe = pipe;
