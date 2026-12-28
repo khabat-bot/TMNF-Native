@@ -673,6 +673,8 @@ static uint32_t g_d3d9_probe_logs[3];
 static int g_d3d9_shader_draw_logs = 0;
 static int g_d3d9_shader_draw_warned = 0;
 static int g_d3d9_draw_state_logs = 0;
+static uint32_t g_d3d9_vs_const_logged_obj = 0u;
+static int g_d3d9_vs_const_logs = 0;
 static int g_d3d9_tex_set_logs = 0;
 static uint32_t g_d3d9_gettex_calls = 0u;
 static uint32_t g_d3d9_gettss_calls = 0u;
@@ -974,6 +976,8 @@ static void d3d9_free_resources(void) {
     g_d3d9_material_logged = 0;
     memset(g_d3d9_probe_logs, 0, sizeof(g_d3d9_probe_logs));
     g_d3d9_draw_state_logs = 0;
+    g_d3d9_vs_const_logged_obj = 0u;
+    g_d3d9_vs_const_logs = 0;
     g_d3d9_tex_set_logs = 0;
     g_d3d9_gettex_calls = 0u;
     g_d3d9_gettss_calls = 0u;
@@ -3172,9 +3176,13 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
     for (uint32_t st = 0u; st < TMNF_FIXED_MAX_STAGES; st++)
         ctx->fixed_pixel.stages[st].tci = st;
     if (ctx->use_shader) {
-        static uint32_t logged_vs = 0u;
-        if (d->vs_obj && logged_vs != d->vs_obj) {
-            logged_vs = d->vs_obj;
+        /* Constant dumps are useful for the first few shaders of a run; the
+         * game alternates shader objects every draw, so cap them to keep the
+         * game log and the log panel light. */
+        if (d->vs_obj && g_d3d9_vs_const_logged_obj != d->vs_obj &&
+            g_d3d9_vs_const_logs < 12) {
+            g_d3d9_vs_const_logged_obj = d->vs_obj;
+            g_d3d9_vs_const_logs++;
             log_line("D3D9 vs constants vs=0x%08X c0=(%.4g,%.4g,%.4g,%.4g) c1=(%.4g,%.4g,%.4g,%.4g) "
                      "c2=(%.4g,%.4g,%.4g,%.4g) c3=(%.4g,%.4g,%.4g,%.4g) c4=(%.4g,%.4g,%.4g,%.4g) "
                      "c5=(%.4g,%.4g,%.4g,%.4g) c6=(%.4g,%.4g,%.4g,%.4g) c7=(%.4g,%.4g,%.4g,%.4g)\n",

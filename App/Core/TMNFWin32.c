@@ -335,6 +335,10 @@ static int g_map_view_count = 0;
 static int g_va_logs = 0, g_vf_logs = 0, g_map_view_logs = 0, g_unmap_view_logs = 0;
 static int g_gfattr_diag_logs = 0;
 static int g_find_long_logs = 0;
+static int g_file_open_logs = 0;
+#define WIN32_D3DX_SRC_SEEN 32
+static uint32_t g_d3dx_src_seen[WIN32_D3DX_SRC_SEEN];
+static int g_d3dx_src_seen_count = 0;
 static FILE *g_files[WIN32_MAX_FILES];
 static int g_file_readonly[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
@@ -2235,8 +2239,13 @@ static uint32_t file_open_handle(const char *winpath, uint32_t access, uint32_t 
              * then opened it with different case). */
             if (writable || creation != 3u) fs_dir_cache_clear();
             if (!writable) win_note_read_image(rel, path);
-            if (rel[0]) log_append("file open: Game/%s (%s%s)\n", rel, mode, readonly ? ", read-only" : "");
-            else log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
+            if (rel[0] && g_file_open_logs < 160) {
+                g_file_open_logs++;
+                log_append("file open: Game/%s (%s%s)\n", rel, mode, readonly ? ", read-only" : "");
+            } else if (!rel[0] && g_file_open_logs < 160) {
+                g_file_open_logs++;
+                log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
+            }
             return 0x100u + (uint32_t)i;
         }
     }
@@ -2668,14 +2677,28 @@ static int win_d3dx_compile_shader(CpuState *c) {
         uint32_t n = 0u;
         for (; n < cap; n++) src[n] = (char)gr8(src_ptr + n);
         src[n] = '\0';
-        /* 0.16.16: cap the printed source so the exported log stays small
-         * enough to read; the start of the shader holds the constant
-         * declarations and entry point. */
-        if (n > 4096u) {
-            src[4096] = '\0';
-            log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes, first 4096):\n%s\n", src_len, src);
-        } else {
-            log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes):\n%s\n", src_len, src);
+        uint32_t hash = 2166136261u;
+        for (uint32_t i = 0u; i < n; i++) {
+            hash ^= (uint8_t)src[i];
+            hash *= 16777619u;
+        }
+        hash ^= src_len;
+        int seen = 0;
+        for (int i = 0; i < g_d3dx_src_seen_count; i++) {
+            if (g_d3dx_src_seen[i] == hash) { seen = 1; break; }
+        }
+        if (!seen) {
+            if (g_d3dx_src_seen_count < WIN32_D3DX_SRC_SEEN)
+                g_d3dx_src_seen[g_d3dx_src_seen_count++] = hash;
+            /* 0.16.16: cap the printed source so the exported log stays small
+             * enough to read; the start of the shader holds the constant
+             * declarations and entry point. */
+            if (n > 4096u) {
+                src[4096] = '\0';
+                log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes, first 4096):\n%s\n", src_len, src);
+            } else {
+                log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes):\n%s\n", src_len, src);
+            }
         }
         free(src);
     } else {
@@ -8043,6 +8066,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_unmap_view_logs = 0;
     g_gfattr_diag_logs = 0;
     g_find_long_logs = 0;
+    g_file_open_logs = 0;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
         g_file_readonly[i] = 0;
@@ -8143,6 +8167,8 @@ void tmnf_win32_set_log(char *buf, size_t cap) {
     g_log = buf;
     g_log_cap = cap;
     g_log_len = 0u;
+    g_d3dx_src_seen_count = 0;
+    memset(g_d3dx_src_seen, 0, sizeof(g_d3dx_src_seen));
     if (buf && cap > 0u) {
         buf[cap - 1u] = '\0';
         g_log_len = strlen(buf);
@@ -13475,7 +13501,7 @@ int tmnf_win32_d3dx_hlsl_wrapper_self_test(char *log, size_t log_cap) {
     static uint32_t tokens[4096];
     uint32_t count = 0u;
     char elog[256];
-    int wrapper_ok = 0, vsarray_ok = 0, vsoutputs_ok = 0, ps14_ok = 0;
+    int wrapper_ok = 0, vsarray_ok = 0, vsoutputs_ok = 0, ps14_ok = 0, light_ok = 0;
 
     static const char ps_src[] =
         "struct PS_INPUT { float2 TcCopy : TEXCOORD0; };\n"
@@ -13543,19 +13569,55 @@ int tmnf_win32_d3dx_hlsl_wrapper_self_test(char *log, size_t log_cap) {
         }
     }
 
-    static const char ps14_src[] = "ps_1_4\ntexld r0, t0\nmov r0.rgb, r0\n";
+    static const char ps14_src[] =
+        "ps_1_4\n"
+        "texld r0, t0\n"
+        "texcrd r1.xyzw, t1\n"
+        "phase\n"
+        "texld r1, r1_dz\n"
+        "/* block comment\n"
+        "add_x2 r0, c0, c0\n"
+        "*/\n"
+        "mov r0.rgb, r0\n";
     count = 0u;
     elog[0] = '\0';
     ok = tmnf_d3dx_assemble_shader(ps14_src, (uint32_t)strlen(ps14_src),
                                    tokens, 4096u, &count, elog, sizeof(elog));
     ps14_ok = (ok && count > 1u && tokens[0] == 0xFFFF0104u) ? 1 : 0;
 
-    int pass = (wrapper_ok && vsarray_ok && vsoutputs_ok && ps14_ok) ? 1 : 0;
+    static const char light_src[] =
+        "#define TEST_DEFINE\n"
+        "const float4 GbxLightAmbient;\n"
+        "const float4 GbxLightDirRgb0;\n"
+        "const float4 GbxLightDirDir0;\n"
+        "const float4 GbxVisualToFogTnL;\n"
+        "const float4 TestConst : register(c0) = float4(1,1,1,1);\n"
+        "struct VS_INPUT { float4 Position : POSITION; float3 Normal : NORMAL; };\n"
+        "struct VS_OUTPUT { float4 Position : POSITION; float4 Color0 : COLOR0; float Fog : FOG; };\n"
+        "#ifdef TEST_DEFINE\n"
+        "#define PRELIGHT Output.Color0.rgb = LightAD_Dir1(v.Normal);\n"
+        "#endif\n"
+        "vs_1_1 VS_OUTPUT vsMain(const VS_INPUT v) {\n"
+        "    VS_OUTPUT Output = (VS_OUTPUT)0;\n"
+        "    PRELIGHT\n"
+        "    Output.Position = v.Position;\n"
+        "    Output.Fog = mul(v.Position, GbxVisualToFogTnL);\n"
+        "    return Output;\n"
+        "}\n";
+    count = 0u;
+    elog[0] = '\0';
+    ok = tmnf_d3dx_compile_hlsl_to_tokens(light_src, (uint32_t)strlen(light_src),
+                                          "vsMain", "vs_1_1", tokens, 4096u,
+                                          &count, elog, sizeof(elog));
+    light_ok = (ok && count > 1u && tokens[0] == 0xFFFE0101u) ? 1 : 0;
+
+    int pass = (wrapper_ok && vsarray_ok && vsoutputs_ok && ps14_ok && light_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3DX hlsl wrapper self-test %s: wrapper_ok=%d vsarray_ok=%d "
-                 "vsoutputs_ok=%d ps14_ok=%d",
-                 pass ? "PASS" : "FAIL", wrapper_ok, vsarray_ok, vsoutputs_ok, ps14_ok);
+                 "vsoutputs_ok=%d ps14_ok=%d light_ok=%d",
+                 pass ? "PASS" : "FAIL", wrapper_ok, vsarray_ok, vsoutputs_ok, ps14_ok,
+                 light_ok);
     }
     return pass;
 }

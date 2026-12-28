@@ -461,5 +461,6 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("vsarray_ok=1"), log)
         XCTAssertTrue(log.contains("vsoutputs_ok=1"), log)
         XCTAssertTrue(log.contains("ps14_ok=1"), log)
+        XCTAssertTrue(log.contains("light_ok=1"), log)
     }
 }

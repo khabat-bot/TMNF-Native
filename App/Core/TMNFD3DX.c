@@ -1,6 +1,7 @@
 #include "TMNFD3DX.h"
 #include "TMNFD3D9.h"
 #include "TMNFWin32.h"
+#include "TMNFCore.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
 
@@ -132,6 +133,17 @@ static int lex_shader(const char *src, uint32_t len, D3dxTok *toks, int cap) {
         if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
         if (c == ';' || (c == '/' && i + 1u < len && src[i + 1u] == '/')) {
             while (i < len && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1u < len && src[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < len && !(src[i] == '*' && src[i + 1u] == '/')) {
+                if (src[i] == '\n') {
+                    if (n < cap) { toks[n].text[0] = '\0'; toks[n].kind = 3; n++; }
+                }
+                i++;
+            }
+            if (i + 1u < len) i += 2u; else i = len;
             continue;
         }
         if (c == '\n') {
@@ -835,11 +847,11 @@ int tmnf_d3dx_assemble_shader(const char *src, uint32_t len,
  * ========================================================================== */
 
 #define HLSL_MAX_TOKENS 16384
-#define HLSL_MAX_MACROS 32
+#define HLSL_MAX_MACROS 64
 #define HLSL_MAX_STRUCTS 16
 #define HLSL_MAX_FIELDS 32
 #define HLSL_MAX_SAMPLERS 16
-#define HLSL_MAX_GLOBALS 32
+#define HLSL_MAX_GLOBALS 48
 #define HLSL_MAX_FUNCS 8
 #define HLSL_MAX_PARAMS 16
 #define HLSL_MAX_VARS 32
@@ -849,7 +861,7 @@ int tmnf_d3dx_assemble_shader(const char *src, uint32_t len,
 #define HLSL_MAX_ARRAY 8
 #define HLSL_ASM_CAP 65536
 
-typedef struct { char name[32]; char value[96]; } HMacro;
+typedef struct { char name[32]; char value[256]; } HMacro;
 typedef struct { char text[64]; int kind; int line; } HTok; /* 1 word/num, 2 punct */
 typedef struct { char name[40]; int width; char sem[32]; int array_count; int elem; } HField;
 typedef struct { char name[40]; int nfields; HField fields[HLSL_MAX_FIELDS]; } HStruct;
@@ -1219,6 +1231,11 @@ static int h_preprocess_and_lex(HlslCtx *h, const char *src, uint32_t len) {
     for (uint32_t i = 0u; i < len; i++) {
         char c = src[i];
         char nx = (i + 1u < len) ? src[i + 1u] : '\0';
+        /* Backslash-newline joins preprocessor lines (#define bodies). */
+        if (c == '\\' && nx == '\n') { nc[o++] = ' '; i++; continue; }
+        if (c == '\\' && nx == '\r' && i + 2u < len && src[i + 2u] == '\n') {
+            nc[o++] = ' '; i += 2u; continue;
+        }
         if (in_line) {
             if (c == '\n') { in_line = 0; nc[o++] = '\n'; } else nc[o++] = ' ';
         } else if (in_block) {
@@ -2000,22 +2017,23 @@ static int h_parse_global_decl(HlslCtx *h, int width, int mrows, int mcols, int 
         int regs_per = (g->rows > 1 && g->cols > 1) ? (g->row_major ? g->rows : g->cols) : 1;
         if (regs_per < 1) regs_per = 1;
         int need = (g->array_count > 0 ? g->array_count : 1) * regs_per;
-        if (g->reg < 0) {
-            int found = -1;
-            for (int s = 0; s + need <= HLSL_MAX_CONSTS; s++) {
-                int free = 1;
-                for (int k = 0; k < need; k++) if (h->const_mask & (1u << (s + k))) { free = 0; break; }
-                if (free) { found = s; break; }
+        /* Common.Vhlsl binds lighting constants to c251..c255; keep our
+         * compact constant file and let the CTAB report the register used. */
+        if (g->reg >= HLSL_MAX_CONSTS) g->reg = -1;
+        if (g->reg >= 0) {
+            /* Explicit register bindings reserve their slots now; auto
+             * globals get a free slot after all declarations are parsed so an
+             * include's unbound constants never collide with the shader's
+             * own register(cN) declarations. */
+            if (g->reg + need > HLSL_MAX_CONSTS) g->reg = -1;
+            else {
+                for (int k = 0; k < need; k++) {
+                    if (h->const_mask & (1u << (g->reg + k)))
+                        return h_fail(h, "constant register c%d already used", g->reg + k);
+                }
+                for (int k = 0; k < need; k++) h->const_mask |= 1u << (g->reg + k);
             }
-            g->reg = found;
         }
-        if (g->reg < 0 || g->reg + need > HLSL_MAX_CONSTS)
-            return h_fail(h, "too many constant registers");
-        for (int k = 0; k < need; k++) {
-            if (h->const_mask & (1u << (g->reg + k)))
-                return h_fail(h, "constant register c%d already used", g->reg + k);
-        }
-        for (int k = 0; k < need; k++) h->const_mask |= 1u << (g->reg + k);
         h->nglobals++;
         if (h_accept_punct(h, ",")) {
             const HTok *nn = h_at(h, 0);
@@ -2027,6 +2045,25 @@ static int h_parse_global_decl(HlslCtx *h, int width, int mrows, int mcols, int 
         if (!h_accept_punct(h, ";")) return h_fail(h, "expected ';' after declaration");
         return 1;
     }
+}
+static int h_assign_global_regs(HlslCtx *h) {
+    for (int i = 0; i < h->nglobals; i++) {
+        HGlobal *g = &h->globals[i];
+        if (g->reg >= 0) continue;
+        int regs_per = (g->rows > 1 && g->cols > 1) ? (g->row_major ? g->rows : g->cols) : 1;
+        if (regs_per < 1) regs_per = 1;
+        int need = (g->array_count > 0 ? g->array_count : 1) * regs_per;
+        int found = -1;
+        for (int s = 0; s + need <= HLSL_MAX_CONSTS; s++) {
+            int free = 1;
+            for (int k = 0; k < need; k++) if (h->const_mask & (1u << (s + k))) { free = 0; break; }
+            if (free) { found = s; break; }
+        }
+        if (found < 0) return h_fail(h, "too many constant registers");
+        g->reg = found;
+        for (int k = 0; k < need; k++) h->const_mask |= 1u << (found + k);
+    }
+    return 1;
 }
 static int h_is_profile_word(const char *t) {
     if (!t || strlen(t) < 4) return 0;
@@ -2436,6 +2473,8 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
         const HGlobal *mb = h_val_matrix(h, &args[1]);
         if (ma && !mb) return h_emit_mat_vec(h, &args[0], ma, &args[1], out);
         if (!ma && mb) return h_emit_vec_mat(h, &args[0], &args[1], mb, out);
+        if (!ma && !mb && (args[0].width > 1 || args[1].width > 1))
+            return h_emit_dot(h, &args[0], &args[1], out);
         return h_emit_bin(h, '*', &args[0], &args[1], out);
     }
     if ((strcasecmp(name, "add") == 0 || strcasecmp(name, "sub") == 0) && n == 2)
@@ -2622,6 +2661,63 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
         if (!h_emit_bin(h, '*', &t, &two, &t)) return 0;
         if (!h_emit_bin(h, '-', &args[0], &t, &res)) return 0;
         *out = res;
+        return 1;
+    }
+    if (strcasecmp(name, "LightAD_Dir1") == 0 && n == 1) {
+        /* Common.Vhlsl: saturate(GbxLightAmbient + GbxLightDirRgb0 *
+         * max(0, dot(Normal, -GbxLightDirDir0))). */
+        HGlobal *amb = h_find_global(h, "GbxLightAmbient");
+        if (!amb) amb = h_find_global(h, "GbxV2LightAmbient");
+        HGlobal *rgb = h_find_global(h, "GbxLightDirRgb0");
+        if (!rgb) rgb = h_find_global(h, "GbxV2LightDirRgb0");
+        HGlobal *dir = h_find_global(h, "GbxLightDirDir0");
+        if (!dir) dir = h_find_global(h, "GbxV2LightDirDir0");
+        if (!amb || !rgb || !dir)
+            return h_fail(h, "LightAD_Dir1 needs the Common.Vhlsl lighting constants");
+        HVal ambv, rgbv, dirv, ndir, dotv, maxv, prod, sum;
+        memset(&ambv, 0, sizeof(ambv));
+        memset(&rgbv, 0, sizeof(rgbv));
+        memset(&dirv, 0, sizeof(dirv));
+        snprintf(ambv.base, sizeof(ambv.base), "c%d", amb->reg);
+        snprintf(rgbv.base, sizeof(rgbv.base), "c%d", rgb->reg);
+        snprintf(dirv.base, sizeof(dirv.base), "c%d", dir->reg);
+        strcpy(ambv.swz, "xyzw"); strcpy(rgbv.swz, "xyzw"); strcpy(dirv.swz, "xyzw");
+        ambv.width = 4; rgbv.width = 4; dirv.width = 4;
+        ambv.neg = rgbv.neg = dirv.neg = 0;
+        ndir = dirv;
+        ndir.neg = 1;
+        if (!h_emit_dot(h, &args[0], &ndir, &dotv)) return 0;
+        int c0 = h_const_scalar(h, 0.0f);
+        if (c0 < 0) return 0;
+        HVal zero;
+        memset(&zero, 0, sizeof(zero));
+        snprintf(zero.base, sizeof(zero.base), "c%d", c0);
+        strcpy(zero.swz, "xxxx");
+        zero.width = 1;
+        int m = h_alloc_temp(h, 0);
+        if (m < 0) return 0;
+        char mreg[8], sd[96], sz[96];
+        snprintf(mreg, sizeof(mreg), "r%d", m);
+        h_val_src_width(&dotv, 1, sd, sizeof(sd));
+        h_val_src_width(&zero, 1, sz, sizeof(sz));
+        h_emit(h, "max %s, %s, %s\n", mreg, sd, sz);
+        memset(&maxv, 0, sizeof(maxv));
+        snprintf(maxv.base, sizeof(maxv.base), "%s", mreg);
+        strcpy(maxv.swz, "xxxx");
+        maxv.width = 1;
+        if (!h_emit_bin(h, '*', &rgbv, &maxv, &prod)) return 0;
+        if (!h_emit_bin(h, '+', &ambv, &prod, &sum)) return 0;
+        int dst = h_alloc_temp(h, 0);
+        if (dst < 0) return 0;
+        char dreg[8], ssum[96];
+        snprintf(dreg, sizeof(dreg), "r%d", dst);
+        h_val_src_width(&sum, 4, ssum, sizeof(ssum));
+        h_emit(h, "mov_sat %s, %s\n", dreg, ssum);
+        memset(out, 0, sizeof(*out));
+        snprintf(out->base, sizeof(out->base), "%s", dreg);
+        strcpy(out->swz, "xyzw");
+        out->width = 3;
+        out->neg = 0;
         return 1;
     }
     if (strcasecmp(name, "GetFogInvIntens") == 0 && n >= 1) {
@@ -3938,6 +4034,11 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
         free(h.toks);
         return 0;
     }
+    if (!h_assign_global_regs(&h)) {
+        if (log && log_cap) snprintf(log, log_cap, "%s", h.err[0] ? h.err : "hlsl constant register error");
+        free(h.toks);
+        return 0;
+    }
     int fi = -1;
     int best_score = -1;
     const char *want_fn = (fn_name && fn_name[0]) ? fn_name : "main";
@@ -4347,7 +4448,6 @@ static int d3dx_semantics_common(const uint32_t *tokens, uint32_t count, int out
             } else {
                 int is_out_reg = (reg_type == 4u || reg_type == 5u || reg_type == 6u ||
                                   reg_type == 8u || reg_type == 9u);
-                if (!is_ps || reg_type == 8u) is_out_reg = is_out_reg || (reg_type == 1u && !is_ps);
                 if (tex_type == 0u && is_out_reg && n < 64u &&
                     !d3dx_semantic_has(tmp, n, usage, uidx)) {
                     tmp[n].usage = usage; tmp[n].usage_index = uidx; n++;
@@ -7480,6 +7580,201 @@ static void d3dx_compile_set_error(uint32_t pp_errors, const char *msg) {
     uint32_t obj = tmnf_d3d9_d3dx_create_buffer(ebuf, (uint32_t)n + 1u);
     d3dx_gw32(pp_errors, obj);
 }
+static int d3dx_sbuf_add(char **buf, size_t *used, size_t *cap, const char *data, size_t n) {
+    if (*used + n + 1u > *cap) {
+        size_t nc = *cap ? *cap : 512u;
+        while (nc < *used + n + 1u) nc *= 2u;
+        char *nb = (char *)realloc(*buf, nc);
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = nc;
+    }
+    if (n) memcpy(*buf + *used, data, n);
+    *used += n;
+    (*buf)[*used] = '\0';
+    return 1;
+}
+
+/* Keeps the Common.Vhlsl/Common.Phlsl declarations the shader compiler needs:
+ * preprocessor directives (macros, version guards) and const globals. Helper
+ * functions and the multi-light arrays are handled by the compiler itself. */
+static char *d3dx_filter_include(const char *src, uint32_t len, uint32_t *out_len) {
+    char *norm = (char *)malloc((size_t)len + 64u);
+    if (!norm) return NULL;
+    size_t no = 0u;
+    for (uint32_t i = 0u; i < len; i++) {
+        char c = src[i];
+        if (c == '\\' && i + 1u < len && src[i + 1u] == '\n') {
+            norm[no++] = ' ';
+            i++;
+            continue;
+        }
+        if (c == '\\' && i + 2u < len && src[i + 1u] == '\r' && src[i + 2u] == '\n') {
+            norm[no++] = ' ';
+            i += 2u;
+            continue;
+        }
+        norm[no++] = c;
+    }
+    norm[no] = '\0';
+    char *out = NULL;
+    size_t used = 0u, cap = 0u, p = 0u;
+    while (p < no) {
+        size_t ls = p;
+        while (p < no && norm[p] != '\n') p++;
+        size_t le = p;
+        if (p < no) p++;
+        size_t q = ls;
+        while (q < le && (norm[q] == ' ' || norm[q] == '\t' || norm[q] == '\r')) q++;
+        if (q >= le) continue;
+        int keep = 0;
+        if (norm[q] == '#') keep = 1;
+        else if (le - ls >= 5u && strncasecmp(norm + ls, "const", 5u) == 0 &&
+                 (le - ls == 5u || isspace((unsigned char)norm[ls + 5u]))) keep = 1;
+        if (keep) {
+            if (!d3dx_sbuf_add(&out, &used, &cap, norm + ls, le - ls) ||
+                !d3dx_sbuf_add(&out, &used, &cap, "\n", 1u)) {
+                free(out);
+                free(norm);
+                return NULL;
+            }
+        }
+    }
+    free(norm);
+    if (!out) {
+        out = (char *)malloc(1u);
+        if (!out) return NULL;
+        out[0] = '\0';
+    }
+    *out_len = (uint32_t)used;
+    return out;
+}
+
+/* Fetches an #include file through the game's ID3DXInclude (pInclude arg of
+ * D3DXCompileShader). The handler is a plain stdcall interface: Open(this,
+ * IncludeType, name, parent, ppData, pBytes) and Close(this, pData). */
+static int d3dx_include_fetch(uint32_t pinclude, const char *name, int system_inc,
+                              char **out, uint32_t *out_len) {
+    if (!pinclude || !name || !name[0] || !d3dx_guest_ok(pinclude, 4u)) return 0;
+    uint32_t vt = d3dx_gr32(pinclude);
+    if (!vt || !d3dx_guest_ok(vt, 8u)) return 0;
+    uint32_t open_fn = d3dx_gr32(vt), close_fn = d3dx_gr32(vt + 4u);
+    if (!open_fn) return 0;
+    uint32_t nlen = (uint32_t)strlen(name) + 1u;
+    uint32_t scratch = tmnf_win32_heap_alloc(nlen + 32u, 1);
+    if (!scratch) return 0;
+    memcpy(g_tmnf_guest_base + scratch, name, nlen);
+    uint32_t outp = (scratch + nlen + 3u) & ~3u;
+    uint32_t args[6] = { pinclude, system_inc ? 1u : 0u, scratch, 0u, outp, outp + 4u };
+    uint32_t hr = tmnf_core_call_guest(open_fn, args, 6);
+    uint32_t data = d3dx_gr32(outp), bytes = d3dx_gr32(outp + 4u);
+    int ok = 0;
+    if (hr == 0u && data && bytes > 0u && bytes < (2u * 1024u * 1024u) &&
+        d3dx_guest_ok(data, bytes)) {
+        char *copy = (char *)malloc((size_t)bytes + 1u);
+        if (copy) {
+            memcpy(copy, g_tmnf_guest_base + data, bytes);
+            copy[bytes] = '\0';
+            *out = copy;
+            *out_len = bytes;
+            ok = 1;
+        }
+    }
+    if (data && close_fn) {
+        uint32_t ca[2] = { pinclude, data };
+        (void)tmnf_core_call_guest(close_fn, ca, 2);
+    }
+    tmnf_win32_heap_free(scratch);
+    return ok;
+}
+
+/* Prepends the D3DXCompileShader pDefines macros and expands #include files
+ * through pInclude before HLSL compilation. */
+static char *d3dx_build_shader_source(const char *src, uint32_t len,
+                                      uint32_t pdefines, uint32_t pinclude,
+                                      uint32_t *out_len) {
+    char *buf = NULL;
+    size_t used = 0u, cap = 0u;
+    if (pdefines && d3dx_guest_ok(pdefines, 8u)) {
+        for (int i = 0; i < 32; i++) {
+            uint32_t np = d3dx_gr32(pdefines + (uint32_t)i * 8u);
+            if (!np) break;
+            if (!d3dx_guest_ok(np, 1u)) break;
+            uint32_t vp = d3dx_gr32(pdefines + (uint32_t)i * 8u + 4u);
+            char nm[128], val[512], line[700];
+            nm[0] = val[0] = '\0';
+            d3dx_guest_cstr(np, nm, sizeof(nm));
+            if (vp && d3dx_guest_ok(vp, 1u)) d3dx_guest_cstr(vp, val, sizeof(val));
+            if (!nm[0]) continue;
+            int n = snprintf(line, sizeof(line), val[0] ? "#define %s %s\n" : "#define %s\n", nm, val);
+            if (n > 0 && (size_t)n < sizeof(line) &&
+                !d3dx_sbuf_add(&buf, &used, &cap, line, (size_t)n)) {
+                free(buf);
+                return NULL;
+            }
+        }
+    }
+    uint32_t p = 0u;
+    while (p < len) {
+        uint32_t ls = p;
+        while (p < len && src[p] != '\n') p++;
+        uint32_t le = p;
+        uint32_t line_end = p;
+        if (p < len) p++;
+        uint32_t q = ls;
+        while (q < le && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r')) q++;
+        if (q < le && src[q] == '#') {
+            uint32_t d = q + 1u;
+            while (d < le && (src[d] == ' ' || src[d] == '\t')) d++;
+            if (le - d >= 7u && strncasecmp(src + d, "include", 7u) == 0 &&
+                (le - d == 7u || isspace((unsigned char)src[d + 7u]))) {
+                d += 7u;
+                while (d < le && (src[d] == ' ' || src[d] == '\t')) d++;
+                if (d < le && (src[d] == '<' || src[d] == '"')) {
+                    char close = src[d] == '<' ? '>' : '"';
+                    int system_inc = src[d] == '<';
+                    d++;
+                    uint32_t ns = d;
+                    while (d < le && src[d] != close) d++;
+                    char fname[160];
+                    size_t fl = (size_t)(d > ns ? d - ns : 0u);
+                    if (fl >= sizeof(fname)) fl = sizeof(fname) - 1u;
+                    memcpy(fname, src + ns, fl);
+                    fname[fl] = '\0';
+                    char *inc = NULL;
+                    uint32_t inc_len = 0u;
+                    if (d3dx_include_fetch(pinclude, fname, system_inc, &inc, &inc_len)) {
+                        uint32_t filt_len = 0u;
+                        char *filt = d3dx_filter_include(inc, inc_len, &filt_len);
+                        free(inc);
+                        if (filt) {
+                            int added = d3dx_sbuf_add(&buf, &used, &cap, filt, filt_len);
+                            free(filt);
+                            if (!added) {
+                                free(buf);
+                                return NULL;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if (!d3dx_sbuf_add(&buf, &used, &cap, src + ls, (size_t)(le - ls)) ||
+            (line_end < len && !d3dx_sbuf_add(&buf, &used, &cap, "\n", 1u))) {
+            free(buf);
+            return NULL;
+        }
+    }
+    if (!buf) {
+        buf = (char *)malloc(1u);
+        if (!buf) return NULL;
+        buf[0] = '\0';
+    }
+    *out_len = (uint32_t)used;
+    return buf;
+}
+
 static uint32_t d3dx_guest_shader_compile(const uint32_t *args, int nargs,
                                           char *log, size_t log_cap) {
     uint32_t src_ptr = D3DX_ARG(0), src_len = D3DX_ARG(1);
@@ -7523,8 +7818,19 @@ static uint32_t d3dx_guest_shader_compile(const uint32_t *args, int nargs,
     int prepended = 0;
     uint32_t work_len = src_len;
     if (is_hlsl) {
-        ok = hlsl_compile_to_tokens(work, src_len, fn, profile, tokens, D3DX_ASM_MAX_TOKS,
-                                    &count, elog, sizeof(elog));
+        uint32_t pdefs = D3DX_ARG(2), pinc = D3DX_ARG(3);
+        char *expanded = NULL;
+        uint32_t expanded_len = 0u;
+        if (pdefs || pinc)
+            expanded = d3dx_build_shader_source(work, src_len, pdefs, pinc, &expanded_len);
+        if (expanded) {
+            ok = hlsl_compile_to_tokens(expanded, expanded_len, fn, profile, tokens, D3DX_ASM_MAX_TOKS,
+                                        &count, elog, sizeof(elog));
+            free(expanded);
+        } else {
+            ok = hlsl_compile_to_tokens(work, src_len, fn, profile, tokens, D3DX_ASM_MAX_TOKS,
+                                        &count, elog, sizeof(elog));
+        }
     } else {
         if (!has_version && d3dx_profile_is_version(profile)) {
             char tmp[160];
