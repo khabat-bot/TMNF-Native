@@ -2,16 +2,18 @@ import CoreGraphics
 import Foundation
 import UIKit
 
-/// 0.16.58: the display mode the emulated Direct3D device advertises.
+/// 0.16.59: the display mode the emulated Direct3D device advertises.
 ///
 /// The game used to boot at a fixed 800x600 4:3 mode and with an all-zero
 /// adapter identifier, which made TmForever.exe pick its lowest quality tier
-/// and low-resolution textures. We now report a landscape mode chosen in the
-/// app's Resolution menu (native by default, or a common fixed size) with even
-/// dimensions as Direct3D 9 requires, plus a PC2 High GPU in the emulator, and
-/// delete the game's generated Default.SystemConfig.Gbx when that signature
-/// changes so the game regenerates its config for the new display mode and
-/// texture/shader quality (the same approach as the browser port).
+/// and low-resolution textures. We now report the device's native landscape
+/// mode with even dimensions as Direct3D 9 requires (the game's own options
+/// can still change its resolution through D3D9 Reset), plus a PC2 High GPU in
+/// the emulator, and delete the game's generated Default.SystemConfig.Gbx
+/// when that signature changes so the game regenerates its config for the new
+/// display mode and texture/shader quality (the same approach as the browser
+/// port). The separate app Resolution menu was removed: TmForever saved its
+/// old native mode there and refused to start at other sizes.
 enum GameDisplayMode {
     static let signatureKey = "tmnf.graphics.signature"
     static let signatureSuffix = "pc2:v2"
@@ -85,12 +87,14 @@ enum GameDisplayMode {
     }
 
     /// Sets the display mode for the coming game run and regenerates the
-    /// game's graphics config when the resolution or GPU tier changed.
+    /// game's graphics config when the resolution or GPU tier changed. Always
+    /// uses the native landscape resolution; the game's own options can lower
+    /// it with D3D9 Reset.
     @discardableResult
     static func prepare(gameRoot: URL, defaults: UserDefaults = .standard) -> Size {
         let metrics = deviceMetrics()
         let native = nativeSize(nativeBounds: metrics.bounds, isPad: metrics.isPad)
-        let size = selectedSize(defaults: defaults, native: native)
+        let size = native
         tmnf_d3d9_set_display_mode(size.width, size.height)
         let sig = signature(for: size)
         if defaults.string(forKey: signatureKey) != sig {

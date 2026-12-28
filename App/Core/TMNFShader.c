@@ -18,6 +18,10 @@ typedef struct {
     int minor;
     int has_def[32];
     float defv[32][4];
+    /* 0.16.59: registers whose DEF comes from a named HLSL uniform default.
+     * D3D9 sets those to the runtime constant file, so the translator must
+     * read them from the constant buffer instead of folding the default. */
+    uint32_t no_fold_mask;
     int has_defb[16];
     int defb[16];
     uint8_t ps_usage[16];
@@ -229,7 +233,8 @@ static void src_expr(ShaderCtx *ctx, uint32_t tok, uint32_t rel, int has_rel,
     char name[512];
     char expr[1024];
 
-    if (rt == 2 && rn >= 0 && rn < 32 && ctx->has_def[rn]) {
+    if (rt == 2 && rn >= 0 && rn < 32 && ctx->has_def[rn] &&
+        !(ctx->no_fold_mask & (1u << (uint32_t)rn))) {
         float vals[4];
         for (int k = 0; k < 4; k++) {
             int idx = (int)((sw >> (2 * k)) & 3u);
@@ -551,6 +556,8 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
         if (inst == 0x0000FFFFu) break;
         if ((inst & 0xFFFFu) == 0xFFFEu) {
             uint32_t skip = (inst >> 16) & 0x7FFFu;
+            if (skip >= 2u && p + 1u < count && tokens[p] == 0x314D5452u /* 'RTM1' */)
+                ctx.no_fold_mask |= tokens[p + 1u];
             p += skip;
             continue;
         }

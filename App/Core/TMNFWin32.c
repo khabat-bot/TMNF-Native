@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -86,7 +87,33 @@ typedef struct {
     uint8_t has_stub;
     uint8_t name_nargs;
     uint8_t openal_get_error;
+    uint8_t fast_kind;
 } Win32Import;
+
+/* 0.16.59: hot kernel32 calls handled inline by the thunk without the generic
+ * bookkeeping (argument formatting, fault/recent call rings, allocation-site
+ * bookkeeping). Race frames make ~35k each of GetLastError/SetLastError/
+ * TlsGetValue/FlsGetValue and ~26k QueryPerformanceCounter calls. */
+enum {
+    WIN32_FAST_NONE = 0,
+    WIN32_FAST_GET_LAST_ERROR,
+    WIN32_FAST_SET_LAST_ERROR,
+    WIN32_FAST_TLS_GET,
+    WIN32_FAST_TLS_SET,
+    WIN32_FAST_FLS_GET,
+    WIN32_FAST_FLS_SET,
+    WIN32_FAST_QPC,
+    WIN32_FAST_QPC_FREQ,
+    WIN32_FAST_GET_TICK_COUNT,
+    WIN32_FAST_ENCODE_POINTER,
+    WIN32_FAST_DECODE_POINTER,
+    WIN32_FAST_ENTER_CS,
+    WIN32_FAST_LEAVE_CS,
+    WIN32_FAST_INTERLOCKED_INC,
+    WIN32_FAST_INTERLOCKED_DEC,
+    WIN32_FAST_INTERLOCKED_XCHG,
+    WIN32_FAST_INTERLOCKED_CMPXCHG
+};
 
 typedef struct {
     DIR *dir;
@@ -400,6 +427,9 @@ static int g_input_read_logs = 0;
 static int g_input_dispatch_logs = 0;
 static int32_t g_cursor_log_x = -1;
 static int32_t g_cursor_log_y = -1;
+/* 0.16.59: the touch overlay updates cursor, key and message state from the
+ * main thread while the game's frame loop reads it on its own thread. */
+static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
 static WinFind g_finds[WIN32_MAX_FINDS];
 static WinMapping g_mappings[WIN32_MAX_MAPPINGS];
 static uint64_t g_missing_total = 0;
@@ -632,6 +662,28 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
+static uint64_t win_monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static uint32_t win_fast_rd32(uint32_t a) {
+    if (!g_tmnf_guest_base || a >= g_tmnf_guest_size || g_tmnf_guest_size - a < 4u) return 0u;
+    const uint8_t *p = g_tmnf_guest_base + a;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void win_fast_wr32(uint32_t a, uint32_t v) {
+    if (!g_tmnf_guest_base || a >= g_tmnf_guest_size || g_tmnf_guest_size - a < 4u) return;
+    uint8_t *p = g_tmnf_guest_base + a;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static void win_fast_wr64(uint32_t a, uint64_t v) {
+    win_fast_wr32(a, (uint32_t)v);
+    win_fast_wr32(a + 4u, (uint32_t)(v >> 32));
+}
+
 /* ---- 0.16.24: touch/on-screen input state ------------------------------ */
 
 /* The game window client area (GetClientRect) follows the selected D3D9
@@ -641,12 +693,12 @@ static double now_ms(void) {
 #define WIN32_CLIENT_H win32_client_h()
 
 static int32_t win32_client_w(void) {
-    uint32_t w = tmnf_d3d9_display_width();
+    uint32_t w = tmnf_d3d9_client_width();
     return (int32_t)(w ? w : 800u);
 }
 
 static int32_t win32_client_h(void) {
-    uint32_t h = tmnf_d3d9_display_height();
+    uint32_t h = tmnf_d3d9_client_height();
     return (int32_t)(h ? h : 600u);
 }
 
@@ -676,7 +728,7 @@ static void win32_post_input_msg(uint32_t msg, uint32_t wp, uint32_t lp) {
     g_input_msg_count++;
 }
 
-void tmnf_win32_set_cursor_client(int32_t x, int32_t y) {
+static void win32_set_cursor_locked(int32_t x, int32_t y) {
     if (x < 0) x = 0;
     if (x > WIN32_CLIENT_W - 1) x = WIN32_CLIENT_W - 1;
     if (y < 0) y = 0;
@@ -685,19 +737,45 @@ void tmnf_win32_set_cursor_client(int32_t x, int32_t y) {
     g_cursor_y = y;
 }
 
+void tmnf_win32_set_cursor_client(int32_t x, int32_t y) {
+    pthread_mutex_lock(&g_input_lock);
+    win32_set_cursor_locked(x, y);
+    pthread_mutex_unlock(&g_input_lock);
+}
+
 void tmnf_win32_get_cursor_client(int32_t *x, int32_t *y) {
+    pthread_mutex_lock(&g_input_lock);
     if (x) *x = g_cursor_x;
     if (y) *y = g_cursor_y;
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+/* Callers hold g_input_lock. */
+static void win32_post_input_msg(uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (g_input_msg_count >= WIN32_INPUT_MSGS) {
+        g_input_msg_head = (g_input_msg_head + 1) % WIN32_INPUT_MSGS;
+        g_input_msg_count--;
+    }
+    int idx = (g_input_msg_head + g_input_msg_count) % WIN32_INPUT_MSGS;
+    g_input_msgs[idx].hwnd = g_main_hwnd;
+    g_input_msgs[idx].msg = msg;
+    g_input_msgs[idx].wp = wp;
+    g_input_msgs[idx].lp = lp;
+    g_input_msgs[idx].ts = now_ms();
+    g_input_msg_count++;
 }
 
 void tmnf_win32_input_mouse_move(int32_t x, int32_t y) {
-    tmnf_win32_set_cursor_client(x, y);
+    pthread_mutex_lock(&g_input_lock);
+    win32_set_cursor_locked(x, y);
     win32_post_input_msg(0x0200u, win32_mouse_buttons_wp(),
                          win32_mouse_lparam(g_cursor_x, g_cursor_y));
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 void tmnf_win32_input_mouse_button(uint32_t button, int down) {
     uint32_t vk = button == 0u ? 0x01u : (button == 1u ? 0x02u : 0x04u);
+    pthread_mutex_lock(&g_input_lock);
     g_key_state[vk] = down ? 0x80u : 0u;
     uint32_t lp = win32_mouse_lparam(g_cursor_x, g_cursor_y);
     uint32_t msg;
@@ -713,27 +791,33 @@ void tmnf_win32_input_mouse_button(uint32_t button, int down) {
         if (down) wp = 0x0010u;
     }
     win32_post_input_msg(msg, wp, lp);
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 void tmnf_win32_input_key(uint32_t vk, uint32_t dik, int extended, int down) {
     vk &= 0xFFu;
     if (vk == 0u) return;
-    g_key_state[vk] = down ? 0x80u : 0u;
     uint32_t scan = dik & 0x7Fu;
     uint32_t ext = (extended || (dik & 0x80u)) ? 1u : 0u;
     /* WM_KEYDOWN/WM_KEYUP lParam: repeat count 1, scan code, extended bit,
      * previous/transition state bits for key up. */
     uint32_t lp = (down ? 1u : 0xC0000001u) | (scan << 16) | (ext ? 0x01000000u : 0u);
+    pthread_mutex_lock(&g_input_lock);
+    g_key_state[vk] = down ? 0x80u : 0u;
     win32_post_input_msg(down ? 0x0100u : 0x0101u, vk, lp);
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 void tmnf_win32_input_char(uint32_t ch) {
+    pthread_mutex_lock(&g_input_lock);
     win32_post_input_msg(0x0102u, ch & 0xFFFFu, 1u);
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 void tmnf_win32_input_release_all(void) {
     static const uint32_t btn_vk[3] = { 0x01u, 0x02u, 0x04u };
     static const uint32_t btn_up[3] = { 0x0202u, 0x0205u, 0x0208u };
+    pthread_mutex_lock(&g_input_lock);
     for (int b = 0; b < 3; b++) {
         if (!(g_key_state[btn_vk[b]] & 0x80u)) continue;
         g_key_state[btn_vk[b]] = 0u;
@@ -745,6 +829,7 @@ void tmnf_win32_input_release_all(void) {
         g_key_state[vk] = 0u;
         win32_post_input_msg(0x0101u, vk, 0xC0000001u);
     }
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 static void win32_input_log_read(const char *fmt, ...) {
@@ -1472,7 +1557,7 @@ static int win_qpc_freq(CpuState *c) {
 }
 static int win_qpc(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (p) gw64(p, (uint64_t)(now_ms() * 1000.0) + 1ULL);
+    if (p) gw64(p, win_monotonic_us() + 1ULL);
     return win_ret(c, 1u, 1u);
 }
 static int win_system_time_as_filetime(CpuState *c) {
@@ -3892,21 +3977,29 @@ static int win_fill_message(uint32_t msg_ptr, uint32_t hwnd, uint32_t msg, uint3
     gw32(msg_ptr + 8u, wp);
     gw32(msg_ptr + 12u, lp);
     gw32(msg_ptr + 16u, (uint32_t)now_ms());
-    gw32(msg_ptr + 20u, (uint32_t)g_cursor_x);
-    gw32(msg_ptr + 24u, (uint32_t)g_cursor_y);
+    pthread_mutex_lock(&g_input_lock);
+    int32_t cx = g_cursor_x, cy = g_cursor_y;
+    pthread_mutex_unlock(&g_input_lock);
+    gw32(msg_ptr + 20u, (uint32_t)cx);
+    gw32(msg_ptr + 24u, (uint32_t)cy);
     return 1;
 }
 
 static int win_take_input_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32_t min_msg,
                                   uint32_t max_msg, int remove, uint32_t *out_kind) {
+    uint32_t m_hwnd = 0u, m_msg = 0u, m_wp = 0u, m_lp = 0u;
+    int found = 0;
+    pthread_mutex_lock(&g_input_lock);
     for (int i = 0; i < g_input_msg_count; i++) {
         int idx = (g_input_msg_head + i) % WIN32_INPUT_MSGS;
         Win32InputMsg *m = &g_input_msgs[idx];
         if (hwnd_filter != 0u && m->hwnd != hwnd_filter) continue;
         if (min_msg != 0u && m->msg < min_msg) continue;
         if (max_msg != 0u && m->msg > max_msg) continue;
-        uint32_t kind = m->msg;
-        if (!win_fill_message(msg_ptr, m->hwnd, m->msg, m->wp, m->lp)) return 0;
+        m_hwnd = m->hwnd;
+        m_msg = m->msg;
+        m_wp = m->wp;
+        m_lp = m->lp;
         if (remove) {
             for (int j = i; j < g_input_msg_count - 1; j++) {
                 int a = (g_input_msg_head + j) % WIN32_INPUT_MSGS;
@@ -3915,10 +4008,14 @@ static int win_take_input_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32
             }
             g_input_msg_count--;
         }
-        if (out_kind) *out_kind = kind;
-        return 1;
+        found = 1;
+        break;
     }
-    return 0;
+    pthread_mutex_unlock(&g_input_lock);
+    if (!found) return 0;
+    if (!win_fill_message(msg_ptr, m_hwnd, m_msg, m_wp, m_lp)) return 0;
+    if (out_kind) *out_kind = m_msg;
+    return 1;
 }
 
 static int win_take_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32_t min_msg,
@@ -4083,11 +4180,14 @@ static int win_rect_empty(CpuState *c) {
 }
 static int win_cursor_pos(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (p) { gw32(p, (uint32_t)g_cursor_x); gw32(p + 4u, (uint32_t)g_cursor_y); }
-    if (g_cursor_x != g_cursor_log_x || g_cursor_y != g_cursor_log_y) {
-        g_cursor_log_x = g_cursor_x;
-        g_cursor_log_y = g_cursor_y;
-        win32_input_log_read("GetCursorPos -> %d,%d", (int)g_cursor_x, (int)g_cursor_y);
+    pthread_mutex_lock(&g_input_lock);
+    int32_t cx = g_cursor_x, cy = g_cursor_y;
+    pthread_mutex_unlock(&g_input_lock);
+    if (p) { gw32(p, (uint32_t)cx); gw32(p + 4u, (uint32_t)cy); }
+    if (cx != g_cursor_log_x || cy != g_cursor_log_y) {
+        g_cursor_log_x = cx;
+        g_cursor_log_y = cy;
+        win32_input_log_read("GetCursorPos -> %d,%d", (int)cx, (int)cy);
     }
     return win_ret(c, 1u, 1u);
 }
@@ -4106,22 +4206,29 @@ static int win_show_cursor(CpuState *c) {
 }
 static int win_set_cursor_pos(CpuState *c) {
     int32_t x = (int32_t)arg(c, 0), y = (int32_t)arg(c, 1);
-    tmnf_win32_set_cursor_client(x, y);
+    pthread_mutex_lock(&g_input_lock);
+    win32_set_cursor_locked(x, y);
+    int32_t cx = g_cursor_x, cy = g_cursor_y;
+    pthread_mutex_unlock(&g_input_lock);
     if (g_input_read_logs < 64) {
         g_input_read_logs++;
         log_append("input SetCursorPos(%d,%d) -> %d,%d\n",
-                   (int)x, (int)y, (int)g_cursor_x, (int)g_cursor_y);
+                   (int)x, (int)y, (int)cx, (int)cy);
     }
     return win_ret(c, 2u, 1u);
 }
 static int win_get_keyboard_state(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (gw_valid(p, 256u) && g_tmnf_guest_base) memcpy(g_tmnf_guest_base + p, g_key_state, 256u);
+    uint8_t keys[256];
+    pthread_mutex_lock(&g_input_lock);
+    memcpy(keys, g_key_state, sizeof(keys));
+    pthread_mutex_unlock(&g_input_lock);
+    if (gw_valid(p, 256u) && g_tmnf_guest_base) memcpy(g_tmnf_guest_base + p, keys, 256u);
     else gzero(p, 256u);
     int down = 0;
     uint32_t first = 0u;
     for (uint32_t vk = 0u; vk < 256u; vk++) {
-        if (g_key_state[vk] & 0x80u) {
+        if (keys[vk] & 0x80u) {
             if (!down) first = vk;
             down++;
         }
@@ -4135,12 +4242,21 @@ static int win_get_keyboard_state(CpuState *c) {
 }
 static int win_set_keyboard_state(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (gw_valid(p, 256u) && g_tmnf_guest_base) memcpy(g_key_state, g_tmnf_guest_base + p, 256u);
+    if (gw_valid(p, 256u) && g_tmnf_guest_base) {
+        uint8_t keys[256];
+        memcpy(keys, g_tmnf_guest_base + p, 256u);
+        pthread_mutex_lock(&g_input_lock);
+        memcpy(g_key_state, keys, 256u);
+        pthread_mutex_unlock(&g_input_lock);
+    }
     return win_ret(c, 1u, 1u);
 }
 static int win_get_key_state(CpuState *c) {
     uint32_t vk = arg(c, 0) & 0xFFu;
-    uint32_t r = (g_key_state[vk] & 0x80u) ? 0x8000u : 0u;
+    pthread_mutex_lock(&g_input_lock);
+    uint8_t ks = g_key_state[vk];
+    pthread_mutex_unlock(&g_input_lock);
+    uint32_t r = (ks & 0x80u) ? 0x8000u : 0u;
     if (r && g_input_read_logs < 48) {
         g_input_read_logs++;
         log_append("input read GetKeyState(0x%02X) -> 0x%04X\n", (unsigned)vk, r);
@@ -4149,7 +4265,10 @@ static int win_get_key_state(CpuState *c) {
 }
 static int win_get_async_key_state(CpuState *c) {
     uint32_t vk = arg(c, 0) & 0xFFu;
-    uint32_t r = (g_key_state[vk] & 0x80u) ? 0x8001u : 0u;
+    pthread_mutex_lock(&g_input_lock);
+    uint8_t ks = g_key_state[vk];
+    pthread_mutex_unlock(&g_input_lock);
+    uint32_t r = (ks & 0x80u) ? 0x8001u : 0u;
     if (r && g_input_read_logs < 48) {
         g_input_read_logs++;
         log_append("input read GetAsyncKeyState(0x%02X) -> 0x%04X\n", (unsigned)vk, r);
@@ -8229,6 +8348,26 @@ uint32_t tmnf_win32_register_import(const char *dll, const char *name) {
     imp->is_cdecl = (uint8_t)(is_cdecl_name(dll, name) ? 1 : 0);
     imp->is_openal = (uint8_t)(imp->def && strcasecmp(dll, "OpenAL32.dll") == 0 ? 1 : 0);
     imp->openal_get_error = (uint8_t)(imp->is_openal && strcasecmp(name, "alGetError") == 0 ? 1 : 0);
+    imp->fast_kind = 0u;
+    if (strcasecmp(dll, "kernel32.dll") == 0) {
+        if (strcasecmp(name, "GetLastError") == 0) imp->fast_kind = WIN32_FAST_GET_LAST_ERROR;
+        else if (strcasecmp(name, "SetLastError") == 0) imp->fast_kind = WIN32_FAST_SET_LAST_ERROR;
+        else if (strcasecmp(name, "TlsGetValue") == 0) imp->fast_kind = WIN32_FAST_TLS_GET;
+        else if (strcasecmp(name, "TlsSetValue") == 0) imp->fast_kind = WIN32_FAST_TLS_SET;
+        else if (strcasecmp(name, "FlsGetValue") == 0) imp->fast_kind = WIN32_FAST_FLS_GET;
+        else if (strcasecmp(name, "FlsSetValue") == 0) imp->fast_kind = WIN32_FAST_FLS_SET;
+        else if (strcasecmp(name, "QueryPerformanceCounter") == 0) imp->fast_kind = WIN32_FAST_QPC;
+        else if (strcasecmp(name, "QueryPerformanceFrequency") == 0) imp->fast_kind = WIN32_FAST_QPC_FREQ;
+        else if (strcasecmp(name, "GetTickCount") == 0) imp->fast_kind = WIN32_FAST_GET_TICK_COUNT;
+        else if (strcasecmp(name, "EncodePointer") == 0) imp->fast_kind = WIN32_FAST_ENCODE_POINTER;
+        else if (strcasecmp(name, "DecodePointer") == 0) imp->fast_kind = WIN32_FAST_DECODE_POINTER;
+        else if (strcasecmp(name, "EnterCriticalSection") == 0) imp->fast_kind = WIN32_FAST_ENTER_CS;
+        else if (strcasecmp(name, "LeaveCriticalSection") == 0) imp->fast_kind = WIN32_FAST_LEAVE_CS;
+        else if (strcasecmp(name, "InterlockedIncrement") == 0) imp->fast_kind = WIN32_FAST_INTERLOCKED_INC;
+        else if (strcasecmp(name, "InterlockedDecrement") == 0) imp->fast_kind = WIN32_FAST_INTERLOCKED_DEC;
+        else if (strcasecmp(name, "InterlockedExchange") == 0) imp->fast_kind = WIN32_FAST_INTERLOCKED_XCHG;
+        else if (strcasecmp(name, "InterlockedCompareExchange") == 0) imp->fast_kind = WIN32_FAST_INTERLOCKED_CMPXCHG;
+    }
     const Win32StubDef *sdef = imp->def ? NULL : find_stub_def(dll, name);
     imp->has_stub = (uint8_t)(sdef ? 1 : 0);
     uint32_t nargs = imp->def ? imp->def->nargs : (sdef ? sdef->nargs : 4u);
@@ -8427,6 +8566,105 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         return 0;
     }
     Win32Import *imp = &g_imports[thunk_id];
+    /* 0.16.59: inline fast path for the most frequent kernel32 calls. The
+     * first call still goes through the generic path so it is logged once. */
+    if (imp->fast_kind && imp->logged) {
+        g_call_count++;
+        if (thunk_id < WIN32_MAX_IMPORTS) g_epoch_calls[thunk_id]++;
+        uint32_t esp = c->gpr[REG_ESP];
+        uint32_t ret = win_fast_rd32(esp);
+        uint32_t a0 = win_fast_rd32(esp + 4u);
+        uint32_t a1 = win_fast_rd32(esp + 8u);
+        uint32_t a2 = win_fast_rd32(esp + 12u);
+        uint32_t eax = 0u, nargs = 0u;
+        switch (imp->fast_kind) {
+            case WIN32_FAST_GET_LAST_ERROR:
+                eax = g_last_error;
+                break;
+            case WIN32_FAST_SET_LAST_ERROR:
+                nargs = 1u;
+                g_last_error = a0;
+                win_fast_wr32(TEB_DEFAULT_ADDR + 0x34u, a0);
+                break;
+            case WIN32_FAST_TLS_GET:
+                nargs = 1u;
+                eax = a0 < 64u ? g_tls[a0] : 0u;
+                break;
+            case WIN32_FAST_TLS_SET:
+                nargs = 2u;
+                eax = 1u;
+                if (a0 < 64u) {
+                    g_tls[a0] = a1;
+                    win_fast_wr32(TEB_DEFAULT_ADDR + 0xE10u + a0 * 4u, a1);
+                }
+                break;
+            case WIN32_FAST_FLS_GET:
+                nargs = 1u;
+                eax = (a0 < 1024u && g_fls_used[a0]) ? g_fls[a0] : 0u;
+                break;
+            case WIN32_FAST_FLS_SET:
+                nargs = 2u;
+                if (a0 < 1024u && g_fls_used[a0]) { g_fls[a0] = a1; eax = 1u; }
+                break;
+            case WIN32_FAST_QPC:
+                nargs = 1u;
+                if (a0) win_fast_wr64(a0, win_monotonic_us() + 1ULL);
+                eax = 1u;
+                break;
+            case WIN32_FAST_QPC_FREQ:
+                nargs = 1u;
+                if (a0) win_fast_wr64(a0, 1000000ULL);
+                eax = 1u;
+                break;
+            case WIN32_FAST_GET_TICK_COUNT:
+                eax = (uint32_t)(win_monotonic_us() / 1000ULL);
+                break;
+            case WIN32_FAST_ENCODE_POINTER:
+            case WIN32_FAST_DECODE_POINTER:
+                nargs = 1u;
+                eax = a0 ^ g_pointer_cookie;
+                break;
+            case WIN32_FAST_ENTER_CS:
+            case WIN32_FAST_LEAVE_CS:
+                nargs = 1u;
+                eax = 0u;
+                break;
+            case WIN32_FAST_INTERLOCKED_INC: {
+                nargs = 1u;
+                uint32_t v = win_fast_rd32(a0) + 1u;
+                win_fast_wr32(a0, v);
+                eax = v;
+                break;
+            }
+            case WIN32_FAST_INTERLOCKED_DEC: {
+                nargs = 1u;
+                uint32_t v = win_fast_rd32(a0) - 1u;
+                win_fast_wr32(a0, v);
+                eax = v;
+                break;
+            }
+            case WIN32_FAST_INTERLOCKED_XCHG: {
+                nargs = 2u;
+                uint32_t old = win_fast_rd32(a0);
+                win_fast_wr32(a0, a1);
+                eax = old;
+                break;
+            }
+            case WIN32_FAST_INTERLOCKED_CMPXCHG: {
+                nargs = 3u;
+                uint32_t old = win_fast_rd32(a0);
+                if (old == a2) win_fast_wr32(a0, a1);
+                eax = old;
+                break;
+            }
+            default:
+                break;
+        }
+        c->gpr[REG_EAX] = eax;
+        c->gpr[REG_ESP] = esp + 4u + nargs * 4u;
+        c->eip = ret;
+        return 1;
+    }
     g_call_count++;
     int call_no = g_call_count;
     uint32_t caller_ret = gr32(c->gpr[REG_ESP]);

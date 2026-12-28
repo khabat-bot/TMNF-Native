@@ -51,7 +51,7 @@ final class GraphicsQualityTests: XCTestCase {
         XCTAssertTrue(log.contains("right=(0,0,0,255)"), log)
     }
 
-    func testNativeDisplayModeAndResolutionOptions() {
+    func testNativeDisplayModeAndResolutionOptions() throws {
         // iPhone 15 Pro Max (portrait native bounds 1290x2796): landscape
         // native resolution with even dimensions, no forced 16:9 crop.
         let phone = GameDisplayMode.nativeSize(nativeBounds: CGSize(width: 1290, height: 2796))
@@ -94,6 +94,17 @@ final class GraphicsQualityTests: XCTestCase {
         }
         defaults.set("not-a-resolution", forKey: GameResolutionStore.storageKey)
         XCTAssertEqual(store.load(), .native)
+
+        // 0.16.59: the app's Resolution menu is gone; prepare() always reports
+        // the device's native size even if an old fixed option was stored.
+        defaults.set(GameResolutionOption.res800x600.rawValue, forKey: GameResolutionStore.storageKey)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tmnf-display-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let metrics = GameDisplayMode.deviceMetrics()
+        let expected = GameDisplayMode.nativeSize(nativeBounds: metrics.bounds, isPad: metrics.isPad)
+        XCTAssertEqual(GameDisplayMode.prepare(gameRoot: root, defaults: defaults), expected)
     }
 
     func testGraphicsSignatureChangeInvalidatesSystemConfig() throws {

@@ -82,6 +82,10 @@ int tmnf_d3d9_get_surface_cube_info(uint32_t surf_obj, uint32_t *face, uint32_t 
 void tmnf_d3d9_set_display_mode(uint32_t width, uint32_t height);
 uint32_t tmnf_d3d9_display_width(void);
 uint32_t tmnf_d3d9_display_height(void);
+/* 0.16.59: the active device's backbuffer/client size (the game can change
+ * resolution in its own options via Reset); falls back to the display mode. */
+uint32_t tmnf_d3d9_client_width(void);
+uint32_t tmnf_d3d9_client_height(void);
 /* 0.16.57: graphics quality self-tests: adapter/caps/display mode/sampler
  * anisotropy, occlusion queries, and depth bias + stencil state. */
 int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap);

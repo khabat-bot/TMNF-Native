@@ -2178,6 +2178,24 @@ static void h_val_src_width(const HVal *v, int target, char *out, size_t cap) {
     if (v->neg) snprintf(out, cap, "-%s", body);
     else snprintf(out, cap, "%s", body);
 }
+/* HLSL binary operation width: a scalar broadcasts to the other operand, while
+ * two vectors truncate to the shorter one (dot(float3, float4) is a dp3). */
+static int h_bin_width(const HVal *a, const HVal *b) {
+    if (a->width <= 1) return b->width > 1 ? b->width : 1;
+    if (b->width <= 1) return a->width > 1 ? a->width : 1;
+    return a->width < b->width ? a->width : b->width;
+}
+/* Width of a multi-argument vector operation (lerp/clamp/select): scalars
+ * broadcast, vectors truncate to the shortest non-scalar width. */
+static int h_vec_width(const HVal *a, const HVal *b, const HVal *c) {
+    int w = 0;
+    const HVal *args[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) {
+        if (!args[i] || args[i]->width <= 1) continue;
+        if (w == 0 || args[i]->width < w) w = args[i]->width;
+    }
+    return w > 0 ? w : 1;
+}
 static int h_alloc_temp(HlslCtx *h, int persistent) {
     for (int i = 0; i < 16; i++) {
         if (!(h->temp_mask & (1u << i))) {
@@ -2283,8 +2301,7 @@ static int h_make_ctor(HlslCtx *h, int target, HVal *args, int nargs, HVal *out)
 static int h_emit_bin(HlslCtx *h, char op, const HVal *a, const HVal *b, HVal *out) {
     int dst = h_alloc_temp(h, 0);
     if (dst < 0) return 0;
-    int width = a->width > b->width ? a->width : b->width;
-    if (width < 1) width = 1;
+    int width = h_bin_width(a, b);
     char sa[96], sb[96], dreg[8];
     h_val_src_width(a, width, sa, sizeof(sa));
     h_val_src_width(b, width, sb, sizeof(sb));
@@ -2307,7 +2324,7 @@ static int h_emit_bin(HlslCtx *h, char op, const HVal *a, const HVal *b, HVal *o
     return 1;
 }
 static int h_emit_dot(HlslCtx *h, const HVal *a, const HVal *b, HVal *out) {
-    int w = a->width > b->width ? a->width : b->width;
+    int w = h_bin_width(a, b);
     if (w <= 1) return h_emit_bin(h, '*', a, b, out);
     int dst = h_alloc_temp(h, 0);
     if (dst < 0) return 0;
@@ -2410,9 +2427,13 @@ static int h_emit_vec_mat(HlslCtx *h, const HVal *v, const HVal *b, const HGloba
     char dreg[8], treg[8];
     snprintf(dreg, sizeof(dreg), "r%d", dst);
     snprintf(treg, sizeof(treg), "r%d", tmp);
+    /* HLSL treats a float3 vector as a row with w = 0, so a 4-row matrix's
+     * translation row only contributes for float4 vectors (or scalars). */
+    int terms = rows;
+    if (v->width > 1 && v->width < terms) terms = v->width;
     for (int j = 0; j < cols; j++) {
         int first = 1;
-        for (int k = 0; k < rows; k++) {
+        for (int k = 0; k < terms; k++) {
             char ms[48], vs[96];
             h_mat_elem_src(b, mg, k, j, ms, sizeof(ms));
             h_val_comp_src(v, k, vs, sizeof(vs));
@@ -2549,10 +2570,7 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
     if (strcasecmp(name, "lerp") == 0 && n == 3) {
         int dst = h_alloc_temp(h, 0);
         if (dst < 0) return 0;
-        int w = args[0].width;
-        if (args[1].width > w) w = args[1].width;
-        if (args[2].width > w) w = args[2].width;
-        if (w < 1) w = 1;
+        int w = h_vec_width(&args[0], &args[1], &args[2]);
         char dreg[8], sa[96], sb[96], st[96];
         snprintf(dreg, sizeof(dreg), "r%d", dst);
         h_val_src_width(&args[0], w, sa, sizeof(sa));
@@ -2569,8 +2587,7 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
     if ((strcasecmp(name, "min") == 0 || strcasecmp(name, "max") == 0) && n == 2) {
         int dst = h_alloc_temp(h, 0);
         if (dst < 0) return 0;
-        int w = args[0].width > args[1].width ? args[0].width : args[1].width;
-        if (w < 1) w = 1;
+        int w = h_bin_width(&args[0], &args[1]);
         char dreg[8], sa[96], sb[96];
         snprintf(dreg, sizeof(dreg), "r%d", dst);
         h_val_src_width(&args[0], w, sa, sizeof(sa));
@@ -2617,8 +2634,7 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
     if (strcasecmp(name, "pow") == 0 && n == 2) {
         int dst = h_alloc_temp(h, 0), t = h_alloc_temp(h, 0);
         if (dst < 0 || t < 0) return 0;
-        int w = args[0].width > args[1].width ? args[0].width : args[1].width;
-        if (w < 1) w = 1;
+        int w = h_bin_width(&args[0], &args[1]);
         char dreg[8], treg[8], sa[96], sb[96];
         snprintf(dreg, sizeof(dreg), "r%d", dst);
         snprintf(treg, sizeof(treg), "r%d", t);
@@ -2636,10 +2652,7 @@ static int h_parse_call(HlslCtx *h, const char *name, HVal *out) {
     if (strcasecmp(name, "clamp") == 0 && n == 3) {
         int dst = h_alloc_temp(h, 0), t = h_alloc_temp(h, 0);
         if (dst < 0 || t < 0) return 0;
-        int w = args[0].width;
-        if (args[1].width > w) w = args[1].width;
-        if (args[2].width > w) w = args[2].width;
-        if (w < 1) w = 1;
+        int w = h_vec_width(&args[0], &args[1], &args[2]);
         char dreg[8], treg[8], sx[96], sl[96], sh[96];
         snprintf(dreg, sizeof(dreg), "r%d", dst);
         snprintf(treg, sizeof(treg), "r%d", t);
@@ -2767,8 +2780,7 @@ static int h_parse_const_index(HlslCtx *h, int *out) {
     return 1;
 }
 static int h_emit_cmp(HlslCtx *h, const char *op, const HVal *a, const HVal *b, HVal *out) {
-    int width = a->width > b->width ? a->width : b->width;
-    if (width < 1) width = 1;
+    int width = h_bin_width(a, b);
     int t = h_alloc_temp(h, 0);
     if (t < 0) return 0;
     char sa[96], sb[96], treg[8];
@@ -2803,10 +2815,7 @@ static int h_emit_cmp(HlslCtx *h, const char *op, const HVal *a, const HVal *b, 
     return 1;
 }
 static int h_emit_select(HlslCtx *h, const HVal *cond, const HVal *a, const HVal *b, HVal *out) {
-    int width = cond->width;
-    if (a->width > width) width = a->width;
-    if (b->width > width) width = b->width;
-    if (width < 1) width = 1;
+    int width = h_vec_width(cond, a, b);
     int t = h_alloc_temp(h, 0);
     int dst = h_alloc_temp(h, 0);
     if (t < 0 || dst < 0) return 0;
@@ -3852,6 +3861,24 @@ static int hlsl_insert_ctab(uint32_t *tokens, uint32_t token_cap, uint32_t *io_c
     return 1;
 }
 
+/* 0.16.59: marks constant registers whose DEF came from a named HLSL uniform
+ * default. D3D9 loads those from the runtime constant file, so the shader
+ * translator must not fold the default into a literal. */
+static int hlsl_insert_rtm1(uint32_t *tokens, uint32_t token_cap, uint32_t *io_count,
+                            uint32_t mask) {
+    if (!mask) return 1;
+    uint32_t size = 2u; /* FourCC + mask */
+    uint32_t insert = 1u + size;
+    if (*io_count < 2u || *io_count + insert > token_cap) return 0;
+    memmove(tokens + 1u + insert, tokens + 1u,
+            (size_t)(*io_count - 1u) * sizeof(uint32_t));
+    tokens[1] = 0xFFFEu | (size << 16);
+    tokens[2] = 0x314D5452u; /* 'RTM1' */
+    tokens[3] = mask;
+    *io_count += insert;
+    return 1;
+}
+
 /* ---- Entry point: HLSL -> ps_2_0 tokens --------------------------------- */
 
 static int h_semantic_index(const char *sem, const char *prefix, int *next) {
@@ -4203,6 +4230,23 @@ static int hlsl_compile_to_tokens(const char *src, uint32_t len, const char *fn_
             return 0;
         }
         free(ctab);
+        uint32_t runtime_mask = 0u;
+        for (int gi = 0; gi < h.nglobals; gi++) {
+            const HGlobal *g = &h.globals[gi];
+            if (g->array_count > 0) {
+                for (int e = 0; e < g->elem_def_count && e < g->array_count; e++) {
+                    int r = g->reg + e;
+                    if (r >= 0 && r < 32) runtime_mask |= 1u << (uint32_t)r;
+                }
+            } else if (g->has_def && g->reg >= 0 && g->reg < 32) {
+                runtime_mask |= 1u << (uint32_t)g->reg;
+            }
+        }
+        if (runtime_mask && !hlsl_insert_rtm1(tokens, token_cap, out_count, runtime_mask)) {
+            if (log && log_cap) snprintf(log, log_cap, "hlsl error: constant table too large");
+            free(h.toks);
+            return 0;
+        }
         if (log && log_cap) {
             size_t used = (size_t)snprintf(log, log_cap, "hlsl compiled %s (%d tokens)",
                                            prof, out_count ? (int)*out_count : 0);

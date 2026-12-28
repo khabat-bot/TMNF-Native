@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
 
 #define DINPUT_MAGIC       0x44494E38u
@@ -51,6 +52,9 @@ static uint32_t g_event_seq = 1u;
 static int g_di_state_logs = 0;
 static int g_di_data_logs = 0;
 static int g_di_enum_logs = 0;
+/* 0.16.59: the input overlay writes this state on the main thread while the
+ * game's frame loop polls it on its own queue; every access is serialized. */
+static pthread_mutex_t g_di_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Standard DirectInput keyboard scan codes and names. */
 static const struct { uint8_t dik; const char *name; } k_dik_names[] = {
@@ -111,6 +115,7 @@ static void di_queue_push(DiEvent *queue, int *head, int *count,
 }
 
 void tmnf_dinput8_reset(void) {
+    pthread_mutex_lock(&g_di_lock);
     memset(g_di_keys, 0, sizeof(g_di_keys));
     memset(g_di_buttons, 0, sizeof(g_di_buttons));
     g_di_dx = 0;
@@ -127,16 +132,21 @@ void tmnf_dinput8_reset(void) {
     g_di_enum_logs = 0;
     g_di_created = 0;
     g_di_devices = 0;
+    pthread_mutex_unlock(&g_di_lock);
 }
 
 void tmnf_dinput8_set_key(uint8_t dik, int down) {
     uint8_t val = down ? 1u : 0u;
-    if (g_di_keys[dik] == val) return;
-    g_di_keys[dik] = val;
-    di_queue_push(g_kb_queue, &g_kb_head, &g_kb_count, (uint32_t)dik, val ? 0x80u : 0u);
+    pthread_mutex_lock(&g_di_lock);
+    if (g_di_keys[dik] != val) {
+        g_di_keys[dik] = val;
+        di_queue_push(g_kb_queue, &g_kb_head, &g_kb_count, (uint32_t)dik, val ? 0x80u : 0u);
+    }
+    pthread_mutex_unlock(&g_di_lock);
 }
 
 void tmnf_dinput8_release_all(void) {
+    pthread_mutex_lock(&g_di_lock);
     for (uint32_t i = 0u; i < 256u; i++) {
         if (!g_di_keys[i]) continue;
         g_di_keys[i] = 0u;
@@ -149,15 +159,19 @@ void tmnf_dinput8_release_all(void) {
     }
     g_di_dx = 0;
     g_di_dy = 0;
+    pthread_mutex_unlock(&g_di_lock);
 }
 
 void tmnf_dinput8_set_mouse_button(int button, int down) {
     if (button < 0 || button >= 8) return;
     uint8_t val = down ? 1u : 0u;
-    if (g_di_buttons[button] == val) return;
-    g_di_buttons[button] = val;
-    di_queue_push(g_mouse_queue, &g_mouse_head, &g_mouse_count,
-                  (uint32_t)(12 + button), val ? 0x80u : 0u);
+    pthread_mutex_lock(&g_di_lock);
+    if (g_di_buttons[button] != val) {
+        g_di_buttons[button] = val;
+        di_queue_push(g_mouse_queue, &g_mouse_head, &g_mouse_count,
+                      (uint32_t)(12 + button), val ? 0x80u : 0u);
+    }
+    pthread_mutex_unlock(&g_di_lock);
 }
 
 void tmnf_dinput8_set_pointer(float nx, float ny) {
@@ -165,15 +179,19 @@ void tmnf_dinput8_set_pointer(float nx, float ny) {
     if (nx > 1.0f) nx = 1.0f;
     if (!(ny > 0.0f)) ny = 0.0f;
     if (ny > 1.0f) ny = 1.0f;
+    pthread_mutex_lock(&g_di_lock);
     g_di_pointer_x = nx;
     g_di_pointer_y = ny;
+    pthread_mutex_unlock(&g_di_lock);
 }
 
 void tmnf_dinput8_move_mouse(int32_t dx, int32_t dy) {
+    pthread_mutex_lock(&g_di_lock);
     g_di_dx += dx;
     g_di_dy += dy;
     if (dx != 0) di_queue_push(g_mouse_queue, &g_mouse_head, &g_mouse_count, 0u, (uint32_t)dx);
     if (dy != 0) di_queue_push(g_mouse_queue, &g_mouse_head, &g_mouse_count, 4u, (uint32_t)dy);
+    pthread_mutex_unlock(&g_di_lock);
 }
 
 static uint8_t *guest_base(void) { return g_tmnf_guest_base; }
@@ -386,30 +404,38 @@ static void dinput_dev_method(CpuState *c, uint32_t this_ptr, uint32_t slot) {
             if (ptr && cb > 0u) {
                 uint32_t n = cb > 256u ? 256u : cb;
                 gzero(ptr, n);
+                pthread_mutex_lock(&g_di_lock);
                 if (is_mouse) {
-                    if (cb >= 12u) {
-                        gw32(ptr + 0u, (uint32_t)g_di_dx);
-                        gw32(ptr + 4u, (uint32_t)g_di_dy);
-                        gw32(ptr + 8u, 0u);
-                    }
-                    uint32_t buttons = cb >= 20u ? 8u : (cb >= 16u ? 4u : 0u);
+                    int32_t dx = g_di_dx, dy = g_di_dy;
+                    uint8_t buttons[8];
+                    memcpy(buttons, g_di_buttons, sizeof(buttons));
                     uint32_t bmask = 0u;
-                    for (uint32_t b = 0u; b < buttons; b++) {
-                        if (g_di_buttons[b]) bmask |= 1u << b;
-                        gw8(ptr + 12u + b, g_di_buttons[b] ? 0x80u : 0u);
-                    }
-                    if ((g_di_dx != 0 || g_di_dy != 0 || bmask != 0u) && g_di_state_logs < 16) {
-                        g_di_state_logs++;
-                        log_line("DInput8 GetDeviceState(mouse) -> dx=%d dy=%d buttons=0x%02X\n",
-                                 (int)g_di_dx, (int)g_di_dy, (unsigned)bmask);
-                    }
+                    for (uint32_t b = 0u; b < 8u; b++) if (buttons[b]) bmask |= 1u << b;
                     g_di_dx = 0;
                     g_di_dy = 0;
+                    pthread_mutex_unlock(&g_di_lock);
+                    if (cb >= 12u) {
+                        gw32(ptr + 0u, (uint32_t)dx);
+                        gw32(ptr + 4u, (uint32_t)dy);
+                        gw32(ptr + 8u, 0u);
+                    }
+                    uint32_t btn_n = cb >= 20u ? 8u : (cb >= 16u ? 4u : 0u);
+                    for (uint32_t b = 0u; b < btn_n; b++) {
+                        gw8(ptr + 12u + b, buttons[b] ? 0x80u : 0u);
+                    }
+                    if ((dx != 0 || dy != 0 || bmask != 0u) && g_di_state_logs < 16) {
+                        g_di_state_logs++;
+                        log_line("DInput8 GetDeviceState(mouse) -> dx=%d dy=%d buttons=0x%02X\n",
+                                 (int)dx, (int)dy, (unsigned)bmask);
+                    }
                 } else {
+                    uint8_t keys[256];
+                    memcpy(keys, g_di_keys, sizeof(keys));
+                    pthread_mutex_unlock(&g_di_lock);
                     int first = -1;
                     for (uint32_t i = 0u; i < n; i++) {
-                        if (g_di_keys[i] && first < 0) first = (int)i;
-                        gw8(ptr + i, g_di_keys[i] ? 0x80u : 0u);
+                        if (keys[i] && first < 0) first = (int)i;
+                        gw8(ptr + i, keys[i] ? 0x80u : 0u);
                     }
                     if (first >= 0 && g_di_state_logs < 16) {
                         g_di_state_logs++;
@@ -426,6 +452,7 @@ static void dinput_dev_method(CpuState *c, uint32_t this_ptr, uint32_t slot) {
             uint32_t cntPtr = com_arg(c, 2), flags = com_arg(c, 3);
             if (cbObj < 16u) cbObj = 16u;
             uint32_t req = cntPtr ? gr32(cntPtr) : 0u;
+            pthread_mutex_lock(&g_di_lock);
             DiEvent *queue = is_mouse ? g_mouse_queue : g_kb_queue;
             int *head = is_mouse ? &g_mouse_head : &g_kb_head;
             int *count = is_mouse ? &g_mouse_count : &g_kb_count;
@@ -449,6 +476,7 @@ static void dinput_dev_method(CpuState *c, uint32_t this_ptr, uint32_t slot) {
                 *head = (*head + (int)n) % DINPUT_QUEUE_MAX;
                 *count -= (int)n;
             }
+            pthread_mutex_unlock(&g_di_lock);
             if (cntPtr) gw32(cntPtr, n);
             if (n > 0u && g_di_data_logs < 24) {
                 g_di_data_logs++;
@@ -570,8 +598,10 @@ int tmnf_dinput8_dispatch_hle(void *cpu, uint8_t id) {
 
 void tmnf_dinput8_get_info(TmnfDInputInfo *out) {
     if (!out) return;
+    pthread_mutex_lock(&g_di_lock);
     out->created = g_di_created;
     out->devices = g_di_devices;
+    pthread_mutex_unlock(&g_di_lock);
 }
 
 static uint32_t di_self_call(uint8_t id, uint32_t this_ptr, const uint32_t *args, int nargs) {

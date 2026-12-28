@@ -194,6 +194,8 @@ static void d3d9_init_if_needed(void) {
 
 static void d3d9_reset_state(void);
 static void d3d9_create_device_impl(CpuState *c);
+static void vcache_clear_all(void);
+static void vcache_free_trash(void);
 
 uint32_t tmnf_d3d9_direct3d_create9(uint32_t sdk_ver) {
     (void)sdk_ver;
@@ -445,6 +447,10 @@ typedef struct {
     int rgba_override;
     int is_cube;
     D3D9Cube *cube;
+    /* 0.16.59: set once the texture has been bound as a render target, so
+     * sampling it uses the Metal render-target texture rather than stale CPU
+     * pixels. */
+    int rt_used;
     char name[64];
 } D3D9Texture;
 
@@ -457,6 +463,11 @@ typedef struct {
     uint32_t length, usage, fvf_or_format, pool;
     uint32_t data_ptr;
     int dirty;
+    /* 0.16.59: bumped whenever the guest writes the buffer (Lock/Unlock or
+     * creation), and lock_count>0 marks it as changing so the converted
+     * shader-vertex cache does not keep stale data. */
+    uint32_t revision;
+    int lock_count;
 } D3D9Buffer;
 
 typedef struct {
@@ -561,6 +572,15 @@ typedef struct {
     uint32_t clear_color;
     float clear_z;
     uint32_t clear_stencil;
+    /* 0.16.59: render target this draw/clear applies to: 0 = backbuffer,
+     * otherwise the container texture or standalone render-target surface
+     * object. rt_w/rt_h are its dimensions. */
+    uint32_t rt_obj;
+    uint32_t rt_w;
+    uint32_t rt_h;
+    /* 0.16.59: converted shader vertex data from the persistent cache, so
+     * the frame buffer copy is skipped entirely on a cache hit. */
+    const float *shader_vertices_direct;
     /* 0.16.57: 1-based occlusion query slot (0 = none), depth bias and
      * stencil state for the Metal pass. */
     uint32_t occlusion_query;
@@ -633,6 +653,15 @@ static D3D9Shader g_d3d9_vs[D3D9_MAX_VS];
 static D3D9Shader g_d3d9_ps[D3D9_MAX_PS];
 static D3D9DeviceState g_d3d9_dev;
 
+uint32_t tmnf_d3d9_client_width(void) {
+    D3D9DeviceState *d = &g_d3d9_dev;
+    return (d->active && d->width > 0u) ? d->width : g_d3d9_display_w;
+}
+uint32_t tmnf_d3d9_client_height(void) {
+    D3D9DeviceState *d = &g_d3d9_dev;
+    return (d->active && d->height > 0u) ? d->height : g_d3d9_display_h;
+}
+
 static TmnfMetalVertex *g_d3d9_frame_verts = NULL;
 static uint32_t g_d3d9_frame_vert_count = 0;
 static uint32_t g_d3d9_frame_vert_cap = 0;
@@ -654,6 +683,11 @@ static uint32_t g_d3d9_frame_draw_cap = 0;
 static uint32_t g_d3d9_frame_query_objs[D3D9_MAX_FRAME_QUERIES];
 static uint32_t g_d3d9_frame_query_serials[D3D9_MAX_FRAME_QUERIES];
 static uint32_t g_d3d9_frame_query_count = 0u;
+/* 0.16.59: unique revision sequence for vertex/index buffer contents and the
+ * frame serial used to pin cache entries still referenced by the current
+ * frame's draw list. */
+static uint32_t g_d3d9_buffer_seq = 0u;
+static uint32_t g_d3d9_frame_serial = 1u;
 static uint32_t g_d3d9_query_serial_seq = 0u;
 static TmnfMetalDrawCall *g_d3d9_metal_draws = NULL;
 static uint32_t g_d3d9_metal_draw_cap = 0;
@@ -837,6 +871,41 @@ static D3D9Surface *d3d9_surf_from_obj(uint32_t obj) {
     return (s->used && s->obj == obj) ? s : NULL;
 }
 
+/* 0.16.59: identifies the render target currently bound to the device. The
+ * Metal renderer keys its GPU render targets on the id: 0 is the swap-chain
+ * backbuffer, a texture's container object is that texture, and a standalone
+ * render target uses its surface object. */
+static void d3d9_current_render_target(const D3D9DeviceState *d, uint32_t *out_obj,
+                                       uint32_t *out_w, uint32_t *out_h) {
+    *out_obj = 0u;
+    *out_w = d ? d->width : g_d3d9_display_w;
+    *out_h = d ? d->height : g_d3d9_display_h;
+    if (!d) return;
+    D3D9Surface *s = d3d9_surf_from_obj(d->render_target_obj);
+    if (!s) return;
+    if (s->container_obj) {
+        D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
+        *out_obj = s->container_obj;
+        if (t) {
+            t->rt_used = 1;
+            if (t->width > 0u && t->height > 0u) {
+                *out_w = t->width;
+                *out_h = t->height;
+            } else {
+                *out_w = s->width;
+                *out_h = s->height;
+            }
+        } else {
+            *out_w = s->width;
+            *out_h = s->height;
+        }
+    } else if (!s->is_backbuffer) {
+        *out_obj = s->obj;
+        *out_w = s->width;
+        *out_h = s->height;
+    }
+}
+
 static D3D9VDecl *d3d9_vdecl_from_obj(uint32_t obj) {
     if (obj < D3D9_VDECL_BASE) return NULL;
     uint32_t off = obj - D3D9_VDECL_BASE;
@@ -1002,6 +1071,7 @@ static void d3d9_free_resources(void) {
     g_d3d9_last_ds_stages = 0u;
     g_d3d9_last_ds_cop = 0u;
     g_d3d9_last_ds_rev = 0u;
+    vcache_clear_all();
 }
 
 static void d3d9_reset_state(void) {
@@ -2342,12 +2412,16 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 uint32_t off = com_arg(c, 0), out = com_arg(c, 2);
                 uint32_t ptr = b->data_ptr + off;
                 if (off > b->length) ptr = b->data_ptr;
+                b->lock_count++;
+                b->revision = ++g_d3d9_buffer_seq;
                 if (out) gw32(out, ptr);
                 com_ret(c, 4u, 0u);
                 return 1;
             }
             case 12u:
                 b->dirty = 1;
+                if (b->lock_count > 0) b->lock_count--;
+                b->revision = ++g_d3d9_buffer_seq;
                 com_ret(c, 0u, 0u);
                 return 1;
             case 13u: {
@@ -2704,6 +2778,7 @@ typedef struct {
     uint8_t type;
     uint16_t offset;
     int found;
+    uint8_t is_position;
 } D3D9ShaderInput;
 
 typedef struct {
@@ -2821,6 +2896,7 @@ static int d3d9_shader_find_input(const D3D9DeviceState *d, const D3D9DrawCtx *c
                 out->offset = e->offset;
                 out->type = e->type;
                 out->found = 1;
+                out->is_position = (want_usage == 0u) ? 1u : 0u;
                 return 1;
             }
         }
@@ -2830,6 +2906,7 @@ static int d3d9_shader_find_input(const D3D9DeviceState *d, const D3D9DrawCtx *c
             out->offset = e->offset;
             out->type = e->type;
             out->found = 1;
+            out->is_position = (e->usage == 0u) ? 1u : 0u;
             return 1;
         }
         return 0;
@@ -2839,6 +2916,7 @@ static int d3d9_shader_find_input(const D3D9DeviceState *d, const D3D9DrawCtx *c
         out->offset = (uint16_t)ctx->lay.pos.offset;
         out->type = ctx->lay.pos.type;
         out->found = 1;
+        out->is_position = 1u;
         return 1;
     }
     if (reg == 1 && ctx->lay.tex[0].valid) {
@@ -3632,6 +3710,7 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
     memset(fd, 0, sizeof(*fd));
     fd->first_vertex = first_vertex;
     fd->vertex_count = vertex_count;
+    d3d9_current_render_target(d, &fd->rt_obj, &fd->rt_w, &fd->rt_h);
     fd->vs_obj = ctx->vs_obj;
     fd->ps_obj = ctx->ps_obj;
     fd->tex_obj = ctx->tex_obj;
@@ -3726,6 +3805,7 @@ static void d3d9_append_clear_marker(uint32_t flags, uint32_t color, float z, ui
     fd->clear_color = color;
     fd->clear_z = z;
     fd->clear_stencil = stencil;
+    d3d9_current_render_target(&g_d3d9_dev, &fd->rt_obj, &fd->rt_w, &fd->rt_h);
 }
 
 /* 0.16.16: once per run, when the steady menu frame has been collected, log a
@@ -4102,6 +4182,7 @@ typedef struct {
     uint32_t start_index;
     uint32_t up_index_base;
     int32_t base_vertex;
+    uint32_t ib_revision;
 } D3D9IndexSource;
 
 static int d3d9_fetch_index(const D3D9IndexSource *is, uint32_t i, uint32_t *out_vertex_index) {
@@ -4192,6 +4273,150 @@ static void d3d9_log_draw_index(const D3D9DrawCtx *ctx, uint32_t idx, uint32_t v
     }
 }
 
+/* 0.16.59: persistent converted-vertex cache for shader draws. Static race
+ * geometry is decoded once per (buffers, revisions, stream bindings, shader
+ * input layout, primitive range) and reused every frame, skipping per-vertex
+ * attribute decode and the copy into the per-frame float buffer. Entries used
+ * by the current frame are pinned until after Present frees the trash list. */
+#define D3D9_VCACHE_SLOTS 4096u
+#define D3D9_VCACHE_MAX_STREAMS 4u
+#define D3D9_VCACHE_MAX_BYTES (96u * 1024u * 1024u)
+typedef struct {
+    uint32_t stream;
+    uint32_t obj;
+    uint32_t revision;
+    uint32_t offset;
+    uint32_t stride;
+} D3D9VCacheStream;
+typedef struct {
+    int used;
+    uint64_t hash;
+    uint32_t prim_type;
+    uint32_t prim_count;
+    uint32_t start_vertex;
+    uint32_t indexed;
+    uint32_t ib_obj;
+    uint32_t ib_revision;
+    uint32_t ib_start;
+    uint32_t ib_basev;
+    uint32_t ib_format;
+    uint32_t input_count;
+    uint64_t input_sig;
+    uint32_t stream_count;
+    D3D9VCacheStream streams[D3D9_VCACHE_MAX_STREAMS];
+    uint32_t out_vertex_count;
+    float *data;
+    uint32_t data_floats;
+    uint32_t last_frame;
+    uint32_t last_use;
+} D3D9VCacheEntry;
+static D3D9VCacheEntry g_d3d9_vcache[D3D9_VCACHE_SLOTS];
+static float *g_d3d9_vcache_trash[1024];
+static uint32_t g_d3d9_vcache_trash_count = 0u;
+static uint32_t g_d3d9_vcache_clock = 0u;
+static uint64_t g_d3d9_vcache_bytes = 0u;
+
+static uint64_t vcache_hash(const D3D9VCacheEntry *e) {
+    uint64_t h = 1469598103934665603ULL;
+    #define VH(v) do { h ^= (uint64_t)(uint32_t)(v); h *= 1099511628211ULL; } while (0)
+    VH(e->prim_type); VH(e->prim_count); VH(e->start_vertex);
+    VH(e->indexed); VH(e->ib_obj); VH(e->ib_revision); VH(e->ib_start);
+    VH(e->ib_basev); VH(e->ib_format); VH(e->input_count);
+    VH((uint32_t)e->input_sig); VH((uint32_t)(e->input_sig >> 32));
+    VH(e->stream_count);
+    for (uint32_t i = 0u; i < e->stream_count && i < D3D9_VCACHE_MAX_STREAMS; i++) {
+        VH(e->streams[i].stream); VH(e->streams[i].obj); VH(e->streams[i].revision);
+        VH(e->streams[i].offset); VH(e->streams[i].stride);
+    }
+    #undef VH
+    return h;
+}
+static int vcache_key_eq(const D3D9VCacheEntry *a, const D3D9VCacheEntry *b) {
+    if (a->prim_type != b->prim_type || a->prim_count != b->prim_count ||
+        a->start_vertex != b->start_vertex || a->indexed != b->indexed ||
+        a->ib_obj != b->ib_obj || a->ib_revision != b->ib_revision ||
+        a->ib_start != b->ib_start || a->ib_basev != b->ib_basev ||
+        a->ib_format != b->ib_format || a->input_count != b->input_count ||
+        a->input_sig != b->input_sig || a->stream_count != b->stream_count) return 0;
+    for (uint32_t i = 0u; i < a->stream_count; i++) {
+        if (a->streams[i].stream != b->streams[i].stream ||
+            a->streams[i].obj != b->streams[i].obj ||
+            a->streams[i].revision != b->streams[i].revision ||
+            a->streams[i].offset != b->streams[i].offset ||
+            a->streams[i].stride != b->streams[i].stride) return 0;
+    }
+    return 1;
+}
+static void vcache_free_trash(void) {
+    for (uint32_t i = 0u; i < g_d3d9_vcache_trash_count; i++) free(g_d3d9_vcache_trash[i]);
+    g_d3d9_vcache_trash_count = 0u;
+}
+static void vcache_clear_all(void) {
+    for (uint32_t i = 0u; i < D3D9_VCACHE_SLOTS; i++) {
+        if (g_d3d9_vcache[i].data) free(g_d3d9_vcache[i].data);
+        memset(&g_d3d9_vcache[i], 0, sizeof(g_d3d9_vcache[i]));
+    }
+    vcache_free_trash();
+    g_d3d9_vcache_clock = 0u;
+    g_d3d9_vcache_bytes = 0u;
+}
+static D3D9VCacheEntry *vcache_lookup(const D3D9VCacheEntry *key, uint64_t hash) {
+    D3D9VCacheEntry *e = &g_d3d9_vcache[hash & (D3D9_VCACHE_SLOTS - 1u)];
+    if (!e->used || e->hash != hash) return NULL;
+    if (!vcache_key_eq(e, key)) return NULL;
+    return e;
+}
+static D3D9VCacheEntry *vcache_insert(const D3D9VCacheEntry *key, uint64_t hash,
+                                      float *data, uint32_t floats, uint32_t out_vertices) {
+    D3D9VCacheEntry *e = &g_d3d9_vcache[hash & (D3D9_VCACHE_SLOTS - 1u)];
+    if (e->used && e->data) {
+        if (e->last_frame == g_d3d9_frame_serial) {
+            if (g_d3d9_vcache_trash_count >= sizeof(g_d3d9_vcache_trash) / sizeof(g_d3d9_vcache_trash[0]))
+                return NULL;
+            g_d3d9_vcache_trash[g_d3d9_vcache_trash_count++] = e->data;
+        } else {
+            free(e->data);
+        }
+        if (g_d3d9_vcache_bytes >= (uint64_t)e->data_floats * 4u)
+            g_d3d9_vcache_bytes -= (uint64_t)e->data_floats * 4u;
+        else
+            g_d3d9_vcache_bytes = 0u;
+    }
+    memset(e, 0, sizeof(*e));
+    e->used = 1;
+    e->hash = hash;
+    e->prim_type = key->prim_type;
+    e->prim_count = key->prim_count;
+    e->start_vertex = key->start_vertex;
+    e->indexed = key->indexed;
+    e->ib_obj = key->ib_obj;
+    e->ib_revision = key->ib_revision;
+    e->ib_start = key->ib_start;
+    e->ib_basev = key->ib_basev;
+    e->ib_format = key->ib_format;
+    e->input_count = key->input_count;
+    e->input_sig = key->input_sig;
+    e->stream_count = key->stream_count;
+    for (uint32_t i = 0u; i < key->stream_count && i < D3D9_VCACHE_MAX_STREAMS; i++)
+        e->streams[i] = key->streams[i];
+    e->out_vertex_count = out_vertices;
+    e->data = data;
+    e->data_floats = floats;
+    e->last_frame = g_d3d9_frame_serial;
+    e->last_use = ++g_d3d9_vcache_clock;
+    g_d3d9_vcache_bytes += (uint64_t)floats * 4u;
+    if (g_d3d9_vcache_bytes > D3D9_VCACHE_MAX_BYTES) {
+        for (uint32_t n = 1u; n < D3D9_VCACHE_SLOTS && g_d3d9_vcache_bytes > D3D9_VCACHE_MAX_BYTES; n++) {
+            D3D9VCacheEntry *v = &g_d3d9_vcache[(hash + n) & (D3D9_VCACHE_SLOTS - 1u)];
+            if (!v->used || !v->data || v == e || v->last_frame == g_d3d9_frame_serial) continue;
+            g_d3d9_vcache_bytes -= (uint64_t)v->data_floats * 4u;
+            free(v->data);
+            memset(v, 0, sizeof(*v));
+        }
+    }
+    return e;
+}
+
 static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_type,
                                      uint32_t prim_count, uint32_t start_vertex,
                                      int use_indices, const D3D9IndexSource *is,
@@ -4227,6 +4452,10 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
         if (ctx.use_shader) {
             uint32_t fv = ctx.shader_input_count * 4u;
             float tmpin[64];
+            int pos_idx = -1;
+            for (uint32_t i = 0u; i < ctx.shader_input_count; i++) {
+                if (ctx.shader_inputs[i].is_position) { pos_idx = (int)i; break; }
+            }
             for (uint32_t p = 0u; p < prim_count; p++) {
                 uint32_t vi = 0u;
                 if (use_indices) {
@@ -4239,6 +4468,21 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
                 float *dst = &g_d3d9_frame_shader_verts[g_d3d9_frame_shader_float_count];
                 for (int k = 0; k < 3; k++)
                     memcpy(dst + (uint32_t)k * fv, tmpin, (size_t)fv * sizeof(float));
+                if (pos_idx >= 0) {
+                    /* Offset the position input so the three vertices form a
+                     * small non-degenerate triangle (the vertex shader outputs
+                     * clip space from it), keeping the occlusion probe valid. */
+                    float *pp = dst + (uint32_t)pos_idx * 4u;
+                    float wv = pp[3] != 0.0f ? pp[3] : 1.0f;
+                    if (wv < 0.0f) wv = -wv;
+                    float dx = 2.0f * point_size * wv / dw;
+                    float dy = 2.0f * point_size * wv / dh;
+                    for (int k = 0; k < 3; k++) {
+                        float *p3 = pp + (uint32_t)k * fv;
+                        if (k == 1) { p3[0] += dx; }
+                        else if (k == 2) { p3[1] += dy; }
+                    }
+                }
                 g_d3d9_frame_shader_float_count += 3u * fv;
                 emitted += 3u;
             }
@@ -4338,6 +4582,94 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
                        (g_d3d9_present_count >= 20 && !g_d3d9_steady_table_logged)) ||
                       (g_d3d9_frame_draw_count < 64u &&
                        !g_d3d9_draw_index_logged[g_d3d9_frame_draw_count]);
+    /* 0.16.59: persistent converted-vertex cache lookup for shader draws. */
+    int cache_ok = 0;
+    D3D9VCacheEntry cache_key;
+    uint64_t cache_hash = 0u;
+    memset(&cache_key, 0, sizeof(cache_key));
+    if (ctx.use_shader && !use_up_vertices && !want_bounds && !detail &&
+        (prim_type == 4u || prim_type == 5u || prim_type == 6u) && prim_count >= 3u) {
+        int ok = 1;
+        cache_key.prim_type = prim_type;
+        cache_key.prim_count = prim_count;
+        cache_key.start_vertex = start_vertex;
+        if (use_indices) {
+            if (!is || !is->ib_obj || is->up_index_base) ok = 0;
+            else {
+                D3D9Buffer *ib = d3d9_ib_from_obj(is->ib_obj);
+                if (!ib || !ib->used || ib->retired || ib->lock_count > 0) ok = 0;
+                else {
+                    cache_key.indexed = 1u;
+                    cache_key.ib_obj = is->ib_obj;
+                    cache_key.ib_revision = ib->revision;
+                    cache_key.ib_start = is->start_index;
+                    cache_key.ib_basev = (uint32_t)is->base_vertex;
+                    cache_key.ib_format = is->index_format;
+                }
+            }
+        }
+        uint32_t ns = 0u;
+        for (uint32_t i = 0u; i < ctx.shader_input_count && ok; i++) {
+            const D3D9ShaderInput *in = &ctx.shader_inputs[i];
+            if (!in->found) continue;
+            uint32_t s = in->stream & 15u;
+            uint32_t si = 0u;
+            for (; si < ns; si++) if (cache_key.streams[si].stream == s) break;
+            if (si == ns) {
+                if (ns >= D3D9_VCACHE_MAX_STREAMS) { ok = 0; break; }
+                D3D9Buffer *vb = d3d9_vb_from_obj(d->stream_vb[s]);
+                int32_t stride = ctx.stream_stride[s];
+                if (!vb || !vb->used || vb->retired || vb->lock_count > 0 ||
+                    ctx.stream_base[s] == 0u || stride <= 0) { ok = 0; break; }
+                cache_key.streams[ns].stream = s;
+                cache_key.streams[ns].obj = d->stream_vb[s];
+                cache_key.streams[ns].revision = vb->revision;
+                cache_key.streams[ns].offset = d->stream_offset[s];
+                cache_key.streams[ns].stride = (uint32_t)stride;
+                ns = si + 1u;
+            }
+        }
+        cache_key.stream_count = ns;
+        cache_key.input_count = ctx.shader_input_count;
+        uint64_t sig = 1469598103934665603ULL;
+        for (uint32_t i = 0u; i < ctx.shader_input_count; i++) {
+            const D3D9ShaderInput *in = &ctx.shader_inputs[i];
+            uint32_t v = (in->reg & 0xFFFFu) | ((uint32_t)(in->found ? 1 : 0) << 16) |
+                         ((uint32_t)(in->stream & 15u) << 17) |
+                         ((uint32_t)(in->offset & 0xFFFFu) << 21) |
+                         ((uint32_t)in->type << 37) |
+                         ((uint32_t)(in->is_position ? 1 : 0) << 45);
+            sig ^= (uint64_t)v + 0x9E3779B97F4A7C15ULL + (sig << 6) + (sig >> 2);
+        }
+        cache_key.input_sig = sig;
+        if (ok && prim_type == 4u) {
+            uint64_t em = (uint64_t)prim_count * 3u;
+            if (em > 0xFFFFFFFFULL) ok = 0;
+        } else if (ok) {
+            if (prim_count <= 2u) ok = 0;
+        }
+        if (ok) {
+            cache_hash = vcache_hash(&cache_key);
+            D3D9VCacheEntry *hit = vcache_lookup(&cache_key, cache_hash);
+            if (hit && hit->data && hit->out_vertex_count > 0u) {
+                hit->last_frame = g_d3d9_frame_serial;
+                hit->last_use = ++g_d3d9_vcache_clock;
+                uint32_t emitted_hit = hit->out_vertex_count;
+                uint32_t draw_idx = g_d3d9_frame_draw_count;
+                d3d9_append_frame_draw(&ctx, d, first, emitted_hit, first_shader_float);
+                if (draw_idx < g_d3d9_frame_draw_count)
+                    g_d3d9_frame_draws[draw_idx].shader_vertices_direct = hit->data;
+                if (draw_idx < 64u && !g_d3d9_draw_index_logged[draw_idx])
+                    d3d9_log_draw_index(&ctx, draw_idx, emitted_hit);
+                g_d3d9_draw_calls_total++;
+                g_d3d9_vertices_total += emitted_hit;
+                g_d3d9_shader_draw_calls_total++;
+                g_d3d9_shader_draw_vertices_total += emitted_hit;
+                return;
+            }
+            cache_ok = 1;
+        }
+    }
     for (uint32_t p = 0u; p < prim_count; p++) {
         uint32_t vi[3] = { 0u, 0u, 0u };
         int ok = 1;
@@ -4458,6 +4790,21 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
     }
     #undef D3D9_VERTEX_CACHE
     #undef D3D9_SHADER_CACHE
+    if (cache_ok && emitted > 0u && ctx.use_shader) {
+        uint32_t fv = ctx.shader_input_count * 4u;
+        uint64_t floats64 = (uint64_t)emitted * fv;
+        if (floats64 > 0u && floats64 < 0x10000000ULL &&
+            (uint64_t)first_shader_float + floats64 <= (uint64_t)g_d3d9_frame_shader_float_count) {
+            float *copy = (float *)malloc((size_t)floats64 * sizeof(float));
+            if (copy) {
+                memcpy(copy, &g_d3d9_frame_shader_verts[first_shader_float],
+                       (size_t)floats64 * sizeof(float));
+                D3D9VCacheEntry *ins = vcache_insert(&cache_key, cache_hash, copy,
+                                                     (uint32_t)floats64, emitted);
+                if (!ins) free(copy);
+            }
+        }
+    }
     if (emitted > 0u) {
         uint32_t draw_idx = g_d3d9_frame_draw_count;
         d3d9_append_frame_draw(&ctx, d, first, emitted, first_shader_float);
@@ -4880,6 +5227,9 @@ static void d3d9_clear_frame(void) {
     g_d3d9_dev.active_query_slot = 0u;
     g_d3d9_snap_vs_valid = 0;
     g_d3d9_snap_ps_valid = 0;
+    g_d3d9_frame_serial++;
+    if (g_d3d9_frame_serial == 0u) g_d3d9_frame_serial = 1u;
+    vcache_free_trash();
 }
 
 /* 0.16.57: takes any finished occlusion query results from the Metal renderer
@@ -4909,6 +5259,17 @@ static void d3d9_fill_shader_texture(TmnfMetalShaderTexture *out, uint32_t tex_o
     memset(out, 0, sizeof(*out));
     D3D9Texture *t = d3d9_tex_from_obj(tex_obj);
     if (!t) return;
+    /* 0.16.59: a render-target texture is sampled from the Metal render-target
+     * cache (the game rendered into it with SetRenderTarget), not from CPU
+     * pixels. */
+    if ((t->usage & 1u) && t->rt_used && !t->is_cube && t->width > 0u && t->height > 0u) {
+        out->rt_obj = t->obj;
+        out->width = t->width;
+        out->height = t->height;
+        out->revision = t->rgba_revision;
+        out->mip_levels = 1u;
+        return;
+    }
     if (t->is_cube) {
         uint8_t *rgba = d3d9_cube_rgba_ensure(t);
         if (rgba && t->width > 0u && t->height > 0u) {
@@ -4992,6 +5353,9 @@ static int d3d9_present_device(void) {
         mc->alpha_ref = fd->fixed_pixel.alpha_ref;
         mc->alpha_test = fd->fixed_pixel.alpha_test;
         mc->alpha_func = fd->fixed_pixel.alpha_func;
+        mc->rt_obj = fd->rt_obj;
+        mc->rt_w = fd->rt_w;
+        mc->rt_h = fd->rt_h;
         if (fd->is_clear) {
             mc->is_clear = 1u;
             mc->clear_flags = fd->clear_flags;
@@ -5003,9 +5367,11 @@ static int d3d9_present_device(void) {
         if (fd->use_shader) {
             if (!fd->shader_vs_msl || fd->shader_input_count == 0u || fd->shader_vertex_count < 3u) continue;
             uint32_t fv = fd->shader_input_count * 4u;
-            if (fd->shader_first_float > g_d3d9_frame_shader_float_count) continue;
-            uint64_t need = (uint64_t)fd->shader_vertex_count * fv;
-            if (need > (uint64_t)(g_d3d9_frame_shader_float_count - fd->shader_first_float)) continue;
+            if (!fd->shader_vertices_direct) {
+                if (fd->shader_first_float > g_d3d9_frame_shader_float_count) continue;
+                uint64_t need = (uint64_t)fd->shader_vertex_count * fv;
+                if (need > (uint64_t)(g_d3d9_frame_shader_float_count - fd->shader_first_float)) continue;
+            }
             TmnfMetalShaderPipeline *sp = &g_d3d9_metal_shaders[i];
             memset(sp, 0, sizeof(*sp));
             sp->vertex_msl = fd->shader_vs_msl;
@@ -5014,7 +5380,9 @@ static int d3d9_present_device(void) {
             for (uint32_t k = 0u; k < fd->shader_input_count && k < 16u; k++) {
                 sp->input_regs[k] = fd->shader_input_regs[k];
             }
-            sp->vertices = &g_d3d9_frame_shader_verts[fd->shader_first_float];
+            sp->vertices = fd->shader_vertices_direct
+                               ? fd->shader_vertices_direct
+                               : &g_d3d9_frame_shader_verts[fd->shader_first_float];
             sp->vertex_count = fd->shader_vertex_count;
             if (fd->shader_has_vs_consts &&
                 (uint64_t)fd->shader_vs_const_offset + (uint64_t)fd->shader_vs_const_count * 4u <=
@@ -5087,7 +5455,7 @@ static int d3d9_present_device(void) {
     scene.occlusion_count = g_d3d9_frame_query_count;
     scene.occlusion_queries = g_d3d9_frame_query_objs;
     scene.occlusion_serials = g_d3d9_frame_query_serials;
-    char metal_log[512];
+    char metal_log[2048];
     metal_log[0] = '\0';
     uint8_t *rb = NULL;
     size_t rb_cap = 0u;
@@ -5114,6 +5482,17 @@ static int d3d9_present_device(void) {
         log_line("D3D9 Present #%d -> Metal: %s (game draws=%u triangles=%u textures=%u) elapsed_ms=%llu\n",
                  g_d3d9_present_count, metal_log, dc, triangles, g_d3d9_textures_created,
                  (unsigned long long)tmnf_core_elapsed_ms());
+    } else {
+        /* 0.16.59: runtime shader failures/notes are logged once in a while
+         * even after the first frames so translation problems are visible. */
+        static int note_logs = 0, fail_logs = 0;
+        if (strstr(metal_log, "FAIL") && fail_logs < 24) {
+            fail_logs++;
+            log_line("D3D9 Present #%d Metal FAIL: %s\n", g_d3d9_present_count, metal_log);
+        } else if (strstr(metal_log, "note") && note_logs < 16) {
+            note_logs++;
+            log_line("D3D9 Present #%d Metal note: %s\n", g_d3d9_present_count, metal_log);
+        }
     }
     g_d3d9_last_draws = dc;
     g_d3d9_last_triangles = triangles;
@@ -5314,6 +5693,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 b->usage = usage; b->fvf_or_format = fvf; b->pool = pool;
                 b->data_ptr = d3d9_guest_alloc(b->length);
                 b->dirty = 1;
+                b->revision = ++g_d3d9_buffer_seq;
                 b->obj = D3D9_VB_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(b->obj, D3D9_TYPE_VB, (uint32_t)idx);
                 obj = b->obj;
@@ -5359,6 +5739,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 b->usage = usage; b->fvf_or_format = fmt; b->pool = pool;
                 b->data_ptr = d3d9_guest_alloc(b->length);
                 b->dirty = 1;
+                b->revision = ++g_d3d9_buffer_seq;
                 b->obj = D3D9_IB_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(b->obj, D3D9_TYPE_IB, (uint32_t)idx);
                 obj = b->obj;
@@ -5522,8 +5903,11 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                          flags, color, z, stencil, g_d3d9_frame_draw_count, g_d3d9_present_count);
             }
             if (g_d3d9_frame_draw_count == 0u) {
-                /* Start-of-frame clear: becomes the Metal pass clear. */
+                /* Start-of-frame clear: keep the colour as the fallback pass
+                 * clear and record a target-aware clear marker too, so clears
+                 * to render targets (shadow passes) are honoured. */
                 if (flags & 1u) d->clear_color = color;
+                d3d9_append_clear_marker(flags, color, z, stencil);
             } else if (flags != 0u) {
                 /* Mid-frame clear: keep earlier draws and split the Metal frame. */
                 d3d9_append_clear_marker(flags, color, z, stencil);
@@ -5852,6 +6236,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 is.ib_data_ptr = ib->data_ptr;
                 is.ib_length = ib->length;
                 is.index_format = (ib->fvf_or_format == 102u) ? 102u : 101u;
+                is.ib_revision = ib->revision;
             }
             is.start_index = start_idx;
             is.base_vertex = (int32_t)base;
@@ -6222,16 +6607,16 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
             uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1);
             uint32_t usage = com_arg(c, 3), rtype = com_arg(c, 4), fmt = com_arg(c, 5);
             uint32_t hr = 0u;
-            /* 0.16.57: the Metal renderer has no offscreen render targets,
-             * depth textures or float targets yet, so reject them here and
-             * let the game use its baked lightmaps and 8-bit main target
-             * instead of unsupported shadow-map/HDR paths. Volume textures
-             * and vendor depth FourCCs are unsupported too. */
+            /* 0.16.59: 2D colour render targets are supported now (persistent
+             * Metal render-target cache), so the game's shadow-map passes and
+             * render-to-texture lighting work. Volume textures, cube render
+             * targets, depth textures, float render targets and vendor depth
+             * FourCCs stay unsupported. */
             if (rtype == 4u) hr = 0x8876086Au;
             else if (fmt == 0x5A544E49u || fmt == 0x36314644u || fmt == 0x34324644u ||
                      fmt == 0x5A574152u || fmt == 0x4C4C554Eu) hr = 0x8876086Au;
             else if ((usage & 2u) && (rtype == 3u || rtype == 5u)) hr = 0x8876086Au;
-            else if ((usage & 1u) && (rtype == 3u || rtype == 5u)) hr = 0x8876086Au;
+            else if ((usage & 1u) && rtype == 5u) hr = 0x8876086Au;
             else if ((usage & 1u) && fmt >= 111u && fmt <= 116u) hr = 0x8876086Au;
             if (!g_d3d9_probe_logs[0]++ || hr != 0u) {
                 log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, format=%u, usage=%u, rtype=%u, check=%u) -> %s\n",

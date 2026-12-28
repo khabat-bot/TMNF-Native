@@ -361,8 +361,10 @@ final class GameInputRouter {
     private(set) var pointerPosition = CGPoint(x: 0.5, y: 0.5)
 
     /// Delay between the down and the up of a tap or a click. A frame loop
-    /// that polls key state needs at least one frame with the key down.
-    var tapHoldTime: TimeInterval = 0.09
+    /// that polls key state needs at least one frame with the key down; slow
+    /// frames (a level load or a heavy race frame) can take 100 ms or more,
+    /// so the hold is long enough to span a couple of frames.
+    var tapHoldTime: TimeInterval = 0.18
 
     func isDown(_ key: TmnfKey) -> Bool {
         holdCounts[key, default: 0] > 0

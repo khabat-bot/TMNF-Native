@@ -29,6 +29,10 @@ typedef struct TmnfMetalShaderTexture {
     uint32_t mip_levels;
     /* 0.16.58: cube map (rgba holds 6 faces, face-major edge*edge*4). */
     uint32_t is_cube;
+    /* 0.16.59: non-zero when this is a D3D9 render-target texture; the
+     * renderer resolves it from its persistent render-target cache instead of
+     * uploading rgba. */
+    uint32_t rt_obj;
 } TmnfMetalShaderTexture;
 
 /* 0.16.8: fixed-function pixel stage texture stage state (one stage). The
@@ -130,6 +134,12 @@ typedef struct TmnfMetalDrawCall {
     uint32_t stencil_fail;
     uint32_t stencil_zfail;
     uint32_t stencil_pass;
+    /* 0.16.59: render target this draw/clear applies to (0 = the scene's
+     * backbuffer; otherwise a persistent off-screen render target keyed by
+     * the D3D9 object id). rt_w/rt_h are its dimensions. */
+    uint32_t rt_obj;
+    uint32_t rt_w;
+    uint32_t rt_h;
 } TmnfMetalDrawCall;
 
 typedef struct TmnfMetalScene {
