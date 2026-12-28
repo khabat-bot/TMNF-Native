@@ -1196,9 +1196,19 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         ) ? 1 : 0;
     }
 
-    if (!synthetic && stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
-        frame_runner_mark_ready(info.image_base, info.image_size, c);
-        startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
+    if (!synthetic && g_startup_result.passed) {
+        if (stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
+            frame_runner_mark_ready(info.image_base, info.image_size, c);
+            startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
+        } else if (stop == STOP_LIMIT) {
+            /* 0.16.59: startup stopped on its instruction/time cap before the
+             * first Present (menu loading can be longer than the budget). The
+             * guest state is valid, so let the frame runner continue startup
+             * from here until the first Present instead of leaving a blank
+             * screen with no frame loop. */
+            frame_runner_mark_ready(info.image_base, info.image_size, c);
+            startup_log_append("Startup stopped before first Present (cap); continuing startup in the frame runner\n");
+        }
     }
     if (time_capped) {
         startup_log_append("Startup time cap reached (30s); stopping the frame runner for this import\n");
