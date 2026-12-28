@@ -8543,6 +8543,112 @@ static void win_read_args(CpuState *c, uint32_t nargs, uint32_t out[8]) {
     }
 }
 
+/* 0.16.59: inline fast path for the most frequent kernel32 calls. The first
+ * call still goes through the generic path so it is logged once. */
+static int win32_fast_dispatch(CpuState *c, uint32_t thunk_id, Win32Import *imp) {
+    if (!imp || !imp->fast_kind || !imp->logged) return 0;
+    g_call_count++;
+    if (thunk_id < WIN32_MAX_IMPORTS) g_epoch_calls[thunk_id]++;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret = win_fast_rd32(esp);
+    uint32_t a0 = win_fast_rd32(esp + 4u);
+    uint32_t a1 = win_fast_rd32(esp + 8u);
+    uint32_t a2 = win_fast_rd32(esp + 12u);
+    uint32_t eax = 0u, nargs = 0u;
+    switch (imp->fast_kind) {
+        case WIN32_FAST_GET_LAST_ERROR:
+            eax = g_last_error;
+            break;
+        case WIN32_FAST_SET_LAST_ERROR:
+            nargs = 1u;
+            g_last_error = a0;
+            win_fast_wr32(TEB_DEFAULT_ADDR + 0x34u, a0);
+            break;
+        case WIN32_FAST_TLS_GET:
+            nargs = 1u;
+            eax = a0 < 64u ? g_tls[a0] : 0u;
+            break;
+        case WIN32_FAST_TLS_SET:
+            nargs = 2u;
+            eax = 1u;
+            if (a0 < 64u) {
+                g_tls[a0] = a1;
+                win_fast_wr32(TEB_DEFAULT_ADDR + 0xE10u + a0 * 4u, a1);
+            }
+            break;
+        case WIN32_FAST_FLS_GET:
+            nargs = 1u;
+            eax = (a0 < 1024u && g_fls_used[a0]) ? g_fls[a0] : 0u;
+            break;
+        case WIN32_FAST_FLS_SET:
+            nargs = 2u;
+            if (a0 < 1024u && g_fls_used[a0]) { g_fls[a0] = a1; eax = 1u; }
+            break;
+        case WIN32_FAST_QPC:
+            nargs = 1u;
+            if (a0) win_fast_wr64(a0, win_monotonic_us() + 1ULL);
+            eax = 1u;
+            break;
+        case WIN32_FAST_QPC_FREQ:
+            nargs = 1u;
+            if (a0) win_fast_wr64(a0, 1000000ULL);
+            eax = 1u;
+            break;
+        case WIN32_FAST_GET_TICK_COUNT:
+            eax = (uint32_t)(win_monotonic_us() / 1000ULL);
+            break;
+        case WIN32_FAST_ENCODE_POINTER:
+        case WIN32_FAST_DECODE_POINTER:
+            nargs = 1u;
+            eax = a0 ^ g_pointer_cookie;
+            break;
+        case WIN32_FAST_ENTER_CS:
+        case WIN32_FAST_LEAVE_CS:
+            nargs = 1u;
+            eax = 0u;
+            break;
+        case WIN32_FAST_INTERLOCKED_INC: {
+            nargs = 1u;
+            uint32_t v = win_fast_rd32(a0) + 1u;
+            win_fast_wr32(a0, v);
+            eax = v;
+            break;
+        }
+        case WIN32_FAST_INTERLOCKED_DEC: {
+            nargs = 1u;
+            uint32_t v = win_fast_rd32(a0) - 1u;
+            win_fast_wr32(a0, v);
+            eax = v;
+            break;
+        }
+        case WIN32_FAST_INTERLOCKED_XCHG: {
+            nargs = 2u;
+            uint32_t old = win_fast_rd32(a0);
+            win_fast_wr32(a0, a1);
+            eax = old;
+            break;
+        }
+        case WIN32_FAST_INTERLOCKED_CMPXCHG: {
+            nargs = 3u;
+            uint32_t old = win_fast_rd32(a0);
+            if (old == a2) win_fast_wr32(a0, a1);
+            eax = old;
+            break;
+        }
+        default:
+            return 0;
+    }
+    c->gpr[REG_EAX] = eax;
+    c->gpr[REG_ESP] = esp + 4u + nargs * 4u;
+    c->eip = ret;
+    return 1;
+}
+
+int tmnf_win32_try_fast_thunk(void *cpu, uint32_t thunk_id) {
+    if (!cpu || thunk_id >= (uint32_t)g_import_count) return 0;
+    return win32_fast_dispatch((CpuState *)cpu, thunk_id, &g_imports[thunk_id]);
+}
+
 int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     (void)context;
     CpuState *c = (CpuState *)cpu_ptr;
@@ -8552,105 +8658,7 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         return 0;
     }
     Win32Import *imp = &g_imports[thunk_id];
-    /* 0.16.59: inline fast path for the most frequent kernel32 calls. The
-     * first call still goes through the generic path so it is logged once. */
-    if (imp->fast_kind && imp->logged) {
-        g_call_count++;
-        if (thunk_id < WIN32_MAX_IMPORTS) g_epoch_calls[thunk_id]++;
-        uint32_t esp = c->gpr[REG_ESP];
-        uint32_t ret = win_fast_rd32(esp);
-        uint32_t a0 = win_fast_rd32(esp + 4u);
-        uint32_t a1 = win_fast_rd32(esp + 8u);
-        uint32_t a2 = win_fast_rd32(esp + 12u);
-        uint32_t eax = 0u, nargs = 0u;
-        switch (imp->fast_kind) {
-            case WIN32_FAST_GET_LAST_ERROR:
-                eax = g_last_error;
-                break;
-            case WIN32_FAST_SET_LAST_ERROR:
-                nargs = 1u;
-                g_last_error = a0;
-                win_fast_wr32(TEB_DEFAULT_ADDR + 0x34u, a0);
-                break;
-            case WIN32_FAST_TLS_GET:
-                nargs = 1u;
-                eax = a0 < 64u ? g_tls[a0] : 0u;
-                break;
-            case WIN32_FAST_TLS_SET:
-                nargs = 2u;
-                eax = 1u;
-                if (a0 < 64u) {
-                    g_tls[a0] = a1;
-                    win_fast_wr32(TEB_DEFAULT_ADDR + 0xE10u + a0 * 4u, a1);
-                }
-                break;
-            case WIN32_FAST_FLS_GET:
-                nargs = 1u;
-                eax = (a0 < 1024u && g_fls_used[a0]) ? g_fls[a0] : 0u;
-                break;
-            case WIN32_FAST_FLS_SET:
-                nargs = 2u;
-                if (a0 < 1024u && g_fls_used[a0]) { g_fls[a0] = a1; eax = 1u; }
-                break;
-            case WIN32_FAST_QPC:
-                nargs = 1u;
-                if (a0) win_fast_wr64(a0, win_monotonic_us() + 1ULL);
-                eax = 1u;
-                break;
-            case WIN32_FAST_QPC_FREQ:
-                nargs = 1u;
-                if (a0) win_fast_wr64(a0, 1000000ULL);
-                eax = 1u;
-                break;
-            case WIN32_FAST_GET_TICK_COUNT:
-                eax = (uint32_t)(win_monotonic_us() / 1000ULL);
-                break;
-            case WIN32_FAST_ENCODE_POINTER:
-            case WIN32_FAST_DECODE_POINTER:
-                nargs = 1u;
-                eax = a0 ^ g_pointer_cookie;
-                break;
-            case WIN32_FAST_ENTER_CS:
-            case WIN32_FAST_LEAVE_CS:
-                nargs = 1u;
-                eax = 0u;
-                break;
-            case WIN32_FAST_INTERLOCKED_INC: {
-                nargs = 1u;
-                uint32_t v = win_fast_rd32(a0) + 1u;
-                win_fast_wr32(a0, v);
-                eax = v;
-                break;
-            }
-            case WIN32_FAST_INTERLOCKED_DEC: {
-                nargs = 1u;
-                uint32_t v = win_fast_rd32(a0) - 1u;
-                win_fast_wr32(a0, v);
-                eax = v;
-                break;
-            }
-            case WIN32_FAST_INTERLOCKED_XCHG: {
-                nargs = 2u;
-                uint32_t old = win_fast_rd32(a0);
-                win_fast_wr32(a0, a1);
-                eax = old;
-                break;
-            }
-            case WIN32_FAST_INTERLOCKED_CMPXCHG: {
-                nargs = 3u;
-                uint32_t old = win_fast_rd32(a0);
-                if (old == a2) win_fast_wr32(a0, a1);
-                eax = old;
-                break;
-            }
-            default:
-                break;
-        }
-        c->gpr[REG_EAX] = eax;
-        c->gpr[REG_ESP] = esp + 4u + nargs * 4u;
-        c->eip = ret;
-        return 1;
-    }
+    if (win32_fast_dispatch(c, thunk_id, imp)) return 1;
     g_call_count++;
     int call_no = g_call_count;
     uint32_t caller_ret = gr32(c->gpr[REG_ESP]);

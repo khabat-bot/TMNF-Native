@@ -65,6 +65,9 @@ static void jit_test_logf(const char *fmt, ...) {
 void x86_init(uint32_t mem_limit);
 uint32_t x86_run(uint32_t max_steps);
 extern int js_dispatch_thunk(void);
+#ifndef X86_JIT_HOST_FREESTANDING
+extern int tmnf_win32_try_fast_thunk(void *cpu, uint32_t thunk_id);
+#endif
 
 
 /* ---------------------------------------------------------------- offsets */
@@ -4378,6 +4381,15 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (eip == HOST_RETURN_ADDR) break;
         if (eip >= THUNK_BASE_ADDR && eip < THUNK_END_ADDR) {
             c->thunk_id = (eip - THUNK_BASE_ADDR) / THUNK_STRIDE;
+#ifndef X86_JIT_HOST_FREESTANDING
+            /* 0.16.59: hot kernel32 thunks are handled right here without the
+             * generic thunk callbacks and stop-reason checks. */
+            if (tmnf_win32_try_fast_thunk(c, c->thunk_id)) {
+                blocks++;
+                if (blocks >= JIT_MAX_BLOCKS_PER_HOOK) break;
+                continue;
+            }
+#endif
             if (js_dispatch_thunk()) { c->stop_reason = STOP_YIELD; break; }
             if (c->stop_reason != STOP_LIMIT) break;
             blocks++;
