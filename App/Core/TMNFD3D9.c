@@ -6707,8 +6707,14 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
             else if (fmt == 0x5A544E49u || fmt == 0x36314644u || fmt == 0x34324644u ||
                      fmt == 0x5A574152u || fmt == 0x4C4C554Eu) hr = 0x8876086Au;
             else if ((usage & 2u) && (rtype == 3u || rtype == 5u)) hr = 0x8876086Au;
-            else if ((usage & 1u) && rtype == 5u) hr = 0x8876086Au;
-            else if ((usage & 1u) && fmt >= 111u && fmt <= 116u) hr = 0x8876086Au;
+            else if (usage & 1u) {
+                /* Only plain 8-bit RGBA colour targets (the Metal RT cache is
+                 * RGBA8); cube targets, float, luminance/index and other odd
+                 * formats stay unavailable. */
+                int color_rt = (rtype == 3u) &&
+                               (fmt == 21u || fmt == 22u || fmt == 32u || fmt == 33u);
+                if (!color_rt) hr = 0x8876086Au;
+            }
             if (!g_d3d9_probe_logs[0]++ || hr != 0u) {
                 log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, format=%u, usage=%u, rtype=%u, check=%u) -> %s\n",
                          adapter, com_arg(c, 2), usage, rtype, fmt,
