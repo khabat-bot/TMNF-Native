@@ -5087,19 +5087,61 @@ static int win_direct_input8_create(CpuState *c) {
     return win_ret(c, 5u, 0u);
 }
 
-/* DDRAW: the game queries DirectDraw first. Return a clean HRESULT failure so
- * it falls back to Direct3D 9; always clear *lplpDD. */
+/* DDRAW: a tiny IDirectDraw7 that answers GetAvailableVidMem with a real
+ * 512 MB card. CaptureInfoGpu uses it for the video memory field the auto
+ * quality uses to pick TexturesQuality; a failed DirectDrawCreateEx left the
+ * memory at the framebuffer size and forced the lowest texture tier. */
+#define DDRAW_OBJ_ADDR    0x000B0000u
+#define DDRAW_VTABLE_ADDR 0x000B0100u
+#define DDRAW_STUB_ADDR   0x000B0200u
+#define DDRAW_STUB_STRIDE 32u
+#define DDRAW_VIDMEM_BYTES 0x20000000u
+static void ddraw_put32(uint32_t a, uint32_t v) { gw32(a, v); }
+static void ddraw_put_code(uint32_t a, const uint8_t *code, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) gw8(a + i, code[i]);
+}
+static void ddraw_init_if_needed(void) {
+    /* Rebuild when the guest buffer changed (self-tests swap in a temporary
+     * guest memory window); the object address itself is a cheap check. */
+    if (gr32(DDRAW_OBJ_ADDR) == DDRAW_VTABLE_ADDR &&
+        gr32(DDRAW_VTABLE_ADDR + 23u * 4u) != 0u) return;
+    const uint8_t ret4[] = { 0x31, 0xC0, 0xC2, 0x04, 0x00 };
+    const uint8_t addref[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00 };
+    const uint8_t qi[] = { 0x8B, 0x44, 0x24, 0x0C, 0x85, 0xC0, 0x74, 0x05,
+                           0x8B, 0x4C, 0x24, 0x04, 0x89, 0x08, 0x31, 0xC0, 0xC2, 0x0C, 0x00 };
+    const uint8_t vidmem[] = {
+        0x8B, 0x44, 0x24, 0x0C, 0x85, 0xC0, 0x74, 0x06,
+        0xC7, 0x00, 0x00, 0x00, 0x00, 0x20,
+        0x8B, 0x44, 0x24, 0x10, 0x85, 0xC0, 0x74, 0x06,
+        0xC7, 0x00, 0x00, 0x00, 0x00, 0x20,
+        0x31, 0xC0, 0xC2, 0x10, 0x00
+    };
+    gzero(DDRAW_OBJ_ADDR, 64u);
+    gzero(DDRAW_VTABLE_ADDR, 32u * 4u);
+    gzero(DDRAW_STUB_ADDR, 32u * DDRAW_STUB_STRIDE);
+    for (uint32_t slot = 0u; slot < 32u; slot++) {
+        uint32_t sa = DDRAW_STUB_ADDR + slot * DDRAW_STUB_STRIDE;
+        ddraw_put32(DDRAW_VTABLE_ADDR + slot * 4u, sa);
+        ddraw_put_code(sa, ret4, sizeof(ret4));
+    }
+    ddraw_put_code(DDRAW_STUB_ADDR + 0u * DDRAW_STUB_STRIDE, qi, sizeof(qi));
+    ddraw_put_code(DDRAW_STUB_ADDR + 1u * DDRAW_STUB_STRIDE, addref, sizeof(addref));
+    ddraw_put_code(DDRAW_STUB_ADDR + 23u * DDRAW_STUB_STRIDE, vidmem, sizeof(vidmem));
+    ddraw_put32(DDRAW_OBJ_ADDR, DDRAW_VTABLE_ADDR);
+}
 static int win_direct_draw_create_ex(CpuState *c) {
     uint32_t out = arg(c, 1);
-    if (out) gw32(out, 0u);
-    log_append("DDRAW DirectDrawCreateEx -> HRESULT 0x80004005 (no DirectDraw object; fallback to D3D9)\n");
-    return win_ret(c, 4u, 0x80004005u);
+    ddraw_init_if_needed();
+    if (out) gw32(out, DDRAW_OBJ_ADDR);
+    log_append("DDRAW DirectDrawCreateEx -> S_OK IDirectDraw7 0x%08X (512 MB VRAM)\n", DDRAW_OBJ_ADDR);
+    return win_ret(c, 4u, 0u);
 }
 static int win_direct_draw_create(CpuState *c) {
     uint32_t out = arg(c, 1);
-    if (out) gw32(out, 0u);
-    log_append("DDRAW DirectDrawCreate -> HRESULT 0x80004005 (no DirectDraw object)\n");
-    return win_ret(c, 3u, 0x80004005u);
+    ddraw_init_if_needed();
+    if (out) gw32(out, DDRAW_OBJ_ADDR);
+    log_append("DDRAW DirectDrawCreate -> S_OK IDirectDraw 0x%08X (512 MB VRAM)\n", DDRAW_OBJ_ADDR);
+    return win_ret(c, 3u, 0u);
 }
 
 /* ---- WS2_32: Winsock 2 (the game imports it by ordinal, #115/#116) ---------
@@ -9565,6 +9607,11 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
     args[0] = 0u; args[1] = p_out; args[2] = 0u;
     uint32_t dd = win_self_call(&c, th_dd, args, 3);
     uint32_t out_dd = gr32(p_out);
+    /* The object's IDirectDraw7 vtable must resolve GetAvailableVidMem
+     * (slot 23) so the game reads the full 512 MB card. */
+    uint32_t ddraw_vidmem_ok = (out_ex == DDRAW_OBJ_ADDR && out_dd == DDRAW_OBJ_ADDR &&
+                                gr32(out_ex) == DDRAW_VTABLE_ADDR &&
+                                gr32(gr32(out_ex) + 23u * 4u) != 0u) ? 1 : 0;
     /* 0.16.38: ShowCursor returns the display counter it changes; the menu
      * hides the cursor by looping until the result is negative. */
     args[0] = 1u;
@@ -9583,15 +9630,15 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
                           sc_hide2 == -2 && sc_back1 == -1 && sc_back2 == 0) ? 1 : 0;
     int pass = (caps_ret == 0u && caps_min == 1u && caps_max == 1000000u &&
                 begin_ret == 0u && end_ret == 0u &&
-                ddex == 0x80004005u && out_ex == 0u &&
-                dd == 0x80004005u && out_dd == 0u && show_cursor_ok) ? 1 : 0;
+                ddex == 0u && out_ex == DDRAW_OBJ_ADDR && ddraw_vidmem_ok &&
+                dd == 0u && out_dd == DDRAW_OBJ_ADDR && show_cursor_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 compat self-test %s: timeGetDevCaps=%u/%u/%u timeBeginPeriod=%u "
-                 "timeEndPeriod=%u DirectDrawCreateEx=0x%08X out_ex=%u "
-                 "DirectDrawCreate=0x%08X out_dd=%u show_cursor=%d",
+                 "timeEndPeriod=%u DirectDrawCreateEx=0x%08X out_ex=0x%08X "
+                 "DirectDrawCreate=0x%08X out_dd=0x%08X ddraw_vidmem_ok=%u show_cursor=%d",
                  pass ? "PASS" : "FAIL", caps_ret, caps_min, caps_max, begin_ret,
-                 end_ret, ddex, out_ex, dd, out_dd, show_cursor_ok);
+                 end_ret, ddex, out_ex, dd, out_dd, ddraw_vidmem_ok, show_cursor_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;

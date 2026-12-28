@@ -50,17 +50,17 @@ final class GraphicsQualityTests: XCTestCase {
         XCTAssertTrue(log.contains("right=(0,0,0,255)"), log)
     }
 
-    func testIdealDisplayModeFollowsScreenAspectAndCapsTheLongSide() {
+    func testIdealDisplayModeCapsAspectTo16by9AndLongSide() {
         // iPhone 15 Pro Max (portrait native bounds 1290x2796): landscape,
-        // capped at 1280 long side, even dimensions, aspect preserved.
+        // wider than 16:9 so it is capped to 16:9 at 1280x720 with even
+        // dimensions instead of stretching the menus across the phone.
         let phone = GameDisplayMode.idealSize(nativeBounds: CGSize(width: 1290, height: 2796), isPad: false)
         XCTAssertEqual(phone.width, 1280)
+        XCTAssertEqual(phone.height, 720)
         XCTAssertEqual(Int(phone.width) % 2, 0)
         XCTAssertEqual(Int(phone.height) % 2, 0)
-        XCTAssertLessThan(phone.height, phone.width)
         let phoneAspect = Double(phone.width) / Double(phone.height)
-        let screenAspect = 2796.0 / 1290.0
-        XCTAssertEqual(phoneAspect, screenAspect, accuracy: 0.02)
+        XCTAssertEqual(phoneAspect, 16.0 / 9.0, accuracy: 0.01)
 
         // iPad Pro 12.9 (2048x2732): capped at 1600 long side, 4:3 kept.
         let pad = GameDisplayMode.idealSize(nativeBounds: CGSize(width: 2048, height: 2732), isPad: true)

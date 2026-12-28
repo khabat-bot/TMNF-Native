@@ -244,10 +244,12 @@ static void d3d9_fill_caps(uint32_t p) {
     gw32(p + 48u, 0x00003FFFu);// DestBlendCaps
     gw32(p + 52u, 0x000000FFu);// AlphaCmpCaps
     gw32(p + 56u, 0x00084208u);// ShadeCaps
-    /* PERSPECTIVE | ALPHA | TEXREPEATNOTSCALEDBYSIZE | PROJECTED | MIPMAP.
-     * Cube maps, volume maps and palettes are not implemented by the Metal
-     * renderer, so the guest is not told they are. */
-    gw32(p + 60u, 0x00004445u);// TextureCaps
+    /* PERSPECTIVE | ALPHA | TEXREPEATNOTSCALEDBYSIZE | PROJECTED | CUBEMAP |
+     * MIPMAP | MIPCUBEMAP (no VOLUMEMAP). The game's device classifier only
+     * accepts a PC2/high adapter when cubemaps and 8 blend stages are
+     * advertised; without CUBEMAP it dropped the whole device to PC0 and
+     * loaded the smallest textures. */
+    gw32(p + 60u, 0x00014CC5u);// TextureCaps
     gw32(p + 64u, 0x03030700u);// TextureFilterCaps (point/linear/anisotropic)
     gw32(p + 68u, 0x03030700u);// CubeTextureFilterCaps
     gw32(p + 72u, 0x03030700u);// VolumeTextureFilterCaps
@@ -269,8 +271,8 @@ static void d3d9_fill_caps(uint32_t p) {
     gw32(p + 136u, 0x000000FFu);// StencilCaps (all ops, single sided)
     gw32(p + 140u, 0x00180008u);// FVFCaps (8 texcoords)
     gw32(p + 144u, 0x0000BFFFu);// TextureOpCaps: D3DTOP 1..14 and BLENDCURRENTALPHA (16)
-    gw32(p + 148u, TMNF_FIXED_MAX_STAGES); // MaxTextureBlendStages
-    gw32(p + 152u, TMNF_FIXED_MAX_STAGES); // MaxSimultaneousTextures
+    gw32(p + 148u, 8u);        // MaxTextureBlendStages (PC2 tier requires >= 8)
+    gw32(p + 152u, 8u);        // MaxSimultaneousTextures
     gw32(p + 156u, 0x0000013Fu);// VertexProcessingCaps
     gw32(p + 160u, 8u);        // MaxActiveLights
     gw32(p + 164u, 6u);        // MaxUserClipPlanes
@@ -286,16 +288,28 @@ static void d3d9_fill_caps(uint32_t p) {
     gw32(p + 204u, 0xFFFF0200u);// PixelShaderVersion (ps_2_0)
     gwf32(p + 208u, 65535.0f); // PixelShader1xMaxValue
     gw32(p + 212u, 0x00000051u);// DevCaps2
-    gwf32(p + 216u, 1.0f);
-    gwf32(p + 220u, 1.0f);
-    gw32(p + 228u, 1u);        // NumSimultaneousRTs
-    gw32(p + 232u, 0x03000300u);// StretchRectFilterCaps
-    gw32(p + 236u, 1u); gw32(p + 240u, 24u); gw32(p + 244u, 32u); gw32(p + 248u, 4u); // VS20Caps
-    gw32(p + 252u, 0x1Fu); gw32(p + 256u, 24u); gw32(p + 260u, 32u); gw32(p + 264u, 512u); // PS20Caps
-    gw32(p + 272u, 512u);      // MaxVShaderInstructionsExecuted
-    gw32(p + 276u, 512u);      // MaxPShaderInstructionsExecuted
-    gw32(p + 280u, 512u);      // MaxVertexShader30InstructionSlots
-    gw32(p + 284u, 512u);      // MaxPixelShader30InstructionSlots
+    gwf32(p + 216u, 1.0f);     // MaxNpatchTessellationLevel
+    gw32(p + 220u, 0u);        // Reserved5
+    gw32(p + 224u, 0u);        // MasterAdapterOrdinal
+    gw32(p + 228u, 0u);        // AdapterOrdinalInGroup
+    gw32(p + 232u, 1u);        // NumberOfAdaptersInGroup
+    gw32(p + 236u, 0u);        // DeclTypes (FVF path)
+    gw32(p + 240u, 1u);        // NumSimultaneousRTs
+    gw32(p + 244u, 0x03000300u);// StretchRectFilterCaps
+    gw32(p + 248u, 1u);        // VS20Caps.Caps (predication)
+    gw32(p + 252u, 24u);       // VS20Caps.DynamicFlowControlDepth
+    gw32(p + 256u, 32u);       // VS20Caps.NumTemps
+    gw32(p + 260u, 4u);        // VS20Caps.StaticFlowControlDepth
+    gw32(p + 264u, 0x1Fu);     // PS20Caps.Caps
+    gw32(p + 268u, 24u);       // PS20Caps.DynamicFlowControlDepth
+    gw32(p + 272u, 32u);       // PS20Caps.NumTemps
+    gw32(p + 276u, 0u);        // PS20Caps.StaticFlowControlDepth
+    gw32(p + 280u, 512u);      // PS20Caps.NumInstructionSlots
+    gw32(p + 284u, 0x03000300u);// VertexTextureFilterCaps
+    gw32(p + 288u, 512u);      // MaxVShaderInstructionsExecuted
+    gw32(p + 292u, 512u);      // MaxPShaderInstructionsExecuted
+    gw32(p + 296u, 512u);      // MaxVertexShader30InstructionSlots
+    gw32(p + 300u, 512u);      // MaxPixelShader30InstructionSlots
 }
 
 /* Standard display modes the guest can pick from, below the current device
@@ -387,8 +401,22 @@ int tmnf_d3d9_dispatch_hle(void *cpu, uint8_t id) {
 #define D3D9_TYPE_VDECL  6u
 #define D3D9_TYPE_VS     7u
 #define D3D9_TYPE_PS     8u
+#define D3D9_TYPE_CUBE   12u
 
 #define D3D9_MAX_MISSING_NAMES 128
+
+/* 0.16.58: cube maps. Each of the 6 faces has its own mip buffers in guest
+ * memory, like the 2D mip levels; the Metal renderer samples a single RGBA8
+ * cube built from the faces' level-0 pixels. */
+typedef struct {
+    uint32_t data[6][D3D9_MAX_LEVELS];
+    uint32_t surface_objs[6][D3D9_MAX_LEVELS];
+    uint32_t pitch[D3D9_MAX_LEVELS];
+    uint32_t size[D3D9_MAX_LEVELS];
+    uint8_t *rgba;              /* 6 faces, face-major edge*edge*4 */
+    uint8_t face_override[6];   /* face loaded as RGBA by D3DX */
+    uint8_t face_dirty[6];      /* face guest pixels changed, needs decode */
+} D3D9Cube;
 
 typedef struct {
     int used;
@@ -415,6 +443,8 @@ typedef struct {
     /* 0.16.11: D3DX loaded this texture into an RGBA override; texture_ensure_rgba
      * returns that buffer instead of decoding the raw (possibly compressed) data. */
     int rgba_override;
+    int is_cube;
+    D3D9Cube *cube;
     char name[64];
 } D3D9Texture;
 
@@ -435,6 +465,7 @@ typedef struct {
     uint32_t obj;
     uint32_t container_obj;
     uint32_t level;
+    uint32_t face;
     uint32_t width, height, format, usage, pool;
     uint32_t data_ptr;
     uint32_t pitch, byte_size;
@@ -503,6 +534,8 @@ typedef struct {
     uint32_t shader_ps_const_count;
     uint32_t shader_vs_sampler_mask;
     uint32_t shader_ps_sampler_mask;
+    uint32_t shader_vs_cube_mask;
+    uint32_t shader_ps_cube_mask;
     uint32_t vs_tex_obj[4];
     uint32_t vs_sampler_state[4];
     uint32_t stage_tex_obj[16];
@@ -902,6 +935,7 @@ static void d3d9_free_extra_objects(void);
 
 static void d3d9_free_resources(void) {
     for (int i = 0; i < D3D9_MAX_TEX; i++) {
+        if (g_d3d9_tex[i].is_cube) d3d9_cube_free_storage(&g_d3d9_tex[i], 0);
         if (g_d3d9_tex[i].rgba) { free(g_d3d9_tex[i].rgba); g_d3d9_tex[i].rgba = NULL; }
     }
     for (int i = 0; i < D3D9_MAX_SURF; i++) {
@@ -1108,6 +1142,81 @@ static uint32_t d3d9_texture_ensure_level(D3D9Texture *t, uint32_t level) {
     return ptr;
 }
 
+static void d3d9_cube_free_storage(D3D9Texture *t, int free_guest) {
+    if (!t || !t->is_cube || !t->cube) return;
+    D3D9Cube *cb = t->cube;
+    if (free_guest) {
+        for (int f = 0; f < 6; f++) {
+            for (uint32_t l = 0u; l < t->levels && l < D3D9_MAX_LEVELS; l++) {
+                if (cb->data[f][l]) {
+                    tmnf_win32_heap_free(cb->data[f][l]);
+                    cb->data[f][l] = 0u;
+                }
+            }
+        }
+    }
+    if (cb->rgba) { free(cb->rgba); cb->rgba = NULL; }
+    free(cb);
+    t->cube = NULL;
+}
+
+static uint32_t d3d9_cube_ensure_face_level(D3D9Texture *t, uint32_t face, uint32_t level) {
+    if (!t || !t->is_cube || !t->cube || face >= 6u ||
+        level >= t->levels || level >= D3D9_MAX_LEVELS) return 0u;
+    D3D9Cube *cb = t->cube;
+    if (cb->data[face][level]) return cb->data[face][level];
+    uint32_t lw = 1u, lh = 1u;
+    d3d9_texture_level_dims(t, level, &lw, &lh);
+    uint32_t pitch = d3d9_surface_row_pitch(lw, t->format);
+    uint32_t size = d3d9_surface_byte_size(lw, lh, t->format);
+    if (size < 16u) size = 16u;
+    uint32_t ptr = d3d9_guest_alloc(size);
+    if (!ptr) return 0u;
+    cb->data[face][level] = ptr;
+    cb->pitch[level] = pitch;
+    cb->size[level] = size;
+    return ptr;
+}
+
+static uint32_t d3d9_create_cube_texture_resource(uint32_t edge, uint32_t req_levels,
+                                                  uint32_t usage, uint32_t fmt, uint32_t pool) {
+    int slot = -1;
+    for (int i = 0; i < D3D9_MAX_TEX; i++) {
+        if (!g_d3d9_tex[i].used) { slot = i; break; }
+    }
+    if (slot < 0) return 0u;
+    if (edge == 0u) edge = 1u;
+    if (edge > 4096u) edge = 4096u;
+    uint32_t max_levels = 1u;
+    for (uint32_t m = edge; m > 1u && max_levels < 16u; m >>= 1) max_levels++;
+    uint32_t levels = req_levels;
+    if (levels == 0u || levels > max_levels) levels = max_levels;
+    if (levels > 16u) levels = 16u;
+    D3D9Texture *t = &g_d3d9_tex[slot];
+    memset(t, 0, sizeof(*t));
+    t->used = 1;
+    t->refs = 1;
+    t->width = edge;
+    t->height = edge;
+    t->format = fmt;
+    t->levels = levels;
+    t->usage = usage;
+    t->pool = pool;
+    t->is_cube = 1;
+    t->pitch = d3d9_surface_row_pitch(edge, fmt);
+    t->byte_size = d3d9_surface_byte_size(edge, edge, fmt);
+    t->cube = (D3D9Cube *)calloc(1u, sizeof(D3D9Cube));
+    if (!t->cube) {
+        memset(t, 0, sizeof(*t));
+        return 0u;
+    }
+    t->dirty = 1;
+    t->obj = D3D9_TEX_BASE + (uint32_t)slot * D3D9_RES_STRIDE;
+    d3d9_init_res_obj(t->obj, D3D9_TYPE_CUBE, (uint32_t)slot);
+    g_d3d9_textures_created++;
+    return t->obj;
+}
+
 static uint32_t d3d9_create_texture_resource(uint32_t w, uint32_t h, uint32_t req_levels,
                                              uint32_t usage, uint32_t fmt, uint32_t pool) {
     int slot = -1;
@@ -1238,6 +1347,7 @@ static void d3d9_sweep_retired_objects(void) {
                 t->level_data[l] = 0u;
             }
         }
+        if (t->is_cube) d3d9_cube_free_storage(t, 1);
         if (t->rgba) free(t->rgba);
         memset(t, 0, sizeof(*t));
     }
@@ -1725,6 +1835,57 @@ static uint8_t *texture_ensure_rgba(D3D9Texture *t) {
     return t->rgba;
 }
 
+/* Builds/refreshes the 6-face RGBA8 buffer a cube texture samples from in
+ * Metal. Faces loaded through D3DX are stored directly by set_surface_rgba;
+ * faces written through LockRect/UnlockRect are decoded from guest pixels when
+ * marked dirty. */
+static uint8_t *d3d9_cube_rgba_ensure(D3D9Texture *t) {
+    if (!t || !t->used || !t->is_cube || !t->cube) return NULL;
+    uint32_t edge = t->width;
+    if (edge == 0u || t->height != edge) return NULL;
+    size_t face_bytes = (size_t)edge * edge * 4u;
+    size_t total = face_bytes * 6u;
+    if (total > 96ULL * 1024ULL * 1024ULL) return NULL;
+    D3D9Cube *cb = t->cube;
+    if (!cb->rgba) {
+        cb->rgba = (uint8_t *)malloc(total);
+        if (!cb->rgba) return NULL;
+        memset(cb->rgba, 255, total);
+        for (int f = 0; f < 6; f++) cb->face_dirty[f] = 0u;
+        if (t->rgba_revision == 0u) t->rgba_revision = ++g_d3d9_rgba_revision_seq;
+    }
+    int changed = 0;
+    for (int f = 0; f < 6; f++) {
+        if (!cb->face_dirty[f]) continue;
+        cb->face_dirty[f] = 0u;
+        changed = 1;
+        uint8_t *slice = cb->rgba + (size_t)f * face_bytes;
+        uint32_t data = cb->data[f][0];
+        uint32_t size = cb->size[0] ? cb->size[0] : d3d9_surface_byte_size(edge, edge, t->format);
+        if (data && guest_ok(data, size)) {
+            D3D9Texture tmp = *t;
+            tmp.is_cube = 0;
+            tmp.cube = NULL;
+            tmp.width = edge;
+            tmp.height = edge;
+            tmp.data_ptr = data;
+            tmp.byte_size = size;
+            tmp.pitch = cb->pitch[0] ? cb->pitch[0] : d3d9_surface_row_pitch(edge, t->format);
+            tmp.rgba = slice;
+            tmp.rgba_w = edge;
+            tmp.rgba_h = edge;
+            tmp.rgba_override = 0;
+            tmp.dirty = 1;
+            if (!texture_ensure_rgba(&tmp)) memset(slice, 255, face_bytes);
+        } else {
+            memset(slice, 255, face_bytes);
+        }
+    }
+    if (changed) t->rgba_revision = ++g_d3d9_rgba_revision_seq;
+    if (t->rgba_revision == 0u) t->rgba_revision = ++g_d3d9_rgba_revision_seq;
+    return cb->rgba;
+}
+
 /* ---- 0.16.11: D3DX RGBA overrides and texture names ---------------------- */
 
 static void d3d9_copy_name(char *dst, size_t cap, const char *src) {
@@ -1829,9 +1990,26 @@ int tmnf_d3d9_set_surface_rgba(uint32_t surf_obj, const uint8_t *rgba,
     s->rgba_h = height;
     s->rgba_override = 1;
     s->dirty = 0;
-    if (s->container_obj && s->level == 0u) {
+    if (s->container_obj) {
         D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
-        if (t && t->used && t->width > 0u && t->height > 0u) {
+        if (t && t->used && t->is_cube && t->cube && s->level == 0u) {
+            uint32_t edge = t->width;
+            uint8_t *cube_rgba = d3d9_cube_rgba_ensure(t);
+            uint32_t face = s->face & 7u;
+            if (face > 5u) face = 0u;
+            if (cube_rgba && edge > 0u && t->height == edge) {
+                uint8_t *slice = cube_rgba + (size_t)face * (size_t)edge * edge * 4u;
+                if (width == edge && height == edge) {
+                    memcpy(slice, rgba, (size_t)edge * edge * 4u);
+                } else {
+                    d3d9_scale_rgba_copy(rgba, width, height, slice, edge, edge);
+                }
+                t->cube->face_override[face] = 1u;
+                t->cube->face_dirty[face] = 0u;
+                t->dirty = 0;
+                t->rgba_revision = ++g_d3d9_rgba_revision_seq;
+            }
+        } else if (t && t->used && t->width > 0u && t->height > 0u && s->level == 0u) {
             size_t tbytes = (size_t)t->width * t->height * 4u;
             uint8_t *tbuf = (uint8_t *)realloc(t->rgba, tbytes);
             if (tbuf) {
@@ -1874,7 +2052,17 @@ int tmnf_d3d9_surface_rgba_override(uint32_t surf_obj, const uint8_t **rgba,
     }
     if (s->container_obj && s->level == 0u) {
         D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
-        if (t && t->rgba_override && t->rgba) {
+        if (t && t->is_cube && t->cube && t->cube->rgba && t->width > 0u) {
+            uint32_t face = s->face & 7u;
+            if (face > 5u) face = 0u;
+            if (t->cube->face_override[face]) {
+                uint32_t edge = t->width;
+                *rgba = t->cube->rgba + (size_t)face * (size_t)edge * edge * 4u;
+                *width = edge;
+                *height = edge;
+                return 1;
+            }
+        } else if (t && t->rgba_override && t->rgba) {
             *rgba = t->rgba;
             *width = t->rgba_w;
             *height = t->rgba_h;
@@ -1933,7 +2121,7 @@ static int d3d9_base_resource_slot(CpuState *c, uint32_t this_ptr, uint32_t slot
 
 static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot) {
     uint32_t type = gr32(this_ptr + 8u);
-    if (type == D3D9_TYPE_TEX) {
+    if (type == D3D9_TYPE_TEX || type == D3D9_TYPE_CUBE) {
         D3D9Texture *t = d3d9_tex_from_obj(this_ptr);
         if (!t) return 0;
         if (slot == 2u) {
@@ -1960,7 +2148,7 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
             com_ret(c, 0u, (uint32_t)t->refs);
             return 1;
         }
-        if (d3d9_base_resource_slot(c, this_ptr, slot, &t->refs, 3u)) return 1;
+        if (d3d9_base_resource_slot(c, this_ptr, slot, &t->refs, t->is_cube ? 5u : 3u)) return 1;
         switch (slot) {
             case 11u: com_ret(c, 1u, 0u); return 1;
             case 12u: com_ret(c, 0u, 0u); return 1;
@@ -1980,7 +2168,7 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 if (p && guest_ok(p, 32u)) {
                     gzero(p, 32u);
                     gw32(p + 0u, t->format);
-                    gw32(p + 4u, 3u);
+                    gw32(p + 4u, t->is_cube ? 5u : 3u);
                     gw32(p + 8u, t->usage);
                     gw32(p + 12u, t->pool);
                     gw32(p + 24u, lw);
@@ -1990,6 +2178,34 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 return 1;
             }
             case 18u: {
+                if (t->is_cube && t->cube) {
+                    uint32_t face = com_arg(c, 0);
+                    uint32_t level = com_arg(c, 1);
+                    uint32_t out = com_arg(c, 2);
+                    if (face >= 6u || level >= t->levels || level >= D3D9_MAX_LEVELS) {
+                        if (out) gw32(out, 0u);
+                        com_ret(c, 3u, 0x8876086Cu);
+                        return 1;
+                    }
+                    if (!t->cube->surface_objs[face][level]) {
+                        uint32_t data = d3d9_cube_ensure_face_level(t, face, level);
+                        uint32_t lw = 1u, lh = 1u;
+                        d3d9_texture_level_dims(t, level, &lw, &lh);
+                        uint32_t so = data
+                            ? d3d9_create_surface_resource(lw, lh, t->format, t->usage, t->pool,
+                                                           t->obj, level, data, 0, 0)
+                            : 0u;
+                        if (so) {
+                            D3D9Surface *ss = d3d9_surf_from_obj(so);
+                            if (ss) ss->face = face;
+                        }
+                        t->cube->surface_objs[face][level] = so;
+                    }
+                    uint32_t so = t->cube->surface_objs[face][level];
+                    if (out) gw32(out, so);
+                    com_ret(c, 3u, so ? 0u : 0x8007000Eu);
+                    return 1;
+                }
                 uint32_t level = com_arg(c, 0);
                 uint32_t out = com_arg(c, 1);
                 if (level >= t->levels || level >= D3D9_MAX_LEVELS) {
@@ -2011,6 +2227,28 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 return 1;
             }
             case 19u: {
+                if (t->is_cube && t->cube) {
+                    uint32_t face = com_arg(c, 0);
+                    uint32_t level = com_arg(c, 1);
+                    uint32_t locked = com_arg(c, 2);
+                    if (face >= 6u || level >= t->levels || level >= D3D9_MAX_LEVELS) {
+                        com_ret(c, 4u, 0x8876086Cu);
+                        return 1;
+                    }
+                    uint32_t data = d3d9_cube_ensure_face_level(t, face, level);
+                    uint32_t pitch = t->cube->pitch[level];
+                    if (level == 0u) {
+                        t->cube->face_override[face] = 0u;
+                        D3D9Surface *ss = d3d9_surf_from_obj(t->cube->surface_objs[face][level]);
+                        if (ss) ss->rgba_override = 0;
+                    }
+                    if (locked && guest_ok(locked, 8u)) {
+                        gw32(locked + 0u, pitch);
+                        gw32(locked + 4u, data);
+                    }
+                    com_ret(c, 4u, data ? 0u : 0x8007000Eu);
+                    return 1;
+                }
                 uint32_t level = com_arg(c, 0);
                 uint32_t locked = com_arg(c, 1);
                 if (level >= t->levels || level >= D3D9_MAX_LEVELS) {
@@ -2035,6 +2273,23 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 return 1;
             }
             case 20u: {
+                if (t->is_cube && t->cube) {
+                    uint32_t face = com_arg(c, 0);
+                    uint32_t level = com_arg(c, 1);
+                    if (face >= 6u || level >= t->levels) {
+                        com_ret(c, 2u, 0x8876086Cu);
+                        return 1;
+                    }
+                    t->dirty = 1;
+                    if (level == 0u) {
+                        t->cube->face_override[face] = 0u;
+                        t->cube->face_dirty[face] = 1u;
+                        D3D9Surface *ss = d3d9_surf_from_obj(t->cube->surface_objs[face][level]);
+                        if (ss) ss->rgba_override = 0;
+                    }
+                    com_ret(c, 2u, 0u);
+                    return 1;
+                }
                 uint32_t level = com_arg(c, 0);
                 t->dirty = 1;
                 if (level == 0u) {
@@ -2048,10 +2303,10 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 com_ret(c, 1u, 0u);
                 return 1;
             }
-            case 21u: com_ret(c, 1u, 0u); return 1;
+            case 21u: com_ret(c, t->is_cube ? 2u : 1u, 0u); return 1;
             default: break;
         }
-        d3d9_missing("IDirect3DTexture9", slot, c);
+        d3d9_missing(t->is_cube ? "IDirect3DCubeTexture9" : "IDirect3DTexture9", slot, c);
         com_ret(c, 0u, 0u);
         return 1;
     }
@@ -2151,7 +2406,17 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 s->rgba_override = 0;
                 if (s->container_obj) {
                     D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
-                    if (t) {
+                    if (t && t->is_cube && t->cube) {
+                        uint32_t face = s->face & 7u;
+                        if (face > 5u) face = 0u;
+                        uint32_t data = d3d9_cube_ensure_face_level(t, face, s->level);
+                        if (data) {
+                            s->data_ptr = data;
+                            s->pitch = t->cube->pitch[s->level];
+                            s->byte_size = t->cube->size[s->level];
+                        }
+                        if (s->level == 0u) t->cube->face_override[face] = 0u;
+                    } else if (t) {
                         uint32_t data = d3d9_texture_ensure_level(t, s->level);
                         if (data) {
                             s->data_ptr = data;
@@ -2175,7 +2440,16 @@ static int d3d9_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot)
                 if (s->container_obj) {
                     d3d9_mark_texture_dirty(s->container_obj);
                     D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
-                    if (t && s->level == 0u) t->rgba_override = 0;
+                    if (t && t->is_cube && t->cube) {
+                        if (s->level == 0u) {
+                            uint32_t face = s->face & 7u;
+                            if (face > 5u) face = 0u;
+                            t->cube->face_override[face] = 0u;
+                            t->cube->face_dirty[face] = 1u;
+                        }
+                    } else if (t && s->level == 0u) {
+                        t->rgba_override = 0;
+                    }
                 }
                 com_ret(c, 0u, 0u);
                 return 1;
@@ -2453,6 +2727,8 @@ typedef struct {
     uint32_t stage_sampler_state[16];
     uint32_t vs_sampler_mask;
     uint32_t ps_sampler_mask;
+    uint32_t vs_cube_mask;
+    uint32_t ps_cube_mask;
     uint32_t vs_obj, ps_obj;
     TmnfMetalFixedPixel fixed_pixel;
     /* 0.16.10: render state parity for the Metal pass. */
@@ -2657,6 +2933,10 @@ static void d3d9_build_fixed_pixel(const D3D9DeviceState *d,
             uint32_t raw_ttf = d3d9_tss_get(d, i, 24u);
             st->projected = (raw_ttf != 0xFFFFFFFFu && (raw_ttf & 0x100u) != 0u) ? 1u : 0u;
         }
+        if (has_tex) {
+            D3D9Texture *stt = d3d9_tex_from_obj(stage_tex[i]);
+            st->is_cube = (stt && stt->is_cube) ? 1u : 0u;
+        }
         count = i + 1u;
     }
     out->stage_count = count;
@@ -2835,6 +3115,12 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
         }
         ctx->vs_sampler_mask = vsmask;
         ctx->ps_sampler_mask = ps_ok ? ps->info.used_sampler_mask : 0u;
+        uint32_t vscube = 0u;
+        for (int k = 0; k < 16; k++) {
+            if (vs->info.cube_sampler_mask & (1u << k)) vscube |= 1u << (k & 3);
+        }
+        ctx->vs_cube_mask = vscube;
+        ctx->ps_cube_mask = ps_ok ? ps->info.cube_sampler_mask : 0u;
         uint32_t mask = vs->info.used_input_mask;
         if (mask == 0u) mask = 1u;
         for (int reg = 0; reg < 16; reg++) {
@@ -3380,6 +3666,8 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
         fd->shader_vertex_count = vertex_count;
         fd->shader_vs_sampler_mask = ctx->vs_sampler_mask;
         fd->shader_ps_sampler_mask = ctx->ps_sampler_mask;
+        fd->shader_vs_cube_mask = ctx->vs_cube_mask;
+        fd->shader_ps_cube_mask = ctx->ps_cube_mask;
         uint32_t coff = 0u, cc = 0u;
         if (d3d9_frame_snapshot_consts(d->vs_const_f, 256u * 4u, d->vs_const_serial,
                                        0, &coff, &cc)) {
@@ -3881,7 +4169,7 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
                                      int use_indices, const D3D9IndexSource *is,
                                      int use_up_vertices, uint32_t up_base, uint32_t up_stride) {
     if (prim_count == 0u) return;
-    if (prim_type != 4u && prim_type != 5u && prim_type != 6u) {
+    if (prim_type != 1u && prim_type != 4u && prim_type != 5u && prim_type != 6u) {
         d3d9_missing("PrimitiveType", prim_type, NULL);
         return;
     }
@@ -3894,6 +4182,82 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
     uint32_t first = g_d3d9_frame_vert_count;
     uint32_t first_shader_float = g_d3d9_frame_shader_float_count;
     uint32_t emitted = 0u;
+    /* 0.16.58: point lists. CDx9FlareOcc draws a single point inside an
+     * occlusion query to test whether a light is hidden by geometry, so the
+     * old triangle-only path dropped every lens-flare visibility probe.
+     * Expand each point to a screen-aligned quad (both windings so backface
+     * culling does not hide it) at the point's clip-space position. */
+    if (prim_type == 1u) {
+        uint32_t ps_bits = d->render_state[154];
+        float point_size = 0.0f;
+        memcpy(&point_size, &ps_bits, 4u);
+        if (!(point_size > 0.0f)) point_size = 1.0f;
+        if (point_size < 2.0f) point_size = 2.0f;
+        if (point_size > 64.0f) point_size = 64.0f;
+        float dw = (float)(d->width ? d->width : 1u);
+        float dh = (float)(d->height ? d->height : 1u);
+        if (ctx.use_shader) {
+            uint32_t fv = ctx.shader_input_count * 4u;
+            float tmpin[64];
+            for (uint32_t p = 0u; p < prim_count; p++) {
+                uint32_t vi = 0u;
+                if (use_indices) {
+                    if (!d3d9_fetch_index(is, p, &vi)) break;
+                } else {
+                    vi = start_vertex + p;
+                }
+                if (fv > 64u || !d3d9_frame_reserve_shader_floats(3u * fv)) break;
+                if (!d3d9_fetch_shader_vertex(&ctx, vi, tmpin)) break;
+                float *dst = &g_d3d9_frame_shader_verts[g_d3d9_frame_shader_float_count];
+                for (int k = 0; k < 3; k++)
+                    memcpy(dst + (uint32_t)k * fv, tmpin, (size_t)fv * sizeof(float));
+                g_d3d9_frame_shader_float_count += 3u * fv;
+                emitted += 3u;
+            }
+        } else {
+            for (uint32_t p = 0u; p < prim_count; p++) {
+                uint32_t vi = 0u;
+                if (use_indices) {
+                    if (!d3d9_fetch_index(is, p, &vi)) break;
+                } else {
+                    vi = start_vertex + p;
+                }
+                TmnfMetalVertex center;
+                if (!d3d9_fetch_vertex(&ctx, d, vi, &center)) break;
+                if (!d3d9_frame_reserve_vertices(12u)) break;
+                TmnfMetalVertex *dst = &g_d3d9_frame_verts[g_d3d9_frame_vert_count];
+                float w = center.pos[3];
+                if (w == 0.0f) w = 1.0f;
+                if (w < 0.0f) w = -w;
+                float dx = point_size * w / dw;
+                float dy = point_size * w / dh;
+                TmnfMetalVertex corner[4];
+                for (int k = 0; k < 4; k++) {
+                    corner[k] = center;
+                    corner[k].pos[0] = center.pos[0] + ((k & 1) ? dx : -dx);
+                    corner[k].pos[1] = center.pos[1] + ((k & 2) ? dy : -dy);
+                }
+                static const int tri[12] = { 0, 1, 2, 2, 1, 3, 0, 2, 1, 2, 3, 1 };
+                for (int k = 0; k < 12; k++) dst[k] = corner[tri[k]];
+                g_d3d9_frame_vert_count += 12u;
+                emitted += 12u;
+            }
+        }
+        if (emitted > 0u) {
+            uint32_t draw_idx = g_d3d9_frame_draw_count;
+            d3d9_append_frame_draw(&ctx, d, first, emitted, first_shader_float);
+            if (draw_idx < 64u && !g_d3d9_draw_index_logged[draw_idx]) {
+                d3d9_log_draw_index(&ctx, draw_idx, emitted);
+            }
+            g_d3d9_draw_calls_total++;
+            g_d3d9_vertices_total += emitted;
+            if (ctx.use_shader) {
+                g_d3d9_shader_draw_calls_total++;
+                g_d3d9_shader_draw_vertices_total += emitted;
+            }
+        }
+        return;
+    }
     /* 0.16.44: a race frame converts ~120k triangles (360k vertices) every
      * frame. Indexed meshes and strips/fans reuse vertices several times, so a
      * small direct-mapped cache per draw keeps the decoded/transformed result
@@ -4426,6 +4790,9 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
             uint32_t flags = com_arg(c, 0);
             if (q->qtype == 9u) {
                 if (flags & 2u) { /* D3DISSUE_BEGIN */
+                    /* New serial so a result from an earlier issue of this
+                     * query object cannot be mistaken for the new one. */
+                    q->serial = ++g_d3d9_query_serial_seq;
                     g_d3d9_dev.active_query_obj = this_ptr;
                     g_d3d9_dev.active_query_serial = q->serial;
                     g_d3d9_dev.active_query_slot = 0u;
@@ -4514,6 +4881,18 @@ static void d3d9_fill_shader_texture(TmnfMetalShaderTexture *out, uint32_t tex_o
     memset(out, 0, sizeof(*out));
     D3D9Texture *t = d3d9_tex_from_obj(tex_obj);
     if (!t) return;
+    if (t->is_cube) {
+        uint8_t *rgba = d3d9_cube_rgba_ensure(t);
+        if (rgba && t->width > 0u && t->height > 0u) {
+            out->rgba = rgba;
+            out->width = t->width;
+            out->height = t->height;
+            out->revision = t->rgba_revision;
+            out->mip_levels = 1u;
+            out->is_cube = 1u;
+        }
+        return;
+    }
     uint8_t *rgba = texture_ensure_rgba(t);
     if (rgba && t->width > 0u && t->height > 0u) {
         out->rgba = rgba;
@@ -4623,6 +5002,8 @@ static int d3d9_present_device(void) {
             }
             sp->vertex_sampler_mask = fd->shader_vs_sampler_mask & 0xFu;
             sp->fragment_sampler_mask = fd->shader_ps_sampler_mask;
+            sp->vertex_cube_mask = fd->shader_vs_cube_mask & 0xFu;
+            sp->fragment_cube_mask = fd->shader_ps_cube_mask;
             sp->fixed_pixel = fd->fixed_pixel;
             for (uint32_t k = 0u; k < 4u; k++) {
                 sp->vertex_textures[k].sampler_state = fd->vs_sampler_state[k];
@@ -4873,15 +5254,18 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             return 1;
         }
         case 25u: {                               /* CreateCubeTexture */
+            uint32_t edge = com_arg(c, 0), lvls = com_arg(c, 1);
+            uint32_t usage = com_arg(c, 2), fmt = com_arg(c, 3), pool = com_arg(c, 4);
             uint32_t out = com_arg(c, 5);
+            uint32_t obj = d3d9_create_cube_texture_resource(edge, lvls, usage, fmt, pool);
+            if (out) gw32(out, obj);
             static int cube_logs = 0;
-            if (cube_logs < 8) {
+            if (cube_logs < 12) {
                 cube_logs++;
-                log_line("D3D9 CreateCubeTexture(edge=%u levels=%u fmt=%u) -> E_NOTIMPL p=%d\n",
-                         com_arg(c, 0), com_arg(c, 2), com_arg(c, 4), g_d3d9_present_count);
+                log_line("D3D9 CreateCubeTexture(edge=%u levels=%u fmt=%u usage=0x%X) -> 0x%08X%s p=%d\n",
+                         edge, lvls, fmt, usage, obj, obj ? "" : " FAILED", g_d3d9_present_count);
             }
-            if (out) gw32(out, 0u);
-            com_ret(c, 7u, 0x80004001u);
+            com_ret(c, 7u, obj ? 0u : 0x8007000Eu);
             return 1;
         }
         case 26u: {
@@ -5692,7 +6076,7 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 g_d3d9_query[idx].refs = 1;
                 g_d3d9_query[idx].qtype = qtype;
                 g_d3d9_query[idx].serial = ++g_d3d9_query_serial_seq;
-                g_d3d9_query[idx].last_val = 1u;
+                g_d3d9_query[idx].last_val = 0u;
                 g_d3d9_query[idx].obj = D3D9_QUERY_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(g_d3d9_query[idx].obj, D3D9_TYPE_QUERY, (uint32_t)idx);
                 obj = g_d3d9_query[idx].obj;
@@ -8868,13 +9252,15 @@ int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
                        gr32(caps + 64u) == 0x03030700u &&
                        gr32(caps + 108u) == 16u &&
                        (gr32(caps + 60u) & 0x4000u) != 0u &&
-                       (gr32(caps + 60u) & 0x800u) == 0u &&
+                       (gr32(caps + 60u) & 0x800u) != 0u &&
+                       (gr32(caps + 60u) & 0x10000u) != 0u &&
                        gr32(caps + 136u) == 0xFFu &&
                        (gr32(caps + 36u) & 0x06000000u) == 0x06000000u &&
                        gr32(caps + 144u) == 0xBFFFu &&
-                       gr32(caps + 148u) == 4u && gr32(caps + 152u) == 4u &&
+                       gr32(caps + 148u) == 8u && gr32(caps + 152u) == 8u &&
                        gr32(caps + 196u) == 0xFFFE0200u &&
-                       gr32(caps + 204u) == 0xFFFF0200u) ? 1 : 0;
+                       gr32(caps + 204u) == 0xFFFF0200u &&
+                       gr32(caps + 264u) == 0x1Fu) ? 1 : 0;
 
             stage = "CheckDeviceFormat";
             memset(a, 0, sizeof(a));

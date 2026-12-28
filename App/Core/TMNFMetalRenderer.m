@@ -337,6 +337,7 @@ static id<MTLFunction> g_scene_ps = nil;
 static MTLVertexDescriptor *g_scene_vd = nil;
 static id<MTLFunction> g_shader_fixed_ps = nil;
 static id<MTLTexture> g_scene_white = nil;
+static id<MTLTexture> g_scene_white_cube = nil;
 static int g_scene_ready = 0;
 
 /* 0.16.44: per-frame Metal overhead was dominated by Objective-C allocations
@@ -349,7 +350,7 @@ static int g_scene_ready = 0;
 #define SCENE_TEXTURE_CACHE_WAYS 4u
 typedef struct {
     const uint8_t *rgba;
-    uint32_t width, height, revision, levels;
+    uint32_t width, height, revision, levels, is_cube;
     uint32_t last_use;
     void *texture;
 } SceneTextureCacheEntry;
@@ -653,6 +654,22 @@ static int scene_init(char *log, size_t cap) {
     if (!g_scene_white) { scene_log(log, cap, "Metal scene FAIL: white texture"); return 0; }
     uint8_t white[4] = { 255, 255, 255, 255 };
     [g_scene_white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:white bytesPerRow:4];
+    MTLTextureDescriptor *wcd = [[MTLTextureDescriptor alloc] init];
+    wcd.textureType = MTLTextureTypeCube;
+    wcd.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    wcd.width = 1; wcd.height = 1; wcd.mipmapLevelCount = 1;
+    wcd.usage = MTLTextureUsageShaderRead;
+    wcd.storageMode = MTLStorageModeShared;
+    g_scene_white_cube = [g_scene_device newTextureWithDescriptor:wcd];
+    if (!g_scene_white_cube) { scene_log(log, cap, "Metal scene FAIL: white cube texture"); return 0; }
+    for (uint32_t f = 0u; f < 6u; f++) {
+        [g_scene_white_cube replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                              mipmapLevel:0
+                                    slice:f
+                                withBytes:white
+                              bytesPerRow:4u
+                            bytesPerImage:4u];
+    }
     NSString *fixedFragSrc =
         @"#include <metal_stdlib>\n"
         "using namespace metal;\n"
@@ -663,7 +680,7 @@ static int scene_init(char *log, size_t cap) {
         "};\n"
         "struct TmnfFixedStage {\n"
         "  uint hasTex; uint colorOp; uint colorArg1; uint colorArg2;\n"
-        "  uint alphaOp; uint alphaArg1; uint alphaArg2; uint tci; uint projected;\n"
+        "  uint alphaOp; uint alphaArg1; uint alphaArg2; uint tci; uint projected; uint isCube;\n"
         "};\n"
         "struct TmnfFixedPixel {\n"
         "  float4 textureFactor; float alphaRef; uint stageCount; uint alphaTest; uint alphaFunc;\n"
@@ -721,6 +738,10 @@ static int scene_init(char *log, size_t cap) {
         "  texture2d<float> t1 [[texture(1)]], sampler s1 [[sampler(1)]],\n"
         "  texture2d<float> t2 [[texture(2)]], sampler s2 [[sampler(2)]],\n"
         "  texture2d<float> t3 [[texture(3)]], sampler s3 [[sampler(3)]],\n"
+        "  texturecube<float> c0 [[texture(4)]],\n"
+        "  texturecube<float> c1 [[texture(5)]],\n"
+        "  texturecube<float> c2 [[texture(6)]],\n"
+        "  texturecube<float> c3 [[texture(7)]],\n"
         "  constant TmnfFixedPixel &u [[buffer(0)]]) {\n"
         "  float4 cur = in.color;\n"
         "  uint count = u.stageCount;\n"
@@ -738,12 +759,21 @@ static int scene_init(char *log, size_t cap) {
         "      else if (st.tci == 5u) tc = in.uv5;\n"
         "      else if (st.tci == 6u) tc = in.uv6;\n"
         "      else if (st.tci == 7u) tc = in.uv7;\n"
-        "      float2 uv = tc.xy;\n"
-        "      if (st.projected != 0u) uv = tc.xy / (tc.w == 0.0 ? 1.0 : tc.w);\n"
-        "      if (i == 0u) tex = t0.sample(s0, uv);\n"
-        "      else if (i == 1u) tex = t1.sample(s1, uv);\n"
-        "      else if (i == 2u) tex = t2.sample(s2, uv);\n"
-        "      else tex = t3.sample(s3, uv);\n"
+        "      if (st.isCube != 0u) {\n"
+        "        float3 dir = tc.xyz;\n"
+        "        if (st.projected != 0u) dir = tc.xyz / (tc.w == 0.0 ? 1.0 : tc.w);\n"
+        "        if (i == 0u) tex = c0.sample(s0, dir);\n"
+        "        else if (i == 1u) tex = c1.sample(s1, dir);\n"
+        "        else if (i == 2u) tex = c2.sample(s2, dir);\n"
+        "        else tex = c3.sample(s3, dir);\n"
+        "      } else {\n"
+        "        float2 uv = tc.xy;\n"
+        "        if (st.projected != 0u) uv = tc.xy / (tc.w == 0.0 ? 1.0 : tc.w);\n"
+        "        if (i == 0u) tex = t0.sample(s0, uv);\n"
+        "        else if (i == 1u) tex = t1.sample(s1, uv);\n"
+        "        else if (i == 2u) tex = t2.sample(s2, uv);\n"
+        "        else tex = t3.sample(s3, uv);\n"
+        "      }\n"
         "    }\n"
         "    float4 c1 = ffp_arg(st.colorArg1, in.color, in.color1, cur, tex, u.textureFactor, st.hasTex);\n"
         "    float4 c2 = ffp_arg(st.colorArg2, in.color, in.color1, cur, tex, u.textureFactor, st.hasTex);\n"
@@ -916,6 +946,7 @@ static MTLSamplerAddressMode scene_address_mode(uint32_t m) {
 
 static uint32_t scene_texture_level_count(const TmnfMetalShaderTexture *st) {
     if (!st || !st->rgba || st->width == 0u || st->height == 0u) return 0u;
+    if (st->is_cube) return st->width == st->height ? 1u : 0u;
     if (st->mip_levels <= 1u) return 1u;
     uint32_t mip = TMNF_SAMPLER_MIP(st->sampler_state);
     uint32_t maxdim = st->width > st->height ? st->width : st->height;
@@ -944,10 +975,13 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
         levels = 1u;
         total = (uint64_t)st->width * (uint64_t)st->height * 4u;
     }
+    if (st->is_cube) total *= 6u;
     if (total > 0u) {
+        uint32_t cube_flag = st->is_cube ? 1u : 0u;
         uint64_t hash = ((uint64_t)(uintptr_t)st->rgba >> 4) ^
                         ((uint64_t)st->revision * 2654435761ULL) ^
-                        ((uint64_t)st->width << 17) ^ ((uint64_t)st->height << 3) ^ levels;
+                        ((uint64_t)st->width << 17) ^ ((uint64_t)st->height << 3) ^ levels ^
+                        ((uint64_t)cube_flag << 29);
         uint32_t set = (uint32_t)(hash & (SCENE_TEXTURE_CACHE_SETS - 1u));
         uint32_t use_clock = ++g_scene_texture_cache_clock;
         SceneTextureCacheEntry *ce = NULL;
@@ -956,7 +990,7 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
             SceneTextureCacheEntry *cand = &g_scene_texture_cache[set][way];
             if (cand->texture && cand->rgba == st->rgba && cand->width == st->width &&
                 cand->height == st->height && cand->revision == st->revision &&
-                cand->levels == levels) {
+                cand->levels == levels && cand->is_cube == cube_flag) {
                 cand->last_use = use_clock;
                 return (__bridge id<MTLTexture>)cand->texture;
             }
@@ -964,6 +998,38 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
             if (cand->texture && (!oldest || cand->last_use < oldest->last_use)) oldest = cand;
         }
         if (!ce) ce = oldest ? oldest : &g_scene_texture_cache[set][0];
+        if (st->is_cube) {
+            if (st->width != st->height) return nil;
+            MTLTextureDescriptor *cd = [[MTLTextureDescriptor alloc] init];
+            cd.textureType = MTLTextureTypeCube;
+            cd.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            cd.width = st->width;
+            cd.height = st->height;
+            cd.mipmapLevelCount = 1;
+            cd.usage = MTLTextureUsageShaderRead;
+            cd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> ct = [g_scene_device newTextureWithDescriptor:cd];
+            if (!ct) return nil;
+            size_t face_bytes = (size_t)st->width * (size_t)st->height * 4u;
+            for (uint32_t f = 0u; f < 6u; f++) {
+                [ct replaceRegion:MTLRegionMake2D(0, 0, st->width, st->height)
+                      mipmapLevel:0
+                            slice:f
+                        withBytes:st->rgba + (size_t)f * face_bytes
+                      bytesPerRow:st->width * 4u
+                    bytesPerImage:face_bytes];
+            }
+            if (ce->texture) scene_release_cached_object(ce->texture);
+            ce->rgba = st->rgba;
+            ce->width = st->width;
+            ce->height = st->height;
+            ce->revision = st->revision;
+            ce->levels = levels;
+            ce->is_cube = 1u;
+            ce->last_use = use_clock;
+            ce->texture = (__bridge_retained void *)ct;
+            return ct;
+        }
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                        width:st->width
                                                                                       height:st->height
@@ -1025,6 +1091,7 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
         ce->height = st->height;
         ce->revision = st->revision;
         ce->levels = levels;
+        ce->is_cube = 0u;
         ce->last_use = use_clock;
         ce->texture = (__bridge_retained void *)t;
         return t;
@@ -1326,19 +1393,24 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
 static void scene_bind_fixed_pixel(id<MTLRenderCommandEncoder> enc,
                                    const TmnfMetalFixedPixel *fp,
                                    const TmnfMetalShaderTexture *textures) {
-    uint32_t limit = fp->stage_count;
-    if (limit > TMNF_FIXED_MAX_STAGES) limit = TMNF_FIXED_MAX_STAGES;
-    for (uint32_t i = 0u; i < limit; i++) {
-        /* 0.16.44: only stages that actually sample a texture need a bound
-         * texture and sampler; the fragment shader returns 1.0 for the
-         * texture argument of a stage with hasTex == 0 without sampling. */
-        if (!fp->stages[i].has_texture) continue;
-        id<MTLTexture> tex = scene_shader_texture(&textures[i]);
-        if (!tex) tex = g_scene_white;
-        [enc setFragmentTexture:tex atIndex:i];
-        uint32_t state = textures[i].sampler_state;
+    for (uint32_t i = 0u; i < TMNF_FIXED_MAX_STAGES; i++) {
+        id<MTLTexture> tex2d = g_scene_white;
+        id<MTLTexture> texcube = g_scene_white_cube;
+        uint32_t state = 0u;
+        int has_mips = 0;
+        if (i < fp->stage_count && fp->stages[i].has_texture) {
+            id<MTLTexture> tex = scene_shader_texture(&textures[i]);
+            if (tex && textures[i].is_cube) {
+                texcube = tex;
+            } else if (tex) {
+                tex2d = tex;
+                has_mips = scene_texture_level_count(&textures[i]) > 1u ? 1 : 0;
+            }
+            state = textures[i].sampler_state;
+        }
         if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);
-        int has_mips = scene_texture_level_count(&textures[i]) > 1u ? 1 : 0;
+        [enc setFragmentTexture:tex2d atIndex:i];
+        [enc setFragmentTexture:texcube atIndex:4u + i];
         id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips);
         if (samp) [enc setFragmentSamplerState:samp atIndex:i];
     }
@@ -1369,8 +1441,15 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
     }
     for (uint32_t i = 0u; i < 4u; i++) {
         if (!(sp->vertex_sampler_mask & (1u << i))) continue;
-        id<MTLTexture> tex = scene_shader_texture(&sp->vertex_textures[i]);
-        if (!tex) tex = g_scene_white;
+        int cube_slot = (sp->vertex_cube_mask & (1u << i)) != 0u;
+        id<MTLTexture> tex = nil;
+        if (cube_slot) {
+            if (sp->vertex_textures[i].is_cube) tex = scene_shader_texture(&sp->vertex_textures[i]);
+            if (!tex) tex = g_scene_white_cube;
+        } else {
+            tex = scene_shader_texture(&sp->vertex_textures[i]);
+            if (!tex) tex = g_scene_white;
+        }
         uint32_t state = sp->vertex_textures[i].sampler_state;
         if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);
         int has_mips = scene_texture_level_count(&sp->vertex_textures[i]) > 1u ? 1 : 0;
@@ -1385,8 +1464,15 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
     } else {
         for (uint32_t i = 0u; i < 16u; i++) {
             if (!(sp->fragment_sampler_mask & (1u << i))) continue;
-            id<MTLTexture> tex = scene_shader_texture(&sp->fragment_textures[i]);
-            if (!tex) tex = g_scene_white;
+            int cube_slot = (sp->fragment_cube_mask & (1u << i)) != 0u;
+            id<MTLTexture> tex = nil;
+            if (cube_slot) {
+                if (sp->fragment_textures[i].is_cube) tex = scene_shader_texture(&sp->fragment_textures[i]);
+                if (!tex) tex = g_scene_white_cube;
+            } else {
+                tex = scene_shader_texture(&sp->fragment_textures[i]);
+                if (!tex) tex = g_scene_white;
+            }
             [enc setFragmentTexture:tex atIndex:i];
             uint32_t state = sp->fragment_textures[i].sampler_state;
             if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);

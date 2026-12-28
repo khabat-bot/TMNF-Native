@@ -14,7 +14,7 @@ import UIKit
 /// mode and texture/shader quality (the same approach as the browser port).
 enum GameDisplayMode {
     static let signatureKey = "tmnf.graphics.signature"
-    static let signatureSuffix = "pc2:v1"
+    static let signatureSuffix = "pc2:v2"
 
     struct Size: Equatable {
         var width: UInt32
@@ -31,16 +31,18 @@ enum GameDisplayMode {
     }
 
     /// Landscape game resolution for a device screen. Keeps the screen's
-    /// aspect ratio so the game fills the display without bars; caps the long
-    /// side so the emulated guest and GPU fill cost stay bounded. Falls back
-    /// to 800x600 when the bounds are unusable (for example in a synthetic
-    /// test run with no screen).
+    /// aspect ratio up to 16:9 (wider phone screens letterbox the sides
+    /// instead of spreading the game's menus and 3D view much wider than
+    /// 16:9), caps the long side so the emulated guest and GPU fill cost
+    /// stay bounded, and uses even dimensions as Direct3D 9 requires. Falls
+    /// back to 800x600 when the bounds are unusable (for example in a
+    /// synthetic test run with no screen).
     static func idealSize(nativeBounds: CGSize, isPad: Bool) -> Size {
         let longSide = max(nativeBounds.width, nativeBounds.height)
         let shortSide = min(nativeBounds.width, nativeBounds.height)
         guard longSide >= 640, shortSide >= 360 else { return Size(width: 800, height: 600) }
         let maxLong: CGFloat = isPad ? 1600 : 1280
-        let aspect = longSide / shortSide
+        let aspect = min(longSide / shortSide, 16.0 / 9.0)
         var width = min(maxLong, longSide)
         var height = width / aspect
         if height < 480 {

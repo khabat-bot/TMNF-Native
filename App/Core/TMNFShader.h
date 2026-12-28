@@ -15,6 +15,7 @@ typedef struct TmnfShaderInfo {
     int version_minor;
     uint32_t used_input_mask;    /* vertex v0..v15 inputs used/declared */
     uint32_t used_sampler_mask;  /* s0..s15 sampled */
+    uint32_t cube_sampler_mask;  /* s0..s15 declared as cube samplers */
     uint8_t dcl_usage[16];
     uint8_t dcl_usage_index[16];
     uint8_t dcl_valid[16];

@@ -27,6 +27,8 @@ typedef struct TmnfMetalShaderTexture {
     uint32_t revision;
     /* Number of texture levels D3D9 created; >1 enables generated mipmaps. */
     uint32_t mip_levels;
+    /* 0.16.58: cube map (rgba holds 6 faces, face-major edge*edge*4). */
+    uint32_t is_cube;
 } TmnfMetalShaderTexture;
 
 /* 0.16.8: fixed-function pixel stage texture stage state (one stage). The
@@ -44,6 +46,7 @@ typedef struct TmnfMetalFixedStage {
     uint32_t alpha_arg2;
     uint32_t tci;
     uint32_t projected;
+    uint32_t is_cube;
 } TmnfMetalFixedStage;
 
 typedef struct TmnfMetalFixedPixel {
@@ -70,6 +73,8 @@ typedef struct TmnfMetalShaderPipeline {
     uint32_t ps_constant_count;
     uint32_t vertex_sampler_mask;
     uint32_t fragment_sampler_mask;
+    uint32_t vertex_cube_mask;
+    uint32_t fragment_cube_mask;
     TmnfMetalShaderTexture vertex_textures[4];
     TmnfMetalShaderTexture fragment_textures[16];
     TmnfMetalFixedPixel fixed_pixel;
