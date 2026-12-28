@@ -660,11 +660,11 @@ static D3D9DeviceState g_d3d9_dev;
 
 uint32_t tmnf_d3d9_client_width(void) {
     D3D9DeviceState *d = &g_d3d9_dev;
-    return (d->active && d->width > 0u) ? d->width : g_d3d9_display_w;
+    return (d->backbuffer_obj != 0u && d->width > 0u) ? d->width : g_d3d9_display_w;
 }
 uint32_t tmnf_d3d9_client_height(void) {
     D3D9DeviceState *d = &g_d3d9_dev;
-    return (d->active && d->height > 0u) ? d->height : g_d3d9_display_h;
+    return (d->backbuffer_obj != 0u && d->height > 0u) ? d->height : g_d3d9_display_h;
 }
 
 static TmnfMetalVertex *g_d3d9_frame_verts = NULL;
@@ -8572,8 +8572,19 @@ int tmnf_d3d9_multistage_self_test(char *log, size_t log_cap) {
 
     stage = "Draw";
     d3d9_draw_up_colour(dev, vbuf, 16u, 0xFFFFFFFFu);
-    stage_count_ok = (g_d3d9_frame_draw_count > 0u &&
-                      g_d3d9_frame_draws[0].fixed_pixel.stage_count == 3u) ? 1 : 0;
+    {
+        /* 0.16.59: the draw helper issues a Clear first, which is now stored as
+         * a target-aware clear marker in the frame list, so look for the draw
+         * itself rather than frame_draws[0]. */
+        uint32_t stage_count_seen = 0u;
+        int have_draw = 0;
+        for (uint32_t i = 0u; i < g_d3d9_frame_draw_count; i++) {
+            if (g_d3d9_frame_draws[i].is_clear) continue;
+            stage_count_seen = g_d3d9_frame_draws[i].fixed_pixel.stage_count;
+            have_draw = 1;
+        }
+        stage_count_ok = (have_draw && stage_count_seen == 3u) ? 1 : 0;
+    }
     if (!d3d9_present_capture_center(dev, p_center)) goto done;
     pixel_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 64, 64, 64, 255) ? 1 : 0;
     pass = (setup_ok && caps_ok && stage_count_ok && pixel_ok) ? 1 : 0;

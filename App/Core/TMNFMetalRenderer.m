@@ -1803,17 +1803,40 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         if (dc->is_clear) {
             if (dc->clear_flags == 0u) continue;
             if (enc) { [enc endEncoding]; enc = nil; }
+            int seen = 0;
+            for (uint32_t s = 0u; s < seen_count; s++)
+                if (seen_objs[s] == want_target) { seen = 1; break; }
             uint32_t cc = dc->clear_color;
             MTLClearColor ccol = MTLClearColorMake(
                 (double)((cc >> 16) & 0xFFu) / 255.0,
                 (double)((cc >> 8) & 0xFFu) / 255.0,
                 (double)(cc & 0xFFu) / 255.0,
                 (double)((cc >> 24) & 0xFFu) / 255.0);
+            BOOL clear_color = (dc->clear_flags & 1u) != 0u;
+            BOOL clear_depth = (dc->clear_flags & 2u) != 0u;
+            BOOL clear_stencil = (dc->clear_flags & 4u) != 0u;
+            /* The first pass on a target this frame always initializes the
+             * depth (and stencil) buffer, and the backbuffer colour too: a
+             * colour-only D3D9 Clear would otherwise depth-test against an
+             * uninitialized or stale depth texture. */
+            if (!seen) {
+                if (!clear_color) {
+                    clear_color = YES;
+                    if (want_target == 0u) {
+                        ccol = MTLClearColorMake(scene->clear_color[0], scene->clear_color[1],
+                                                 scene->clear_color[2], scene->clear_color[3]);
+                    } else {
+                        ccol = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+                    }
+                }
+                clear_depth = YES;
+                clear_stencil = YES;
+            }
             MTLRenderPassDescriptor *rp2 = scene_pass_descriptor(
                 want_color, want_depth,
-                (dc->clear_flags & 1u) != 0u, ccol,
-                (dc->clear_flags & 2u) != 0u, (double)dc->clear_z,
-                (dc->clear_flags & 4u) != 0u, dc->clear_stencil & 0xFFu,
+                clear_color, ccol,
+                clear_depth, clear_depth && !(dc->clear_flags & 2u) ? 1.0 : (double)dc->clear_z,
+                clear_stencil, (dc->clear_flags & 4u) ? (dc->clear_stencil & 0xFFu) : 0u,
                 vis_buf);
             enc = [cmd renderCommandEncoderWithDescriptor:rp2];
             if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: clear pass encoder"); return 0; }
@@ -1822,8 +1845,6 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
             cur_target = want_target;
             have_target = 1;
             cur_occ = 0u;
-            int seen = 0;
-            for (uint32_t s = 0u; s < seen_count; s++) if (seen_objs[s] == want_target) { seen = 1; break; }
             if (!seen && seen_count < 16u) seen_objs[seen_count++] = want_target;
             continue;
         }
@@ -1837,19 +1858,21 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         if (!have_target || cur_target != want_target ||
             cur_color != want_color || cur_depth != want_depth) {
             if (enc) { [enc endEncoding]; enc = nil; }
-            BOOL first_backbuffer = NO;
-            if (want_target == 0u) {
-                first_backbuffer = YES;
-                for (uint32_t s = 0u; s < seen_count; s++)
-                    if (seen_objs[s] == 0u) { first_backbuffer = NO; break; }
-            }
-            MTLClearColor bcol = MTLClearColorMake(scene->clear_color[0], scene->clear_color[1],
-                                                   scene->clear_color[2], scene->clear_color[3]);
+            int seen = 0;
+            for (uint32_t s = 0u; s < seen_count; s++)
+                if (seen_objs[s] == want_target) { seen = 1; break; }
+            BOOL first_open = seen ? NO : YES;
+            MTLClearColor bcol;
+            if (want_target == 0u)
+                bcol = MTLClearColorMake(scene->clear_color[0], scene->clear_color[1],
+                                         scene->clear_color[2], scene->clear_color[3]);
+            else
+                bcol = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             MTLRenderPassDescriptor *rn = scene_pass_descriptor(
                 want_color, want_depth,
-                first_backbuffer, bcol,
-                first_backbuffer, 1.0,
-                first_backbuffer, 0u,
+                first_open, bcol,
+                first_open, 1.0,
+                first_open, 0u,
                 vis_buf);
             enc = [cmd renderCommandEncoderWithDescriptor:rn];
             if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: encoder"); return 0; }
@@ -1858,9 +1881,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
             cur_target = want_target;
             have_target = 1;
             cur_occ = 0u;
-            int seen = 0;
-            for (uint32_t s = 0u; s < seen_count; s++) if (seen_objs[s] == want_target) { seen = 1; break; }
-            if (!seen && seen_count < 16u) seen_objs[seen_count++] = want_target;
+            if (first_open && seen_count < 16u) seen_objs[seen_count++] = want_target;
         }
         if (occ_count > 0u && vis_buf && i < ts->vis_draws) {
             uint32_t want_occ = ts->vis_draw_query[i];
