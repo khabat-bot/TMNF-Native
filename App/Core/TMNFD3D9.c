@@ -995,6 +995,75 @@ static int d3d9_shader_ensure_msl(D3D9Shader *s, int is_pixel) {
     return 1;
 }
 
+/* 0.16.59: HLSL shaders carry their uniform defaults as def instructions. The
+ * translated Metal shader reads the runtime constant file instead of folding
+ * those defaults (so the game's Set*ShaderConstant calls take effect), so seed
+ * each still-zero constant register with the def value when the shader is
+ * created; otherwise a uniform the game never sets would read as zero. */
+static int d3d9_sm1_param_count(int op, int major, int minor) {
+    switch (op) {
+        case 0: return 0;
+        case 31: return 2;
+        case 81: case 48: return 5;
+        case 47: return 2;
+        case 1: case 6: case 7: case 14: case 15: case 16: case 19: case 35:
+        case 36: case 46: case 78: case 79:
+            return 2;
+        case 2: case 3: case 5: case 8: case 9: case 10: case 11: case 12:
+        case 13: case 17: case 20: case 21: case 22: case 23: case 24:
+        case 32: case 33:
+            return 3;
+        case 4: case 18: case 80: case 88: case 90: return 4;
+        case 65: return 1;
+        case 66: return major >= 2 ? 3 : (minor >= 4 ? 2 : 1);
+        case 63: return 2;
+        case 41: case 45: return 2;
+        case 40: case 27: case 38: return 1;
+        case 44: case 42: case 43: case 29: case 39: return 0;
+        default: return 0;
+    }
+}
+
+static void d3d9_apply_shader_def_defaults(const uint32_t *tokens, uint32_t count,
+                                           float *consts, uint32_t max_regs,
+                                           uint32_t *serial) {
+    if (!tokens || count < 2u || !consts) return;
+    uint32_t ver = tokens[0];
+    int major = (int)((ver >> 8) & 0xFFu);
+    int minor = (int)(ver & 0xFFu);
+    uint32_t p = 1u;
+    while (p < count) {
+        uint32_t inst = tokens[p++];
+        if (inst == 0x0000FFFFu) break;
+        if ((inst & 0xFFFFu) == 0xFFFEu) {
+            p += (inst >> 16) & 0x7FFFu;
+            continue;
+        }
+        int op = (int)(inst & 0xFFFFu);
+        int pc = (int)((inst >> 24) & 0xFu);
+        if (major < 2 && pc == 0) pc = d3d9_sm1_param_count(op, major, minor);
+        if (p + (uint32_t)pc > count) break;
+        if (op == 81 && pc >= 5) {
+            int rn = (int)(tokens[p] & 0x7FFu);
+            if (rn >= 0 && (uint32_t)rn < max_regs) {
+                int all_zero = 1;
+                for (int k = 0; k < 4; k++) {
+                    if (consts[rn * 4 + k] != 0.0f) { all_zero = 0; break; }
+                }
+                if (all_zero) {
+                    for (int k = 0; k < 4; k++) {
+                        float f = 0.0f;
+                        memcpy(&f, &tokens[p + 1u + (uint32_t)k], 4u);
+                        consts[rn * 4 + k] = f;
+                    }
+                    if (serial) (*serial)++;
+                }
+            }
+        }
+        p += (uint32_t)pc;
+    }
+}
+
 static uint32_t d3d9_guest_alloc(uint32_t size) {
     uint32_t ptr = tmnf_win32_heap_alloc(size, 1);
     if (ptr && guest_ok(ptr, size)) return ptr;
@@ -6318,6 +6387,13 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 s->tokens_ptr = d3d9_guest_alloc(bytes);
                 if (s->tokens_ptr && guest_ok(tokptr, bytes) && guest_ok(s->tokens_ptr, bytes)) {
                     memcpy(guest_base() + s->tokens_ptr, guest_base() + tokptr, bytes);
+                    const uint32_t *toks = (const uint32_t *)(guest_base() + s->tokens_ptr);
+                    if (is_vs)
+                        d3d9_apply_shader_def_defaults(toks, count, d->vs_const_f, 256u,
+                                                       &d->vs_const_serial);
+                    else
+                        d3d9_apply_shader_def_defaults(toks, count, d->ps_const_f, 224u,
+                                                       &d->ps_const_serial);
                 }
                 s->obj = (is_vs ? D3D9_VS_BASE : D3D9_PS_BASE) + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(s->obj, is_vs ? D3D9_TYPE_VS : D3D9_TYPE_PS, (uint32_t)idx);
