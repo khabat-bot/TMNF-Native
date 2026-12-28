@@ -138,6 +138,9 @@ final class GameScreenModel: ObservableObject {
     @Published var logLines: [String] = []
     @Published var showLog = false
     @Published private(set) var startupLine: String?
+    /// Set when a resolution change needs the running game restarted once it
+    /// has stopped; the new start reads the new display mode.
+    private var restartAfterStop = false
 
     /// JIT on/off, persisted; applied when the game starts (diagnostics toggle).
     @Published var jitEnabled: Bool = {
@@ -374,6 +377,15 @@ final class GameScreenModel: ObservableObject {
         session.stop()
     }
 
+    /// Restarts a running game after the Resolution setting changed so the
+    /// new display mode is used. Does nothing when the game is not running.
+    func restartForDisplayModeChange() {
+        guard isGameActive else { return }
+        restartAfterStop = true
+        appendLog("[game] resolution changed; restarting")
+        session.stop(reason: "display change")
+    }
+
     /// Applies a `GameSession` state on the main actor: updates the phase,
     /// the running flag and the log panel.
     private func apply(state: GameSessionState) {
@@ -397,6 +409,10 @@ final class GameScreenModel: ObservableObject {
             stateBox.setRunning(false)
             inputBridge.releaseAll()
             appendLog("[game] game stopped (\(reason))")
+            if restartAfterStop {
+                restartAfterStop = false
+                requestStart()
+            }
         }
     }
 }

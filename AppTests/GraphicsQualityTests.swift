@@ -51,31 +51,49 @@ final class GraphicsQualityTests: XCTestCase {
         XCTAssertTrue(log.contains("right=(0,0,0,255)"), log)
     }
 
-    func testIdealDisplayModeCapsAspectTo16by9AndLongSide() {
-        // iPhone 15 Pro Max (portrait native bounds 1290x2796): landscape,
-        // wider than 16:9 so it is capped to 16:9 at 1280x720 with even
-        // dimensions instead of stretching the menus across the phone.
-        let phone = GameDisplayMode.idealSize(nativeBounds: CGSize(width: 1290, height: 2796), isPad: false)
-        XCTAssertEqual(phone.width, 1280)
-        XCTAssertEqual(phone.height, 720)
+    func testNativeDisplayModeAndResolutionOptions() {
+        // iPhone 15 Pro Max (portrait native bounds 1290x2796): landscape
+        // native resolution with even dimensions, no forced 16:9 crop.
+        let phone = GameDisplayMode.nativeSize(nativeBounds: CGSize(width: 1290, height: 2796))
+        XCTAssertEqual(phone.width, 2796)
+        XCTAssertEqual(phone.height, 1290)
         XCTAssertEqual(Int(phone.width) % 2, 0)
         XCTAssertEqual(Int(phone.height) % 2, 0)
-        let phoneAspect = Double(phone.width) / Double(phone.height)
-        XCTAssertEqual(phoneAspect, 16.0 / 9.0, accuracy: 0.01)
 
-        // iPad Pro 12.9 (2048x2732): capped at 1600 long side, 4:3 kept.
-        let pad = GameDisplayMode.idealSize(nativeBounds: CGSize(width: 2048, height: 2732), isPad: true)
-        XCTAssertEqual(pad.width, 1600)
+        // iPad Pro 12.9 (2048x2732): keeps the 4:3 native landscape size.
+        let pad = GameDisplayMode.nativeSize(nativeBounds: CGSize(width: 2048, height: 2732), isPad: true)
+        XCTAssertEqual(pad.width, 2732)
+        XCTAssertEqual(pad.height, 2048)
         XCTAssertEqual(Int(pad.width) % 2, 0)
         XCTAssertEqual(Int(pad.height) % 2, 0)
-        let padAspect = Double(pad.width) / Double(pad.height)
-        let padScreenAspect = 2732.0 / 2048.0
-        XCTAssertEqual(padAspect, padScreenAspect, accuracy: 0.02)
 
         // No usable screen (synthetic test): keep the old 800x600 default.
-        let fallback = GameDisplayMode.idealSize(nativeBounds: .zero, isPad: false)
+        let fallback = GameDisplayMode.nativeSize(nativeBounds: .zero)
         XCTAssertEqual(fallback.width, 800)
         XCTAssertEqual(fallback.height, 600)
+
+        // Fixed options resolve to their exact even dimensions.
+        XCTAssertEqual(GameResolutionOption.res1280x720.size(native: phone),
+                       .init(width: 1280, height: 720))
+        XCTAssertEqual(GameResolutionOption.res800x600.size(native: phone),
+                       .init(width: 800, height: 600))
+        XCTAssertEqual(GameResolutionOption.native.size(native: phone), phone)
+
+        // Storage defaults to Native and round-trips every option.
+        let suite = "com.khabat.tmnf.graphics.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = GameResolutionStore(defaults: defaults)
+        XCTAssertEqual(store.load(), .native)
+        XCTAssertEqual(GameDisplayMode.selectedSize(defaults: defaults, native: phone), phone)
+        for option in GameResolutionOption.allCases {
+            store.save(option)
+            XCTAssertEqual(store.load(), option)
+            XCTAssertEqual(GameDisplayMode.selectedSize(defaults: defaults, native: phone),
+                           option.size(native: phone))
+        }
+        defaults.set("not-a-resolution", forKey: GameResolutionStore.storageKey)
+        XCTAssertEqual(store.load(), .native)
     }
 
     func testGraphicsSignatureChangeInvalidatesSystemConfig() throws {

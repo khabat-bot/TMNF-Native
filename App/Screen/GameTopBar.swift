@@ -15,9 +15,11 @@ struct GameTopBar: View {
     @StateObject private var steamModel = SteamSignInModel()
     @StateObject private var filesModel = GameFilesModel()
     @StateObject private var fpsModel = FpsCapSettingsModel()
+    @StateObject private var resolutionModel = ResolutionSettingsModel()
     @State private var showSteamSheet = false
     @State private var showFilesSheet = false
     @State private var showFpsSheet = false
+    @State private var showResolutionSheet = false
     @State private var showDiagnostics = false
 
     var body: some View {
@@ -46,6 +48,11 @@ struct GameTopBar: View {
         }
         .sheet(isPresented: $showFpsSheet) {
             FpsCapSheet(model: fpsModel)
+        }
+        .sheet(isPresented: $showResolutionSheet) {
+            ResolutionSheet(model: resolutionModel, onResolutionChange: {
+                model.restartForDisplayModeChange()
+            })
         }
         .sheet(isPresented: $showDiagnostics) {
             GameDiagnosticsSheet(model: model, chrome: chrome)
@@ -141,6 +148,12 @@ struct GameTopBar: View {
                 showFpsSheet = true
             } label: {
                 Label("Frame rate", systemImage: "speedometer")
+            }
+            Button {
+                resolutionModel.reload()
+                showResolutionSheet = true
+            } label: {
+                Label("Resolution", systemImage: "rectangle.on.rectangle")
             }
             Button {
                 filesModel.refreshStatusInBackground()

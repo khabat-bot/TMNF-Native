@@ -2,21 +2,21 @@ import CoreGraphics
 import Foundation
 import UIKit
 
-/// 0.16.57: the display mode the emulated Direct3D device advertises.
+/// 0.16.58: the display mode the emulated Direct3D device advertises.
 ///
 /// The game used to boot at a fixed 800x600 4:3 mode and with an all-zero
 /// adapter identifier, which made TmForever.exe pick its lowest quality tier
-/// and low-resolution textures. We now report a landscape mode matching the
-/// device screen (capped at 1280 px on phones and 1600 px on iPads, even
-/// dimensions as Direct3D 9 requires) plus a PC2 High GPU in the emulator,
-/// and delete the game's generated Default.SystemConfig.Gbx when that
-/// signature changes so the game regenerates its config for the new display
-/// mode and texture/shader quality (the same approach as the browser port).
+/// and low-resolution textures. We now report a landscape mode chosen in the
+/// app's Resolution menu (native by default, or a common fixed size) with even
+/// dimensions as Direct3D 9 requires, plus a PC2 High GPU in the emulator, and
+/// delete the game's generated Default.SystemConfig.Gbx when that signature
+/// changes so the game regenerates its config for the new display mode and
+/// texture/shader quality (the same approach as the browser port).
 enum GameDisplayMode {
     static let signatureKey = "tmnf.graphics.signature"
     static let signatureSuffix = "pc2:v2"
 
-    struct Size: Equatable {
+    struct Size: Equatable, Hashable {
         var width: UInt32
         var height: UInt32
     }
@@ -30,30 +30,33 @@ enum GameDisplayMode {
         return DispatchQueue.main.sync(execute: work)
     }
 
-    /// Landscape game resolution for a device screen. Keeps the screen's
-    /// aspect ratio up to 16:9 (wider phone screens letterbox the sides
-    /// instead of spreading the game's menus and 3D view much wider than
-    /// 16:9), caps the long side so the emulated guest and GPU fill cost
-    /// stay bounded, and uses even dimensions as Direct3D 9 requires. Falls
-    /// back to 800x600 when the bounds are unusable (for example in a
-    /// synthetic test run with no screen).
-    static func idealSize(nativeBounds: CGSize, isPad: Bool) -> Size {
+    /// Landscape native resolution for a device screen, with even dimensions
+    /// as Direct3D 9 requires. Falls back to 800x600 when the bounds are
+    /// unusable (for example in a synthetic test run with no screen).
+    static func nativeSize(nativeBounds: CGSize, isPad: Bool = false) -> Size {
+        _ = isPad
         let longSide = max(nativeBounds.width, nativeBounds.height)
         let shortSide = min(nativeBounds.width, nativeBounds.height)
-        guard longSide >= 640, shortSide >= 360 else { return Size(width: 800, height: 600) }
-        let maxLong: CGFloat = isPad ? 1600 : 1280
-        let aspect = min(longSide / shortSide, 16.0 / 9.0)
-        var width = min(maxLong, longSide)
-        var height = width / aspect
-        if height < 480 {
-            height = 480
-            width = height * aspect
+        guard longSide >= 320, shortSide >= 200 else { return Size(width: 800, height: 600) }
+        // Direct3D 9 display modes accepted by the emulator stop at 4096.
+        var w = UInt32(max(320, longSide.rounded(.toNearestOrAwayFromZero))) & ~1
+        var h = UInt32(max(200, shortSide.rounded(.toNearestOrAwayFromZero))) & ~1
+        if w > 4096 || h > 4096 {
+            let scale = min(4096.0 / Double(w), 4096.0 / Double(h))
+            w = UInt32((Double(w) * scale).rounded(.down)) & ~1
+            h = UInt32((Double(h) * scale).rounded(.down)) & ~1
         }
-        var w = UInt32(max(320, (width.rounded(.toNearestOrAwayFromZero)))) & ~1
-        var h = UInt32(max(200, (height.rounded(.toNearestOrAwayFromZero)))) & ~1
         if w < 320 { w = 320 }
         if h < 200 { h = 200 }
         return Size(width: w, height: h)
+    }
+
+    /// The resolution selected in the app's Resolution menu, resolved against
+    /// this device's native landscape size.
+    static func selectedSize(defaults: UserDefaults = .standard,
+                             native: Size) -> Size {
+        let option = GameResolutionStore(defaults: defaults).load()
+        return option.size(native: native)
     }
 
     /// Signature of the current graphics configuration. Changing it makes the
@@ -86,7 +89,8 @@ enum GameDisplayMode {
     @discardableResult
     static func prepare(gameRoot: URL, defaults: UserDefaults = .standard) -> Size {
         let metrics = deviceMetrics()
-        let size = idealSize(nativeBounds: metrics.bounds, isPad: metrics.isPad)
+        let native = nativeSize(nativeBounds: metrics.bounds, isPad: metrics.isPad)
+        let size = selectedSize(defaults: defaults, native: native)
         tmnf_d3d9_set_display_mode(size.width, size.height)
         let sig = signature(for: size)
         if defaults.string(forKey: signatureKey) != sig {
@@ -94,5 +98,68 @@ enum GameDisplayMode {
             defaults.set(sig, forKey: signatureKey)
         }
         return size
+    }
+}
+
+/// Resolution choices offered in the app menu. `native` uses the device
+/// screen's landscape resolution; the other cases are fixed sizes the
+/// renderer scales to fit the screen without changing aspect.
+enum GameResolutionOption: String, CaseIterable, Identifiable, Sendable {
+    case native
+    case res1920x1080 = "1920x1080"
+    case res1600x900 = "1600x900"
+    case res1366x768 = "1366x768"
+    case res1280x720 = "1280x720"
+    case res1280x800 = "1280x800"
+    case res1024x768 = "1024x768"
+    case res800x600 = "800x600"
+
+    static let defaultOption: GameResolutionOption = .native
+
+    var id: String { rawValue }
+
+    var fixedSize: GameDisplayMode.Size? {
+        switch self {
+        case .native: return nil
+        case .res1920x1080: return .init(width: 1920, height: 1080)
+        case .res1600x900: return .init(width: 1600, height: 900)
+        case .res1366x768: return .init(width: 1366, height: 768)
+        case .res1280x720: return .init(width: 1280, height: 720)
+        case .res1280x800: return .init(width: 1280, height: 800)
+        case .res1024x768: return .init(width: 1024, height: 768)
+        case .res800x600: return .init(width: 800, height: 600)
+        }
+    }
+
+    func size(native: GameDisplayMode.Size) -> GameDisplayMode.Size {
+        fixedSize ?? native
+    }
+
+    func label(native: GameDisplayMode.Size) -> String {
+        if let fixed = fixedSize {
+            return "\(fixed.width) × \(fixed.height)"
+        }
+        return "Native (\(native.width) × \(native.height))"
+    }
+}
+
+/// Persists the selected resolution in app-private `UserDefaults`.
+struct GameResolutionStore {
+    static let storageKey = "tmnf.display.resolution"
+    let defaults: UserDefaults
+    let key: String
+
+    init(defaults: UserDefaults = .standard, key: String = GameResolutionStore.storageKey) {
+        self.defaults = defaults
+        self.key = key
+    }
+
+    func load() -> GameResolutionOption {
+        guard let raw = defaults.string(forKey: key) else { return .defaultOption }
+        return GameResolutionOption(rawValue: raw) ?? .defaultOption
+    }
+
+    func save(_ option: GameResolutionOption) {
+        defaults.set(option.rawValue, forKey: key)
     }
 }
