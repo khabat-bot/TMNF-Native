@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.16.63"
-    CURRENT_PROJECT_VERSION: "93"
+    MARKETING_VERSION: "0.16.65"
+    CURRENT_PROJECT_VERSION: "95"
     DEVELOPMENT_TEAM: ""
 targets:
   TMNF-Native:
@@ -23,8 +23,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: TMNF-Native
-        CFBundleShortVersionString: "0.16.63"
-        CFBundleVersion: "93"
+        CFBundleShortVersionString: "0.16.65"
+        CFBundleVersion: "95"
         CADisableMinimumFrameDurationOnPhone: true
         UIRequiresFullScreen: true
         UILaunchScreen: {}
@@ -42,7 +42,9 @@ targets:
         PRODUCT_MODULE_NAME: TMNFNative
         DEFINES_MODULE: "YES"
         CLANG_ENABLE_OBJC_ARC: "YES"
-        OTHER_LDFLAGS: "$(inherited) -lz"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/NetBuild/include"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/NetBuild/$(PLATFORM_NAME)"
+        OTHER_LDFLAGS: "$(inherited) -lz -lmbedtls"
         SWIFT_OBJC_BRIDGING_HEADER: App/TMNFNative-Bridging-Header.h
         TARGETED_DEVICE_FAMILY: "1"
   TMNF-NativeTests:

@@ -8,6 +8,7 @@ Payload/
 xcuserdata/
 TMNF-Native.xcodeproj/
 App/Info.plist
+NetBuild/
 *.exe
 *.dll
 *.log

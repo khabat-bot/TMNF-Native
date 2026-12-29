@@ -6013,8 +6013,11 @@ static int32_t ws2_do_recv(Win32Ws2Socket *s, uint32_t bufptr, int32_t len, uint
         return -1;
     }
     if (!(flags & 2u)) {
-        if (s->type == 1u) s->rx_bytes += (uint64_t)n;
-        else s->rx_bytes += (uint64_t)n;
+        s->rx_bytes += (uint64_t)n;
+    }
+    if (s->type == 2u && !s->bound) {
+        s->bound = 1;
+        ws2_update_local(s);
     }
     ws2_guest_copy_out(bufptr, tmp, (size_t)n);
     if (tmp != stackbuf) free(tmp);
@@ -6247,6 +6250,8 @@ static int ws2_eval_fdset(uint32_t set_ptr, int mode) {
                 is_ready = 1;
             } else if (s->state == WS2_STATE_CONNECTED) {
                 ws2_flush_send(s);
+                is_ready = 1;
+            } else if (s->state == WS2_STATE_ERROR) {
                 is_ready = 1;
             }
         } else {
@@ -6548,9 +6553,6 @@ static int win_wsa_send_ex(CpuState *c) {
         if (n) ws2_guest_copy_in(bptr, tmp + off, n);
         off += n;
     }
-    int32_t r = s->type == 1u ? 0 : 0;
-    (void)r;
-    /* Send the gathered bytes from host memory. */
     int32_t sent = -1;
     if (total == 0u) {
         sent = 0;
