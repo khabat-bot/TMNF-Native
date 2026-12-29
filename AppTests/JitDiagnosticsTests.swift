@@ -29,9 +29,10 @@ final class JitDiagnosticsTests: XCTestCase {
         PersistentLogFile.reset()
 
         PersistentLogFile.append("JIT: off (test)")
-        PersistentLogFile.append("startup line")
+        PersistentLogFile.append(["startup line", "second batch line"])
 
-        XCTAssertEqual(PersistentLogFile.read(), "JIT: off (test)\nstartup line\n")
+        XCTAssertEqual(PersistentLogFile.read(),
+                       "JIT: off (test)\nstartup line\nsecond batch line\n")
         PersistentLogFile.reset()
         XCTAssertEqual(PersistentLogFile.read(), "")
     }

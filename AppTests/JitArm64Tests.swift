@@ -75,6 +75,15 @@ final class JitArm64Tests: XCTestCase {
         XCTAssertEqual(x86_jit_arm64_test_hook_limits(2, 10000, &insns), 1)
     }
 
+    func testHleStopKeepsHandlerEip() {
+        XCTAssertTrue(Self.initGuest())
+        guard x86_jit_arm64_available() != 0 else { return }
+        var yields: UInt32 = 0
+        XCTAssertEqual(x86_jit_arm64_test_hle_stop(&yields), 1,
+                       "a 0F 3F handler that stops the run must resume at the eip it set (yields=\(yields))")
+        XCTAssertEqual(yields, 20)
+    }
+
     func testUnavailableJitReportsOffAndInstallsNoHook() {
         x86_set_jit_hook(nil, nil, nil)
         x86_jit_arm64_test_force_unavailable(1)

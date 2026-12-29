@@ -29,22 +29,45 @@ static BOOL backend_configure_session(void) {
     return YES;
 }
 
-int tmnf_audio_backend_start(void) {
-    TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
-    if (b.running) {
-        [b.lock unlock];
-        return 1;
-    }
+/* 0.16.51: the AVAudioEngine graph is driven only from the backend's serial
+ * work queue. Starting or stopping an AVAudioPlayerNode on a running engine
+ * blocks for about one output render quantum (21 ms at 48 kHz / 1024 frames):
+ * the 0.16.50 phone log showed every alSourcePlay spending 15-24 ms inside the
+ * backend, and a frame that started or stopped two or three sounds stalled
+ * 40-70 ms. The OpenAL entry points now resolve the cached clip and enqueue
+ * the node work, then return at once; the C front-end keeps its own source
+ * state while the queue starts or stops the player. */
+
+@interface TmnfAudioBackend (WorkQueue)
+- (void)workPlaySingleSource:(uint32_t)sid buffer:(AVAudioPCMBuffer *)buffer
+                     looping:(BOOL)looping generation:(uint32_t)generation;
+- (void)workPlayQueueSource:(uint32_t)sid buffers:(NSArray<AVAudioPCMBuffer *> *)buffers
+                    looping:(BOOL)looping generation:(uint32_t)generation;
+- (void)workAppendClip:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid
+               looping:(BOOL)looping generation:(uint32_t)generation;
+- (void)workReleaseSource:(uint32_t)sid;
+- (void)workPauseSource:(uint32_t)sid paused:(BOOL)paused;
+- (void)requestParamUpdate:(uint32_t)sid volume:(float)volume pitch:(float)pitch pan:(float)pan;
+- (void)applyPendingParams:(uint32_t)sid;
+- (void)applyPendingParamsToSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid;
+- (void)clearPendingParams:(uint32_t)sid;
+@end
+
+static int backend_start_on_worker(TmnfAudioBackend *b) {
+    if (b.running) return 1;
     @try {
-        if (!backend_configure_session()) {
-            [b.lock unlock];
-            return 0;
-        }
+        if (!backend_configure_session()) return 0;
         b.engine = [[AVAudioEngine alloc] init];
+        [b.idleSources removeAllObjects];
+        [b.paramLock lock];
+        [b.pendingParams removeAllObjects];
+        [b.paramLock unlock];
+        /* 0.16.50: build the source voices before the engine starts so the
+         * game never attaches or connects nodes to a running engine. */
+        [b prewarmVoicePool:TMNF_AUDIO_VOICE_PREWARM];
         AVAudioFormat *outputFormat = [b.engine.outputNode outputFormatForBus:0];
-        double outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
-        unsigned outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
+        b.outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
+        b.outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
         [b.engine prepare];
         NSError *error = nil;
         BOOL started = [b.engine startAndReturnError:&error];
@@ -55,19 +78,27 @@ int tmnf_audio_backend_start(void) {
             [[AVAudioSession sharedInstance] setActive:NO
                                            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                                                  error:nil];
-            [b.lock unlock];
             return 0;
         }
         b.running = YES;
         tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine running: output_rate=%.0f channels=%u session=playback mixable",
-                                outputRate, outputChannels]);
+                                b.outputRate, b.outputChannels]);
     } @catch (NSException *ex) {
         tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] audio start exception: %@", ex.reason ?: @"exception"]);
         b.running = NO;
         b.engine = nil;
     }
-    int result = b.running ? 1 : 0;
-    [b.lock unlock];
+    return b.running ? 1 : 0;
+}
+
+int tmnf_audio_backend_start(void) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    __block int result = 0;
+    dispatch_sync(b.workQueue, ^{
+        @autoreleasepool {
+            result = backend_start_on_worker(b);
+        }
+    });
     return result;
 }
 
@@ -89,14 +120,9 @@ int tmnf_audio_backend_output_setup(int *running, char *category, size_t cap,
     @try {
         AVAudioSession *session = [AVAudioSession sharedInstance];
         playback = [session.category isEqualToString:AVAudioSessionCategoryPlayback];
-        [b.lock lock];
-        is_running = (b.running && b.engine && b.engine.isRunning) ? 1 : 0;
-        AVAudioFormat *fmt = b.engine ? [b.engine.outputNode outputFormatForBus:0] : nil;
-        if (fmt) {
-            out_rate = fmt.sampleRate;
-            out_channels = (unsigned)fmt.channelCount;
-        }
-        [b.lock unlock];
+        is_running = (b.running && b.engine) ? 1 : 0;
+        out_rate = b.outputRate;
+        out_channels = b.outputChannels;
     } @catch (NSException *ex) {
         (void)ex;
     }
@@ -113,7 +139,8 @@ int tmnf_audio_backend_output_setup(int *running, char *category, size_t cap,
  * player/varispeed chain or a different clip format is connected) or while
  * no node is connected. Calling -play on a player whose engine is stopped
  * raises "player started when in a disconnected state". Restart the engine
- * whenever it is not running before scheduling/starting a player. */
+ * whenever it is not running before scheduling/starting a player. Runs on the
+ * work queue. */
 static int backend_ensure_engine_running(TmnfAudioBackend *b) {
     if (!b || !b.engine) return 0;
     if (b.engine.isRunning) {
@@ -135,6 +162,7 @@ static int backend_ensure_engine_running(TmnfAudioBackend *b) {
             return 0;
         }
         b.running = YES;
+        tmnf_audio_note_backend_restart();
         tmnf_audio_backend_log(@"[audio] AVAudioEngine restarted");
         return 1;
     } @catch (NSException *ex) {
@@ -145,9 +173,7 @@ static int backend_ensure_engine_running(TmnfAudioBackend *b) {
     }
 }
 
-void tmnf_audio_backend_shutdown(void) {
-    TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
+static void backend_shutdown_on_worker(TmnfAudioBackend *b) {
     @try {
         for (NSNumber *key in [b.sources allKeys]) {
             TmnfBackendSource *src = b.sources[key];
@@ -158,6 +184,11 @@ void tmnf_audio_backend_shutdown(void) {
             }
         }
         [b.sources removeAllObjects];
+        [b.idleSources removeAllObjects];
+        [b.clipCache removeAllObjects];
+        [b.paramLock lock];
+        [b.pendingParams removeAllObjects];
+        [b.paramLock unlock];
         if (b.engine) {
             @try {
                 [b.engine stop];
@@ -177,198 +208,375 @@ void tmnf_audio_backend_shutdown(void) {
             }
         }
         b.running = NO;
+        b.outputRate = 0.0;
+        b.outputChannels = 0u;
     } @catch (NSException *ex) {
         tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] shutdown exception: %@", ex.reason ?: @"exception"]);
         b.running = NO;
     }
-    [b.lock unlock];
 }
 
-int tmnf_audio_backend_play_single(uint32_t source_id, const TmnfAudioClip *clip,
-                                   int looping, uint32_t generation) {
+void tmnf_audio_backend_shutdown(void) {
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
-    int ok = 0;
-    @try {
-        if (b.engine && clip) {
-            TmnfBackendSource *src = [b sourceForId:source_id create:YES];
-            AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
-            if (src && buffer && [b connectSource:src format:buffer.format] &&
-                backend_ensure_engine_running(b)) {
-                src.generation = generation;
-                src.looping = looping != 0;
-                [src.roundBuffers removeAllObjects];
-                [src.player stop];
-                AVAudioPlayerNodeBufferOptions options = looping
-                    ? AVAudioPlayerNodeBufferLoops
-                    : (AVAudioPlayerNodeBufferOptions)0;
-                __weak TmnfAudioBackend *weakBackend = b;
-                [src.player scheduleBuffer:buffer atTime:nil options:options completionHandler:^{
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        TmnfAudioBackend *strongBackend = weakBackend;
-                        if (!strongBackend) return;
-                        BOOL done = NO;
-                        [strongBackend.lock lock];
-                        TmnfBackendSource *s2 = strongBackend.sources[@(source_id)];
-                        if (s2 && s2.generation == generation && !s2.looping) done = YES;
-                        [strongBackend.lock unlock];
-                        if (done) tmnf_audio_on_backend_finished(source_id, generation);
-                    });
-                }];
-                [src.player play];
-                ok = 1;
-            }
+    dispatch_sync(b.workQueue, ^{
+        @autoreleasepool {
+            backend_shutdown_on_worker(b);
         }
-    } @catch (NSException *ex) {
-        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] play failed: %@", ex.reason ?: @"exception"]);
-        ok = 0;
-    }
-    [b.lock unlock];
-    return ok;
+    });
 }
 
-int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips,
-                                  int count, int looping, uint32_t generation) {
-    TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
-    int ok = 0;
+/* 0.16.50: returns a voice chain to the pre-warmed pool as soon as its OpenAL
+ * source stops, so the engine graph never changes during a race and the next
+ * play takes a connected chain instead of stopping/restarting AVAudioEngine
+ * (50-65 ms inside alSourcePlay in the 0.16.49 phone log). Runs on the work
+ * queue. */
+static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
+    if (!b || !src) return;
     @try {
-        if (b.engine && clips && count > 0) {
-            TmnfBackendSource *src = [b sourceForId:source_id create:YES];
-            NSMutableArray<AVAudioPCMBuffer *> *buffers = [NSMutableArray array];
-            AVAudioFormat *format = nil;
-            NSString *formatKey = nil;
-            for (int i = 0; src && i < count && i < 64; i++) {
-                AVAudioPCMBuffer *buffer = [b bufferForClip:&clips[i]];
-                if (!buffer) continue;
-                NSString *key = [b formatKeyFor:buffer.format];
-                if (!format) {
-                    format = buffer.format;
-                    formatKey = key;
-                }
-                if (![key isEqualToString:formatKey]) {
-                    tmnf_audio_backend_log(@"[audio] queue: mixed buffer formats skipped");
-                    continue;
-                }
-                [buffers addObject:buffer];
-            }
-            if (src && format && buffers.count > 0 && [b connectSource:src format:format] &&
-                backend_ensure_engine_running(b)) {
-                src.generation = generation;
-                src.looping = looping != 0;
-                [src.player stop];
-                [src.roundBuffers setArray:buffers];
-                [b scheduleRoundForSource:src sourceId:source_id generation:generation];
-                [src.player play];
-                ok = 1;
-            }
-        }
-    } @catch (NSException *ex) {
-        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] queue play failed: %@", ex.reason ?: @"exception"]);
-        ok = 0;
-    }
-    [b.lock unlock];
-    return ok;
-}
-
-int tmnf_audio_backend_append_clip(uint32_t source_id, const TmnfAudioClip *clip,
-                                   int looping, uint32_t generation) {
-    TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
-    int ok = 0;
-    @try {
-        if (b.engine && clip) {
-            TmnfBackendSource *src = b.sources[@(source_id)];
-            AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
-            if (src && buffer && src.connected &&
-                backend_ensure_engine_running(b) &&
-                [src.formatKey isEqualToString:[b formatKeyFor:buffer.format]]) {
-                src.looping = looping != 0;
-                src.generation = generation;
-                [b scheduleAppendedBuffer:buffer sourceId:source_id generation:generation];
-                ok = 1;
-            }
-        }
-    } @catch (NSException *ex) {
-        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] append failed: %@", ex.reason ?: @"exception"]);
-        ok = 0;
-    }
-    [b.lock unlock];
-    return ok;
-}
-
-void tmnf_audio_backend_update_source(uint32_t source_id, float volume, float pitch, float pan) {
-    TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
-    @try {
-        if (b.running) {
-            TmnfBackendSource *src = b.sources[@(source_id)];
-            if (src) {
-                src.player.volume = fmaxf(0.0f, fminf(1.0f, volume));
-                src.player.pan = fmaxf(-1.0f, fminf(1.0f, pan));
-                src.varispeed.rate = fmaxf(0.25f, fminf(4.0f, pitch));
-            }
-        }
+        [src.player stop];
+        [src.roundBuffers removeAllObjects];
     } @catch (NSException *ex) {
         (void)ex;
     }
-    [b.lock unlock];
-}
-
-void tmnf_audio_backend_pause(uint32_t source_id, int paused) {
-    TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
-    @try {
-        if (b.running) {
-            TmnfBackendSource *src = b.sources[@(source_id)];
-            if (src) {
-                if (paused) [src.player pause];
-                else if (backend_ensure_engine_running(b)) [src.player play];
-            }
-        }
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
-    [b.lock unlock];
-}
-
-void tmnf_audio_backend_stop(uint32_t source_id) {
-    TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
-    @try {
-        TmnfBackendSource *src = b.sources[@(source_id)];
-        if (src) {
-            src.generation += 1u;
-            [src.player stop];
-            [src.roundBuffers removeAllObjects];
-        }
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
-    [b.lock unlock];
-}
-
-void tmnf_audio_backend_destroy_source(uint32_t source_id) {
-    TmnfAudioBackend *b = [TmnfAudioBackend shared];
-    [b.lock lock];
-    NSNumber *key = @(source_id);
-    TmnfBackendSource *src = b.sources[key];
-    if (src) {
+    src.generation += 1u;
+    src.looping = NO;
+    src.sourceId = 0u;
+    BOOL pooled = NO;
+    if (b.engine && src.connected && b.idleSources.count < TMNF_AUDIO_VOICE_POOL_MAX) {
         @try {
-            [src.player stop];
+            [src.player reset];
+            src.player.volume = 1.0f;
+            src.player.pan = 0.0f;
+            src.varispeed.rate = 1.0f;
+            [b.idleSources addObject:src];
+            pooled = YES;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    if (!pooled) {
+        @try {
             [src.player reset];
             if (src.everAttached && b.engine) {
                 if (src.connected) {
                     [b.engine disconnectNodeOutput:src.player];
                     [b.engine disconnectNodeOutput:src.varispeed];
+                    src.connected = NO;
                 }
                 [b.engine detachNode:src.player];
                 [b.engine detachNode:src.varispeed];
+                src.everAttached = NO;
             }
         } @catch (NSException *ex) {
             tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] source free failed: %@", ex.reason ?: @"exception"]);
         }
-        [b.sources removeObjectForKey:key];
     }
-    [b.lock unlock];
+}
+
+/* MARK: Work queue entry points */
+
+@implementation TmnfAudioBackend (WorkQueue)
+
+- (void)workPlaySingleSource:(uint32_t)sid buffer:(AVAudioPCMBuffer *)buffer
+                     looping:(BOOL)looping generation:(uint32_t)generation {
+    BOOL started = NO;
+    @try {
+        if (self.engine && buffer) {
+            TmnfBackendSource *src = [self sourceForId:sid create:YES];
+            if (src && [self connectSource:src format:buffer.format] &&
+                backend_ensure_engine_running(self)) {
+                src.generation = generation;
+                src.looping = looping;
+                [src.roundBuffers removeAllObjects];
+                [src.player stop];
+                [self applyPendingParamsToSource:src sourceId:sid];
+                AVAudioPlayerNodeBufferOptions options = looping
+                    ? AVAudioPlayerNodeBufferLoops
+                    : (AVAudioPlayerNodeBufferOptions)0;
+                dispatch_queue_t queue = self.workQueue;
+                __weak TmnfAudioBackend *weakBackend = self;
+                [src.player scheduleBuffer:buffer atTime:nil options:options completionHandler:^{
+                    dispatch_async(queue, ^{
+                        @autoreleasepool {
+                            TmnfAudioBackend *strongBackend = weakBackend;
+                            if (!strongBackend) return;
+                            BOOL done = NO;
+                            TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
+                            if (s2 && s2.generation == generation && !s2.looping) done = YES;
+                            if (done) tmnf_audio_on_backend_finished(sid, generation);
+                        }
+                    });
+                }];
+                [src.player play];
+                started = YES;
+            }
+        }
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] play failed: %@", ex.reason ?: @"exception"]);
+    }
+    /* The C front-end already moved the source to AL_PLAYING; if the voice
+     * could not start, report it finished so the source does not stick. */
+    if (!started) tmnf_audio_on_backend_finished(sid, generation);
+}
+
+- (void)workPlayQueueSource:(uint32_t)sid buffers:(NSArray<AVAudioPCMBuffer *> *)buffers
+                    looping:(BOOL)looping generation:(uint32_t)generation {
+    BOOL started = NO;
+    @try {
+        AVAudioFormat *format = buffers.firstObject.format;
+        if (self.engine && format && buffers.count > 0) {
+            TmnfBackendSource *src = [self sourceForId:sid create:YES];
+            if (src && [self connectSource:src format:format] &&
+                backend_ensure_engine_running(self)) {
+                src.generation = generation;
+                src.looping = looping;
+                [src.player stop];
+                [src.roundBuffers setArray:buffers];
+                [self applyPendingParamsToSource:src sourceId:sid];
+                [self scheduleRoundForSource:src sourceId:sid generation:generation];
+                [src.player play];
+                started = YES;
+            }
+        }
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] queue play failed: %@", ex.reason ?: @"exception"]);
+    }
+    if (!started) tmnf_audio_on_backend_finished(sid, generation);
+}
+
+- (void)workAppendClip:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid
+               looping:(BOOL)looping generation:(uint32_t)generation {
+    @try {
+        TmnfBackendSource *src = self.sources[@(sid)];
+        if (src && buffer && src.connected &&
+            backend_ensure_engine_running(self) &&
+            src.formatChannels == (uint32_t)buffer.format.channelCount &&
+            src.formatRate == buffer.format.sampleRate) {
+            src.looping = looping;
+            src.generation = generation;
+            [self scheduleAppendedBuffer:buffer sourceId:sid generation:generation];
+        }
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] append failed: %@", ex.reason ?: @"exception"]);
+    }
+}
+
+- (void)workReleaseSource:(uint32_t)sid {
+    [self clearPendingParams:sid];
+    NSNumber *key = @(sid);
+    TmnfBackendSource *src = self.sources[key];
+    if (!src) return;
+    [self.sources removeObjectForKey:key];
+    backend_release_voice(self, src);
+}
+
+- (void)workPauseSource:(uint32_t)sid paused:(BOOL)paused {
+    @try {
+        TmnfBackendSource *src = self.sources[@(sid)];
+        if (src) {
+            if (paused) [src.player pause];
+            else if (backend_ensure_engine_running(self)) [src.player play];
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
+/* MARK: Coalesced gain/pitch/pan updates */
+
+- (void)clearPendingParams:(uint32_t)sid {
+    [self.paramLock lock];
+    [self.pendingParams removeObjectForKey:@(sid)];
+    [self.paramLock unlock];
+}
+
+- (void)requestParamUpdate:(uint32_t)sid volume:(float)volume pitch:(float)pitch pan:(float)pan {
+    NSNumber *key = @(sid);
+    BOOL schedule = NO;
+    [self.paramLock lock];
+    TmnfAudioPendingParams *pp = self.pendingParams[key];
+    if (!pp) {
+        pp = [[TmnfAudioPendingParams alloc] init];
+        self.pendingParams[key] = pp;
+    }
+    pp.volume = volume;
+    pp.pitch = pitch;
+    pp.pan = pan;
+    if (!pp.scheduled) {
+        pp.scheduled = YES;
+        schedule = YES;
+    }
+    [self.paramLock unlock];
+    if (schedule) {
+        dispatch_async(self.workQueue, ^{
+            @autoreleasepool {
+                [self applyPendingParams:sid];
+            }
+        });
+    }
+}
+
+- (void)applyPendingParamsToSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid {
+    if (!src) return;
+    float volume = 1.0f, pitch = 1.0f, pan = 0.0f;
+    BOOL have = NO;
+    [self.paramLock lock];
+    TmnfAudioPendingParams *pp = self.pendingParams[@(sid)];
+    if (pp) {
+        volume = pp.volume;
+        pitch = pp.pitch;
+        pan = pp.pan;
+        have = YES;
+    }
+    [self.paramLock unlock];
+    if (!have) return;
+    @try {
+        src.player.volume = fmaxf(0.0f, fminf(1.0f, volume));
+        src.player.pan = fmaxf(-1.0f, fminf(1.0f, pan));
+        src.varispeed.rate = fmaxf(0.25f, fminf(4.0f, pitch));
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
+- (void)applyPendingParams:(uint32_t)sid {
+    NSNumber *key = @(sid);
+    for (int pass = 0; pass < 4; pass++) {
+        float volume = 1.0f, pitch = 1.0f, pan = 0.0f;
+        BOOL have = NO;
+        [self.paramLock lock];
+        TmnfAudioPendingParams *pp = self.pendingParams[key];
+        if (pp) {
+            volume = pp.volume;
+            pitch = pp.pitch;
+            pan = pp.pan;
+            pp.scheduled = NO;
+            have = YES;
+        }
+        [self.paramLock unlock];
+        if (!have) return;
+        TmnfBackendSource *src = self.sources[key];
+        if (!src) return;
+        @try {
+            src.player.volume = fmaxf(0.0f, fminf(1.0f, volume));
+            src.player.pan = fmaxf(-1.0f, fminf(1.0f, pan));
+            src.varispeed.rate = fmaxf(0.25f, fminf(4.0f, pitch));
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        BOOL changed = NO;
+        [self.paramLock lock];
+        TmnfAudioPendingParams *pp2 = self.pendingParams[key];
+        if (pp2 && (pp2.volume != volume || pp2.pitch != pitch || pp2.pan != pan)) {
+            pp2.scheduled = YES;
+            changed = YES;
+        }
+        [self.paramLock unlock];
+        if (!changed) return;
+    }
+    /* The game keeps changing this source's parameters faster than the queue
+     * drains; pick up the latest values on the next pass instead of spinning
+     * here. */
+    dispatch_async(self.workQueue, ^{
+        @autoreleasepool {
+            [self applyPendingParams:sid];
+        }
+    });
+}
+
+@end
+
+/* MARK: C backend entry points */
+
+int tmnf_audio_backend_play_single(uint32_t source_id, const TmnfAudioClip *clip,
+                                   int looping, uint32_t generation) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    if (!b.running || !b.engine || !clip) return 0;
+    AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
+    if (!buffer) return 0;
+    BOOL loops = looping != 0;
+    dispatch_async(b.workQueue, ^{
+        @autoreleasepool {
+            [b workPlaySingleSource:source_id buffer:buffer looping:loops generation:generation];
+        }
+    });
+    return 1;
+}
+
+int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips,
+                                  int count, int looping, uint32_t generation) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    if (!b.running || !b.engine || !clips || count <= 0) return 0;
+    NSMutableArray<AVAudioPCMBuffer *> *buffers = [NSMutableArray array];
+    AVAudioFormat *format = nil;
+    for (int i = 0; i < count && i < 64; i++) {
+        AVAudioPCMBuffer *buffer = [b bufferForClip:&clips[i]];
+        if (!buffer) continue;
+        if (!format) format = buffer.format;
+        if (buffer.format.channelCount != format.channelCount ||
+            buffer.format.sampleRate != format.sampleRate) {
+            tmnf_audio_backend_log(@"[audio] queue: mixed buffer formats skipped");
+            continue;
+        }
+        [buffers addObject:buffer];
+    }
+    if (!format || buffers.count == 0) return 0;
+    NSArray<AVAudioPCMBuffer *> *round = [buffers copy];
+    BOOL loops = looping != 0;
+    dispatch_async(b.workQueue, ^{
+        @autoreleasepool {
+            [b workPlayQueueSource:source_id buffers:round looping:loops generation:generation];
+        }
+    });
+    return 1;
+}
+
+int tmnf_audio_backend_append_clip(uint32_t source_id, const TmnfAudioClip *clip,
+                                   int looping, uint32_t generation) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    if (!b.running || !b.engine || !clip) return 0;
+    AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
+    if (!buffer) return 0;
+    BOOL loops = looping != 0;
+    dispatch_async(b.workQueue, ^{
+        @autoreleasepool {
+            [b workAppendClip:buffer sourceId:source_id looping:loops generation:generation];
+        }
+    });
+    return 1;
+}
+
+void tmnf_audio_backend_update_source(uint32_t source_id, float volume, float pitch, float pan) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    if (!b.running) return;
+    [b requestParamUpdate:source_id volume:volume pitch:pitch pan:pan];
+}
+
+void tmnf_audio_backend_pause(uint32_t source_id, int paused) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    if (!b.running) return;
+    BOOL pause = paused != 0;
+    dispatch_async(b.workQueue, ^{
+        @autoreleasepool {
+            [b workPauseSource:source_id paused:pause];
+        }
+    });
+}
+
+void tmnf_audio_backend_stop(uint32_t source_id) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    dispatch_async(b.workQueue, ^{
+        @autoreleasepool {
+            [b workReleaseSource:source_id];
+        }
+    });
+}
+
+void tmnf_audio_backend_destroy_source(uint32_t source_id) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    dispatch_async(b.workQueue, ^{
+        @autoreleasepool {
+            [b workReleaseSource:source_id];
+        }
+    });
 }

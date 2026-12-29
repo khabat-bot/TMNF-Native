@@ -42,6 +42,9 @@ typedef struct {
     size_t size;
     int attached;
     int deletePending;
+    /* 0.16.49: bumped on alBufferData so the backend's converted-buffer cache
+     * never serves stale audio for a reused OpenAL buffer id. */
+    uint32_t revision;
 } TmnfAudioBuffer;
 
 typedef struct {
@@ -71,7 +74,18 @@ typedef struct {
     uint32_t generation;   /* ignores stale backend completions */
     double silentStart;    /* start of the current playing segment (silent mode) */
     double silentPlayed;   /* seconds played before the current segment */
+    /* 0.16.48: last values sent to the Objective-C backend, so unchanged
+     * source/listener updates do not cross into AVAudioEngine every call. */
+    float backendVolume;
+    float backendPitch;
+    float backendPan;
+    int backendPushed;
 } TmnfAudioSource;
+
+typedef struct {
+    ALuint id;
+    int slot;
+} TmnfAudioLookup;
 
 typedef struct {
     float gain;
@@ -88,6 +102,11 @@ typedef struct {
     ALCcontext *currentContext;
     TmnfAudioBuffer buffers[TMNF_AUDIO_MAX_BUFFERS];
     TmnfAudioSource sources[TMNF_AUDIO_MAX_SOURCES];
+    /* 0.16.48: direct-mapped id -> slot cache in front of the linear scan
+     * (the game polls AL_SOURCE_STATE/BUFFERS_PROCESSED and updates sources
+     * many times per frame). Entries are validated against the slot. */
+    TmnfAudioLookup bufferLookup[256];
+    TmnfAudioLookup sourceLookup[256];
     ALuint nextBufferId;
     ALuint nextSourceId;
     ALenum alError;
@@ -97,6 +116,7 @@ typedef struct {
     TmnfAudioListener listener;
     int win32Log;
     int engineRunning;
+    int sourceLogEvents;
     char log[TMNF_AUDIO_LOG_CAP];
     size_t logLen;
 } TmnfAudioState;
@@ -121,8 +141,11 @@ size_t tmnf_audio_frame_bytes(ALenum format);
 double tmnf_audio_buffer_duration(const TmnfAudioBuffer *b);
 double tmnf_audio_source_duration(const TmnfAudioSource *s);
 
-void tmnf_audio_push_source(const TmnfAudioSource *s);
+void tmnf_audio_push_source(TmnfAudioSource *s);
 void tmnf_audio_push_all_sources(void);
+/* 0.16.49: atomic counters read by the frame log (TMNFCore). */
+void tmnf_audio_note_source_start(void);
+void tmnf_audio_note_source_stop(void);
 void tmnf_audio_impl_play(TmnfAudioSource *s);
 void tmnf_audio_impl_stop(TmnfAudioSource *s, int releaseBuffers);
 void tmnf_audio_impl_pause(TmnfAudioSource *s);

@@ -2,18 +2,60 @@
 
 /* MARK: Tables */
 
+/* 0.16.48: every OpenAL call resolves a buffer or source id; the game polls
+ * state and updates positions many times per frame, and scanning 2048/1024
+ * slots per lookup showed up in audio-heavy frames. The direct-mapped cache
+ * avoids the scan for repeated ids and validates the slot before trusting it. */
+#define TMNF_AUDIO_LOOKUP_MASK 255u
+static inline uint32_t audio_lookup_hash(ALuint id) {
+    return ((uint32_t)id * 2654435761u) >> 24;
+}
+
+/* 0.16.49: source start/stop lines dominate the phone log during races; keep
+ * the first few hundred for diagnostics and suppress the rest (counters in
+ * the 60-frame log still report every start/stop). */
+static int audio_source_log_allowed(void) {
+    if (g_audio.sourceLogEvents >= 400) return 0;
+    g_audio.sourceLogEvents++;
+    return 1;
+}
+
 TmnfAudioBuffer *tmnf_audio_find_buffer(ALuint id) {
     if (id == 0u) return NULL;
+    uint32_t h = audio_lookup_hash(id);
+    if (g_audio.bufferLookup[h].id == id) {
+        int slot = g_audio.bufferLookup[h].slot;
+        if (slot >= 0 && slot < TMNF_AUDIO_MAX_BUFFERS) {
+            TmnfAudioBuffer *b = &g_audio.buffers[slot];
+            if (b->inUse && b->id == id) return b;
+        }
+    }
     for (int i = 0; i < TMNF_AUDIO_MAX_BUFFERS; i++) {
-        if (g_audio.buffers[i].inUse && g_audio.buffers[i].id == id) return &g_audio.buffers[i];
+        if (g_audio.buffers[i].inUse && g_audio.buffers[i].id == id) {
+            g_audio.bufferLookup[h].slot = i;
+            g_audio.bufferLookup[h].id = id;
+            return &g_audio.buffers[i];
+        }
     }
     return NULL;
 }
 
 TmnfAudioSource *tmnf_audio_find_source(ALuint id) {
     if (id == 0u) return NULL;
+    uint32_t h = audio_lookup_hash(id);
+    if (g_audio.sourceLookup[h].id == id) {
+        int slot = g_audio.sourceLookup[h].slot;
+        if (slot >= 0 && slot < TMNF_AUDIO_MAX_SOURCES) {
+            TmnfAudioSource *s = &g_audio.sources[slot];
+            if (s->inUse && s->id == id) return s;
+        }
+    }
     for (int i = 0; i < TMNF_AUDIO_MAX_SOURCES; i++) {
-        if (g_audio.sources[i].inUse && g_audio.sources[i].id == id) return &g_audio.sources[i];
+        if (g_audio.sources[i].inUse && g_audio.sources[i].id == id) {
+            g_audio.sourceLookup[h].slot = i;
+            g_audio.sourceLookup[h].id = id;
+            return &g_audio.sources[i];
+        }
     }
     return NULL;
 }
@@ -29,6 +71,11 @@ TmnfAudioBuffer *tmnf_audio_alloc_buffer(ALuint *outId) {
         g_audio.nextBufferId = id + 1u;
         b->inUse = 1;
         b->id = id;
+        {
+            uint32_t h = audio_lookup_hash(id);
+            g_audio.bufferLookup[h].slot = i;
+            g_audio.bufferLookup[h].id = id;
+        }
         if (outId) *outId = id;
         return b;
     }
@@ -58,6 +105,11 @@ TmnfAudioSource *tmnf_audio_alloc_source(ALuint *outId) {
         s->coneOuter = 360.0f;
         s->coneOuterGain = 0.0f;
         s->dir[2] = -1.0f;
+        {
+            uint32_t h = audio_lookup_hash(id);
+            g_audio.sourceLookup[h].slot = i;
+            g_audio.sourceLookup[h].id = id;
+        }
         if (outId) *outId = id;
         return s;
     }
@@ -145,6 +197,8 @@ int tmnf_audio_impl_set_buffer_data(TmnfAudioBuffer *b, ALenum format, const voi
     b->size = (size_t)size;
     b->format = format;
     b->freq = freq;
+    b->revision++;
+    if (b->revision == 0u) b->revision = 1u;
     return 1;
 }
 
@@ -161,7 +215,6 @@ static void buffer_release(ALuint id) {
 void tmnf_audio_destroy_source(TmnfAudioSource *s) {
     if (!s || !s->inUse) return;
     s->generation++;
-    tmnf_audio_backend_stop(s->id);
     tmnf_audio_backend_destroy_source(s->id);
     if (s->buffer != 0u) {
         ALuint previous = s->buffer;
@@ -180,8 +233,15 @@ static float clampf(float v, float lo, float hi) {
     return v;
 }
 
-void tmnf_audio_push_source(const TmnfAudioSource *s) {
+void tmnf_audio_push_source(TmnfAudioSource *s) {
     if (!s || !s->inUse) return;
+    /* 0.16.48: only playing sources need backend parameters; stopped sources
+     * pick up their values when they start, and every alListener* call used
+     * to walk the whole 1024-slot source pool through the Objective-C layer. */
+    if (s->state != AL_PLAYING || !g_audio.engineRunning) {
+        s->backendPushed = 0;
+        return;
+    }
     float requested = s->gain * g_audio.listener.gain;
     if (requested < s->minGain) requested = s->minGain;
     if (requested > s->maxGain) requested = s->maxGain;
@@ -224,12 +284,21 @@ void tmnf_audio_push_source(const TmnfAudioSource *s) {
     }
     float volume = clampf(requested * attenuation, 0.0f, 1.0f);
     float pitch = clampf(s->pitch, 0.25f, 4.0f);
+    if (s->backendPushed && s->backendVolume == volume &&
+        s->backendPitch == pitch && s->backendPan == pan) {
+        return;
+    }
+    s->backendVolume = volume;
+    s->backendPitch = pitch;
+    s->backendPan = pan;
+    s->backendPushed = 1;
     tmnf_audio_backend_update_source(s->id, volume, pitch, pan);
 }
 
 void tmnf_audio_push_all_sources(void) {
     for (int i = 0; i < TMNF_AUDIO_MAX_SOURCES; i++) {
-        if (g_audio.sources[i].inUse) tmnf_audio_push_source(&g_audio.sources[i]);
+        TmnfAudioSource *s = &g_audio.sources[i];
+        if (s->inUse && s->state == AL_PLAYING) tmnf_audio_push_source(s);
     }
 }
 
@@ -237,12 +306,15 @@ void tmnf_audio_push_all_sources(void) {
 
 void tmnf_audio_mark_stopped(TmnfAudioSource *s, const char *why) {
     if (!s || s->state == AL_STOPPED) return;
+    int wasActive = (s->state == AL_PLAYING || s->state == AL_PAUSED);
     s->state = AL_STOPPED;
     s->generation++;
     s->silentPlayed = 0.0;
     s->silentStart = 0.0;
-    tmnf_audio_logf("[audio] source %u stop (%s)\n", s->id, why ? why : "done");
-    tmnf_audio_backend_stop(s->id);
+    tmnf_audio_note_source_stop();
+    if (audio_source_log_allowed())
+        tmnf_audio_logf("[audio] source %u stop (%s)\n", s->id, why ? why : "done");
+    if (wasActive) tmnf_audio_backend_stop(s->id);
 }
 
 void tmnf_audio_refresh_state(TmnfAudioSource *s) {
@@ -273,8 +345,10 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         s->state = AL_PLAYING;
         if (g_audio.engineRunning) tmnf_audio_backend_pause(s->id, 0);
         else s->silentStart = tmnf_audio_now();
+        s->backendPushed = 0;
         tmnf_audio_push_source(s);
-        tmnf_audio_logf("[audio] source %u resume\n", s->id);
+        if (audio_source_log_allowed())
+            tmnf_audio_logf("[audio] source %u resume\n", s->id);
         return;
     }
     /* 0.16.10: alSourcePlay on a source that is already streaming is a no-op
@@ -288,10 +362,11 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         tmnf_audio_mark_stopped(s, "no buffer");
         return;
     }
-    tmnf_audio_push_source(s);
     s->generation++;
     uint32_t gen = s->generation;
     s->state = AL_PLAYING;
+    s->backendPushed = 0;
+    tmnf_audio_note_source_start();
 
     double duration = tmnf_audio_source_duration(s);
     size_t samples = 0u;
@@ -320,17 +395,24 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
 
     if (!g_audio.engineRunning) {
         start_silent(s);
-        tmnf_audio_logf("[audio] source %u start (silent): format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
-                        s->id, tmnf_audio_format_name(format), (int)rate, samples, duration,
-                        (double)s->gain, (double)s->pitch, s->looping);
+        if (audio_source_log_allowed())
+            tmnf_audio_logf("[audio] source %u start (silent): format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
+                            s->id, tmnf_audio_format_name(format), (int)rate, samples, duration,
+                            (double)s->gain, (double)s->pitch, s->looping);
         return;
     }
+
+    /* 0.16.51: queue the source's gain/pitch/pan before the backend starts the
+     * player. The backend worker applies the pending values to the voice
+     * before -play, so the first render quantum does not use the pool
+     * defaults. */
+    tmnf_audio_push_source(s);
 
     int ok = 0;
     if (s->queueCount <= 0) {
         TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->buffer);
         if (b && b->data) {
-            TmnfAudioClip clip = { b->data, b->size, (int)b->format, (int)b->freq };
+            TmnfAudioClip clip = { b->data, b->size, (int)b->format, (int)b->freq, b->id, b->revision };
             ok = tmnf_audio_backend_play_single(s->id, &clip, s->looping, gen);
         }
     } else {
@@ -343,6 +425,8 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
             clips[n].bytes = b->size;
             clips[n].format = (int)b->format;
             clips[n].rate = (int)b->freq;
+            clips[n].buffer_id = b->id;
+            clips[n].revision = b->revision;
             n++;
         }
         s->processed = 0;
@@ -355,9 +439,10 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         tmnf_audio_logf("[audio] source %u start (silent fallback): backend refused\n", s->id);
         return;
     }
-    tmnf_audio_logf("[audio] source %u start: buffer=%u format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
-                    s->id, s->buffer, tmnf_audio_format_name(format), (int)rate, samples, duration,
-                    (double)s->gain, (double)s->pitch, s->looping);
+    if (audio_source_log_allowed())
+        tmnf_audio_logf("[audio] source %u start: buffer=%u format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
+                        s->id, s->buffer, tmnf_audio_format_name(format), (int)rate, samples, duration,
+                        (double)s->gain, (double)s->pitch, s->looping);
 }
 
 void tmnf_audio_impl_stop(TmnfAudioSource *s, int releaseBuffers) {
@@ -369,9 +454,11 @@ void tmnf_audio_impl_stop(TmnfAudioSource *s, int releaseBuffers) {
     s->silentPlayed = 0.0;
     s->silentStart = 0.0;
     s->processed = s->queueCount;
-    tmnf_audio_backend_stop(s->id);
     if (wasActive) {
-        tmnf_audio_logf("[audio] source %u stop (stopped)\n", s->id);
+        tmnf_audio_note_source_stop();
+        tmnf_audio_backend_stop(s->id);
+        if (audio_source_log_allowed())
+            tmnf_audio_logf("[audio] source %u stop (stopped)\n", s->id);
     }
 }
 
@@ -383,17 +470,19 @@ void tmnf_audio_impl_pause(TmnfAudioSource *s) {
         s->silentPlayed += tmnf_audio_now() - s->silentStart;
     }
     s->state = AL_PAUSED;
-    tmnf_audio_logf("[audio] source %u pause\n", s->id);
+    if (audio_source_log_allowed())
+        tmnf_audio_logf("[audio] source %u pause\n", s->id);
 }
 
 void tmnf_audio_impl_rewind(TmnfAudioSource *s) {
     if (!s || !s->inUse) return;
+    int wasActive = (s->state == AL_PLAYING || s->state == AL_PAUSED);
     s->generation++;
     s->state = AL_INITIAL;
     s->silentPlayed = 0.0;
     s->silentStart = 0.0;
     s->processed = 0;
-    tmnf_audio_backend_stop(s->id);
+    if (wasActive) tmnf_audio_backend_stop(s->id);
 }
 
 /* MARK: Buffers on sources */
@@ -464,7 +553,7 @@ void tmnf_audio_impl_queue_buffers(TmnfAudioSource *s, ALsizei n, const ALuint *
         }
         b->attached++;
         if ((s->state == AL_PLAYING || s->state == AL_PAUSED) && g_audio.engineRunning) {
-            TmnfAudioClip clip = { b->data, b->size, (int)b->format, (int)b->freq };
+            TmnfAudioClip clip = { b->data, b->size, (int)b->format, (int)b->freq, b->id, b->revision };
             tmnf_audio_backend_append_clip(s->id, &clip, s->looping, s->generation);
         }
     }

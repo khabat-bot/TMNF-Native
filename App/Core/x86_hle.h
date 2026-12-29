@@ -607,6 +607,745 @@ static void hle_crc32(CpuState *c) {
 #define HLE_GM_BOX_INCLUDE    73
 #define HLE_CRT_CIEXP         74
 
+/* 0.16.52: CPlugBitmap::ComputeMipMapLevel (0x00842A60). The texture loader
+ * builds every mip level of every texture through this function, a 4x4
+ * Gaussian-weighted downsample with a per-byte x87 multiply-add inner loop.
+ * The 0.16.51 map-load log showed load frames executing 600-700 million guest
+ * instructions each, almost all in that loop at 0x8431C0..0x843250 (the JIT
+ * emits ~27 arm64 instructions per guest instruction there), making map
+ * loading take 40-60 seconds. This handler reproduces the function in C:
+ * the same integer control flow, the same guest memory accesses and the same
+ * x87 operation sequence on the real CpuState FPU stack (via the fpu_* helpers
+ * from x86_fpu.h), so the pixels and FPU state are bit-identical to running
+ * the guest code. Anything outside the translated subset - the weight table
+ * not built yet, the 16-bit pixel path (format code 6), a zero or oversized
+ * bytes-per-pixel, bad guest pointers - declines before touching any state and
+ * the trampoline runs the original x86 function. */
+#define HLE_PLUG_MIPMAP_LEVEL 75
+
+/* x87 operation mirrors used by the ComputeMipMapLevel handler: each one
+ * performs exactly one x87 operation with the same double arithmetic as
+ * exec_fpu() in x86_fpu.h. hle_mm_r() rounds its argument through a volatile
+ * double so the compiler cannot fuse a multiply and an add into one FMA where
+ * x87 rounds both steps separately. */
+static inline double hle_mm_r(double v) { volatile double t = v; return t; }
+static inline void hle_mm_fxch(CpuState *c, int i) {
+    double t = fpu_get(c, 0);
+    fpu_set(c, 0, fpu_get(c, i));
+    fpu_set(c, i, t);
+}
+static inline void hle_mm_fld_st(CpuState *c, int i) { fpu_push(c, fpu_get(c, i)); }
+static inline void hle_mm_fstp_st(CpuState *c, int i) { fpu_set(c, i, fpu_get(c, 0)); fpu_pop(c); }
+static inline void hle_mm_fild_i32(CpuState *c, int32_t v) { fpu_push(c, (double)v); }
+static inline void hle_mm_fld_f32(CpuState *c, float v) { fpu_push(c, (double)v); }
+static inline float hle_mm_fstp_f32(CpuState *c) { return (float)fpu_pop(c); }
+static inline void hle_mm_fcomp_i(CpuState *c, int i) {
+    double a = fpu_get(c, 0), b = fpu_get(c, i);
+    fpu_set_cc(c, a, b);
+    fpu_pop(c);
+}
+static inline int hle_mm_ah5_parity_even(const CpuState *c) {
+    /* fnstsw ax; test ah,5; jp: ah bit0 is C0, bit2 is C2 */
+    uint32_t m = ((c->fpu_sw >> 8) & 0xFFu) & 5u;
+    return (__builtin_popcount(m) & 1) == 0;
+}
+static inline void hle_mm_fdiv_i(CpuState *c, int i) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) / fpu_get(c, i))); }        /* D8 F0+i: st0 /= st(i) */
+static inline void hle_mm_fsub_0i(CpuState *c, int i) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) - fpu_get(c, i))); }      /* D8 E0+i: st0 -= st(i) */
+static inline void hle_mm_fsub_i0(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, i) - fpu_get(c, 0))); }      /* DC E8+i: st(i) -= st0 */
+static inline void hle_mm_fsubrp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, 0) - fpu_get(c, i))); fpu_pop(c); } /* DE E0+i: st(i)=st0-st(i), pop */
+static inline void hle_mm_fdivrp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, 0) / fpu_get(c, i))); fpu_pop(c); } /* DE F0+i: st(i)=st0/st(i), pop */
+static inline void hle_mm_fdivp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, i) / fpu_get(c, 0))); fpu_pop(c); }  /* DE F8+i: st(i)/=st0, pop */
+static inline void hle_mm_fmulp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, i) * fpu_get(c, 0))); fpu_pop(c); }  /* DE C8+i: st(i)*=st0, pop */
+static inline void hle_mm_faddp_i(CpuState *c, int i) { fpu_set(c, i, hle_mm_r(fpu_get(c, i) + fpu_get(c, 0))); fpu_pop(c); }  /* DE C0+i: st(i)+=st0, pop */
+static inline void hle_mm_fmul_i(CpuState *c, int i) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) * fpu_get(c, i))); }        /* D8 C8+i: st0 *= st(i) */
+static inline void hle_mm_fadd_i(CpuState *c, int i) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) + fpu_get(c, i))); }        /* D8 C0+i: st0 += st(i) */
+static inline void hle_mm_fmul_f32(CpuState *c, float v) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) * (double)v)); }       /* D8 /1 m32 */
+static inline void hle_mm_fadd_f32(CpuState *c, float v) { fpu_set(c, 0, hle_mm_r(fpu_get(c, 0) + (double)v)); }       /* D8 /0 m32 */
+
+/* TexelAddress (0x00840C70): wraps/mirrors/clamps one texel coordinate for
+ * the four addressing modes. */
+static inline uint32_t hle_mm_texel_address(uint32_t mode, int32_t coord, uint32_t size, uint32_t mask) {
+    if (coord < 0) {
+        switch (mode) {
+            case 0u: return ((uint32_t)coord + size * 8u) & mask;
+            case 1u: return (0u - (uint32_t)coord) & mask;
+            case 2u: return 0u;
+            case 3u: return (uint32_t)coord;
+            default: return 0u;
+        }
+    }
+    if (coord < (int32_t)size) return (uint32_t)coord;
+    switch (mode) {
+        case 0u: return (uint32_t)coord & mask;
+        case 1u: return (size * 8u - (uint32_t)coord - 1u) & mask;
+        case 2u: return mask;
+        default: return (uint32_t)coord;
+    }
+}
+
+static inline uint32_t hle_mm_u32(const uint8_t *base, uint32_t addr) {
+    uint32_t v;
+    __builtin_memcpy(&v, base + addr, 4u);
+    return v;
+}
+static inline float hle_mm_f32(const uint8_t *base, uint32_t addr) {
+    float v;
+    __builtin_memcpy(&v, base + addr, 4u);
+    return v;
+}
+static inline double hle_mm_f64(const uint8_t *base, uint32_t addr) {
+    double v;
+    __builtin_memcpy(&v, base + addr, 8u);
+    return v;
+}
+static inline double hle_mm_fild_u32(uint32_t v) {
+    double d = (double)(int32_t)v;
+    if ((int32_t)v < 0) d += 4294967296.0;  /* fild + fadd dword [0xc418d0] (2^32) */
+    return d;
+}
+/* The colour tail's output byte: fld v; fmul st(1) (* 127.0); fadd st(1)
+ * (+ 127.0); fistp qword with the rounding control set to truncate; low 32
+ * bits clamped to 0..254. */
+static inline uint32_t hle_mm_tail_byte(CpuState *c, float val) {
+    hle_mm_fld_f32(c, val);
+    hle_mm_fmul_i(c, 1);
+    hle_mm_fadd_i(c, 1);
+    int64_t iv = (int64_t)__builtin_trunc(fpu_pop(c));
+    uint32_t eax = (uint32_t)(uint64_t)iv;
+    if (eax == 0u) return 0u;
+    if (eax >= 0xfeu) return 0xfeu;
+    return eax;
+}
+
+/* 0.16.53: counters for the frame log: calls, ran, declined by invalid
+ * weights, declined by the 16-bit format, declined by a bad pointer/size and
+ * declined for another reason. */
+static uint32_t g_hle_mm_stats[6];
+
+static void hle_plug_mipmap_level(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t mem_limit = c->mem_limit;
+    g_hle_mm_stats[0]++;
+    if (!gb) { g_hle_mm_stats[5]++; return; }
+#define MM_OK(a, n) ((uint64_t)(a) >= 0x1000ull && (uint64_t)(a) + (uint64_t)(n) <= (uint64_t)mem_limit)
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!MM_OK(esp, 20u)) { g_hle_mm_stats[5]++; return; }
+    uint32_t ret_eip = hle_mm_u32(gb, esp);
+    uint32_t level   = hle_mm_u32(gb, esp + 4u);
+    uint32_t dst     = hle_mm_u32(gb, esp + 8u);
+    uint32_t src     = hle_mm_u32(gb, esp + 12u);
+    uint32_t this_ptr = c->gpr[REG_ECX];
+    uint32_t delta = g_tmnf_image_base - 0x00400000u;
+    uint32_t weights_va = 0x00d6e5f8u + delta;
+    uint32_t d127_va = 0x00b55d48u + delta;
+    uint32_t d255_va = 0x00b55d50u + delta;
+    uint32_t f1e10_va = 0x00d10dd4u + delta;
+    uint32_t f2p32_va = 0x00c418d0u + delta;
+    if (!MM_OK(weights_va, 64u) || !MM_OK(d127_va, 16u) ||
+        !MM_OK(f1e10_va, 4u) || !MM_OK(f2p32_va, 4u)) { g_hle_mm_stats[4]++; return; }
+    /* 0.16.53: the 0.16.52 phone log still ran the mipmap loop in guest code
+     * (frame 60 slowest frame: 551M instructions hot at 0x8432xx), so the old
+     * gate on the init flag at 0xd1163c was rejecting calls in the game. Test
+     * the weight table itself instead: the 4x4 Gaussian weights are finite,
+     * of moderate size and normalised (the sum is about 1). */
+    {
+        double wsum = 0.0;
+        int wok = 1;
+        for (int wi = 0; wi < 16; wi++) {
+            float w = hle_mm_f32(gb, weights_va + (uint32_t)wi * 4u);
+            if (!(w == w) || w < -8.0f || w > 16.0f) { wok = 0; break; }
+            wsum += (double)w;
+        }
+        if (!wok || wsum < 0.25 || wsum > 4.0) {
+            /* 0.16.56: the first mipmap call of the session was declined here
+             * because the guest builds the weight table on that call (flag
+             * 0xd1163c, 0x842ab6..0x842ba6). The declined call then ran the
+             * whole per-byte loop in guest x87: the 0.16.55 log's slowest
+             * frame, 2.49 s / 551M instructions hot at 0x843238..0x84324F.
+             * Build the table here instead. The 16 values are the guest init
+             * loop's own output (exp(-1.501*((i-1.5)^2+(j-1.5)^2)) through
+             * the CRT __CIexp, normalised by the float sum, stored as float)
+             * captured once from TmForever.exe in the host harness. The
+             * guest clears the init flag as it fills the table; mirror that. */
+            uint32_t flag_va = 0x00d1163cu + delta;
+            if (!MM_OK(flag_va, 4u) || hle_mm_u32(gb, flag_va) == 0u) { g_hle_mm_stats[2]++; return; }
+            static const uint32_t kInitWeights[16] = {
+                0x3a12d802u, 0x3c38b579u, 0x3c38b579u, 0x3a12d802u,
+                0x3c38b579u, 0x3e685679u, 0x3e685679u, 0x3c38b579u,
+                0x3c38b579u, 0x3e685679u, 0x3e685679u, 0x3c38b579u,
+                0x3a12d802u, 0x3c38b579u, 0x3c38b579u, 0x3a12d802u,
+            };
+            for (uint32_t wi = 0; wi < 16u; wi++) {
+                __builtin_memcpy(gb + weights_va + wi * 4u, &kInitWeights[wi], 4u);
+            }
+            uint32_t zero = 0u;
+            __builtin_memcpy(gb + flag_va, &zero, 4u);
+        }
+    }
+    if (!MM_OK(this_ptr, 0x74u)) { g_hle_mm_stats[4]++; return; }
+    uint32_t img = hle_mm_u32(gb, this_ptr + 0x48u);
+    if (!MM_OK(img, 0x28u)) { g_hle_mm_stats[4]++; return; }
+    uint32_t img_w = hle_mm_u32(gb, img + 0x18u);
+    uint32_t img_h = hle_mm_u32(gb, img + 0x1cu);
+    uint32_t fmtword = hle_mm_u32(gb, img + 0x24u);
+    uint32_t fmtcode = (fmtword >> 5) & 0xfu;
+    uint32_t bpp = (fmtword >> 2) & 7u;
+    if (fmtcode == 6u) { g_hle_mm_stats[3]++; return; } /* 16-bit pixel path not translated */
+    if (bpp == 0u || bpp > 7u) { g_hle_mm_stats[4]++; return; }
+    uint32_t maxdim = (img_w >= img_h) ? img_w : img_h;
+    if (maxdim == 0u) { g_hle_mm_stats[4]++; return; }
+    uint32_t levels = 32u - (uint32_t)__builtin_clz(maxdim); /* bsr(max)+1 */
+    uint32_t sh = (level - 1u) & 31u;
+    uint32_t src_w = img_w >> sh;
+    if (src_w <= 1u) src_w = 1u;
+    uint32_t src_h = img_h >> sh;
+    if (src_h <= 1u) src_h = 1u;
+    uint32_t out_w = src_w >> 1;
+    if (out_w <= 1u) out_w = 1u;
+    uint32_t out_h = src_h >> 1;
+    if (out_h <= 1u) out_h = 1u;
+    uint32_t stride = src_w * bpp;
+    uint64_t src_bytes = (uint64_t)src_w * (uint64_t)src_h * (uint64_t)bpp;
+    uint64_t dst_bytes = (uint64_t)out_w * (uint64_t)out_h * (uint64_t)bpp;
+    /* Mode 3 returns the coordinate unmasked, so a tap can sit one texel
+     * before or after the level buffer (the 32-bit address arithmetic wraps
+     * like the guest's). Keep a margin around src so reads can never leave
+     * guest memory; anything else declines. */
+    uint64_t src_pad = (uint64_t)stride * 2u + 0x1000u;
+    if (!MM_OK(dst, dst_bytes + 4u) ||
+        (uint64_t)src < 0x1000ull + src_pad ||
+        (uint64_t)src + src_bytes + src_pad > (uint64_t)mem_limit) { g_hle_mm_stats[4]++; return; }
+    uint32_t flags4c = hle_mm_u32(gb, this_ptr + 0x4cu);
+    uint32_t flags50 = hle_mm_u32(gb, this_ptr + 0x50u);
+    float f_this58 = hle_mm_f32(gb, this_ptr + 0x58u);
+    uint32_t mode_x = (flags4c >> 25) & 3u;
+    uint32_t mode_y = (flags4c >> 27) & 3u;
+    double c127 = hle_mm_f64(gb, d127_va);
+    double c255 = hle_mm_f64(gb, d255_va);
+    float c1e10 = hle_mm_f32(gb, f1e10_va);
+    double c2p32 = (double)hle_mm_f32(gb, f2p32_va);
+
+    /* f (0x842c1a..0x842ca4) and the dither bias (0x842ca8..0x842cd3). */
+    uint32_t tbl_count = hle_mm_u32(gb, this_ptr + 0x5cu);
+    float f_slot;
+    if (tbl_count > 0u) {
+        uint32_t tbl_data = hle_mm_u32(gb, this_ptr + 0x60u);
+        uint32_t idx = level;
+        if (idx > tbl_count - 1u) idx = tbl_count - 1u;
+        if (!MM_OK(tbl_data, (uint64_t)idx * 4u + 4u)) { g_hle_mm_stats[4]++; return; }
+        f_slot = hle_mm_f32(gb, tbl_data + idx * 4u);
+    } else {
+        double a = hle_mm_fild_u32(levels - level - 1u);
+        double b = hle_mm_fild_u32(levels - 1u);
+        f_slot = (float)hle_mm_r(a / b);
+    }
+    double om_d = hle_mm_r(1.0 - (double)f_slot);
+    float om_slot = (float)om_d;
+    double db_d = hle_mm_r((double)om_slot * (double)f_this58);
+    db_d = hle_mm_r(db_d * c255);
+    float db_slot = (float)db_d;
+
+    fpu_push(c, c127); /* 0x842cfe: persistent 127.0 for the colour tail */
+
+    uint32_t dp_off = dst;
+    uint32_t border = ((flags50 >> 6) & 3u) + 1u;
+    int overlay_enabled = (flags50 & 0x00180000u) != 0u;
+    uint32_t col0 = (flags50 & 0x00080000u) ? 0u : 3u;
+    uint32_t col1 = (flags50 & 0x00100000u) ? 4u : 3u;
+    uint32_t col_end = (bpp <= col1) ? bpp : col1;
+    uint32_t fmt = flags4c & 0xffu;
+    uint32_t border_src = this_ptr + 0x6cu;
+
+    for (uint32_t y = 0; y < out_h; y++) {
+        for (uint32_t x = 0; x < out_w; x++) {
+            float temp[8];
+            for (uint32_t k = 0; k < bpp; k++) temp[k] = 0.0f;
+            if (mode_x == 0u && mode_y == 0u) {
+                uint32_t ybase = src_h + (y << 1) - 1u;
+                uint32_t xbase = src_w + (x << 1) - 1u;
+                for (uint32_t row = 0; row < 4u; row++) {
+                    uint32_t ycoord = (ybase + row) & (src_h - 1u);
+                    uint32_t rowaddr = src + ycoord * stride;
+                    for (uint32_t col = 0; col < 4u; col++) {
+                        float w = hle_mm_f32(gb, weights_va + (row * 4u + col) * 4u);
+                        uint32_t xcoord = (xbase + col) & (src_w - 1u);
+                        const uint8_t *px = gb + (uint32_t)(rowaddr + xcoord * bpp);
+                        for (uint32_t k = 0; k < bpp; k++) {
+                            /* byte * float is exact in double, so an FMA here
+                             * rounds the same as fild/fmul/fadd/fstp. */
+                            double acc = (double)temp[k] + (double)px[k] * (double)w;
+                            temp[k] = (float)acc;
+                        }
+                    }
+                }
+            } else {
+                fpu_pop(c); /* 0x843136 fstp st(0) */
+                for (uint32_t row = 0; row < 4u; row++) {
+                    uint32_t ycoord = hle_mm_texel_address(mode_y, (int32_t)((y << 1) - 1u + row),
+                                                           src_h, src_h - 1u);
+                    uint32_t rowaddr = src + ycoord * stride;
+                    for (uint32_t col = 0; col < 4u; col++) {
+                        float w = hle_mm_f32(gb, weights_va + (row * 4u + col) * 4u);
+                        uint32_t xcoord = hle_mm_texel_address(mode_x, (int32_t)((x << 1) - 1u + col),
+                                                               src_w, src_w - 1u);
+                        const uint8_t *px = gb + (uint32_t)(rowaddr + xcoord * bpp);
+                        for (uint32_t k = 0; k < bpp; k++) {
+                            double acc = (double)temp[k] + (double)px[k] * (double)w;
+                            temp[k] = (float)acc;
+                        }
+                    }
+                }
+                fpu_push(c, c127); /* 0x84327c fld qword [0xb55d48] */
+            }
+            /* 0x843075..0x8430a2: round the accumulators to bytes. */
+            fpu_pop(c); /* 0x84307b fstp st(0) */
+            for (uint32_t k = 0; k < bpp; k++) {
+                float vf = (float)(double)temp[k];
+                int32_t iv = (int32_t)fpu_round_mode(c, (double)vf);
+                gb[dp_off + k] = (uint8_t)(uint32_t)iv;
+            }
+            fpu_push(c, c127); /* 0x84309e fld qword [0xb55d48] */
+            /* 0x8430a4..0x843131: border colour on edge pixels. */
+            if (overlay_enabled) {
+                int interior = (y >= border) && (y < out_h - border) &&
+                               (x >= border) && (x < out_w - border);
+                if (!interior) {
+                    for (uint32_t k = col0; k < col_end; k++)
+                        gb[dp_off + k] = gb[border_src + k];
+                }
+            }
+            /* 0x843287..0x8432d1: alpha dither. */
+            if (bpp == 4u && (flags4c & 0x20000000u) != 0u) {
+                uint32_t av = gb[dp_off + 3u];
+                hle_mm_fild_i32(c, (int32_t)av);
+                hle_mm_fmul_f32(c, f_slot);
+                hle_mm_fadd_f32(c, db_slot);
+                int32_t iv = (int32_t)__builtin_trunc(fpu_pop(c));
+                gb[dp_off + 3u] = (uint8_t)(uint32_t)iv;
+            }
+            /* 0x8432d5..0x8435f2: colour channel normalisation tail. */
+            uint32_t p1 = 0u, p2 = 0u, p3 = 0u;
+            int do_colour = 1;
+            if (fmt == 0x0au || fmt == 0x1cu) { p1 = dp_off + 2u; p2 = dp_off + 1u; p3 = dp_off; }
+            else if (fmt == 0x14u) { p1 = dp_off + 2u; p2 = dp_off; p3 = dp_off + 3u; }
+            else if (fmt == 0x1bu) { p1 = dp_off + 3u; p2 = dp_off + 1u; p3 = dp_off; }
+            else do_colour = 0;
+            if (do_colour) {
+                float s68, s6c, s70, s10, s44, s48, s4c;
+                uint32_t si;
+                /* 0x843332..0x84336b: v = channel / 127 - 1 */
+                si = gb[p1];
+                hle_mm_fild_i32(c, (int32_t)si);
+                si = gb[p2];
+                hle_mm_fdiv_i(c, 1);
+                uint32_t cbyte = gb[p3];
+                fpu_push(c, 1.0);
+                hle_mm_fsub_i0(c, 1);
+                hle_mm_fxch(c, 1);
+                s68 = hle_mm_fstp_f32(c);
+                hle_mm_fild_i32(c, (int32_t)si);
+                si = cbyte;
+                hle_mm_fdiv_i(c, 2);
+                hle_mm_fsub_0i(c, 1);
+                s6c = hle_mm_fstp_f32(c);
+                hle_mm_fild_i32(c, (int32_t)si);
+                hle_mm_fdiv_i(c, 2);
+                hle_mm_fsubrp_i(c, 1);
+                s70 = hle_mm_fstp_f32(c);
+                /* 0x84336f..0x843395: squared length of (v1, v2, v3) */
+                hle_mm_fld_f32(c, s6c);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fld_f32(c, s68);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fld_f32(c, s70);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fld_st(c, 2);
+                hle_mm_fmulp_i(c, 3);
+                hle_mm_fld_st(c, 4);
+                hle_mm_fmulp_i(c, 5);
+                hle_mm_fxch(c, 2);
+                hle_mm_faddp_i(c, 4);
+                hle_mm_fld_st(c, 1);
+                hle_mm_fmulp_i(c, 2);
+                hle_mm_fxch(c, 3);
+                hle_mm_faddp_i(c, 1);
+                s10 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s10);
+                fpu_push(c, (double)c1e10);
+                hle_mm_fcomp_i(c, 1);
+                int jp = hle_mm_ah5_parity_even(c);
+                if (jp) {
+                    fpu_pop(c);
+                    hle_mm_fxch(c, 1);
+                    hle_mm_fxch(c, 3);
+                } else {
+                    hle_mm_fstp_st(c, 2);
+                    hle_mm_fstp_st(c, 2);
+                    hle_mm_fstp_st(c, 1);
+                    hle_mm_fstp_st(c, 1);
+                    /* call __CIsqrt */
+                    fpu_set(c, 0, __builtin_sqrt(fpu_get(c, 0)));
+                    s10 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s10);
+                    fpu_push(c, 1.0);
+                    hle_mm_fdivrp_i(c, 1);
+                    s10 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s10);
+                    hle_mm_fld_st(c, 0);
+                    hle_mm_fmul_f32(c, s68);
+                    s68 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s6c);
+                    hle_mm_fmul_i(c, 1);
+                    s6c = hle_mm_fstp_f32(c);
+                    hle_mm_fmul_f32(c, s70);
+                    s70 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s70);
+                    hle_mm_fld_f32(c, s6c);
+                    hle_mm_fld_f32(c, s68);
+                    fpu_push(c, c127);
+                }
+                /* 0x843407..0x843501: blend with the mip level's own mip
+                 * count ratio and normalise once more. */
+                hle_mm_fild_i32(c, (int32_t)level);
+                if ((int32_t)level < 0) hle_mm_fadd_f32(c, (float)c2p32);
+                uint32_t lm1 = levels - 1u;
+                hle_mm_fild_i32(c, (int32_t)lm1);
+                if ((int32_t)lm1 < 0) hle_mm_fadd_f32(c, (float)c2p32);
+                hle_mm_fdivp_i(c, 1);
+                s10 = hle_mm_fstp_f32(c);
+                hle_mm_fld_st(c, 1);
+                fpu_push(c, 0.0);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fsubrp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s44 = hle_mm_fstp_f32(c);
+                hle_mm_fsub_0i(c, 3);
+                s48 = hle_mm_fstp_f32(c);
+                hle_mm_fld_st(c, 3);
+                fpu_push(c, 1.0);
+                hle_mm_fsubrp_i(c, 1);
+                s4c = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s44);
+                hle_mm_fld_f32(c, s10);
+                hle_mm_fld_st(c, 0);
+                hle_mm_fmulp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s44 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s48);
+                hle_mm_fmul_i(c, 1);
+                s48 = hle_mm_fstp_f32(c);
+                hle_mm_fmul_f32(c, s4c);
+                s4c = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s44);
+                hle_mm_faddp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s44 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s48);
+                hle_mm_faddp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s48 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s4c);
+                hle_mm_faddp_i(c, 2);
+                hle_mm_fxch(c, 1);
+                s4c = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s48);
+                hle_mm_fld_f32(c, s44);
+                hle_mm_fld_f32(c, s4c);
+                hle_mm_fld_st(c, 2);
+                hle_mm_fmulp_i(c, 3);
+                hle_mm_fld_st(c, 1);
+                hle_mm_fmulp_i(c, 2);
+                hle_mm_fxch(c, 2);
+                hle_mm_faddp_i(c, 1);
+                hle_mm_fld_st(c, 1);
+                hle_mm_fmulp_i(c, 2);
+                hle_mm_faddp_i(c, 1);
+                s10 = hle_mm_fstp_f32(c);
+                hle_mm_fld_f32(c, s10);
+                fpu_push(c, (double)c1e10);
+                hle_mm_fcomp_i(c, 1);
+                int jp2 = hle_mm_ah5_parity_even(c);
+                if (jp2) {
+                    fpu_pop(c);
+                } else {
+                    hle_mm_fstp_st(c, 1);
+                    fpu_set(c, 0, __builtin_sqrt(fpu_get(c, 0)));
+                    s10 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s10);
+                    fpu_push(c, 1.0);
+                    hle_mm_fdivrp_i(c, 1);
+                    s10 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_f32(c, s10);
+                    hle_mm_fld_st(c, 0);
+                    hle_mm_fmul_f32(c, s44);
+                    s44 = hle_mm_fstp_f32(c);
+                    hle_mm_fld_st(c, 0);
+                    hle_mm_fmul_f32(c, s48);
+                    s48 = hle_mm_fstp_f32(c);
+                    hle_mm_fmul_f32(c, s4c);
+                    s4c = hle_mm_fstp_f32(c);
+                    fpu_push(c, c127);
+                }
+                /* 0x843519..0x8435f2: three bytes. */
+                gb[p1] = (uint8_t)hle_mm_tail_byte(c, s44);
+                gb[p2] = (uint8_t)hle_mm_tail_byte(c, s48);
+                gb[p3] = (uint8_t)hle_mm_tail_byte(c, s4c);
+            }
+            dp_off += bpp;
+        }
+    }
+    fpu_pop(c); /* 0x842f0b fstp st(0) */
+    c->gpr[REG_EAX] = dp_off - dst;
+    c->gpr[REG_ESP] = esp + 16u;
+    c->eip = ret_eip;
+    g_hle_mm_stats[1]++;
+#undef MM_OK
+}
+
+/* 0.16.54: CHmsZoneVPacker::PrecalcLighting_Spot (0x005609D0). The map-load
+ * lighting pass calls it once per (vertex, light) pair and the 0.16.53 log
+ * showed a load window running 7.5-9.8 billion guest instructions almost all
+ * in its x87 body (top eips 0x005609D0..0x00560B75). The handler reproduces
+ * the function in C with the same double-precision x87 operations and the
+ * same float32 stores, so the colour entries and the FPU condition codes match
+ * running the guest code. Entry 77 patches the call inside the vertex loop at
+ * 0x00561D3D and walks the whole remaining range itself, which also removes
+ * the per-vertex guest call and loop overhead. Anything outside the translated
+ * function - a bad pointer, an unexpected return site - declines before
+ * touching any state, and the trampoline runs the original x86 code. */
+#define HLE_PRECALC_LIGHTING_SPOT      76
+#define HLE_PRECALC_LIGHTING_SPOT_LOOP 77
+
+/* counters: 0 calls, 1 ran, 2 loop calls, 3 loop vertices, 4 loop ran,
+ * 5 declined */
+static uint32_t g_hle_pls_stats[6];
+
+static inline double hle_pls_r(double v) { volatile double t = v; return t; }
+static inline uint32_t hle_pls_u32(const uint8_t *gb, uint32_t a) {
+    uint32_t v;
+    __builtin_memcpy(&v, gb + a, 4u);
+    return v;
+}
+static inline float hle_pls_f32(const uint8_t *gb, uint32_t a) {
+    float v;
+    __builtin_memcpy(&v, gb + a, 4u);
+    return v;
+}
+static inline void hle_pls_wf32(uint8_t *gb, uint32_t a, float v) {
+    __builtin_memcpy(gb + a, &v, 4u);
+}
+static inline int hle_pls_ok(uint32_t a, uint64_t n, uint32_t mem_limit) {
+    return (uint64_t)a >= 0x1000ull && (uint64_t)a + n <= (uint64_t)mem_limit;
+}
+
+/* __CIpow as the interpreter runs the CRT default path (FYL2X then
+ * __twoToTOS: FRNDINT/F2XM1/FSCALE) with base = ST(1), exponent = ST(0). */
+static double hle_pls_pow(const CpuState *c, double base, double exp) {
+    double t = hle_pls_r(exp * js_log2(base));
+    double n = fpu_round_mode(c, t);
+    double frac = hle_pls_r(t - n);
+    double a = hle_pls_r(js_pow(2.0, frac) - 1.0);
+    double b = hle_pls_r(a + 1.0);
+    return hle_pls_r(b * js_pow(2.0, __builtin_trunc(n)));
+}
+
+/* GxLightSpot::ComputeAttenuation_Hyberbolic (0x00560860) and
+ * ComputeAttenuation_1minusD2 (0x00560940): __thiscall, arg1 = distance,
+ * arg2 = cone dot. Both return the attenuation as a float. */
+static float hle_pls_atten_hyperbolic(CpuState *c, const uint8_t *gb, uint32_t light,
+                                      float dist, float dot) {
+    double b0 = (double)hle_pls_f32(gb, light + 0xb0u);
+    fpu_set_cc(c, b0, (double)dot);
+    if (b0 > (double)dot) return 0.0f;
+    double l78 = (double)hle_pls_f32(gb, light + 0x78u);
+    double l7c = (double)hle_pls_f32(gb, light + 0x7cu);
+    double A = (double)dist;
+    double t = hle_pls_r(hle_pls_r(l7c * A) + l78);
+    t = hle_pls_r(A * t);
+    float df = (float)hle_pls_r(1.0 / hle_pls_r(t + 1.0));
+    double ac = (double)hle_pls_f32(gb, light + 0xacu);
+    fpu_set_cc(c, ac, (double)dot);
+    if (!(ac > (double)dot)) return df;
+    float ratiof = (float)hle_pls_r(hle_pls_r((double)dot - b0) / hle_pls_r(ac - b0));
+    float pf = (float)hle_pls_pow(c, (double)ratiof, (double)hle_pls_f32(gb, light + 0xa8u));
+    return (float)hle_pls_r((double)pf * (double)df);
+}
+
+static float hle_pls_atten_1minusd2(CpuState *c, const uint8_t *gb, uint32_t light,
+                                    float dist, float dot) {
+    double b0 = (double)hle_pls_f32(gb, light + 0xb0u);
+    fpu_set_cc(c, b0, (double)dot);
+    if (b0 > (double)dot) return 0.0f;
+    double l68 = (double)hle_pls_f32(gb, light + 0x68u);
+    float uf = (float)hle_pls_r((double)dist / l68);
+    float qf = (float)hle_pls_r(1.0 - hle_pls_r((double)uf * (double)uf));
+    double ac = (double)hle_pls_f32(gb, light + 0xacu);
+    fpu_set_cc(c, ac, (double)dot);
+    if (!(ac > (double)dot)) return qf;
+    float ratiof = (float)hle_pls_r(hle_pls_r((double)dot - b0) / hle_pls_r(ac - b0));
+    float pf = (float)hle_pls_pow(c, (double)ratiof, (double)hle_pls_f32(gb, light + 0xa8u));
+    return (float)hle_pls_r((double)pf * (double)qf);
+}
+
+/* The body of PrecalcLighting_Spot. The caller validates every pointer and
+ * size; colour_va points at a 16-byte GxColor (three float channels updated
+ * in place), vertex_va at a 0x18 byte vertex position/normal prefix. */
+static void hle_pls_spot(CpuState *c, uint8_t *gb, uint32_t color_va, uint32_t vertex_va,
+                         uint32_t spot_va, uint32_t spot0, uint32_t light) {
+    float sx = hle_pls_f32(gb, spot_va + 8u);
+    float sy = hle_pls_f32(gb, spot_va + 0xcu);
+    float sz = hle_pls_f32(gb, spot_va + 0x10u);
+    float vx = hle_pls_f32(gb, vertex_va);
+    float vy = hle_pls_f32(gb, vertex_va + 4u);
+    float vz = hle_pls_f32(gb, vertex_va + 8u);
+    float dxf = (float)hle_pls_r((double)sx - (double)vx);
+    float dyf = (float)hle_pls_r((double)sy - (double)vy);
+    float dzf = (float)hle_pls_r((double)sz - (double)vz);
+    double d2x = hle_pls_r((double)dxf * (double)dxf);
+    double d2y = hle_pls_r((double)dyf * (double)dyf);
+    double d2z = hle_pls_r((double)dzf * (double)dzf);
+    float d2f = (float)hle_pls_r(hle_pls_r(d2x + d2y) + d2z);
+    float distf = (float)__builtin_sqrt((double)d2f);
+    double c1 = (double)1e-5f; /* f32 at 0x00B59B1C */
+    fpu_set_cc(c, (double)distf, c1);
+    if (distf < c1) return;
+    double l68 = (double)hle_pls_f32(gb, light + 0x68u);
+    fpu_set_cc(c, l68, (double)distf);
+    if (l68 < (double)distf) return;
+    float invdf = (float)hle_pls_r(1.0 / (double)distf);
+    dxf = (float)hle_pls_r((double)invdf * (double)dxf);
+    dyf = (float)hle_pls_r((double)invdf * (double)dyf);
+    dzf = (float)hle_pls_r((double)invdf * (double)dzf);
+    float snx = hle_pls_f32(gb, spot_va + 0x14u);
+    float sny = hle_pls_f32(gb, spot_va + 0x18u);
+    float snz = hle_pls_f32(gb, spot_va + 0x1cu);
+    double sdx = hle_pls_r((double)snx * (double)dxf);
+    double sdy = hle_pls_r((double)sny * (double)dyf);
+    double sdz = hle_pls_r((double)snz * (double)dzf);
+    float dotf = (float)hle_pls_r(hle_pls_r(sdy + sdx) + sdz);
+    float attf;
+    if ((gb[light + 0x64u] & 0x38u) == 0u)
+        attf = hle_pls_atten_hyperbolic(c, gb, light, distf, dotf);
+    else
+        attf = hle_pls_atten_1minusd2(c, gb, light, distf, dotf);
+    {
+        uint64_t cbits = 0x3f1a36e2e0000000ull; /* f64 at 0x00B36298: 1e-4f */
+        double c2;
+        __builtin_memcpy(&c2, &cbits, 8u);
+        fpu_set_cc(c, (double)attf, c2);
+        if ((double)attf < c2) return;
+    }
+    float amtf = attf;
+    if ((gb[spot0 + 0x54u] & 4u) != 0u) {
+        float n0 = hle_pls_f32(gb, vertex_va + 0xcu);
+        float n1 = hle_pls_f32(gb, vertex_va + 0x10u);
+        float n2 = hle_pls_f32(gb, vertex_va + 0x14u);
+        double nd1 = hle_pls_r((double)n1 * (double)dyf);
+        double nd0 = hle_pls_r((double)n0 * (double)dxf);
+        double nd2 = hle_pls_r((double)n2 * (double)dzf);
+        float ndf = (float)hle_pls_r(hle_pls_r(nd1 + nd0) + nd2);
+        fpu_set_cc(c, (double)ndf, 0.0); /* GmFunc::Max compares ndf with 0.0 */
+        float mf = (ndf < 0.0f) ? 0.0f : ndf; /* GmFunc::Max(0.0f, ndf) */
+        amtf = (float)hle_pls_r((double)mf * (double)attf);
+    }
+    float lr = hle_pls_f32(gb, light + 0x2cu);
+    float lg = hle_pls_f32(gb, light + 0x30u);
+    float lb = hle_pls_f32(gb, light + 0x34u);
+    float dr = (float)hle_pls_r((double)lr * (double)amtf);
+    float dg = (float)hle_pls_r((double)lg * (double)amtf);
+    float db = (float)hle_pls_r((double)amtf * (double)lb);
+    float cr = hle_pls_f32(gb, color_va);
+    float cg = hle_pls_f32(gb, color_va + 4u);
+    float cb = hle_pls_f32(gb, color_va + 8u);
+    hle_pls_wf32(gb, color_va, (float)hle_pls_r((double)cr + (double)dr));
+    hle_pls_wf32(gb, color_va + 4u, (float)hle_pls_r((double)cg + (double)dg));
+    hle_pls_wf32(gb, color_va + 8u, (float)hle_pls_r((double)cb + (double)db));
+}
+
+static void hle_precalc_lighting_spot(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t mem_limit = c->mem_limit;
+    g_hle_pls_stats[0]++;
+    if (!gb) { g_hle_pls_stats[5]++; return; }
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_pls_ok(esp, 0x14u, mem_limit)) { g_hle_pls_stats[5]++; return; }
+    uint32_t ret_eip = hle_pls_u32(gb, esp);
+    uint32_t color_va = hle_pls_u32(gb, esp + 4u);
+    uint32_t vertex_va = hle_pls_u32(gb, esp + 8u);
+    uint32_t spot_va = hle_pls_u32(gb, esp + 0xcu);
+    if (!hle_pls_ok(color_va, 16u, mem_limit) || !hle_pls_ok(vertex_va, 0x18u, mem_limit) ||
+        !hle_pls_ok(spot_va, 0x20u, mem_limit)) { g_hle_pls_stats[5]++; return; }
+    uint32_t spot0 = hle_pls_u32(gb, spot_va);
+    uint32_t light = hle_pls_u32(gb, spot_va + 4u);
+    if (!hle_pls_ok(spot0, 0x58u, mem_limit) || !hle_pls_ok(light, 0xb4u, mem_limit)) {
+        g_hle_pls_stats[5]++;
+        return;
+    }
+    hle_pls_spot(c, gb, color_va, vertex_va, spot_va, spot0, light);
+    c->gpr[REG_ESP] = esp + 0x10u;
+    c->eip = ret_eip;
+    g_hle_pls_stats[1]++;
+}
+
+/* 0x00561D3D, the PrecalcLighting_Spot call of the octree vertex loop:
+ *   lea edx,[esp+0xb8] ; push edx ; push edi ; push esi ; mov ecx,0xd67ba0 ;
+ *   call CFastBuffer<GxColor>::operator[] ; mov ecx,[esp+0x54] ; push eax ;
+ *   call PrecalcLighting_Spot ; add esi,1 ; add edi,0x28 ; cmp esi,ebp ;
+ *   jb 0x00561D24
+ * The handler runs every remaining iteration (indices esi..ebp-1 over the
+ * colour buffer at 0xd67ba0 and the 0x28-byte vertices at edi) and returns
+ * with esi/edi set for the last one, so the loop tail at 0x00561D42 exits the
+ * loop exactly like the guest. */
+static void hle_precalc_lighting_spot_loop(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t mem_limit = c->mem_limit;
+    uint32_t delta = g_tmnf_image_base - 0x00400000u;
+    g_hle_pls_stats[2]++;
+    if (!gb) { g_hle_pls_stats[5]++; return; }
+    /* the call at 0x561d3d was replaced by the jmp to the trampoline, so the
+     * three pushed arguments sit at [esp], [esp+4], [esp+8] (no return
+     * address) and the handler pops them itself. */
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_pls_ok(esp, 0x10u, mem_limit)) { g_hle_pls_stats[5]++; return; }
+    uint32_t color_va = hle_pls_u32(gb, esp);
+    uint32_t vertex_va = hle_pls_u32(gb, esp + 4u);
+    uint32_t spot_va = hle_pls_u32(gb, esp + 8u);
+    uint32_t buf = 0x00d67ba0u + delta;
+    if (!hle_pls_ok(buf, 8u, mem_limit) || !hle_pls_ok(spot_va, 0x20u, mem_limit)) {
+        g_hle_pls_stats[5]++;
+        return;
+    }
+    uint32_t base = hle_pls_u32(gb, buf + 4u); /* CFastBuffer<GxColor>::data */
+    uint32_t i0 = c->gpr[REG_ESI];
+    uint32_t iend = c->gpr[REG_EBP];
+    if (iend <= i0 || iend - i0 > 0x100000u) { g_hle_pls_stats[5]++; return; }
+    uint32_t count = iend - i0;
+    if (c->gpr[REG_EDI] != vertex_va) { g_hle_pls_stats[5]++; return; }
+    uint64_t cstart = (uint64_t)base + (uint64_t)i0 * 16u;
+    if (cstart != (uint64_t)color_va ||
+        !hle_pls_ok((uint32_t)cstart, (uint64_t)count * 16u, mem_limit) ||
+        !hle_pls_ok(vertex_va, (uint64_t)count * 0x28u, mem_limit)) {
+        g_hle_pls_stats[5]++;
+        return;
+    }
+    uint32_t spot0 = hle_pls_u32(gb, spot_va);
+    uint32_t light = hle_pls_u32(gb, spot_va + 4u);
+    if (!hle_pls_ok(spot0, 0x58u, mem_limit) || !hle_pls_ok(light, 0xb4u, mem_limit)) {
+        g_hle_pls_stats[5]++;
+        return;
+    }
+    for (uint32_t k = 0u; k < count; k++) {
+        hle_pls_spot(c, gb, (uint32_t)(cstart + (uint64_t)k * 16u),
+                     vertex_va + k * 0x28u, spot_va, spot0, light);
+    }
+    c->gpr[REG_ESI] = iend - 1u;
+    c->gpr[REG_EDI] = vertex_va + (count - 1u) * 0x28u;
+    c->gpr[REG_ESP] = esp + 0xcu;
+    c->eip = 0x00561d42u + delta;
+    g_hle_pls_stats[3] += count;
+    g_hle_pls_stats[4]++;
+}
+
 extern double js_now(void);
 
 /* Shared linear-memory D3D9 fast-state mirror at D3D9_STATE_ADDR (0x01920000) */
@@ -812,6 +1551,321 @@ static void hle_stricmp(CpuState *c) {
     c->gpr[REG_EAX] = (uint32_t)diff;
     c->gpr[REG_ESP] = esp + 4u;
     c->eip = ret_eip;
+}
+
+/* =========================================================================
+ * 0.16.56: small leaf functions of the map-load windows.
+ *
+ * The 0.16.55 log spent most of the level-load time in a few tiny functions
+ * the game calls from its Gbx/object/string loops: the CFastBuffer<>
+ * operator[] getters (3-4 guest instructions, called once per element from
+ * the caller's loop), CFastBuffer<>::Find (a linear scan run on every
+ * CSystemFile::Read), CFastString::Compare (a byte-at-a-time compare) and
+ * CSystemPackDesc::IsChecksumNull. With the JIT's per-instruction cost the
+ * call itself dwarfed the work. Each is patched at its function entry like
+ * the other fast-HLE sites, so every caller gets the C version; every
+ * handler validates its pointers first and declines (returns without changing
+ * anything) on anything unexpected so the trampoline runs the original code.
+ * ========================================================================= */
+#define HLE_FASTBUF_IDX_WCHAR   78 /* CFastBuffer<wchar_t>::operator[] 0x0042dd60 */
+#define HLE_FASTBUF_IDX_DWORD   79 /* CFastBuffer<4-byte>::operator[]  0x0069c730 */
+#define HLE_FASTBUF_IDX_GXCOLOR 80 /* CFastBuffer<GxColor>::operator[]  0x004d4780 */
+#define HLE_FASTBUF_FIND_MATID  81 /* CFastBuffer<EPlugSurfaceMaterialId>::Find 0x004171a0 */
+#define HLE_CFASTSTRING_COMPARE 82 /* CFastString::Compare 0x008fed50 */
+#define HLE_SYSPACKDESC_ISNULL  83 /* CSystemPackDesc::IsChecksumNull 0x00442210 */
+#define HLE_BLOWFISH_CBC_READ   84 /* CClassicBufferCrypted::BlowfishCBC_Read 0x00910be0 */
+
+/* leaf handler counters for the frame log:
+ * 0 compare, 1 idx_wchar, 2 idx_dword, 3 idx_gxcolor, 4 find, 5 isnull */
+static uint32_t g_hle_leaf_stats[6];
+/* BlowfishCBC_Read counters: 0 calls, 1 ran, 2 refills, 3 bytes, 4 declined */
+static uint32_t g_hle_bcbc_stats[5];
+
+static inline int hle_leaf_ok(uint32_t a, uint64_t n, uint32_t mem_limit) {
+    return (uint64_t)a >= 0x1000ull && (uint64_t)a + n <= (uint64_t)mem_limit &&
+           (uint64_t)a + n <= 0xFFFFFFFFull;
+}
+static inline uint32_t hle_leaf_u32(const uint8_t *base, uint32_t a) {
+    uint32_t v;
+    __builtin_memcpy(&v, base + a, 4u);
+    return v;
+}
+static inline void hle_leaf_w32(uint8_t *base, uint32_t a, uint32_t v) {
+    __builtin_memcpy(base + a, &v, 4u);
+}
+
+/* CFastBuffer<T>::operator[]: mov eax,[ecx+4]; mov ecx,[esp+4];
+ * lea eax,[eax+ecx*(2|4|16)]; ret 4. shift is 1, 2 or 4 (log2 of sizeof T). */
+static void hle_fastbuf_index(CpuState *c, int stat, uint32_t shift) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 8u, ml) || !hle_leaf_ok(self, 8u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t idx = hle_leaf_u32(gb, esp + 4u);
+    uint32_t data = hle_leaf_u32(gb, self + 4u);
+    c->gpr[REG_EAX] = data + (idx << shift);
+    c->gpr[REG_ESP] = esp + 8u;
+    c->eip = ret_eip;
+    g_hle_leaf_stats[stat]++;
+}
+
+/* CFastBuffer<EPlugSurfaceMaterialId>::Find: linear scan of a dword array,
+ * returns the index or 0xFFFFFFFF (ret 4). */
+static void hle_fastbuf_find_matid(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 8u, ml) || !hle_leaf_ok(self, 8u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t arg = hle_leaf_u32(gb, esp + 4u);
+    if (!hle_leaf_ok(arg, 4u, ml)) return;
+    uint32_t count = hle_leaf_u32(gb, self);
+    uint32_t data = hle_leaf_u32(gb, self + 4u);
+    if (count != 0u && !hle_leaf_ok(data, (uint64_t)count * 4u, ml)) return;
+    uint32_t key = hle_leaf_u32(gb, arg);
+    uint32_t res = 0xFFFFFFFFu;
+    if (count != 0u) {
+        const uint8_t *p = gb + data;
+        for (uint32_t i = 0; i < count; i++) {
+            if (hle_leaf_u32(p, i * 4u) == key) { res = i; break; }
+        }
+    }
+    c->gpr[REG_EAX] = res;
+    c->gpr[REG_ESP] = esp + 8u;
+    c->eip = ret_eip;
+    g_hle_leaf_stats[4]++;
+}
+
+/* CFastString::Compare(const SStringParam& other, unsigned count) (ret 8).
+ * this: +0 length, +4 char* data. other: +0 char* data, +4 length.
+ * count == 0: NUL-terminated byte compare, -1/0/1.
+ * count != 0: -1 if count exceeds either length, else _strncmp (which stops
+ * at a NUL and returns the unsigned byte difference). */
+static void hle_cfaststring_compare(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 12u, ml) || !hle_leaf_ok(self, 8u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t other = hle_leaf_u32(gb, esp + 4u);
+    uint32_t count = hle_leaf_u32(gb, esp + 8u);
+    if (!hle_leaf_ok(other, 8u, ml)) return;
+    uint32_t this_len = hle_leaf_u32(gb, self);
+    uint32_t this_data = hle_leaf_u32(gb, self + 4u);
+    uint32_t other_len = hle_leaf_u32(gb, other + 4u);
+    uint32_t other_data = hle_leaf_u32(gb, other);
+    int32_t res = 0;
+    if (count == 0u) {
+        if (!hle_leaf_ok(this_data, 1u, ml) || !hle_leaf_ok(other_data, 1u, ml)) return;
+        const uint8_t *a = gb + this_data, *b = gb + other_data;
+        uint64_t alim = (uint64_t)ml - this_data, blim = (uint64_t)ml - other_data;
+        uint64_t i = 0;
+        for (;;) {
+            if (i >= alim || i >= blim) return; /* no terminator: let the guest run */
+            uint8_t ca = a[i], cb = b[i];
+            if (ca != cb) { res = (ca < cb) ? -1 : 1; break; }
+            if (ca == 0u) { res = 0; break; }
+            i++;
+        }
+    } else if (count > this_len || count > other_len) {
+        res = -1;
+    } else {
+        if (!hle_leaf_ok(this_data, count, ml) || !hle_leaf_ok(other_data, count, ml)) return;
+        const uint8_t *a = gb + this_data, *b = gb + other_data;
+        res = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t ca = a[i], cb = b[i];
+            if (ca == 0u || cb == 0u || ca != cb) { res = (int32_t)ca - (int32_t)cb; break; }
+        }
+    }
+    c->gpr[REG_EAX] = (uint32_t)res;
+    c->gpr[REG_ESP] = esp + 12u;
+    c->eip = ret_eip;
+    g_hle_leaf_stats[0]++;
+}
+
+/* CSystemPackDesc::IsChecksumNull(const SNat128&) (0x00442210, cdecl): 1 when
+ * the 16 bytes equal the null-checksum template at 0x00d55a00, else 0. */
+static void hle_syspackdesc_ischecksum_null(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_leaf_ok(esp, 8u, ml)) return;
+    uint32_t arg = hle_leaf_u32(gb, esp + 4u);
+    uint32_t delta = g_tmnf_image_base - 0x00400000u;
+    uint32_t tmpl = 0x00d55a00u + delta;
+    if (!hle_leaf_ok(arg, 16u, ml) || !hle_leaf_ok(tmpl, 16u, ml)) return;
+    uint32_t res = 1u;
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (hle_leaf_u32(gb, arg + i * 4u) != hle_leaf_u32(gb, tmpl + i * 4u)) { res = 0u; break; }
+    }
+    c->gpr[REG_EAX] = res;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = hle_leaf_u32(gb, esp);
+    g_hle_leaf_stats[5]++;
+}
+
+/* One Blowfish block on a P/S key schedule in guest memory (same rounds and
+ * word arithmetic as hle_blowfish_doblock / CClassicCrypto_BlowFish::DoBlock). */
+static inline void hle_blowfish_words(const uint8_t *crypto, uint32_t L, uint32_t R,
+                                      uint32_t *out_lo, uint32_t *out_hi) {
+    const uint8_t *P  = crypto;
+    const uint8_t *S0 = crypto + 0x0048u;
+    const uint8_t *S1 = crypto + 0x0448u;
+    const uint8_t *S2 = crypto + 0x0848u;
+    const uint8_t *S3 = crypto + 0x0c48u;
+    uint32_t l = L ^ hle_leaf_u32(P, 0u);
+    uint32_t r = R;
+    for (int i = 1; i <= 15; i += 2) {
+        uint32_t fL = ((hle_leaf_u32(S0, (l >> 24) * 4u) + hle_leaf_u32(S1, ((l >> 16) & 0xFFu) * 4u)) ^
+                       hle_leaf_u32(S2, ((l >> 8) & 0xFFu) * 4u)) + hle_leaf_u32(S3, (l & 0xFFu) * 4u);
+        r ^= fL ^ hle_leaf_u32(P, (uint32_t)i * 4u);
+        uint32_t fR = ((hle_leaf_u32(S0, (r >> 24) * 4u) + hle_leaf_u32(S1, ((r >> 16) & 0xFFu) * 4u)) ^
+                       hle_leaf_u32(S2, ((r >> 8) & 0xFFu) * 4u)) + hle_leaf_u32(S3, (r & 0xFFu) * 4u);
+        l ^= fR ^ hle_leaf_u32(P, (uint32_t)(i + 1) * 4u);
+    }
+    *out_lo = r ^ hle_leaf_u32(P, 17u * 4u);
+    *out_hi = l;
+}
+
+/* CClassicBufferCrypted::BlowfishCBC_Read (0x00910be0, __thiscall, ret 8).
+ *
+ * The 0.16.55 log's load windows (frames 601-720) ran ~1.8 billion guest
+ * instructions each in its byte-copy loop (0x00910C8F..0x00910CB0: ten guest
+ * instructions per byte, with the 0x100-byte refill doing ReadAll and 32
+ * Blowfish blocks). This handler reproduces the function in C. For a refill
+ * it needs the underlying buffer's Read; it takes the full path only when
+ * that buffer is a CSystemFileMemMapped (the pack-file reader CPlugFilePack
+ * wraps in CClassicBufferCrypted, vtable 0x00baeda0), whose Read it mirrors
+ * (copy the clamped range from the mapped view, advance +0x14, update the
+ * 0xd5574c byte counter). For any other underlying buffer it still handles a
+ * call whose bytes are already in the 0x100-byte buffer and declines the
+ * rest, before touching any state, so the trampoline runs the guest code. */
+static void hle_blowfish_cbc_read(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t ml = c->mem_limit;
+    g_hle_bcbc_stats[0]++;
+    if (!gb) { g_hle_bcbc_stats[4]++; return; }
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 12u, ml) || !hle_leaf_ok(self, 0x154u, ml)) { g_hle_bcbc_stats[4]++; return; }
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t dst = hle_leaf_u32(gb, esp + 4u);
+    uint32_t len = hle_leaf_u32(gb, esp + 8u);
+    uint32_t avail = hle_leaf_u32(gb, self + 0x150u);
+    if (avail > 0x100u) { g_hle_bcbc_stats[4]++; return; }
+    if (len != 0u && !hle_leaf_ok(dst, len, ml)) { g_hle_bcbc_stats[4]++; return; }
+    if (len == 0u) {
+        c->gpr[REG_EAX] = 0u;
+        c->gpr[REG_ESP] = esp + 12u;
+        c->eip = ret_eip;
+        g_hle_bcbc_stats[1]++;
+        return;
+    }
+    if (len <= 0x100u - avail) {
+        __builtin_memcpy(gb + dst, gb + self + 0x50u + avail, len);
+        hle_leaf_w32(gb, self + 0x150u, avail + len);
+        c->gpr[REG_EAX] = len;
+        c->gpr[REG_ESP] = esp + 12u;
+        c->eip = ret_eip;
+        g_hle_bcbc_stats[1]++;
+        g_hle_bcbc_stats[3] += len;
+        return;
+    }
+    uint32_t delta = g_tmnf_image_base - 0x00400000u;
+    uint32_t und = hle_leaf_u32(gb, self + 0x0cu);
+    uint32_t cipher = hle_leaf_u32(gb, self + 0x30u);
+    if (!hle_leaf_ok(und, 0x28u, ml) || !hle_leaf_ok(cipher, 0x104cu, ml)) { g_hle_bcbc_stats[4]++; return; }
+    if (hle_leaf_u32(gb, und) != 0x00baeda0u + delta) { g_hle_bcbc_stats[4]++; return; }
+    uint32_t uoff = hle_leaf_u32(gb, und + 0x14u);
+    uint32_t usize = hle_leaf_u32(gb, und + 0x18u);
+    uint32_t umap = hle_leaf_u32(gb, und + 0x24u);
+    uint32_t g_cnt_va = 0x00d5574cu + delta;
+    uint32_t g_flag_va = 0x00d54254u + delta;
+    uint32_t g_sect_va = 0x00d55718u + delta;
+    if (!hle_leaf_ok(g_cnt_va, 4u, ml) || !hle_leaf_ok(g_flag_va, 4u, ml) ||
+        !hle_leaf_ok(g_sect_va, 4u, ml)) { g_hle_bcbc_stats[4]++; return; }
+    if (uoff > usize || (usize != 0u && !hle_leaf_ok(umap, usize, ml))) {
+        g_hle_bcbc_stats[4]++;
+        return;
+    }
+    uint32_t av = avail;
+    uint32_t written = 0u;
+    uint32_t refills = 0u;
+    while (written < len) {
+        if (av < 0x100u) {
+            uint32_t chunk = 0x100u - av;
+            uint32_t left = len - written;
+            if (chunk > left) chunk = left;
+            __builtin_memcpy(gb + dst + written, gb + self + 0x50u + av, chunk);
+            av += chunk;
+            written += chunk;
+            continue;
+        }
+        /* Refill: ReadAll@CClassicBuffer(self+0xc, self+0x50, 0x100) through
+         * CSystemFileMemMapped::Read. */
+        uint32_t got = 0u;
+        int ok = 1;
+        while (got < 0x100u) {
+            hle_leaf_w32(gb, g_flag_va, 1u);
+            uint32_t o = hle_leaf_u32(gb, und + 0x14u);
+            uint32_t want = 0x100u - got;
+            uint32_t n;
+            if ((uint32_t)(o + want) <= usize) n = want;
+            else if (usize <= o) n = 0u;
+            else n = usize - o;
+            if (n == 0u) { ok = 0; break; }
+            __builtin_memcpy(gb + self + 0x50u + got, gb + umap + o, n);
+            hle_leaf_w32(gb, und + 0x14u, o + n);
+            uint32_t cnt = hle_leaf_u32(gb, g_cnt_va) + n;
+            if (cnt > 0x40000u && hle_leaf_u32(gb, g_sect_va) == 0u) cnt = 0u;
+            hle_leaf_w32(gb, g_cnt_va, cnt);
+            got += n;
+        }
+        if (!ok) {
+            hle_leaf_w32(gb, self + 0x150u, av);
+            c->gpr[REG_EAX] = written;
+            c->gpr[REG_ESP] = esp + 12u;
+            c->eip = ret_eip;
+            g_hle_bcbc_stats[1]++;
+            g_hle_bcbc_stats[2] += refills;
+            g_hle_bcbc_stats[3] += written;
+            return;
+        }
+        refills++;
+        uint32_t chain_lo = hle_leaf_u32(gb, self + 0x38u) ^ hle_leaf_u32(gb, self + 0x40u);
+        uint32_t chain_hi = hle_leaf_u32(gb, self + 0x3cu) ^ hle_leaf_u32(gb, self + 0x44u);
+        for (uint32_t bi = 0u; bi < 32u; bi++) {
+            uint32_t blo = hle_leaf_u32(gb, self + 0x50u + bi * 8u);
+            uint32_t bhi = hle_leaf_u32(gb, self + 0x50u + bi * 8u + 4u);
+            uint32_t dlo, dhi;
+            hle_blowfish_words(gb + cipher, blo, bhi, &dlo, &dhi);
+            hle_leaf_w32(gb, self + 0x50u + bi * 8u, dlo ^ chain_lo);
+            hle_leaf_w32(gb, self + 0x50u + bi * 8u + 4u, dhi ^ chain_hi);
+            chain_lo = blo;
+            chain_hi = bhi;
+        }
+        hle_leaf_w32(gb, self + 0x38u, chain_lo);
+        hle_leaf_w32(gb, self + 0x3cu, chain_hi);
+        hle_leaf_w32(gb, self + 0x40u, 0u);
+        hle_leaf_w32(gb, self + 0x44u, 0u);
+        av = 0u;
+    }
+    hle_leaf_w32(gb, self + 0x150u, av);
+    c->gpr[REG_EAX] = len;
+    c->gpr[REG_ESP] = esp + 12u;
+    c->eip = ret_eip;
+    g_hle_bcbc_stats[1]++;
+    g_hle_bcbc_stats[2] += refills;
+    g_hle_bcbc_stats[3] += len;
 }
 
 static inline void exec_hle_op(CpuState *c, uint8_t id) {
@@ -1161,8 +2215,8 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t b = mem_r32(c, esp + 4u);
             if (!check_addr(c, a, 24u) || !check_addr(c, b, 24u)) return;
             float fa[6], fb[6];
-            __builtin_memcpy(fa, (const void *)(uintptr_t)a, 24);
-            __builtin_memcpy(fb, (const void *)(uintptr_t)b, 24);
+            __builtin_memcpy(fa, (const void *)tmnf_guest_ptr(a), 24);
+            __builtin_memcpy(fb, (const void *)tmnf_guest_ptr(b), 24);
             uint32_t res = 0u;
             if ((fb[5] + fa[5]) >= __builtin_fabsf(fb[2] - fa[2]) &&
                 (fb[4] + fa[4]) >= __builtin_fabsf(fb[1] - fa[1]) &&
@@ -1183,15 +2237,15 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t pmax = mem_r32(c, esp + 8u);
             if (!check_addr(c, dst, 24u) || !check_addr(c, pmin, 12u) || !check_addr(c, pmax, 12u)) return;
             float mn[3], mx[3], out[6];
-            __builtin_memcpy(mn, (const void *)(uintptr_t)pmin, 12);
-            __builtin_memcpy(mx, (const void *)(uintptr_t)pmax, 12);
+            __builtin_memcpy(mn, (const void *)tmnf_guest_ptr(pmin), 12);
+            __builtin_memcpy(mx, (const void *)tmnf_guest_ptr(pmax), 12);
             out[0] = (mn[0] + mx[0]) * 0.5f;
             out[1] = (mn[1] + mx[1]) * 0.5f;
             out[2] = (mn[2] + mx[2]) * 0.5f;
             out[3] = (mx[0] - mn[0]) * 0.5f;
             out[4] = (mx[1] - mn[1]) * 0.5f;
             out[5] = (mx[2] - mn[2]) * 0.5f;
-            __builtin_memcpy((void *)(uintptr_t)dst, out, 24);
+            __builtin_memcpy((void *)tmnf_guest_ptr(dst), out, 24);
             c->gpr[REG_ESP] = esp + 12u;
             c->eip = ret_eip;
             return;
@@ -1205,8 +2259,8 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t pa  = mem_r32(c, esp + 8u);
             if (!check_addr(c, dst, 48u) || !check_addr(c, pb, 48u) || !check_addr(c, pa, 48u)) return;
             float a[12], b[12], o[12];
-            __builtin_memcpy(a, (const void *)(uintptr_t)pa, 48);
-            __builtin_memcpy(b, (const void *)(uintptr_t)pb, 48);
+            __builtin_memcpy(a, (const void *)tmnf_guest_ptr(pa), 48);
+            __builtin_memcpy(b, (const void *)tmnf_guest_ptr(pb), 48);
             o[0]  = a[0]*b[0] + a[1]*b[3] + a[2]*b[6];
             o[1]  = a[0]*b[1] + a[1]*b[4] + a[2]*b[7];
             o[2]  = a[0]*b[2] + a[1]*b[5] + a[2]*b[8];
@@ -1219,7 +2273,7 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             o[9]  = a[0]*b[9] + a[1]*b[10] + a[2]*b[11] + a[9];
             o[10] = a[3]*b[9] + a[4]*b[10] + a[5]*b[11] + a[10];
             o[11] = a[6]*b[9] + a[7]*b[10] + a[8]*b[11] + a[11];
-            __builtin_memcpy((void *)(uintptr_t)dst, o, 48);
+            __builtin_memcpy((void *)tmnf_guest_ptr(dst), o, 48);
             c->gpr[REG_ESP] = esp + 12u;
             c->eip = ret_eip;
             return;
@@ -1233,12 +2287,12 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t pm  = mem_r32(c, esp + 8u);
             if (!check_addr(c, dst, 12u) || !check_addr(c, pv, 12u) || !check_addr(c, pm, 36u)) return;
             float v[3], m[9], o[3];
-            __builtin_memcpy(v, (const void *)(uintptr_t)pv, 12);
-            __builtin_memcpy(m, (const void *)(uintptr_t)pm, 36);
+            __builtin_memcpy(v, (const void *)tmnf_guest_ptr(pv), 12);
+            __builtin_memcpy(m, (const void *)tmnf_guest_ptr(pm), 36);
             o[0] = m[0]*v[0] + m[1]*v[1] + m[2]*v[2];
             o[1] = m[3]*v[0] + m[4]*v[1] + m[5]*v[2];
             o[2] = m[6]*v[0] + m[7]*v[1] + m[8]*v[2];
-            __builtin_memcpy((void *)(uintptr_t)dst, o, 12);
+            __builtin_memcpy((void *)tmnf_guest_ptr(dst), o, 12);
             c->gpr[REG_ESP] = esp + 12u;
             c->eip = ret_eip;
             return;
@@ -1267,14 +2321,14 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
                 return;
             }
             mem_w32(c, self + 16u, mem_r32(c, self + 16u) + 1u); /* mTotalCalls++ */
-            uint32_t *ranks  = (uint32_t *)(uintptr_t)r1_va;
-            uint32_t *ranks2 = (uint32_t *)(uintptr_t)r2_va;
+            uint32_t *ranks  = (uint32_t *)tmnf_guest_ptr(r1_va);
+            uint32_t *ranks2 = (uint32_t *)tmnf_guest_ptr(r2_va);
             if (nb != prev_sz) {
                 for (uint32_t i = 0; i < nb; i++) ranks[i] = i;
                 mem_w32(c, self + 4u, nb);
             }
-            const uint32_t *in_u32 = (const uint32_t *)(uintptr_t)in_va;
-            const float    *in_f32 = (const float *)(uintptr_t)in_va;
+            const uint32_t *in_u32 = (const uint32_t *)tmnf_guest_ptr(in_va);
+            const float    *in_f32 = (const float *)tmnf_guest_ptr(in_va);
             uint32_t hist[1024];
             __builtin_memset(hist, 0, sizeof(hist));
             uint32_t *h0 = hist, *h1 = hist + 256, *h2 = hist + 512, *h3 = hist + 768;
@@ -1355,13 +2409,13 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t pm  = mem_r32(c, esp + 8u);
             if (!check_addr(c, dst, 16u) || !check_addr(c, pv, 16u) || !check_addr(c, pm, 64u)) return;
             float v[4], m[16], o[4];
-            __builtin_memcpy(v, (const void *)(uintptr_t)pv, 16);
-            __builtin_memcpy(m, (const void *)(uintptr_t)pm, 64);
+            __builtin_memcpy(v, (const void *)tmnf_guest_ptr(pv), 16);
+            __builtin_memcpy(m, (const void *)tmnf_guest_ptr(pm), 64);
             o[0] = m[0]*v[0]  + m[1]*v[1]  + m[2]*v[2]  + m[3]*v[3];
             o[1] = m[4]*v[0]  + m[5]*v[1]  + m[6]*v[2]  + m[7]*v[3];
             o[2] = m[8]*v[0]  + m[9]*v[1]  + m[10]*v[2] + m[11]*v[3];
             o[3] = m[12]*v[0] + m[13]*v[1] + m[14]*v[2] + m[15]*v[3];
-            __builtin_memcpy((void *)(uintptr_t)dst, o, 16);
+            __builtin_memcpy((void *)tmnf_guest_ptr(dst), o, 16);
             c->gpr[REG_ESP] = esp + 12u;
             c->eip = ret_eip;
             return;
@@ -1374,12 +2428,12 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t pm  = mem_r32(c, esp + 4u);
             if (!check_addr(c, dst, 12u) || !check_addr(c, pm, 48u)) return;
             float v[3], m[12], o[3];
-            __builtin_memcpy(v, (const void *)(uintptr_t)dst, 12);
-            __builtin_memcpy(m, (const void *)(uintptr_t)pm, 48);
+            __builtin_memcpy(v, (const void *)tmnf_guest_ptr(dst), 12);
+            __builtin_memcpy(m, (const void *)tmnf_guest_ptr(pm), 48);
             o[0] = m[0]*v[0] + m[1]*v[1] + m[2]*v[2] + m[9];
             o[1] = m[3]*v[0] + m[4]*v[1] + m[5]*v[2] + m[10];
             o[2] = m[6]*v[0] + m[7]*v[1] + m[8]*v[2] + m[11];
-            __builtin_memcpy((void *)(uintptr_t)dst, o, 12);
+            __builtin_memcpy((void *)tmnf_guest_ptr(dst), o, 12);
             c->gpr[REG_ESP] = esp + 8u;
             c->eip = ret_eip;
             return;
@@ -1617,9 +2671,9 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             if (!check_addr(c, uv_ptr, 16u)) return;
 
             float v[10], basis[6], uv[4];
-            __builtin_memcpy(v, (const void *)(uintptr_t)pv, 40);
-            __builtin_memcpy(basis, (const void *)(uintptr_t)(self + 8u), 24);
-            __builtin_memcpy(uv, (const void *)(uintptr_t)uv_ptr, 16);
+            __builtin_memcpy(v, (const void *)tmnf_guest_ptr(pv), 40);
+            __builtin_memcpy(basis, (const void *)tmnf_guest_ptr(self + 8u), 24);
+            __builtin_memcpy(uv, (const void *)tmnf_guest_ptr(uv_ptr), 16);
 
             /* Pack D3DCOLOR exactly matching fistp word [r,g,b,a]*255 + (d2<<8)|d1 */
             int16_t ri = (int16_t)__builtin_rint((double)v[6] * 255.0);
@@ -1646,7 +2700,7 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             /* v3: pos + ax - ay, (u1, v1) */
             q[3].x = (px + ax0) - ay0; q[3].y = (py + ax1) - ay1; q[3].z = (pz + ax2) - ay2; q[3].c = col; q[3].u = uv[2]; q[3].v = uv[3];
 
-            __builtin_memcpy((void *)(uintptr_t)out_va, q, 96);
+            __builtin_memcpy((void *)tmnf_guest_ptr(out_va), q, 96);
             mem_w32(c, self + 0x60u, out_va + 96u);
             c->gpr[REG_ESP] = esp + 8u;
             c->eip = ret_eip;
@@ -1660,7 +2714,7 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t src = mem_r32(c, esp + 4u);
             if (!check_addr(c, dst, 48u) || !check_addr(c, src, 48u)) return;
             float s[12], o[12];
-            __builtin_memcpy(s, (const void *)(uintptr_t)src, 48);
+            __builtin_memcpy(s, (const void *)tmnf_guest_ptr(src), 48);
             float m0 = s[0], m1 = s[3], m2 = s[6];
             float m3 = s[1], m4 = s[4], m5 = s[7];
             float m6 = s[2], m7 = s[5], m8 = s[8];
@@ -1674,7 +2728,7 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             o[9]  = o[0]*nx + o[1]*ny + o[2]*nz;
             o[10] = o[3]*nx + o[4]*ny + o[5]*nz;
             o[11] = o[6]*nx + o[7]*ny + o[8]*nz;
-            __builtin_memcpy((void *)(uintptr_t)dst, o, 48);
+            __builtin_memcpy((void *)tmnf_guest_ptr(dst), o, 48);
             c->gpr[REG_ESP] = esp + 8u;
             c->eip = ret_eip;
             return;
@@ -1689,9 +2743,9 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             if (!check_addr(c, pf, 28u) || !check_addr(c, pb, 24u)) return;
             uint32_t fu[7];
             float ff[7], b[6];
-            __builtin_memcpy(fu, (const void *)(uintptr_t)pf, 28);
+            __builtin_memcpy(fu, (const void *)tmnf_guest_ptr(pf), 28);
             __builtin_memcpy(ff, fu, 28);
-            __builtin_memcpy(b, (const void *)(uintptr_t)pb, 24);
+            __builtin_memcpy(b, (const void *)tmnf_guest_ptr(pb), 24);
             uint32_t res = 0u;
             if (fu[0] != 0u) {
                 if ((b[5] + ff[6]) >= __builtin_fabsf(b[2] - ff[3]) &&
@@ -1732,11 +2786,11 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             if (!check_addr(c, self, 0x7Cu) || !check_addr(c, pb, 24u) || !check_addr(c, pi, 48u)) return;
             uint32_t fu[7];
             float ff[7], a[12], bi[12], iso[12], box[6], b[6];
-            __builtin_memcpy(fu, (const void *)(uintptr_t)self, 28);
+            __builtin_memcpy(fu, (const void *)tmnf_guest_ptr(self), 28);
             __builtin_memcpy(ff, fu, 28);
-            __builtin_memcpy(a, (const void *)(uintptr_t)(self + 0x4Cu), 48);
-            __builtin_memcpy(bi, (const void *)(uintptr_t)pi, 48);
-            __builtin_memcpy(box, (const void *)(uintptr_t)pb, 24);
+            __builtin_memcpy(a, (const void *)tmnf_guest_ptr(self + 0x4Cu), 48);
+            __builtin_memcpy(bi, (const void *)tmnf_guest_ptr(pi), 48);
+            __builtin_memcpy(box, (const void *)tmnf_guest_ptr(pb), 24);
             iso[0]  = a[0]*bi[0] + a[1]*bi[3] + a[2]*bi[6];
             iso[1]  = a[0]*bi[1] + a[1]*bi[4] + a[2]*bi[7];
             iso[2]  = a[0]*bi[2] + a[1]*bi[5] + a[2]*bi[8];
@@ -1842,12 +2896,12 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t loc = mem_r32(c, esp + 4u);
             if (!check_addr(c, loc, 0xA4u)) return;
             float s[12], d[16];
-            __builtin_memcpy(s, (const void *)(uintptr_t)loc, 48);
+            __builtin_memcpy(s, (const void *)tmnf_guest_ptr(loc), 48);
             d[0] = s[0];  d[1] = s[3];  d[2] = s[6];   d[3] = 0.0f;
             d[4] = s[1];  d[5] = s[4];  d[6] = s[7];   d[7] = 0.0f;
             d[8] = s[2];  d[9] = s[5];  d[10] = s[8];  d[11] = 0.0f;
             d[12] = s[9]; d[13] = s[10]; d[14] = s[11]; d[15] = 1.0f;
-            __builtin_memcpy((void *)(uintptr_t)(loc + 0x30u), d, 64);
+            __builtin_memcpy((void *)tmnf_guest_ptr(loc + 0x30u), d, 64);
             uint32_t flags = (mem_r32(c, loc + 0xA0u) & ~2u) | 1u;
             mem_w32(c, loc + 0xA0u, flags);
             c->gpr[REG_EAX] = flags;
@@ -1864,15 +2918,15 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t pi = mem_r32(c, esp + 8u);
             if (!check_addr(c, dst, 24u) || !check_addr(c, pb, 24u) || !check_addr(c, pi, 48u)) return;
             float box[6], iso[12], o[6];
-            __builtin_memcpy(box, (const void *)(uintptr_t)pb, 24);
-            __builtin_memcpy(iso, (const void *)(uintptr_t)pi, 48);
+            __builtin_memcpy(box, (const void *)tmnf_guest_ptr(pb), 24);
+            __builtin_memcpy(iso, (const void *)tmnf_guest_ptr(pi), 48);
             o[0] = iso[0]*box[0] + iso[1]*box[1] + iso[2]*box[2] + iso[9];
             o[1] = iso[3]*box[0] + iso[4]*box[1] + iso[5]*box[2] + iso[10];
             o[2] = iso[6]*box[0] + iso[7]*box[1] + iso[8]*box[2] + iso[11];
             o[3] = __builtin_fabsf(iso[0])*box[3] + __builtin_fabsf(iso[1])*box[4] + __builtin_fabsf(iso[2])*box[5];
             o[4] = __builtin_fabsf(iso[3])*box[3] + __builtin_fabsf(iso[4])*box[4] + __builtin_fabsf(iso[5])*box[5];
             o[5] = __builtin_fabsf(iso[6])*box[3] + __builtin_fabsf(iso[7])*box[4] + __builtin_fabsf(iso[8])*box[5];
-            __builtin_memcpy((void *)(uintptr_t)dst, o, 24);
+            __builtin_memcpy((void *)tmnf_guest_ptr(dst), o, 24);
             c->gpr[REG_ESP] = esp + 12u;
             c->eip = ret_eip;
             return;
@@ -1885,10 +2939,10 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             uint32_t pb = mem_r32(c, esp + 4u);
             if (!check_addr(c, pa, 24u) || !check_addr(c, pb, 24u)) return;
             float a[6], b[6];
-            __builtin_memcpy(a, (const void *)(uintptr_t)pa, 24);
-            __builtin_memcpy(b, (const void *)(uintptr_t)pb, 24);
+            __builtin_memcpy(a, (const void *)tmnf_guest_ptr(pa), 24);
+            __builtin_memcpy(b, (const void *)tmnf_guest_ptr(pb), 24);
             if (0.0f > a[3]) {
-                __builtin_memcpy((void *)(uintptr_t)pa, b, 24);
+                __builtin_memcpy((void *)tmnf_guest_ptr(pa), b, 24);
             } else if (!(0.0f > b[3])) {
                 float minx = (a[0] - a[3] < b[0] - b[3]) ? (a[0] - a[3]) : (b[0] - b[3]);
                 float miny = (a[1] - a[4] < b[1] - b[4]) ? (a[1] - a[4]) : (b[1] - b[4]);
@@ -1899,7 +2953,7 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
                 a[0] = (minx + maxx) * 0.5f; a[3] = (maxx - minx) * 0.5f;
                 a[1] = (miny + maxy) * 0.5f; a[4] = (maxy - miny) * 0.5f;
                 a[2] = (minz + maxz) * 0.5f; a[5] = (maxz - minz) * 0.5f;
-                __builtin_memcpy((void *)(uintptr_t)pa, a, 24);
+                __builtin_memcpy((void *)tmnf_guest_ptr(pa), a, 24);
             }
             c->gpr[REG_ESP] = esp + 8u;
             c->eip = ret_eip;
@@ -1916,7 +2970,20 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
             }
             return;
         }
+        case HLE_PLUG_MIPMAP_LEVEL: hle_plug_mipmap_level(c); return;
+        case HLE_PRECALC_LIGHTING_SPOT: hle_precalc_lighting_spot(c); return;
+        case HLE_PRECALC_LIGHTING_SPOT_LOOP: hle_precalc_lighting_spot_loop(c); return;
+        case HLE_FASTBUF_IDX_WCHAR:   hle_fastbuf_index(c, 1, 1u); return;
+        case HLE_FASTBUF_IDX_DWORD:   hle_fastbuf_index(c, 2, 2u); return;
+        case HLE_FASTBUF_IDX_GXCOLOR: hle_fastbuf_index(c, 3, 4u); return;
+        case HLE_FASTBUF_FIND_MATID:  hle_fastbuf_find_matid(c); return;
+        case HLE_CFASTSTRING_COMPARE: hle_cfaststring_compare(c); return;
+        case HLE_SYSPACKDESC_ISNULL:  hle_syspackdesc_ischecksum_null(c); return;
+        case HLE_BLOWFISH_CBC_READ:   hle_blowfish_cbc_read(c); return;
         default:
+            /* 0.16.55: test-only handler (JIT self-test for a 0F 3F handler
+             * that stops the run with its own eip, like D3D9 Present). */
+            if (g_x86_test_hle && g_x86_test_hle(c, id)) return;
             c->unimpl_opcode = 0x0F3Fu;
             c->stop_reason = STOP_UNIMPL;
             return;

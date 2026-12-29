@@ -63,6 +63,13 @@ typedef struct TmnfD3D9FrameStats {
     int last_present_ok;
 } TmnfD3D9FrameStats;
 void tmnf_d3d9_get_frame_stats(TmnfD3D9FrameStats *out);
+/* 0.16.45: cumulative microseconds spent in D3D9 Present. */
+uint64_t tmnf_d3d9_present_us_total(void);
+/* 0.16.47: cumulative microseconds spent in FPS cap pacing sleep, in all D3D9
+ * HLE calls (includes Present), and in draw primitive conversion. */
+uint64_t tmnf_d3d9_pace_us_total(void);
+uint64_t tmnf_d3d9_hle_us_total(void);
+uint64_t tmnf_d3d9_draw_us_total(void);
 /* Creates an ID3DXBuffer object holding a copy of data (for D3DXAssembleShader
  * and the D3DX buffer APIs). Returns the guest object address, or 0. */
 uint32_t tmnf_d3d9_d3dx_create_buffer(const void *data, uint32_t size);
