@@ -117,8 +117,9 @@ int main(int argc, char **argv)
             unimpl++;
             printf("warning: %.*s\n", 24, p);
         }
-        printf("msl: bytes=%zu lines=%zu unimpl_ops=%d\n", strlen(msl),
-               (size_t)1 + (size_t)(strchr(msl, '\n') ? 1 : 0), unimpl);
+        size_t lines = 1u;
+        for (const char *p = msl; *p; p++) if (*p == '\n') lines++;
+        printf("msl: bytes=%zu lines=%zu unimpl_ops=%d\n", strlen(msl), lines, unimpl);
     }
     int ok = analyzed && tr && msl && msl[0] != '\0';
     printf("RESULT: %s\n", ok ? "OK" : "TRANSLATE_FAIL");

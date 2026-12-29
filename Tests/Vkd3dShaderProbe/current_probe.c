@@ -1,5 +1,6 @@
 /* Compare probe: run the existing hand-written HLSL compiler in TMNFD3DX.c.
- * Built together with a host copy of App/Core/TMNFD3DX.c lines 1-4010.
+ * Built together with the host copy of that compiler and the shader
+ * introspection helpers that run_cases.sh extracts from App/Core/TMNFD3DX.c.
  */
 #include <stdio.h>
 #include <stdlib.h>
