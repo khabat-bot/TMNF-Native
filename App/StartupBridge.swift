@@ -75,8 +75,15 @@ enum StartupRunner {
         convert(tmnf_startup_run_file(exeURL.path, gameRoot.path))
     }
 
+    static func runImported(exeURL: URL, gameRoot: URL, arguments: String) -> StartupResult {
+        if arguments.isEmpty {
+            return runImported(exeURL: exeURL, gameRoot: gameRoot)
+        }
+        return convert(tmnf_startup_run_file_args(exeURL.path, gameRoot.path, arguments))
+    }
+
     static func runAtLaunch() -> StartupResult {
-        if let exe = GameFileStore.findExecutable() {
+        if let exe = GameFileStore.launchExecutable() {
             let root = GameFileStore.gameDirectory
             GameDisplayMode.prepare(gameRoot: root)
             return runImported(exeURL: exe, gameRoot: root)

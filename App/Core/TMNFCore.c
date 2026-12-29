@@ -1024,7 +1024,9 @@ static int core_install_fast_hle(uint8_t *memory, uint32_t memory_size, uint32_t
 static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t size,
                                                   uint32_t force_base,
                                                   const char *game_root,
-                                                  int synthetic) {
+                                                  int synthetic,
+                                                  const char *exe_path,
+                                                  const char *arguments) {
     memset(&g_startup_result, 0, sizeof(g_startup_result));
     g_startup_log[0] = '\0';
     frame_runner_reset_state();
@@ -1045,7 +1047,7 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         return &g_startup_result;
     }
 
-    tmnf_win32_reset(game_root);
+    tmnf_win32_reset_launch(game_root, synthetic ? NULL : exe_path, synthetic ? NULL : arguments);
 
     TmnfPeInfo info;
     if (!tmnf_pe_load_ex(memory, memory_size, bytes, size, force_base,
@@ -1127,6 +1129,10 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     int time_capped = 0;
 
     for (int round = 0; round < 200000; round++) {
+        if (!synthetic && tmnf_win32_launch_pending()) {
+            stop = STOP_YIELD;
+            break;
+        }
         uint64_t used = c->insn_count - start_insn;
         if (used >= budget) { stop = STOP_LIMIT; break; }
         if (core_now_seconds() > deadline) { time_capped = 1; stop = STOP_LIMIT; break; }
@@ -1197,7 +1203,10 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     }
 
     if (!synthetic && g_startup_result.passed) {
-        if (stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
+        if (stop == STOP_YIELD && tmnf_win32_launch_pending()) {
+            frame_runner_mark_ready(info.image_base, info.image_size, c);
+            startup_log_append("Startup yielded for a requested executable launch\n");
+        } else if (stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
             frame_runner_mark_ready(info.image_base, info.image_size, c);
             startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
         } else if (stop == STOP_LIMIT) {
@@ -1235,10 +1244,11 @@ const TmnfStartupResult *tmnf_startup_run_synthetic(void) {
         startup_log_append("Startup FAIL: could not build synthetic import PE\n");
         return &g_startup_result;
     }
-    return startup_run_bytes(pe, pe_size, TMNF_PE_TEST_LOAD_BASE, NULL, 1);
+    return startup_run_bytes(pe, pe_size, TMNF_PE_TEST_LOAD_BASE, NULL, 1, NULL, NULL);
 }
 
-const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root) {
+const TmnfStartupResult *tmnf_startup_run_file_args(const char *exe_path, const char *game_root,
+                                                    const char *arguments) {
     memset(&g_startup_result, 0, sizeof(g_startup_result));
     g_startup_log[0] = '\0';
     if (!exe_path || !*exe_path) {
@@ -1276,10 +1286,17 @@ const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char 
         startup_log_append("Startup FAIL: short read on exe\n");
         return &g_startup_result;
     }
-    startup_log_append("Imported exe: %s (%u bytes)\n", exe_path, size);
-    const TmnfStartupResult *r = startup_run_bytes(bytes, size, 0u, game_root, 0);
+    startup_log_append("Imported exe: %s (%u bytes)%s%s\n", exe_path, size,
+                       arguments && *arguments ? " args: " : "",
+                       arguments && *arguments ? arguments : "");
+    const TmnfStartupResult *r = startup_run_bytes(bytes, size, 0u, game_root, 0,
+                                                   exe_path, arguments);
     free(bytes);
     return r;
+}
+
+const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root) {
+    return tmnf_startup_run_file_args(exe_path, game_root, NULL);
 }
 
 /* ------------------------------------------------------------------------

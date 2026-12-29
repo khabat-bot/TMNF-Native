@@ -10,7 +10,8 @@ bar, the edit bar, the log panel and the 440 Hz sound test button.
 - `GameScreenView.swift` — the screen and the overlay layout.
 - `GameMetalView.swift` — `MTKView` wrapper and `GameMetalCoordinator`.
 - `GameScreenModel.swift` — screen state, `GameScreenBridge`, `GameScreenCommands`.
-- `GameTopBar.swift` — status line and the top bar buttons.
+- `GameTopBar.swift` — status line and the top bar buttons. Its Menu also opens
+  the Game files, Startup executable, Frame rate and Diagnostics sheets.
 - `GameEditBar.swift` — edit bar for the touch buttons.
 - `GameScreenFeature.swift` — on/off switch used by the root view.
 

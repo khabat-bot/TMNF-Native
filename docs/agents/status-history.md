@@ -1,9 +1,22 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.67 (build 97). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.68 (build 98). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.68
+
+The Start action can now run a chosen executable from the Game folder: **Menu -> Startup executable** lists
+every `.exe` found there, remembers the pick (relative path in UserDefaults), and can import another `.exe`
+from Files. `TmForever.exe` remains the default. The Win32 layer now reports the running exe's path and
+command line through `GetModuleFileNameW`/`GetCommandLineW`, parses the PE resource directory (`FindResource`,
+`LoadResource`, `LockResource`, `SizeofResource`, string tables), creates the MFC main dialog with its child
+controls, dispatches its messages, and implements the launcher's missing Win32/User32/GDI/registry/shell/SHLWAPI and
+Winspool imports. `ShellExecuteExW` of an `.exe` stages a launch request that `GameSession` hands to the next
+startup (so `TmForeverLauncher.exe` hands off to `TmForever.exe` through its Play action); the launcher's
+`/bench` probe is acknowledged without interrupting the dialog. Swift tests cover the executable choice and
+the hand-off; 16.68
 
 ### step 16.67
 

@@ -12,6 +12,15 @@ typedef struct TmnfWin32Stats {
 } TmnfWin32Stats;
 
 void tmnf_win32_reset(const char *game_root);
+/* 0.16.68: launch the Win32 layer for a chosen executable and command line
+ * (for example TmForeverLauncher.exe or TmForever.exe). `reset` keeps the
+ * default C:\TrackMania\TmForever.exe for self-tests. */
+void tmnf_win32_reset_launch(const char *game_root, const char *exe_path, const char *arguments);
+/* 0.16.68: a ShellExecute on an .exe sets a pending launch request that the
+ * app frame loop takes over after stopping the current guest image. */
+int tmnf_win32_take_launch_request(char *exe_path, size_t exe_cap,
+                                   char *arguments, size_t args_cap);
+int tmnf_win32_launch_pending(void);
 /* 0.16.12: basename of the last image file (.tga/.dds/.bmp/.png/.jpg) the
  * game opened for reading, used to name textures created through D3DX from
  * memory so draw logs show the file each texture came from. */

@@ -400,6 +400,9 @@ final class GameScreenModel: ObservableObject {
         guard !isGameActive else { return }
         x86_jit_arm64_set_enabled(jitEnabled ? 1 : 0)
         appendLog("[launch] Version \(versionLine)")
+        if let exe = GameFileStore.launchExecutable() {
+            appendLog("[game] launch executable: Game/\(GameFileStore.relativePath(for: exe))")
+        }
         appendLog("[game] start requested")
         session.start()
     }

@@ -28,6 +28,22 @@ enum GameSessionState: Equatable {
     }
 }
 
+/// Outcome of one C frame-runner step.
+enum GameFrameStep: Equatable {
+    case budget
+    case presented
+    case stopped
+    case fault
+}
+
+/// A ShellExecute request from the running guest (the TMNF launcher asks for
+/// TmForever.exe this way). The app stops the current image and starts this
+/// executable in the same session.
+struct GameLaunchRequest: Equatable {
+    let exeURL: URL
+    let arguments: String
+}
+
 /// Result of one startup run. `passed` is false when the startup check failed;
 /// `frameReady` is true when the imported game reached its first Present and
 /// the frame runner can continue it.
@@ -39,14 +55,8 @@ struct GameRunResult: Equatable {
 /// Work that runs on the session queue. `emit` sends one log line. The
 /// closure runs on the background queue, never on the main thread.
 typealias GameRun = (_ emit: @escaping (String) -> Void) -> GameRunResult
-
-/// Outcome of one C frame-runner step.
-enum GameFrameStep: Equatable {
-    case budget
-    case presented
-    case stopped
-    case fault
-}
+typealias GameLaunchRun = (_ request: GameLaunchRequest,
+                           _ emit: @escaping (String) -> Void) -> GameRunResult
 
 /// Small snapshot of the frame runner state.
 struct GameFrameInfoSnapshot: Equatable {
@@ -66,6 +76,27 @@ struct GameFrameDriver: @unchecked Sendable {
     var info: () -> GameFrameInfoSnapshot
     var logLength: () -> Int
     var drainLog: (_ offset: Int, _ emit: (String) -> Void) -> Int
+    var takeLaunch: () -> GameLaunchRequest? = { nil }
+
+    init(
+        isReady: @escaping () -> Bool,
+        start: @escaping () -> Bool,
+        step: @escaping (UInt32) -> GameFrameStep,
+        requestStop: @escaping () -> Void,
+        info: @escaping () -> GameFrameInfoSnapshot,
+        logLength: @escaping () -> Int,
+        drainLog: @escaping (_ offset: Int, _ emit: (String) -> Void) -> Int,
+        takeLaunch: @escaping () -> GameLaunchRequest? = { nil }
+    ) {
+        self.isReady = isReady
+        self.start = start
+        self.step = step
+        self.requestStop = requestStop
+        self.info = info
+        self.logLength = logLength
+        self.drainLog = drainLog
+        self.takeLaunch = takeLaunch
+    }
 
     static let native = GameFrameDriver(
         isReady: { tmnf_game_frame_ready() != 0 },
@@ -104,6 +135,21 @@ struct GameFrameDriver: @unchecked Sendable {
                 emit(String(cString: buf))
             }
             return cursor
+        },
+        takeLaunch: {
+            var exe = [CChar](repeating: 0, count: 1024)
+            var args = [CChar](repeating: 0, count: 1024)
+            let got = exe.withUnsafeMutableBufferPointer { eb in
+                args.withUnsafeMutableBufferPointer { ab in
+                    tmnf_win32_take_launch_request(eb.baseAddress!, eb.count,
+                                                   ab.baseAddress!, ab.count)
+                }
+            }
+            guard got != 0 else { return nil }
+            let path = String(cString: exe)
+            guard !path.isEmpty else { return nil }
+            return GameLaunchRequest(exeURL: URL(fileURLWithPath: path),
+                                     arguments: String(cString: args))
         }
     )
 }
@@ -114,6 +160,7 @@ struct GameFrameDriver: @unchecked Sendable {
 final class GameSession: @unchecked Sendable {
     let queue: DispatchQueue
     private let runner: GameRun
+    private let launchRunner: GameLaunchRun
     private let frameDriver: GameFrameDriver
     private let lock = NSLock()
     private var storedState: GameSessionState = .idle
@@ -135,10 +182,12 @@ final class GameSession: @unchecked Sendable {
             qos: .userInitiated
         ),
         runner: @escaping GameRun = GameSession.startupRun,
+        launchRunner: @escaping GameLaunchRun = GameSession.launchRun,
         frameDriver: GameFrameDriver = .native
     ) {
         self.queue = queue
         self.runner = runner
+        self.launchRunner = launchRunner
         self.frameDriver = frameDriver
     }
 
@@ -148,6 +197,22 @@ final class GameSession: @unchecked Sendable {
     /// frame runner can continue the imported game.
     static let startupRun: GameRun = { emit in
         let result = StartupRunner.runAtLaunch()
+        emit(result.summaryLine)
+        emit(result.detailLine)
+        for line in result.logLines where line != result.summaryLine && line != result.detailLine {
+            emit(line)
+        }
+        let ready = result.passed && tmnf_game_frame_ready() != 0
+        return GameRunResult(passed: result.passed, frameReady: ready)
+    }
+
+    /// Runs an executable requested by the guest's ShellExecute (for example
+    /// the TMNF launcher asking for TmForever.exe).
+    static let launchRun: GameLaunchRun = { request, emit in
+        emit("launching \(request.exeURL.lastPathComponent)\(request.arguments.isEmpty ? "" : " " + request.arguments)")
+        let result = StartupRunner.runImported(exeURL: request.exeURL,
+                                               gameRoot: GameFileStore.gameDirectory,
+                                               arguments: request.arguments)
         emit(result.summaryLine)
         emit(result.detailLine)
         for line in result.logLines where line != result.summaryLine && line != result.detailLine {
@@ -242,14 +307,24 @@ final class GameSession: @unchecked Sendable {
             lock.unlock()
         }
         var logOffset = driver.logLength()
-        guard driver.isReady(), driver.start() else {
-            finishFrameLoop(reason: "frame loop failed", token: token)
-            return
+        if let request = driver.takeLaunch() {
+            guard launchAndStart(request, token: token, emit: emit) else { return }
+            logOffset = driver.logLength()
+        } else {
+            guard driver.isReady(), driver.start() else {
+                finishFrameLoop(reason: "frame loop failed", token: token)
+                return
+            }
         }
         while true {
             let step = driver.step(GameSession.frameBudget)
             if driver.logLength() > logOffset {
                 logOffset = driver.drainLog(logOffset, emit)
+            }
+            if let request = driver.takeLaunch() {
+                guard launchAndStart(request, token: token, emit: emit) else { return }
+                logOffset = driver.logLength()
+                continue
             }
             switch step {
             case .budget, .presented:
@@ -263,6 +338,25 @@ final class GameSession: @unchecked Sendable {
                 return
             }
         }
+    }
+
+    /// Stops feeding the current guest image, starts the executable the guest
+    /// requested through ShellExecute, and restarts the frame loop for it.
+    private func launchAndStart(_ request: GameLaunchRequest, token: Int,
+                                emit: @escaping (String) -> Void) -> Bool {
+        guard isCurrent(token) else { return false }
+        let result = launchRunner(request, emit)
+        guard isCurrent(token) else { return false }
+        guard result.passed else {
+            finishFrameLoop(reason: "launch failed", token: token)
+            return false
+        }
+        guard result.frameReady else { return false }
+        guard frameDriver.isReady(), frameDriver.start() else {
+            finishFrameLoop(reason: "frame loop failed", token: token)
+            return false
+        }
+        return true
     }
 
     private func finishFrameLoop(reason: String, token: Int) {

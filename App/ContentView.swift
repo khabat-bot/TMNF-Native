@@ -325,10 +325,10 @@ struct ContentView: View {
 
     @MainActor
     private func runStartupAfterImport() {
-        if let exe = GameFileStore.findExecutable() {
+        if let exe = GameFileStore.launchExecutable() {
             let root = GameFileStore.gameDirectory
             GameDisplayMode.prepare(gameRoot: root)
-            appendLog("[import] found TmForever.exe at Game/\(GameFileStore.relativePath(for: exe))")
+            appendLog("[import] found \(exe.lastPathComponent) at Game/\(GameFileStore.relativePath(for: exe))")
             let result = StartupRunner.runImported(exeURL: exe, gameRoot: root)
             appendStartup(result)
         } else {

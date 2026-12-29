@@ -386,6 +386,83 @@ static int g_quit_posted = 0;
 static int g_quit_delivered = 0;
 static uint32_t g_main_wndproc = 0u;
 static char g_main_title[256];
+/* 0.16.68: the chosen executable's Win32 module path and command line, and a
+ * pending ShellExecute of another .exe that the app runs after stopping the
+ * current guest image. */
+static char g_exe_name[96] = "TmForever.exe";
+static char g_module_win[260] = "C:\\TrackMania\\TmForever.exe";
+static char g_cmd_args[1024];
+static int g_launch_pending = 0;
+static char g_launch_exe[1024];
+static char g_launch_args[1024];
+
+/* 0.16.68: a small window/dialog table for MFC launchers. The game only needs
+ * its main window, but the TMNF launcher creates a dialog, child controls and
+ * message loops, so messages and window state need real per-handle records. */
+#define WIN32_MAX_WINDOWS 96
+#define WIN32_MAX_CLASSES 16
+typedef struct {
+    uint8_t used;
+    uint32_t hwnd;
+    uint32_t parent;
+    uint32_t proc;
+    uint32_t dlg_id;
+    uint32_t style;
+    uint32_t userdata;
+    int32_t x, y, w, h;
+    uint8_t visible;
+    uint8_t enabled;
+    uint8_t checked;
+    uint8_t is_dialog;
+    char cls[64];
+    char text[512];
+} Win32Window;
+static Win32Window g_windows[WIN32_MAX_WINDOWS];
+static uint32_t g_next_hwnd = 0x00110000u;
+static uint32_t g_active_hwnd = WIN32_MAIN_HWND;
+static uint32_t g_focus_hwnd = WIN32_MAIN_HWND;
+typedef struct {
+    char name[64];
+    uint32_t proc;
+} Win32Class;
+static Win32Class g_classes[WIN32_MAX_CLASSES];
+
+/* 0.16.68: in-memory registry used by the launcher for its settings and GPU
+ * performance result; reads and writes succeed instead of always returning
+ * FILE_NOT_FOUND. */
+#define WIN32_MAX_REG_KEYS 64
+#define WIN32_MAX_REG_VALUES 256
+typedef struct {
+    uint8_t used;
+    char path[256];
+} Win32RegKey;
+typedef struct {
+    uint8_t used;
+    int key;
+    char name[128];
+    uint32_t type;
+    uint32_t size;
+    uint8_t data[768];
+} Win32RegValue;
+static Win32RegKey g_reg_keys[WIN32_MAX_REG_KEYS];
+static Win32RegValue g_reg_values[WIN32_MAX_REG_VALUES];
+
+/* 0.16.68: GlobalAddAtom table for MFC. */
+#define WIN32_MAX_ATOMS 64
+static char g_atoms[WIN32_MAX_ATOMS][128];
+
+static void win_register_class_common(const char *name, uint32_t proc);
+static uint32_t win_create_window_common(uint32_t parent, const char *cls, const char *title,
+                                         uint32_t style, int x, int y, int w, int h,
+                                         uint32_t dlg_id, int wide);
+static Win32Window *win_window_find(uint32_t hwnd);
+static uint32_t win_window_get_long(uint32_t hwnd, int32_t idx);
+static uint32_t win_window_set_long(uint32_t hwnd, int32_t idx, uint32_t val);
+static uint32_t win_window_get_text(uint32_t hwnd, char *out, size_t cap);
+static void win_window_set_text(uint32_t hwnd, const char *text);
+static uint32_t win_send_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+static uint32_t win_dispatch_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+static void win32_reset_ui_state(void);
 #define WIN32_MAX_TIMERS 16
 typedef struct {
     uint32_t hwnd;
@@ -1823,14 +1900,14 @@ static int win_get_proc_address(CpuState *c) {
 }
 static int win_get_module_filename_a(CpuState *c) {
     uint32_t buf = arg(c, 1), cap = arg(c, 2);
-    const char *path = "C:\\TrackMania\\TmForever.exe";
+    const char *path = g_module_win;
     guest_write_cstr(buf, path, cap);
     uint32_t n = (uint32_t)strlen(path);
     return win_ret(c, 3u, n < cap ? n : cap);
 }
 static int win_get_module_filename_w(CpuState *c) {
     uint32_t buf = arg(c, 1), cap = arg(c, 2);
-    const char *path = "C:\\TrackMania\\TmForever.exe";
+    const char *path = g_module_win;
     guest_write_wstr(buf, path, cap);
     uint32_t n = (uint32_t)strlen(path);
     return win_ret(c, 3u, n < cap ? n : cap);
@@ -2646,19 +2723,23 @@ static int win_register_class(CpuState *c) {
     char name[128];
     if (nameptr > 0xFFFFu) guest_wstr(nameptr, name, sizeof(name));
     else snprintf(name, sizeof(name), "#%u", nameptr);
+    win_register_class_common(name, wndproc);
     log_append("USER32 RegisterClassW(\"%s\", wndProc=0x%08X)\n", name, wndproc);
     return win_ret(c, 1u, 0xC001u);
 }
 static int win_create_window(CpuState *c) {
     uint32_t cls = arg(c, 1), title = arg(c, 2);
-    char clsname[128], t[256];
+    char clsname[128], t[512];
     if (cls > 0xFFFFu) guest_wstr(cls, clsname, sizeof(clsname)); else snprintf(clsname, sizeof(clsname), "#%u", cls);
-    if (title) guest_wstr(title, t, sizeof(t)); else t[0] = '\0';
+    if (title > 0xFFFFu) guest_wstr(title, t, sizeof(t)); else if (title) snprintf(t, sizeof(t), "#%u", title); else t[0] = '\0';
+    uint32_t hwnd = win_create_window_common(arg(c, 8), clsname, t, arg(c, 3),
+                                             (int32_t)arg(c, 4), (int32_t)arg(c, 5),
+                                             (int32_t)arg(c, 6), (int32_t)arg(c, 7), 0, 1);
     g_window_style = arg(c, 3);
     if (!g_main_title[0]) snprintf(g_main_title, sizeof(g_main_title), "%s", t);
     log_append("USER32 CreateWindowExW(\"%s\", \"%s\", style=0x%08X) -> hwnd=0x%08X\n",
-               clsname, t, g_window_style, g_main_hwnd);
-    return win_ret(c, 12u, g_main_hwnd);
+               clsname, t, g_window_style, hwnd);
+    return win_ret(c, 12u, hwnd);
 }
 static int win_get_window_rect(CpuState *c) {
     uint32_t p = arg(c, 1);
@@ -4078,7 +4159,7 @@ static int win_register_class_w(CpuState *c) {
     uint32_t nameptr = gr32(p + 36u);
     char name[128];
     if (nameptr > 0xFFFFu) guest_wstr(nameptr, name, sizeof(name)); else snprintf(name, sizeof(name), "#%u", nameptr);
-    g_main_wndproc = wndproc;
+    win_register_class_common(name, wndproc);
     log_append("USER32 RegisterClassW(\"%s\", wndProc=0x%08X)\n", name, wndproc);
     return win_ret(c, 1u, 0xC001u);
 }
@@ -4088,7 +4169,7 @@ static int win_register_class_a(CpuState *c) {
     uint32_t nameptr = gr32(p + 36u);
     char name[128];
     if (nameptr > 0xFFFFu) guest_cstr(nameptr, name, sizeof(name)); else snprintf(name, sizeof(name), "#%u", nameptr);
-    g_main_wndproc = wndproc;
+    win_register_class_common(name, wndproc);
     log_append("USER32 RegisterClassA(\"%s\", wndProc=0x%08X)\n", name, wndproc);
     return win_ret(c, 1u, 0xC001u);
 }
@@ -4099,54 +4180,59 @@ static int win_register_class_ex_w(CpuState *c) {
     char name[128];
     if (nameptr > 0xFFFFu) guest_wstr(nameptr, name, sizeof(name));
     else snprintf(name, sizeof(name), "#%u", nameptr);
-    g_main_wndproc = wndproc;
+    win_register_class_common(name, wndproc);
     log_append("USER32 RegisterClassExW(\"%s\", wndProc=0x%08X)\n", name, wndproc);
     return win_ret(c, 1u, 0xC001u);
 }
 static int win_create_window_a(CpuState *c) {
     uint32_t cls = arg(c, 1), title = arg(c, 2);
-    char clsname[128], t[256];
+    char clsname[128], t[512];
     if (cls > 0xFFFFu) guest_cstr(cls, clsname, sizeof(clsname)); else snprintf(clsname, sizeof(clsname), "#%u", cls);
-    if (title) guest_cstr(title, t, sizeof(t)); else t[0] = '\0';
+    if (title > 0xFFFFu) guest_cstr(title, t, sizeof(t)); else if (title) snprintf(t, sizeof(t), "#%u", title); else t[0] = '\0';
+    uint32_t hwnd = win_create_window_common(arg(c, 8), clsname, t, arg(c, 3),
+                                             (int32_t)arg(c, 4), (int32_t)arg(c, 5),
+                                             (int32_t)arg(c, 6), (int32_t)arg(c, 7), 0, 0);
     g_window_style = arg(c, 3);
     if (!g_main_title[0]) snprintf(g_main_title, sizeof(g_main_title), "%s", t);
     log_append("USER32 CreateWindowExA(\"%s\", \"%s\", style=0x%08X) -> hwnd=0x%08X\n",
-               clsname, t, g_window_style, g_main_hwnd);
-    return win_ret(c, 12u, g_main_hwnd);
+               clsname, t, g_window_style, hwnd);
+    return win_ret(c, 12u, hwnd);
 }
 static int win_get_window_text_w(CpuState *c) {
-    guest_write_wstr(arg(c, 1), g_main_title, arg(c, 2));
-    return win_ret(c, 3u, (uint32_t)strlen(g_main_title));
+    char t[512];
+    win_window_get_text(arg(c, 0), t, sizeof(t));
+    guest_write_wstr(arg(c, 1), t, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(t));
 }
 static int win_get_window_text_a(CpuState *c) {
-    guest_write_cstr(arg(c, 1), g_main_title, arg(c, 2));
-    return win_ret(c, 3u, (uint32_t)strlen(g_main_title));
+    char t[512];
+    win_window_get_text(arg(c, 0), t, sizeof(t));
+    guest_write_cstr(arg(c, 1), t, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(t));
 }
 static int win_set_window_text_w(CpuState *c) {
     uint32_t p = arg(c, 1);
-    if (p) guest_wstr(p, g_main_title, sizeof(g_main_title));
+    if (p) {
+        char t[512];
+        guest_wstr(p, t, sizeof(t));
+        win_window_set_text(arg(c, 0), t);
+    }
     return win_ret(c, 2u, 1u);
 }
 static int win_set_window_text_a(CpuState *c) {
     uint32_t p = arg(c, 1);
-    if (p) guest_cstr(p, g_main_title, sizeof(g_main_title));
+    if (p) {
+        char t[512];
+        guest_cstr(p, t, sizeof(t));
+        win_window_set_text(arg(c, 0), t);
+    }
     return win_ret(c, 2u, 1u);
 }
 static int win_get_window_long_w(CpuState *c) {
-    int32_t idx = (int32_t)arg(c, 1);
-    uint32_t r = 0u;
-    if (idx == -21) r = g_window_userdata;
-    else if (idx == -16) r = g_window_style;
-    else if (idx == -4) r = g_main_wndproc;
-    return win_ret(c, 2u, r);
+    return win_ret(c, 2u, win_window_get_long(arg(c, 0), (int32_t)arg(c, 1)));
 }
 static int win_set_window_long_w(CpuState *c) {
-    int32_t idx = (int32_t)arg(c, 1); uint32_t val = arg(c, 2);
-    uint32_t old = 0u;
-    if (idx == -21) { old = g_window_userdata; g_window_userdata = val; }
-    else if (idx == -16) { old = g_window_style; g_window_style = val; }
-    else if (idx == -4) { old = g_main_wndproc; g_main_wndproc = val; }
-    return win_ret(c, 3u, old);
+    return win_ret(c, 3u, win_window_set_long(arg(c, 0), (int32_t)arg(c, 1), arg(c, 2)));
 }
 static int win_window_text_ops(CpuState *c) {
     uint32_t p = arg(c, 0);
@@ -4310,14 +4396,7 @@ static int win_dispatch_message(CpuState *c) {
     uint32_t p = arg(c, 0);
     if (!gw_valid(p, 16u)) return win_ret(c, 1u, 0u);
     uint32_t hwnd = gr32(p), msg = gr32(p + 4u), wp = gr32(p + 8u), lp = gr32(p + 12u);
-    uint32_t r = 0u;
-    uint32_t args[4];
-    args[0] = hwnd; args[1] = msg; args[2] = wp; args[3] = lp;
-    if (msg == WIN32_WM_TIMER && lp != 0u) {
-        r = tmnf_core_call_guest(lp, args, 4);
-    } else if (g_main_wndproc) {
-        r = tmnf_core_call_guest(g_main_wndproc, args, 4);
-    }
+    uint32_t r = win_dispatch_to_window(hwnd, msg, wp, lp);
     if ((msg >= 0x0100u && msg <= 0x0109u) || (msg >= 0x0200u && msg <= 0x020Eu)) {
         if (g_input_dispatch_logs < 48) {
             g_input_dispatch_logs++;
@@ -4356,13 +4435,7 @@ int tmnf_win32_pump_messages(void) {
 
 static int win_send_message(CpuState *c) {
     uint32_t hwnd = arg(c, 0), msg = arg(c, 1), wp = arg(c, 2), lp = arg(c, 3);
-    uint32_t r = 0u;
-    if (g_main_wndproc && hwnd == g_main_hwnd) {
-        uint32_t args[4];
-        args[0] = hwnd; args[1] = msg; args[2] = wp; args[3] = lp;
-        r = tmnf_core_call_guest(g_main_wndproc, args, 4);
-    }
-    return win_ret(c, 4u, r);
+    return win_ret(c, 4u, win_send_to_window(hwnd, msg, wp, lp));
 }
 
 static int win_sleep(CpuState *c) { return win_sleep_impl(c, 1u); }
@@ -8170,6 +8243,1292 @@ static int win_get_cursor_info(CpuState *c) {
     return win_ret(c, 1u, 1u);
 }
 
+/* ---- 0.16.68: launcher support ----------------------------------------
+ * TmForeverLauncher.exe is an MFC dialog application. It reads its dialog and
+ * string templates from PE resources, creates the main dialog, and uses
+ * ShellExecuteExW to run TmForever.exe. The handlers below cover the imports
+ * that launcher needs in addition to the game's existing Win32 layer. */
+
+static void win_queue_message_to(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    pthread_mutex_lock(&g_input_lock);
+    if (g_input_msg_count >= WIN32_INPUT_MSGS) {
+        g_input_msg_head = (g_input_msg_head + 1) % WIN32_INPUT_MSGS;
+        g_input_msg_count--;
+    }
+    int idx = (g_input_msg_head + g_input_msg_count) % WIN32_INPUT_MSGS;
+    g_input_msgs[idx].hwnd = hwnd;
+    g_input_msgs[idx].msg = msg;
+    g_input_msgs[idx].wp = wp;
+    g_input_msgs[idx].lp = lp;
+    g_input_msgs[idx].ts = now_ms();
+    g_input_msg_count++;
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+static Win32Window *win_window_find(uint32_t hwnd) {
+    for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+        if (g_windows[i].used && g_windows[i].hwnd == hwnd) return &g_windows[i];
+    }
+    return NULL;
+}
+
+static Win32Window *win_window_alloc(uint32_t hwnd, uint32_t parent, uint32_t proc,
+                                     uint32_t style, uint32_t dlg_id, int is_dialog,
+                                     const char *cls, const char *title) {
+    Win32Window *w = NULL;
+    if (hwnd) {
+        w = win_window_find(hwnd);
+        if (!w) {
+            for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+                if (!g_windows[i].used) { w = &g_windows[i]; break; }
+            }
+            if (!w) return NULL;
+        }
+    } else {
+        for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+            if (!g_windows[i].used) { w = &g_windows[i]; break; }
+        }
+        if (!w) return NULL;
+        hwnd = g_next_hwnd;
+        g_next_hwnd += 4u;
+        if (g_next_hwnd < 0x00110000u) g_next_hwnd = 0x00110000u;
+    }
+    memset(w, 0, sizeof(*w));
+    w->used = 1;
+    w->hwnd = hwnd;
+    w->parent = parent;
+    w->proc = proc;
+    w->style = style;
+    w->dlg_id = dlg_id;
+    w->is_dialog = (uint8_t)(is_dialog ? 1 : 0);
+    w->visible = 1;
+    w->enabled = 1;
+    w->w = (int32_t)WIN32_CLIENT_W;
+    w->h = (int32_t)WIN32_CLIENT_H;
+    snprintf(w->cls, sizeof(w->cls), "%s", cls ? cls : "");
+    snprintf(w->text, sizeof(w->text), "%s", title ? title : "");
+    return w;
+}
+
+static void win32_reset_ui_state(void) {
+    memset(g_windows, 0, sizeof(g_windows));
+    memset(g_classes, 0, sizeof(g_classes));
+    g_next_hwnd = 0x00110000u;
+    g_active_hwnd = g_main_hwnd;
+    g_focus_hwnd = g_main_hwnd;
+}
+
+static void win_register_class_common(const char *name, uint32_t proc) {
+    if (!name || !*name) return;
+    if (strcasecmp(name, "#32770") != 0) g_main_wndproc = proc;
+    for (int i = 0; i < WIN32_MAX_CLASSES; i++) {
+        if (g_classes[i].name[0] && strcasecmp(g_classes[i].name, name) == 0) {
+            g_classes[i].proc = proc;
+            return;
+        }
+    }
+    for (int i = 0; i < WIN32_MAX_CLASSES; i++) {
+        if (!g_classes[i].name[0]) {
+            snprintf(g_classes[i].name, sizeof(g_classes[i].name), "%s", name);
+            g_classes[i].proc = proc;
+            return;
+        }
+    }
+}
+
+static uint32_t win_class_proc(const char *name) {
+    if (!name) return g_main_wndproc;
+    if (strcasecmp(name, "Button") == 0 || strcasecmp(name, "Static") == 0 ||
+        strcasecmp(name, "Edit") == 0 || strcasecmp(name, "ComboBox") == 0 ||
+        strcasecmp(name, "ListBox") == 0 || strcasecmp(name, "msctls_trackbar32") == 0 ||
+        strcasecmp(name, "SysTabControl32") == 0 || strcasecmp(name, "msctls_progress32") == 0)
+        return 0u;
+    for (int i = 0; i < WIN32_MAX_CLASSES; i++) {
+        if (g_classes[i].name[0] && strcasecmp(g_classes[i].name, name) == 0)
+            return g_classes[i].proc;
+    }
+    return g_main_wndproc;
+}
+
+static uint32_t win_create_window_common(uint32_t parent, const char *cls, const char *title,
+                                         uint32_t style, int x, int y, int w, int h,
+                                         uint32_t dlg_id, int wide) {
+    (void)wide;
+    uint32_t hwnd = 0u;
+    if (parent == 0u && dlg_id == 0u && win_window_find(g_main_hwnd) == NULL)
+        hwnd = g_main_hwnd;
+    Win32Window *win = win_window_alloc(hwnd, parent, win_class_proc(cls), style, dlg_id,
+                                        dlg_id == 0u && parent == 0u, cls, title);
+    if (!win) return 0u;
+    if (x || y) { win->x = x; win->y = y; }
+    if (w > 0) win->w = w;
+    if (h > 0) win->h = h;
+    if (win->hwnd == g_main_hwnd) {
+        g_window_style = style;
+        if (!g_main_title[0]) snprintf(g_main_title, sizeof(g_main_title), "%s", title ? title : "");
+    }
+    return win->hwnd;
+}
+
+static uint32_t win_window_get_long(uint32_t hwnd, int32_t idx) {
+    Win32Window *w = win_window_find(hwnd);
+    if (!w) {
+        if (hwnd == g_main_hwnd) {
+            if (idx == -21) return g_window_userdata;
+            if (idx == -16) return g_window_style;
+            if (idx == -4) return g_main_wndproc;
+            if (idx == -6 || idx == -2) return g_image_base;
+        }
+        return 0u;
+    }
+    switch (idx) {
+        case -4: return w->proc ? w->proc : g_main_wndproc;
+        case -6: case -2: return g_image_base;
+        case -8: return w->parent;
+        case -12: return w->dlg_id;
+        case -16: return w->style;
+        case -21: return w->userdata;
+        default: return 0u;
+    }
+}
+
+static uint32_t win_window_set_long(uint32_t hwnd, int32_t idx, uint32_t val) {
+    Win32Window *w = win_window_find(hwnd);
+    if (!w) return 0u;
+    uint32_t old = 0u;
+    switch (idx) {
+        case -4: old = w->proc ? w->proc : g_main_wndproc; w->proc = val; if (hwnd == g_main_hwnd) g_main_wndproc = val; break;
+        case -8: old = w->parent; w->parent = val; break;
+        case -12: old = w->dlg_id; w->dlg_id = val; break;
+        case -16: old = w->style; w->style = val; if (hwnd == g_main_hwnd) g_window_style = val; break;
+        case -21: old = w->userdata; w->userdata = val; if (hwnd == g_main_hwnd) g_window_userdata = val; break;
+        default: break;
+    }
+    return old;
+}
+
+static uint32_t win_window_get_text(uint32_t hwnd, char *out, size_t cap) {
+    if (!out || cap == 0u) return 0u;
+    out[0] = '\0';
+    Win32Window *w = win_window_find(hwnd);
+    if (w) {
+        snprintf(out, cap, "%s", w->text);
+    } else if (hwnd == g_main_hwnd) {
+        snprintf(out, cap, "%s", g_main_title);
+    }
+    return (uint32_t)strlen(out);
+}
+
+static void win_window_set_text(uint32_t hwnd, const char *text) {
+    Win32Window *w = win_window_find(hwnd);
+    if (w) snprintf(w->text, sizeof(w->text), "%s", text ? text : "");
+    if (hwnd == g_main_hwnd) snprintf(g_main_title, sizeof(g_main_title), "%s", text ? text : "");
+}
+
+static uint32_t win_control_message(Win32Window *w, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (!w) return 0u;
+    switch (msg) {
+        case 0x0001u: /* WM_CREATE */
+            return 0u;
+        case 0x000Au: /* WM_ENABLE */
+            w->enabled = wp ? 1 : 0;
+            return 0u;
+        case 0x000Cu: { /* WM_SETTEXT */
+            char t[512];
+            if (lp) { guest_wstr(lp, t, sizeof(t)); snprintf(w->text, sizeof(w->text), "%s", t); }
+            return 1u;
+        }
+        case 0x000Du: { /* WM_GETTEXT */
+            size_t n = strlen(w->text);
+            if (lp && wp > 0u) {
+                uint32_t k = 0u;
+                for (; k < wp - 1u && w->text[k]; k++) gw16(lp + k * 2u, (uint16_t)(unsigned char)w->text[k]);
+                gw16(lp + k * 2u, 0u);
+                return k;
+            }
+            return (uint32_t)n;
+        }
+        case 0x000Eu: /* WM_GETTEXTLENGTH */
+            return (uint32_t)strlen(w->text);
+        case 0x0087u: /* WM_GETDLGCODE */
+            return 0u;
+        case 0x00F0u: /* BM_GETCHECK */
+            return w->checked ? 1u : 0u;
+        case 0x00F1u: /* BM_SETCHECK */
+            w->checked = (uint8_t)(wp & 3u);
+            return 0u;
+        case 0x00F2u: /* BM_GETSTATE */
+            return (wp & 4u) ? 0x0004u : 0u;
+        case 0x00F3u: /* BM_SETSTATE */
+            return 0u;
+        case 0x00F5u: /* BM_CLICK */
+            if (w->parent) win_queue_message_to(w->parent, 0x0111u, w->dlg_id, w->hwnd);
+            return 0u;
+        case 0x0111u: /* WM_COMMAND */
+            return 0u;
+        case 0x0143u: /* CB_ADDSTRING */
+        case 0x0180u: /* LB_ADDSTRING */
+            return 0u;
+        case 0x014Eu: /* CB_GETCURSEL */
+        case 0x0188u: /* LB_GETCURSEL */
+            return 0u;
+        case 0x014Fu: /* CB_SETCURSEL */
+        case 0x0186u: /* LB_SETCURSEL */
+            return 0u;
+        case 0x0172u: /* STM_SETIMAGE */
+        case 0x0173u: /* STM_GETIMAGE */
+            return 0u;
+        default:
+            if ((msg & 0xFFFFu) >= 0x0400u && (msg & 0xFFFFu) < 0x0500u) return 0u;
+            return 0u;
+    }
+}
+
+static Win32Window *win_find_dlg_item(uint32_t dlg, uint32_t id) {
+    for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+        Win32Window *w = &g_windows[i];
+        if (!w->used || w->is_dialog) continue;
+        if (w->dlg_id == id && (dlg == 0u || w->parent == dlg)) return w;
+    }
+    return NULL;
+}
+
+static uint32_t win_send_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    Win32Window *w = win_window_find(hwnd);
+    if (w && !w->is_dialog) {
+        int is_control = (w->dlg_id != 0u) || (w->proc == 0u && hwnd != g_main_hwnd);
+        if (is_control) return win_control_message(w, msg, wp, lp);
+    }
+    uint32_t proc = w && w->proc ? w->proc : (hwnd == g_main_hwnd ? g_main_wndproc : 0u);
+    if (msg == WIN32_WM_TIMER && lp != 0u) proc = lp;
+    if (!proc) return 0u;
+    uint32_t args[4] = { hwnd, msg, wp, lp };
+    return tmnf_core_call_guest(proc, args, 4);
+}
+
+static uint32_t win_dispatch_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    Win32Window *w = win_window_find(hwnd);
+    uint32_t proc = w && w->proc ? w->proc : (hwnd == g_main_hwnd ? g_main_wndproc : 0u);
+    if (msg == WIN32_WM_TIMER && lp != 0u) proc = lp;
+    if (!proc) return 0u;
+    uint32_t args[4] = { hwnd, msg, wp, lp };
+    return tmnf_core_call_guest(proc, args, 4);
+}
+
+/* ---- PE resource directory (launcher dialogs, strings, bitmaps) ---- */
+static uint32_t win_res_base(uint32_t *out_size) {
+    uint32_t base = g_image_base ? g_image_base : 0x00400000u;
+    if (!g_tmnf_guest_base || !gw_valid(base, 0x100u)) return 0u;
+    uint32_t pe = gr32(base + 0x3Cu);
+    if (pe < 0x40u || pe > 0x10000u || !gw_valid(base + pe, 0x100u)) return 0u;
+    if (gr32(base + pe) != 0x00004550u) return 0u;
+    uint32_t opt = base + pe + 24u;
+    if (gr16(opt) != 0x010Bu) return 0u;
+    uint32_t rva = gr32(opt + 96u + 2u * 8u);
+    uint32_t size = gr32(opt + 96u + 2u * 8u + 4u);
+    if (!rva || !gw_valid(base + rva, 16u)) return 0u;
+    if (out_size) *out_size = size;
+    return base + rva;
+}
+
+static int win_res_name_matches(uint32_t res_base, uint32_t name_field,
+                                int want_id, uint32_t want_num,
+                                const char *want_utf8) {
+    if (name_field & 0x80000000u) {
+        if (want_id) return 0;
+        uint32_t so = res_base + (name_field & 0x7FFFFFFFu);
+        if (!gw_valid(so, 2u)) return 0;
+        uint32_t n = gr16(so);
+        if (!gw_valid(so + 2u, n * 2u)) return 0;
+        size_t wl = strlen(want_utf8 ? want_utf8 : "");
+        if (wl != n) return 0;
+        for (uint32_t i = 0u; i < n; i++) {
+            uint16_t ch = gr16(so + 2u + i * 2u);
+            if (ch > 0x7Fu || (uint8_t)want_utf8[i] != (uint8_t)ch) return 0;
+        }
+        return 1;
+    }
+    return want_id && name_field == want_num;
+}
+
+static int win_res_wstr_match(uint32_t res_base, uint32_t name_field,
+                              uint32_t want_guest_wstr) {
+    if (!(name_field & 0x80000000u)) return 0;
+    uint32_t so = res_base + (name_field & 0x7FFFFFFFu);
+    if (!gw_valid(so, 2u)) return 0;
+    uint32_t n = gr16(so);
+    if (!gw_valid(so + 2u, n * 2u)) return 0;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (gr16(so + 2u + i * 2u) != gr16(want_guest_wstr + i * 2u)) return 0;
+    }
+    return gr16(want_guest_wstr + n * 2u) == 0u;
+}
+
+/* Finds one child in an IMAGE_RESOURCE_DIRECTORY. Returns the high-bit-cleared
+ * OffsetToData field or -1 when absent. */
+static int win_res_lookup_child(uint32_t res_base, uint32_t dir_off,
+                                int want_id, uint32_t want_num,
+                                uint32_t want_str_guest, const char *want_utf8,
+                                int want_wide) {
+    uint32_t dir = res_base + dir_off;
+    if (!gw_valid(dir, 16u)) return -1;
+    uint32_t named = gr16(dir + 12u), ids = gr16(dir + 14u);
+    uint32_t total = named + ids;
+    if (total > 4096u) total = 4096u;
+    for (uint32_t i = 0u; i < total; i++) {
+        uint32_t e = dir + 16u + i * 8u;
+        if (!gw_valid(e, 8u)) break;
+        uint32_t name_field = gr32(e), ptr = gr32(e + 4u);
+        int match;
+        if (want_wide && want_str_guest > 0xFFFFu)
+            match = win_res_wstr_match(res_base, name_field, want_str_guest);
+        else
+            match = win_res_name_matches(res_base, name_field, want_id, want_num,
+                                         want_utf8);
+        if (match) return (int)(ptr & 0x7FFFFFFFu);
+    }
+    return -1;
+}
+
+static uint32_t win_find_resource_common(uint32_t type, uint32_t name, int wide,
+                                         uint32_t lang, int has_lang) {
+    uint32_t res_base = win_res_base(NULL);
+    if (!res_base) return 0u;
+    int type_id = type < 0x10000u;
+    uint32_t t_num = type;
+    uint32_t t_str = (wide && !type_id) ? type : 0u;
+    char t_a[128] = "";
+    if (!wide && !type_id && type) guest_cstr(type, t_a, sizeof(t_a));
+    int type_off = win_res_lookup_child(res_base, 0u, type_id, t_num, t_str,
+                                        t_a, wide && !type_id);
+    if (type_off < 0) return 0u;
+    int name_id = name < 0x10000u;
+    uint32_t n_num = name;
+    char n_a[128] = "";
+    if (!wide && !name_id && name) guest_cstr(name, n_a, sizeof(n_a));
+    int name_off = win_res_lookup_child(res_base, (uint32_t)type_off, name_id, n_num,
+                                        (wide && !name_id) ? name : 0u, n_a, wide && !name_id);
+    if (name_off < 0) return 0u;
+    int lang_off = -1;
+    if (has_lang) {
+        lang_off = win_res_lookup_child(res_base, (uint32_t)name_off, 1, lang, 0u, "", 0);
+    }
+    if (lang_off < 0) {
+        uint32_t dir = res_base + (uint32_t)name_off;
+        if (!gw_valid(dir, 16u)) return 0u;
+        uint32_t total = gr16(dir + 12u) + gr16(dir + 14u);
+        if (total == 0u) return 0u;
+        uint32_t e = dir + 16u;
+        uint32_t name_field = gr32(e), ptr = gr32(e + 4u);
+        (void)name_field;
+        lang_off = (int)(ptr & 0x7FFFFFFFu);
+    }
+    uint32_t data_entry = res_base + (uint32_t)lang_off;
+    if (!gw_valid(data_entry, 16u)) return 0u;
+    return data_entry;
+}
+
+static int win_find_resource_w(CpuState *c) {
+    uint32_t h = arg(c, 0), name = arg(c, 1), type = arg(c, 2);
+    if (h && h != g_image_base) return win_ret(c, 3u, 0u);
+    uint32_t r = win_find_resource_common(type, name, 1, 0u, 0);
+    return win_ret(c, 3u, r);
+}
+static int win_find_resource_a(CpuState *c) {
+    uint32_t h = arg(c, 0), name = arg(c, 1), type = arg(c, 2);
+    if (h && h != g_image_base) return win_ret(c, 3u, 0u);
+    uint32_t r = win_find_resource_common(type, name, 0, 0u, 0);
+    return win_ret(c, 3u, r);
+}
+static int win_find_resource_ex_w(CpuState *c) {
+    uint32_t h = arg(c, 0), type = arg(c, 1), name = arg(c, 2), lang = arg(c, 3);
+    if (h && h != g_image_base) return win_ret(c, 4u, 0u);
+    return win_ret(c, 4u, win_find_resource_common(type, name, 1, lang, 1));
+}
+static int win_load_resource(CpuState *c) {
+    uint32_t h = arg(c, 0), entry = arg(c, 1);
+    if (h && h != g_image_base) return win_ret(c, 2u, 0u);
+    if (!entry || !gw_valid(entry, 8u)) return win_ret(c, 2u, 0u);
+    uint32_t rva = gr32(entry);
+    uint32_t base = g_image_base ? g_image_base : 0x00400000u;
+    return win_ret(c, 2u, gw_valid(base + rva, 1u) ? base + rva : 0u);
+}
+static int win_lock_resource(CpuState *c) { return win_ret(c, 1u, arg(c, 0)); }
+static int win_sizeof_resource(CpuState *c) {
+    uint32_t h = arg(c, 0), entry = arg(c, 1);
+    if (h && h != g_image_base) return win_ret(c, 2u, 0u);
+    if (!entry || !gw_valid(entry, 8u)) return win_ret(c, 2u, 0u);
+    return win_ret(c, 2u, gr32(entry + 4u));
+}
+static int win_free_resource(CpuState *c) { return win_ret(c, 1u, 0u); }
+
+static int win_load_string_w(CpuState *c) {
+    uint32_t id = arg(c, 1), buf = arg(c, 2), cap = arg(c, 3);
+    if (!buf || cap == 0u) return win_ret(c, 4u, 0u);
+    uint32_t entry = win_find_resource_common(6u, (id >> 4) + 1u, 1, 0u, 0);
+    if (!entry) { gw16(buf, 0u); return win_ret(c, 4u, 0u); }
+    uint32_t base = g_image_base ? g_image_base : 0x00400000u;
+    uint32_t data = base + gr32(entry);
+    uint32_t size = gr32(entry + 4u);
+    if (!gw_valid(data, size)) { gw16(buf, 0u); return win_ret(c, 4u, 0u); }
+    uint32_t pos = 0u, idx = id & 15u;
+    for (uint32_t i = 0u; i <= idx; i++) {
+        if (pos + 2u > size) { gw16(buf, 0u); return win_ret(c, 4u, 0u); }
+        uint32_t len = gr16(data + pos);
+        pos += 2u;
+        if (pos + len * 2u > size) { gw16(buf, 0u); return win_ret(c, 4u, 0u); }
+        if (i == idx) {
+            uint32_t n = len < cap - 1u ? len : cap - 1u;
+            for (uint32_t k = 0u; k < n; k++) gw16(buf + k * 2u, gr16(data + pos + k * 2u));
+            gw16(buf + n * 2u, 0u);
+            return win_ret(c, 4u, n);
+        }
+        pos += len * 2u;
+    }
+    gw16(buf, 0u);
+    return win_ret(c, 4u, 0u);
+}
+static int win_load_string_a(CpuState *c) {
+    uint32_t id = arg(c, 1), buf = arg(c, 2), cap = arg(c, 3);
+    if (!buf || cap == 0u) return win_ret(c, 4u, 0u);
+    uint32_t entry = win_find_resource_common(6u, (id >> 4) + 1u, 1, 0u, 0);
+    if (!entry) { gw8(buf, 0u); return win_ret(c, 4u, 0u); }
+    uint32_t base = g_image_base ? g_image_base : 0x00400000u;
+    uint32_t data = base + gr32(entry);
+    uint32_t size = gr32(entry + 4u);
+    if (!gw_valid(data, size)) { gw8(buf, 0u); return win_ret(c, 4u, 0u); }
+    uint32_t pos = 0u, idx = id & 15u;
+    for (uint32_t i = 0u; i <= idx; i++) {
+        if (pos + 2u > size) { gw8(buf, 0u); return win_ret(c, 4u, 0u); }
+        uint32_t len = gr16(data + pos);
+        pos += 2u;
+        if (pos + len * 2u > size) { gw8(buf, 0u); return win_ret(c, 4u, 0u); }
+        if (i == idx) {
+            uint32_t n = len < cap - 1u ? len : cap - 1u;
+            for (uint32_t k = 0u; k < n; k++) {
+                uint16_t ch = gr16(data + pos + k * 2u);
+                gw8(buf + k, ch < 256u ? (uint8_t)ch : '?');
+            }
+            gw8(buf + n, 0u);
+            return win_ret(c, 4u, n);
+        }
+        pos += len * 2u;
+    }
+    gw8(buf, 0u);
+    return win_ret(c, 4u, 0u);
+}
+
+/* ---- dialog templates ---- */
+static void win_dialog_read_string(uint32_t *pos, int wide, char *out, size_t cap) {
+    uint32_t p = *pos;
+    if (out && cap) out[0] = '\0';
+    if (!gw_valid(p, 2u)) { *pos = p + 2u; return; }
+    uint16_t first = gr16(p);
+    if (first == 0u) { *pos = p + 2u; return; }
+    if (first == 0xFFFFu) {
+        uint16_t ord = gr16(p + 2u);
+        if (out && cap) snprintf(out, cap, "#%u", (unsigned)ord);
+        *pos = p + 4u;
+        return;
+    }
+    size_t n = 0u;
+    if (wide) {
+        while (n + 1u < cap && gw_valid(p + (uint32_t)n * 2u, 2u)) {
+            uint16_t ch = gr16(p + (uint32_t)n * 2u);
+            if (ch == 0u) { *pos = p + ((uint32_t)n + 1u) * 2u; break; }
+            if (out) out[n] = ch < 128u ? (char)ch : '?';
+            n++;
+        }
+    } else {
+        while (n + 1u < cap && gw_valid(p + (uint32_t)n, 1u)) {
+            uint8_t ch = gr8(p + (uint32_t)n);
+            if (ch == 0u) { *pos = p + (uint32_t)n + 1u; break; }
+            if (out) out[n] = (char)ch;
+            n++;
+        }
+    }
+    if (out && cap) out[n < cap ? n : cap - 1u] = '\0';
+}
+
+static uint32_t win_create_dialog_from_template(uint32_t tmpl, uint32_t parent, uint32_t proc,
+                                                uint32_t lparam, int wide) {
+    if (!tmpl || !gw_valid(tmpl, 26u)) return 0u;
+    uint32_t pos = tmpl;
+    uint16_t v0 = gr16(pos), v1 = gr16(pos + 2u);
+    int ex = (v0 == 1u && v1 == 0xFFFFu);
+    uint32_t style = 0u, exstyle = 0u;
+    uint32_t nitems = 0u;
+    int32_t x = 0, y = 0, cx = 327, cy = 148;
+    if (ex) {
+        exstyle = gr32(pos + 8u);
+        style = gr32(pos + 12u);
+        nitems = gr16(pos + 16u);
+        x = (int16_t)gr16(pos + 18u); y = (int16_t)gr16(pos + 20u);
+        cx = (int16_t)gr16(pos + 22u); cy = (int16_t)gr16(pos + 24u);
+        pos += 26u;
+    } else {
+        style = gr32(pos);
+        exstyle = gr32(pos + 4u);
+        nitems = gr16(pos + 8u);
+        x = (int16_t)gr16(pos + 10u); y = (int16_t)gr16(pos + 12u);
+        cx = (int16_t)gr16(pos + 14u); cy = (int16_t)gr16(pos + 16u);
+        pos += 18u;
+    }
+    (void)exstyle;
+    char menu[128], cls[128], title[512];
+    win_dialog_read_string(&pos, wide, menu, sizeof(menu));
+    win_dialog_read_string(&pos, wide, cls, sizeof(cls));
+    win_dialog_read_string(&pos, wide, title, sizeof(title));
+    if (style & 0x40u) {
+        if (ex) pos += 6u; else pos += 2u;
+        char face[128];
+        win_dialog_read_string(&pos, wide, face, sizeof(face));
+    }
+    Win32Window *dlg = win_window_alloc(0u, parent, proc, style, 0u, 1, "#32770", title);
+    if (!dlg) return 0u;
+    if (cx > 0) dlg->w = cx * 2;
+    if (cy > 0) dlg->h = cy * 2;
+    dlg->x = x * 2; dlg->y = y * 2;
+    uint32_t play_hwnd = 0u;
+    for (uint32_t i = 0u; i < nitems && i < 256u; i++) {
+        if (ex) pos = (pos + 3u) & ~3u;
+        uint32_t item_style = 0u, item_ex = 0u, id = 0u;
+        int32_t ix = 0, iy = 0, icx = 0, icy = 0;
+        if (ex) {
+            if (!gw_valid(pos, 24u)) break;
+            item_ex = gr32(pos + 4u);
+            item_style = gr32(pos + 8u);
+            ix = (int16_t)gr16(pos + 12u); iy = (int16_t)gr16(pos + 14u);
+            icx = (int16_t)gr16(pos + 16u); icy = (int16_t)gr16(pos + 18u);
+            id = gr32(pos + 20u);
+            pos += 24u;
+        } else {
+            if (!gw_valid(pos, 18u)) break;
+            item_style = gr32(pos);
+            item_ex = gr32(pos + 4u);
+            ix = (int16_t)gr16(pos + 8u); iy = (int16_t)gr16(pos + 10u);
+            icx = (int16_t)gr16(pos + 12u); icy = (int16_t)gr16(pos + 14u);
+            id = gr16(pos + 16u);
+            pos += 18u;
+        }
+        (void)item_ex;
+        char icls[128], itext[512];
+        win_dialog_read_string(&pos, wide, icls, sizeof(icls));
+        win_dialog_read_string(&pos, wide, itext, sizeof(itext));
+        if (!gw_valid(pos, 2u)) break;
+        uint16_t extra = gr16(pos);
+        pos += 2u + extra;
+        uint32_t child = win_create_window_common(dlg->hwnd, icls, itext, item_style,
+                                                  ix * 2, iy * 2, icx * 2, icy * 2, id, wide);
+        if (id == 1u && strcasecmp(itext, "Play") == 0) play_hwnd = child;
+    }
+    if (proc) {
+        uint32_t args[4] = { dlg->hwnd, 0x0110u, lparam, tmpl };
+        (void)tmnf_core_call_guest(proc, args, 4);
+    }
+    log_append("USER32 dialog created: \"%s\" hwnd=0x%08X controls=%u\n",
+               title, dlg->hwnd, (unsigned)(nitems > 256u ? 256u : nitems));
+    if (play_hwnd && strcasecmp(g_exe_name, "TmForeverLauncher.exe") == 0) {
+        win_queue_message_to(dlg->hwnd, 0x0111u, 1u, play_hwnd);
+        log_append("launcher: queued Play button command\n");
+    }
+    return dlg->hwnd;
+}
+
+static int win_create_dialog_indirect_w(CpuState *c) {
+    uint32_t tmpl = arg(c, 1), parent = arg(c, 2), proc = arg(c, 3), lparam = arg(c, 4);
+    return win_ret(c, 5u, win_create_dialog_from_template(tmpl, parent, proc, lparam, 1));
+}
+static int win_create_dialog_indirect_a(CpuState *c) {
+    uint32_t tmpl = arg(c, 1), parent = arg(c, 2), proc = arg(c, 3), lparam = arg(c, 4);
+    return win_ret(c, 5u, win_create_dialog_from_template(tmpl, parent, proc, lparam, 0));
+}
+static int win_create_dialog_param_w(CpuState *c) {
+    uint32_t name = arg(c, 1);
+    uint32_t entry = win_find_resource_common(5u, name, 1, 0u, 0);
+    if (!entry) return win_ret(c, 5u, 0u);
+    uint32_t base = g_image_base ? g_image_base : 0x00400000u;
+    uint32_t tmpl = base + gr32(entry);
+    return win_ret(c, 5u, win_create_dialog_from_template(tmpl, arg(c, 2), arg(c, 3), arg(c, 4), 1));
+}
+static int win_get_dlg_item(CpuState *c) {
+    Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, w ? w->hwnd : 0u);
+}
+static uint32_t win_dlg_item_message_common(uint32_t dlg, uint32_t id, uint32_t msg,
+                                            uint32_t wp, uint32_t lp, int wide) {
+    Win32Window *w = win_find_dlg_item(dlg, id);
+    if (!w) return 0u;
+    if (!wide && (msg == 0x000Cu || msg == 0x000Du || msg == 0x0143u || msg == 0x0180u)) {
+        if (msg == 0x000Cu) {
+            char t[512];
+            guest_cstr(lp, t, sizeof(t));
+            snprintf(w->text, sizeof(w->text), "%s", t);
+            return 1u;
+        }
+        if (msg == 0x000Du) {
+            size_t n = strlen(w->text);
+            if (lp && wp > 0u) {
+                size_t k = 0u;
+                for (; k + 1u < wp && w->text[k]; k++) gw8(lp + (uint32_t)k, (uint8_t)w->text[k]);
+                gw8(lp + (uint32_t)k, 0u);
+                return (uint32_t)k;
+            }
+            return (uint32_t)n;
+        }
+    }
+    return win_control_message(w, msg, wp, lp);
+}
+static int win_send_dlg_item_message_w(CpuState *c) {
+    return win_ret(c, 5u, win_dlg_item_message_common(arg(c, 0), arg(c, 1), arg(c, 2),
+                                                      arg(c, 3), arg(c, 4), 1));
+}
+static int win_send_dlg_item_message_a(CpuState *c) {
+    return win_ret(c, 5u, win_dlg_item_message_common(arg(c, 0), arg(c, 1), arg(c, 2),
+                                                      arg(c, 3), arg(c, 4), 0));
+}
+static int win_get_dlg_item_text_w(CpuState *c) {
+    Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
+    if (!w) return win_ret(c, 4u, 0u);
+    guest_write_wstr(arg(c, 2), w->text, arg(c, 3));
+    return win_ret(c, 4u, (uint32_t)strlen(w->text));
+}
+static int win_get_dlg_item_text_a(CpuState *c) {
+    Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
+    if (!w) return win_ret(c, 4u, 0u);
+    guest_write_cstr(arg(c, 2), w->text, arg(c, 3));
+    return win_ret(c, 4u, (uint32_t)strlen(w->text));
+}
+static int win_set_dlg_item_text_w(CpuState *c) {
+    Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
+    if (w && arg(c, 2)) { char t[512]; guest_wstr(arg(c, 2), t, sizeof(t)); snprintf(w->text, sizeof(w->text), "%s", t); }
+    return win_ret(c, 3u, 1u);
+}
+static int win_set_dlg_item_text_a(CpuState *c) {
+    Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
+    if (w && arg(c, 2)) { char t[512]; guest_cstr(arg(c, 2), t, sizeof(t)); snprintf(w->text, sizeof(w->text), "%s", t); }
+    return win_ret(c, 3u, 1u);
+}
+static int win_check_dlg_button(CpuState *c) {
+    Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
+    if (w) w->checked = (uint8_t)(arg(c, 2) & 3u);
+    return win_ret(c, 3u, 1u);
+}
+static int win_is_dlg_button_checked(CpuState *c) {
+    Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
+    return win_ret(c, 2u, w ? (w->checked ? 1u : 0u) : 0u);
+}
+static int win_get_dlg_item_int(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1);
+    if (arg(c, 3)) gw32(arg(c, 3), 0u);
+    return win_ret(c, 4u, 0u);
+}
+static int win_set_dlg_item_int(CpuState *c) { return win_ret(c, 4u, 1u); }
+
+static int win_get_class_name_w(CpuState *c) {
+    char cls[64] = "";
+    Win32Window *w = win_window_find(arg(c, 0));
+    if (w) snprintf(cls, sizeof(cls), "%s", w->cls);
+    else if (arg(c, 0) == g_main_hwnd) snprintf(cls, sizeof(cls), "TMNF");
+    guest_write_wstr(arg(c, 1), cls, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(cls));
+}
+static int win_get_class_name_a(CpuState *c) {
+    char cls[64] = "";
+    Win32Window *w = win_window_find(arg(c, 0));
+    if (w) snprintf(cls, sizeof(cls), "%s", w->cls);
+    guest_write_cstr(arg(c, 1), cls, arg(c, 2));
+    return win_ret(c, 3u, (uint32_t)strlen(cls));
+}
+static int win_get_window_text_length_w(CpuState *c) {
+    char t[512];
+    win_window_get_text(arg(c, 0), t, sizeof(t));
+    return win_ret(c, 1u, (uint32_t)strlen(t));
+}
+static int win_get_dlg_ctrl_id(CpuState *c) {
+    Win32Window *w = win_window_find(arg(c, 0));
+    return win_ret(c, 1u, w ? w->dlg_id : 0u);
+}
+static int win_get_parent(CpuState *c) {
+    Win32Window *w = win_window_find(arg(c, 0));
+    return win_ret(c, 1u, w ? w->parent : 0u);
+}
+static int win_set_active_window(CpuState *c) {
+    uint32_t old = g_active_hwnd;
+    g_active_hwnd = arg(c, 0);
+    return win_ret(c, 1u, old);
+}
+static int win_get_active_window(CpuState *c) {
+    (void)c;
+    return win_ret_noargs(c, g_active_hwnd);
+}
+static int win_set_focus(CpuState *c) {
+    uint32_t old = g_focus_hwnd;
+    g_focus_hwnd = arg(c, 0);
+    return win_ret(c, 1u, old);
+}
+static int win_get_focus(CpuState *c) {
+    (void)c;
+    return win_ret_noargs(c, g_focus_hwnd);
+}
+static int win_enable_window(CpuState *c) {
+    Win32Window *w = win_window_find(arg(c, 0));
+    int old = w ? w->enabled : 1;
+    if (w) w->enabled = arg(c, 1) ? 1 : 0;
+    return win_ret(c, 2u, old ? 1u : 0u);
+}
+static int win_is_window_enabled(CpuState *c) {
+    Win32Window *w = win_window_find(arg(c, 0));
+    return win_ret(c, 1u, (!w || w->enabled) ? 1u : 0u);
+}
+static int win_is_window_visible(CpuState *c) {
+    Win32Window *w = win_window_find(arg(c, 0));
+    return win_ret(c, 1u, (!w || w->visible) ? 1u : 0u);
+}
+static int win_show_window(CpuState *c) {
+    Win32Window *w = win_window_find(arg(c, 0));
+    int old = w ? w->visible : 1;
+    if (w) w->visible = (arg(c, 1) != 0u) ? 1 : 0;
+    return win_ret(c, 2u, old ? 1u : 0u);
+}
+static int win_destroy_window(CpuState *c) {
+    Win32Window *w = win_window_find(arg(c, 0));
+    if (w && w->hwnd != g_main_hwnd) w->used = 0;
+    return win_ret(c, 1u, 1u);
+}
+static int win_set_window_pos(CpuState *c) {
+    Win32Window *w = win_window_find(arg(c, 0));
+    if (w) {
+        if (arg(c, 4) & 0x0001u) { w->w = (int32_t)arg(c, 5); }
+        if (arg(c, 4) & 0x0002u) { w->h = (int32_t)arg(c, 6); }
+        if (arg(c, 4) & 0x0004u) { w->x = (int32_t)arg(c, 1); }
+        if (arg(c, 4) & 0x0008u) { w->y = (int32_t)arg(c, 2); }
+    }
+    return win_ret(c, 7u, 1u);
+}
+static int win_map_window_points(CpuState *c) {
+    uint32_t pts = arg(c, 2), count = arg(c, 3);
+    if (pts && count && gw_valid(pts, count * 8u)) {
+        uint32_t n = count == 1u ? 2u : 4u;
+        for (uint32_t i = 0u; i < n; i++) gw32(pts + i * 4u, gr32(pts + i * 4u));
+    }
+    return win_ret(c, 4u, 0u);
+}
+static int win_window_from_point(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1);
+    return win_ret(c, 2u, g_active_hwnd ? g_active_hwnd : g_main_hwnd);
+}
+static int win_call_window_proc_w(CpuState *c) {
+    uint32_t proc = arg(c, 0);
+    if (!proc) return win_ret(c, 5u, 0u);
+    uint32_t a[4] = { arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4) };
+    return win_ret(c, 5u, tmnf_core_call_guest(proc, a, 4));
+}
+static int win_post_message_w(CpuState *c) {
+    win_queue_message_to(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3));
+    return win_ret(c, 4u, 1u);
+}
+static int win_post_message_a(CpuState *c) { return win_post_message_w(c); }
+static int win_is_dialog_message_w(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1);
+    return win_ret(c, 2u, 0u);
+}
+static int win_get_next_dlg_tab_item(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2);
+    return win_ret(c, 3u, 0u);
+}
+static int win_unregister_class_a(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1);
+    return win_ret(c, 2u, 1u);
+}
+static int win_get_menu_state(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2);
+    return win_ret(c, 3u, 0u);
+}
+static int win_get_menu_item_id(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1);
+    return win_ret(c, 2u, 0xFFFFFFFFu);
+}
+static int win_get_menu_check_mark_dimensions(CpuState *c) {
+    return win_ret_noargs(c, 0x000F000Fu);
+}
+static int win_set_menu_item_bitmaps(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3); (void)arg(c, 4);
+    return win_ret(c, 5u, 1u);
+}
+static int win_gray_string_w(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3); (void)arg(c, 4);
+    (void)arg(c, 5); (void)arg(c, 6); (void)arg(c, 7); (void)arg(c, 8);
+    return win_ret(c, 9u, 1u);
+}
+static int win_tabbed_text_out_w(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3); (void)arg(c, 4);
+    (void)arg(c, 5); (void)arg(c, 6); (void)arg(c, 7);
+    return win_ret(c, 8u, 0u);
+}
+static int win_win_help_w(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3);
+    return win_ret(c, 4u, 1u);
+}
+
+/* ---- missing GDI32 / KERNEL32 / SHLWAPI / WINSPOOL entries ---- */
+static int win_gdi_scale_window_ext_ex(CpuState *c) {
+    (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3); (void)arg(c, 4);
+    if (arg(c, 5)) { gw32(arg(c, 5), 1u); gw32(arg(c, 5) + 4u, 1u); }
+    return win_ret(c, 6u, 1u);
+}
+static int win_gdi_scale_viewport_ext_ex(CpuState *c) {
+    (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3); (void)arg(c, 4);
+    if (arg(c, 5)) { gw32(arg(c, 5), 1u); gw32(arg(c, 5) + 4u, 1u); }
+    return win_ret(c, 6u, 1u);
+}
+static int win_gdi_offset_viewport_org_ex(CpuState *c) {
+    if (arg(c, 3)) { gw32(arg(c, 3), 0u); gw32(arg(c, 3) + 4u, 0u); }
+    if (arg(c, 2)) { (void)arg(c, 2); }
+    (void)arg(c, 0); (void)arg(c, 1);
+    return win_ret(c, 4u, 1u);
+}
+static int win_gdi_rect_visible(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1);
+    return win_ret(c, 2u, 1u);
+}
+static int win_gdi_pt_visible(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2);
+    return win_ret(c, 3u, 1u);
+}
+static int win_convert_default_locale(CpuState *c) {
+    return win_ret(c, 1u, arg(c, 0));
+}
+static int win_enum_resource_languages_w(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3); (void)arg(c, 4);
+    return win_ret(c, 5u, 1u);
+}
+static int win_global_add_atom_w(CpuState *c) {
+    char s[128];
+    guest_wstr(arg(c, 0), s, sizeof(s));
+    if (!s[0]) return win_ret(c, 1u, 0u);
+    for (int i = 0; i < WIN32_MAX_ATOMS; i++) {
+        if (g_atoms[i][0] && strcasecmp(g_atoms[i], s) == 0)
+            return win_ret(c, 1u, 0xC001u + (uint32_t)i);
+    }
+    for (int i = 0; i < WIN32_MAX_ATOMS; i++) {
+        if (!g_atoms[i][0]) {
+            snprintf(g_atoms[i], sizeof(g_atoms[i]), "%s", s);
+            return win_ret(c, 1u, 0xC001u + (uint32_t)i);
+        }
+    }
+    return win_ret(c, 1u, 0u);
+}
+static int win_global_find_atom_w(CpuState *c) {
+    char s[128];
+    guest_wstr(arg(c, 0), s, sizeof(s));
+    for (int i = 0; i < WIN32_MAX_ATOMS; i++) {
+        if (g_atoms[i][0] && strcasecmp(g_atoms[i], s) == 0)
+            return win_ret(c, 1u, 0xC001u + (uint32_t)i);
+    }
+    return win_ret(c, 1u, 0u);
+}
+static int win_global_delete_atom(CpuState *c) {
+    uint32_t a = arg(c, 0);
+    if (a >= 0xC001u && a < 0xC001u + WIN32_MAX_ATOMS)
+        g_atoms[a - 0xC001u][0] = '\0';
+    return win_ret(c, 1u, 0u);
+}
+static int win_path_find_filename_w(CpuState *c) {
+    uint32_t p = arg(c, 0), base = p, cur = p;
+    if (!p) return win_ret(c, 1u, 0u);
+    for (uint32_t i = 0u; i < 4096u; i++) {
+        uint16_t ch = gr16(cur);
+        if (!ch) break;
+        if (ch == '\\' || ch == '/' || ch == ':') base = cur + 2u;
+        cur += 2u;
+    }
+    return win_ret(c, 1u, base);
+}
+static int win_path_find_extension_w(CpuState *c) {
+    uint32_t p = arg(c, 0), dot = 0u, cur = p;
+    if (!p) return win_ret(c, 1u, 0u);
+    for (uint32_t i = 0u; i < 4096u; i++) {
+        uint16_t ch = gr16(cur);
+        if (!ch) break;
+        if (ch == '\\' || ch == '/' || ch == ':') dot = 0u;
+        else if (ch == '.') dot = cur;
+        cur += 2u;
+    }
+    return win_ret(c, 1u, dot ? dot : cur);
+}
+static int win_open_printer_w(CpuState *c) {
+    if (arg(c, 2)) gw32(arg(c, 2), 0x00410001u);
+    return win_ret(c, 3u, 1u);
+}
+static int win_close_printer(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 1u); }
+static int win_document_properties_w(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3); (void)arg(c, 4); (void)arg(c, 5);
+    return win_ret(c, 6u, 0u);
+}
+static int win_format_message_w(CpuState *c) {
+    uint32_t flags = arg(c, 0), source = arg(c, 1), msgid = arg(c, 2);
+    uint32_t buf = arg(c, 4), size = arg(c, 5);
+    char text[512];
+    text[0] = '\0';
+    if (flags & 0x00000400u) { /* FORMAT_MESSAGE_FROM_STRING */
+        if (source) guest_wstr(source, text, sizeof(text));
+    } else {
+        const char *s = "Unknown error";
+        switch (msgid) {
+            case 2u: s = "The system cannot find the file specified."; break;
+            case 3u: s = "The system cannot find the path specified."; break;
+            case 5u: s = "Access is denied."; break;
+            case 8u: s = "Not enough memory resources are available."; break;
+            case 87u: s = "The parameter is incorrect."; break;
+            case 1400u: s = "Invalid window handle."; break;
+            default: break;
+        }
+        if (strcmp(s, "Unknown error") == 0) snprintf(text, sizeof(text), "Error %u", msgid);
+        else snprintf(text, sizeof(text), "%s", s);
+    }
+    uint32_t n = (uint32_t)strlen(text);
+    if (flags & 0x00000100u) { /* FORMAT_MESSAGE_ALLOCATE_BUFFER */
+        uint32_t sp = heap_alloc_size((n + 1u) * 2u, 1);
+        if (sp) {
+            for (uint32_t i = 0u; i <= n; i++) gw16(sp + i * 2u, (uint16_t)(unsigned char)text[i]);
+        }
+        if (buf && gw_valid(buf, 4u)) gw32(buf, sp);
+        return win_ret(c, 7u, n);
+    }
+    if (buf && size > 0u) {
+        uint32_t k = n < size - 1u ? n : size - 1u;
+        for (uint32_t i = 0u; i < k; i++) gw16(buf + i * 2u, (uint16_t)(unsigned char)text[i]);
+        gw16(buf + k * 2u, 0u);
+        return win_ret(c, 7u, k);
+    }
+    return win_ret(c, 7u, 0u);
+}
+
+/* ---- ShellExecute: stage .exe launches for the app frame loop ---- */
+static void win_shell_stage_launch(const char *file, const char *params) {
+    if (!file || !*file) return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s", file);
+    size_t n = strlen(path);
+    while (n > 0u && (path[n - 1u] == '"' || path[n - 1u] == ' ')) path[--n] = '\0';
+    if (*path == '"') memmove(path, path + 1, strlen(path));
+    if (strncasecmp(path, "http://", 7u) == 0 || strncasecmp(path, "https://", 8u) == 0 ||
+        strncasecmp(path, "mailto:", 7u) == 0) {
+        log_append("shell open URL (not opened in the app): %s\n", path);
+        return;
+    }
+    const char *ext = strrchr(path, '.');
+    if (!ext || strcasecmp(ext, ".exe") != 0) {
+        log_append("shell open file: %s\n", path);
+        return;
+    }
+    if (params && *params && (strstr(params, "/bench") || strstr(params, "-bench"))) {
+        /* The launcher probes the GPU by running the game with /bench before
+         * showing its dialog. Letting the app switch to a benchmark run here
+         * would hide the launcher; report success and continue to the dialog. */
+        log_append("shell launch benchmark skipped: %s %s\n", path, params);
+        return;
+    }
+    char host[1400];
+    if (!fs_resolve_host(path, host, sizeof(host), NULL, 0, 0)) {
+        log_append("shell launch cannot resolve %s\n", path);
+        return;
+    }
+    struct stat st;
+    if (stat(host, &st) != 0 || S_ISDIR(st.st_mode)) {
+        log_append("shell launch target missing: %s (%s)\n", path, host);
+        return;
+    }
+    snprintf(g_launch_exe, sizeof(g_launch_exe), "%s", host);
+    snprintf(g_launch_args, sizeof(g_launch_args), "%s", params ? params : "");
+    g_launch_pending = 1;
+    log_append("shell launch queued: %s%s%s\n", path, (params && *params) ? " " : "", params ? params : "");
+}
+static int win_shell_execute_ex_w(CpuState *c) {
+    uint32_t info = arg(c, 0);
+    if (!info || !gw_valid(info, 60u)) return win_ret(c, 1u, 0u);
+    char file[1024] = "", params[1024] = "", dir[1024] = "";
+    uint32_t lf = gr32(info + 16u), lp = gr32(info + 20u), ld = gr32(info + 24u);
+    if (lf) guest_wstr(lf, file, sizeof(file));
+    if (lp) guest_wstr(lp, params, sizeof(params));
+    if (ld) guest_wstr(ld, dir, sizeof(dir));
+    win_shell_stage_launch(file, params);
+    if (gr32(info + 4u) & 0x00000040u) gw32(info + 56u, 0x00040001u); /* SEE_MASK_NOCLOSEPROCESS */
+    gw32(info + 32u, 42u);
+    return win_ret(c, 1u, 1u);
+}
+static int win_shell_execute_w(CpuState *c) {
+    char file[1024] = "", params[1024] = "";
+    if (arg(c, 2)) guest_wstr(arg(c, 2), file, sizeof(file));
+    if (arg(c, 3)) guest_wstr(arg(c, 3), params, sizeof(params));
+    win_shell_stage_launch(file, params);
+    return win_ret(c, 6u, 42u);
+}
+static int win_shell_execute_a(CpuState *c) {
+    char file[1024] = "", params[1024] = "";
+    if (arg(c, 2)) guest_cstr(arg(c, 2), file, sizeof(file));
+    if (arg(c, 3)) guest_cstr(arg(c, 3), params, sizeof(params));
+    win_shell_stage_launch(file, params);
+    return win_ret(c, 6u, 42u);
+}
+
+/* ---- registry: small in-memory store for launcher settings ---- */
+static const char *win_reg_root_name(uint32_t h) {
+    switch (h) {
+        case 0x80000000u: return "HKCR";
+        case 0x80000001u: return "HKCU";
+        case 0x80000002u: return "HKLM";
+        case 0x80000003u: return "HKU";
+        default: return NULL;
+    }
+}
+static int win_reg_key_index(uint32_t h) {
+    if (h < 0x00070001u) return -1;
+    uint32_t idx = h - 0x00070001u;
+    if (idx < WIN32_MAX_REG_KEYS && g_reg_keys[idx].used) return (int)idx;
+    return -1;
+}
+static int win_reg_key_path(uint32_t h, char *out, size_t cap) {
+    if (!out || cap == 0u) return 0;
+    const char *root = win_reg_root_name(h);
+    if (root) { snprintf(out, cap, "%s", root); return 1; }
+    int idx = win_reg_key_index(h);
+    if (idx >= 0) { snprintf(out, cap, "%s", g_reg_keys[idx].path); return 1; }
+    return 0;
+}
+static int win_reg_find_key(const char *path) {
+    for (int i = 0; i < WIN32_MAX_REG_KEYS; i++) {
+        if (g_reg_keys[i].used && strcasecmp(g_reg_keys[i].path, path) == 0) return i;
+    }
+    return -1;
+}
+static int win_reg_open_or_create(uint32_t parent, const char *sub, int create, uint32_t *out) {
+    char ppath[256], path[256];
+    if (!win_reg_key_path(parent, ppath, sizeof(ppath))) return 6; /* ERROR_INVALID_HANDLE */
+    if (!sub) sub = "";
+    while (*sub == '\\') sub++;
+    if (*sub) {
+        if (snprintf(path, sizeof(path), "%s\\%s", ppath, sub) >= (int)sizeof(path)) return 5;
+    } else {
+        snprintf(path, sizeof(path), "%s", ppath);
+    }
+    int idx = win_reg_find_key(path);
+    if (idx < 0) {
+        if (!create) {
+            if (win_reg_root_name(parent) == NULL) return 2;
+            /* Opening a key under HKCU creates an empty key on first use so
+             * the launcher's settings reads find a stable handle. */
+            if (parent != 0x80000001u) return 2;
+        }
+        for (int i = 0; i < WIN32_MAX_REG_KEYS; i++) {
+            if (!g_reg_keys[i].used) {
+                g_reg_keys[i].used = 1;
+                snprintf(g_reg_keys[i].path, sizeof(g_reg_keys[i].path), "%s", path);
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) return 8;
+    }
+    if (out) *out = 0x00070001u + (uint32_t)idx;
+    return 0;
+}
+static Win32RegValue *win_reg_find_value(int key, const char *name, int create) {
+    if (!name) name = "";
+    for (int i = 0; i < WIN32_MAX_REG_VALUES; i++) {
+        if (g_reg_values[i].used && g_reg_values[i].key == key &&
+            strcasecmp(g_reg_values[i].name, name) == 0)
+            return &g_reg_values[i];
+    }
+    if (!create) return NULL;
+    for (int i = 0; i < WIN32_MAX_REG_VALUES; i++) {
+        if (!g_reg_values[i].used) {
+            memset(&g_reg_values[i], 0, sizeof(g_reg_values[i]));
+            g_reg_values[i].used = 1;
+            g_reg_values[i].key = key;
+            snprintf(g_reg_values[i].name, sizeof(g_reg_values[i].name), "%s", name);
+            return &g_reg_values[i];
+        }
+    }
+    return NULL;
+}
+static int win_reg_read_str(uint32_t p, int wide, char *out, size_t cap) {
+    if (!p) { out[0] = '\0'; return 0; }
+    if (wide) guest_wstr(p, out, cap);
+    else guest_cstr(p, out, cap);
+    return 1;
+}
+static int win_reg_open_key_ex_common(CpuState *c, int wide, int create) {
+    uint32_t parent = arg(c, 0);
+    char sub[256];
+    win_reg_read_str(arg(c, 1), wide, sub, sizeof(sub));
+    uint32_t handle = 0u;
+    int err = win_reg_open_or_create(parent, sub, create, &handle);
+    if (create) {
+        if (arg(c, 7)) gw32(arg(c, 7), handle);
+        if (arg(c, 8)) gw32(arg(c, 8), 1u);
+        return win_ret(c, 9u, (uint32_t)err);
+    }
+    if (err == 0 && arg(c, 4)) gw32(arg(c, 4), handle);
+    return win_ret(c, 5u, (uint32_t)err);
+}
+static int win_reg_open_key_ex_w(CpuState *c) { return win_reg_open_key_ex_common(c, 1, 0); }
+static int win_reg_open_key_ex_a(CpuState *c) { return win_reg_open_key_ex_common(c, 0, 0); }
+static int win_reg_create_key_ex_w(CpuState *c) { return win_reg_open_key_ex_common(c, 1, 1); }
+static int win_reg_create_key_ex_a(CpuState *c) { return win_reg_open_key_ex_common(c, 0, 1); }
+static int win_reg_open_key_common(CpuState *c, int wide, int create) {
+    uint32_t parent = arg(c, 0);
+    char sub[256];
+    win_reg_read_str(arg(c, 1), wide, sub, sizeof(sub));
+    uint32_t handle = 0u;
+    int err = win_reg_open_or_create(parent, sub, create, &handle);
+    if (err == 0 && arg(c, 2)) gw32(arg(c, 2), handle);
+    return win_ret(c, 3u, (uint32_t)err);
+}
+static int win_reg_open_key_w(CpuState *c) { return win_reg_open_key_common(c, 1, 0); }
+static int win_reg_open_key_a(CpuState *c) { return win_reg_open_key_common(c, 0, 0); }
+static int win_reg_create_key_w(CpuState *c) { return win_reg_open_key_common(c, 1, 1); }
+static int win_reg_create_key_a(CpuState *c) { return win_reg_open_key_common(c, 0, 1); }
+static int win_reg_query_ex_common(CpuState *c, int wide) {
+    uint32_t keyh = arg(c, 0);
+    int key = win_reg_key_index(keyh);
+    if (key < 0) return win_ret(c, 6u, 6u);
+    char name[128];
+    win_reg_read_str(arg(c, 1), wide, name, sizeof(name));
+    Win32RegValue *v = win_reg_find_value(key, name, 0);
+    if (!v) return win_ret(c, 6u, 2u);
+    if (arg(c, 3)) gw32(arg(c, 3), v->type);
+    uint32_t data = arg(c, 4), sizeptr = arg(c, 5);
+    if (!sizeptr) return win_ret(c, 6u, 0u);
+    uint32_t cap = gr32(sizeptr);
+    if (wide || v->type != 1u) {
+        if (!data || cap < v->size) {
+            gw32(sizeptr, v->size);
+            return win_ret(c, 6u, data ? 234u : 0u);
+        }
+        if (gw_valid(data, v->size)) memcpy(g_tmnf_guest_base + data, v->data, v->size);
+        gw32(sizeptr, v->size);
+        return win_ret(c, 6u, 0u);
+    }
+    char ansi[768];
+    size_t n = v->size / 2u;
+    if (n >= sizeof(ansi)) n = sizeof(ansi) - 1u;
+    for (size_t i = 0u; i < n; i++) {
+        uint16_t ch = (uint16_t)v->data[i * 2u] | ((uint16_t)v->data[i * 2u + 1u] << 8);
+        ansi[i] = ch < 256u ? (char)ch : '?';
+        if (ch == 0u) { n = i; break; }
+    }
+    ansi[n] = '\0';
+    uint32_t need = (uint32_t)n + 1u;
+    if (!data || cap < need) {
+        gw32(sizeptr, need);
+        return win_ret(c, 6u, data ? 234u : 0u);
+    }
+    if (gw_valid(data, need)) memcpy(g_tmnf_guest_base + data, ansi, need);
+    gw32(sizeptr, need);
+    return win_ret(c, 6u, 0u);
+}
+static int win_reg_query_value_ex_w(CpuState *c) { return win_reg_query_ex_common(c, 1); }
+static int win_reg_query_value_ex_a(CpuState *c) { return win_reg_query_ex_common(c, 0); }
+static int win_reg_set_ex_common(CpuState *c, int wide) {
+    int key = win_reg_key_index(arg(c, 0));
+    if (key < 0) return win_ret(c, 6u, 6u);
+    char name[128];
+    win_reg_read_str(arg(c, 1), wide, name, sizeof(name));
+    Win32RegValue *v = win_reg_find_value(key, name, 1);
+    if (!v) return win_ret(c, 6u, 8u);
+    uint32_t type = arg(c, 3), data = arg(c, 4), size = arg(c, 5);
+    v->type = type;
+    if (type == 1u && !wide) {
+        char s[600];
+        if (data && gw_valid(data, size)) {
+            size_t n = size < sizeof(s) - 1u ? size : sizeof(s) - 1u;
+            for (size_t i = 0u; i < n; i++) s[i] = (char)gr8(data + (uint32_t)i);
+            s[n] = '\0';
+        } else s[0] = '\0';
+        size_t len = strlen(s) + 1u;
+        if (len * 2u > sizeof(v->data)) len = sizeof(v->data) / 2u;
+        for (size_t i = 0u; i < len; i++) {
+            v->data[i * 2u] = (uint8_t)(unsigned char)s[i];
+            v->data[i * 2u + 1u] = 0u;
+        }
+        v->size = (uint32_t)(len * 2u);
+        return win_ret(c, 6u, 0u);
+    }
+    uint32_t n = size < sizeof(v->data) ? size : (uint32_t)sizeof(v->data);
+    if (data && n && gw_valid(data, n)) memcpy(v->data, g_tmnf_guest_base + data, n);
+    else if (n) memset(v->data, 0, n);
+    v->size = n;
+    return win_ret(c, 6u, 0u);
+}
+static int win_reg_set_value_ex_w(CpuState *c) { return win_reg_set_ex_common(c, 1); }
+static int win_reg_set_value_ex_a(CpuState *c) { return win_reg_set_ex_common(c, 0); }
+static int win_reg_query_value_common(CpuState *c, int wide) {
+    uint32_t keyh = arg(c, 0);
+    char sub[256];
+    win_reg_read_str(arg(c, 1), wide, sub, sizeof(sub));
+    uint32_t use_key = keyh;
+    if (sub[0]) {
+        uint32_t subh = 0u;
+        if (win_reg_open_or_create(keyh, sub, 0, &subh) != 0) return win_ret(c, 4u, 2u);
+        use_key = subh;
+    }
+    int key = win_reg_key_index(use_key);
+    if (key < 0) return win_ret(c, 4u, 2u);
+    Win32RegValue *v = win_reg_find_value(key, "", 0);
+    if (!v) return win_ret(c, 4u, 2u);
+    uint32_t data = arg(c, 2), sizeptr = arg(c, 3);
+    if (!data || !sizeptr) return win_ret(c, 4u, 2u);
+    uint32_t cap = gr32(sizeptr);
+    if (v->type == 1u && !wide) {
+        char ansi[768];
+        size_t n = v->size / 2u;
+        if (n >= sizeof(ansi)) n = sizeof(ansi) - 1u;
+        for (size_t i = 0u; i < n; i++) {
+            uint16_t ch = (uint16_t)v->data[i * 2u] | ((uint16_t)v->data[i * 2u + 1u] << 8);
+            ansi[i] = ch < 256u ? (char)ch : '?';
+            if (!ch) { n = i; break; }
+        }
+        ansi[n] = '\0';
+        uint32_t need = (uint32_t)n + 1u;
+        if (cap < need) { gw32(sizeptr, need); return win_ret(c, 4u, 234u); }
+        if (gw_valid(data, need)) memcpy(g_tmnf_guest_base + data, ansi, need);
+        gw32(sizeptr, need);
+        return win_ret(c, 4u, 0u);
+    }
+    if (cap < v->size) { gw32(sizeptr, v->size); return win_ret(c, 4u, 234u); }
+    if (gw_valid(data, v->size)) memcpy(g_tmnf_guest_base + data, v->data, v->size);
+    gw32(sizeptr, v->size);
+    return win_ret(c, 4u, 0u);
+}
+static int win_reg_query_value_w(CpuState *c) { return win_reg_query_value_common(c, 1); }
+static int win_reg_query_value_a(CpuState *c) { return win_reg_query_value_common(c, 0); }
+static int win_reg_close_key(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
+static int win_reg_delete_key_common(CpuState *c, int wide) {
+    uint32_t parent = arg(c, 0);
+    char sub[256], ppath[256], path[256];
+    win_reg_read_str(arg(c, 1), wide, sub, sizeof(sub));
+    if (!win_reg_key_path(parent, ppath, sizeof(ppath))) return win_ret(c, 2u, 6u);
+    snprintf(path, sizeof(path), "%s\\%s", ppath, sub);
+    for (int i = 0; i < WIN32_MAX_REG_KEYS; i++) {
+        if (g_reg_keys[i].used && strcasecmp(g_reg_keys[i].path, path) == 0) {
+            g_reg_keys[i].used = 0;
+            for (int j = 0; j < WIN32_MAX_REG_VALUES; j++)
+                if (g_reg_values[j].used && g_reg_values[j].key == i) g_reg_values[j].used = 0;
+            return win_ret(c, 2u, 0u);
+        }
+    }
+    return win_ret(c, 2u, 2u);
+}
+static int win_reg_delete_key_w(CpuState *c) { return win_reg_delete_key_common(c, 1); }
+static int win_reg_delete_key_a(CpuState *c) { return win_reg_delete_key_common(c, 0); }
+
+static int win_variant_change_type_stub(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3);
+    return win_ret(c, 4u, 0u);
+}
+
 #define K_SIMPLE(name, nargs, ret) { "kernel32.dll", name, nargs, ret, NULL }
 #define K_FN(name, nargs, fn) { "kernel32.dll", name, nargs, 0u, fn }
 #define U_SIMPLE(name, nargs, ret) { "user32.dll", name, nargs, ret, NULL }
@@ -8318,11 +9677,19 @@ static const Win32Def g_defs[] = {
     K_SIMPLE("CreateToolhelp32Snapshot", 2, 0xFFFFFFFFu),
     K_SIMPLE("Process32First", 2, 0u),
     K_SIMPLE("Process32Next", 2, 0u),
-    K_SIMPLE("FindResourceA", 3, 0u),
-    K_SIMPLE("FindResourceW", 3, 0u),
-    K_SIMPLE("LoadResource", 2, 0u),
-    K_SIMPLE("LockResource", 1, 0u),
-    K_SIMPLE("SizeofResource", 2, 0u),
+    K_FN("FindResourceA", 3, win_find_resource_a),
+    K_FN("FindResourceW", 3, win_find_resource_w),
+    K_FN("FindResourceExW", 4, win_find_resource_ex_w),
+    K_FN("LoadResource", 2, win_load_resource),
+    K_FN("LockResource", 1, win_lock_resource),
+    K_FN("SizeofResource", 2, win_sizeof_resource),
+    K_FN("FreeResource", 1, win_free_resource),
+    K_FN("FormatMessageW", 7, win_format_message_w),
+    K_FN("ConvertDefaultLocale", 1, win_convert_default_locale),
+    K_FN("EnumResourceLanguagesW", 5, win_enum_resource_languages_w),
+    K_FN("GlobalAddAtomW", 1, win_global_add_atom_w),
+    K_FN("GlobalFindAtomW", 1, win_global_find_atom_w),
+    K_FN("GlobalDeleteAtom", 1, win_global_delete_atom),
     K_SIMPLE("FindFirstVolumeW", 2, 0xFFFFFFFFu),
     K_SIMPLE("FindNextVolumeW", 3, 0u),
     K_SIMPLE("FindVolumeClose", 1, 1u),
@@ -8384,14 +9751,14 @@ static const Win32Def g_defs[] = {
     U_FN("GetKeyboardState", 1, win_get_keyboard_state),
     U_FN("SetKeyboardState", 1, win_set_keyboard_state),
     U_FN("GetKeyState", 1, win_get_key_state),
-    U_SIMPLE("GetActiveWindow", 0, WIN32_MAIN_HWND),
-    U_SIMPLE("GetForegroundWindow", 0, WIN32_MAIN_HWND),
-    U_SIMPLE("GetParent", 1, 0u),
+    U_FN("GetActiveWindow", 0, win_get_active_window),
+    U_FN("GetForegroundWindow", 0, win_get_active_window),
+    U_FN("GetParent", 1, win_get_parent),
     U_SIMPLE("GetWindow", 2, 0u),
     U_SIMPLE("IsWindow", 1, 1u),
-    U_SIMPLE("IsWindowVisible", 1, 1u),
-    U_SIMPLE("IsWindowEnabled", 1, 1u),
-    U_SIMPLE("DestroyWindow", 1, 1u),
+    U_FN("IsWindowVisible", 1, win_is_window_visible),
+    U_FN("IsWindowEnabled", 1, win_is_window_enabled),
+    U_FN("DestroyWindow", 1, win_destroy_window),
     U_SIMPLE("DestroyIcon", 1, 1u),
     U_SIMPLE("DestroyCursor", 1, 1u),
     U_SIMPLE("DestroyMenu", 1, 1u),
@@ -8400,8 +9767,8 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("GetCapture", 0, 0u),
     U_SIMPLE("GetMessagePos", 0, 0u),
     U_SIMPLE("GetMessageTime", 0, 0u),
-    U_SIMPLE("LoadStringW", 4, 0u),
-    U_SIMPLE("LoadStringA", 4, 0u),
+    U_FN("LoadStringW", 4, win_load_string_w),
+    U_FN("LoadStringA", 4, win_load_string_a),
     U_SIMPLE("GetClassLongW", 2, 0u),
     U_SIMPLE("GetClassLongA", 2, 0u),
     U_SIMPLE("SetClassLongW", 3, 0u),
@@ -8418,14 +9785,50 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("IntersectRect", 3, 0u),
     U_SIMPLE("UnionRect", 3, 0u),
 
+    U_FN("CreateDialogIndirectParamW", 5, win_create_dialog_indirect_w),
+    U_FN("CreateDialogIndirectParamA", 5, win_create_dialog_indirect_a),
+    U_FN("CreateDialogParamW", 5, win_create_dialog_param_w),
+    U_FN("GetClassNameW", 3, win_get_class_name_w),
+    U_FN("GetClassNameA", 3, win_get_class_name_a),
+    U_FN("GetDlgCtrlID", 1, win_get_dlg_ctrl_id),
+    U_FN("GetWindowTextLengthW", 1, win_get_window_text_length_w),
+    U_FN("SendDlgItemMessageW", 5, win_send_dlg_item_message_w),
+    U_FN("SendDlgItemMessageA", 5, win_send_dlg_item_message_a),
+    U_FN("GetDlgItemTextW", 4, win_get_dlg_item_text_w),
+    U_FN("GetDlgItemTextA", 4, win_get_dlg_item_text_a),
+    U_FN("SetDlgItemTextW", 3, win_set_dlg_item_text_w),
+    U_FN("SetDlgItemTextA", 3, win_set_dlg_item_text_a),
+    U_FN("CheckDlgButton", 3, win_check_dlg_button),
+    U_FN("IsDlgButtonChecked", 2, win_is_dlg_button_checked),
+    U_FN("GetDlgItemInt", 4, win_get_dlg_item_int),
+    U_FN("SetDlgItemInt", 4, win_set_dlg_item_int),
+    U_FN("SetActiveWindow", 1, win_set_active_window),
+    U_FN("MapWindowPoints", 4, win_map_window_points),
+    U_FN("WindowFromPoint", 2, win_window_from_point),
+    U_FN("CallWindowProcW", 5, win_call_window_proc_w),
+    U_FN("CallWindowProcA", 5, win_call_window_proc_w),
+    U_FN("PostMessageW", 4, win_post_message_w),
+    U_FN("PostMessageA", 4, win_post_message_a),
+    U_FN("IsDialogMessageW", 2, win_is_dialog_message_w),
+    U_FN("IsDialogMessageA", 2, win_is_dialog_message_w),
+    U_FN("GetNextDlgTabItem", 3, win_get_next_dlg_tab_item),
+    U_FN("GrayStringW", 9, win_gray_string_w),
+    U_FN("TabbedTextOutW", 8, win_tabbed_text_out_w),
+    U_FN("GetMenuCheckMarkDimensions", 0, win_get_menu_check_mark_dimensions),
+    U_FN("GetMenuState", 3, win_get_menu_state),
+    U_FN("GetMenuItemID", 2, win_get_menu_item_id),
+    U_FN("SetMenuItemBitmaps", 5, win_set_menu_item_bitmaps),
+    U_FN("WinHelpW", 4, win_win_help_w),
+    U_FN("UnregisterClassA", 2, win_unregister_class_a),
+
     A_FN("GetUserNameW", 2, win_get_user_name_w),
     A_FN("GetUserNameA", 2, win_get_user_name_a),
-    A_FN("RegCreateKeyExA", 9, win_reg_create_key_ex),
-    A_FN("RegCreateKeyExW", 9, win_reg_create_key_ex),
-    A_FN("RegCreateKeyA", 3, win_reg_create_key),
-    A_FN("RegCreateKeyW", 3, win_reg_create_key),
-    A_SIMPLE("RegDeleteKeyA", 2, 2u),
-    A_SIMPLE("RegDeleteKeyW", 2, 2u),
+    A_FN("RegCreateKeyExA", 9, win_reg_create_key_ex_a),
+    A_FN("RegCreateKeyExW", 9, win_reg_create_key_ex_w),
+    A_FN("RegCreateKeyA", 3, win_reg_create_key_a),
+    A_FN("RegCreateKeyW", 3, win_reg_create_key_w),
+    A_FN("RegDeleteKeyA", 2, win_reg_delete_key_a),
+    A_FN("RegDeleteKeyW", 2, win_reg_delete_key_w),
     A_SIMPLE("RegDeleteValueA", 2, 2u),
     A_SIMPLE("RegDeleteValueW", 2, 2u),
     A_SIMPLE("RegEnumKeyExA", 8, 259u),
@@ -8512,10 +9915,17 @@ static const Win32Def g_defs[] = {
     G_SIMPLE("SelectClipRgn", 2, 1u),
     G_SIMPLE("CombineRgn", 4, 1u),
     G_SIMPLE("GetBitmapBits", 3, 0u),
+    G_FN("ScaleWindowExtEx", 6, win_gdi_scale_window_ext_ex),
+    G_FN("ScaleViewportExtEx", 6, win_gdi_scale_viewport_ext_ex),
+    G_FN("OffsetViewportOrgEx", 4, win_gdi_offset_viewport_org_ex),
+    G_FN("RectVisible", 2, win_gdi_rect_visible),
+    G_FN("PtVisible", 3, win_gdi_pt_visible),
 
     { "shell32.dll", "CommandLineToArgvW", 2, 0u, win_command_line_to_argv_w },
-    { "shell32.dll", "ShellExecuteW", 6, 33u, NULL },
-    { "shell32.dll", "ShellExecuteA", 6, 33u, NULL },
+    { "shell32.dll", "ShellExecuteW", 6, 0u, win_shell_execute_w },
+    { "shell32.dll", "ShellExecuteA", 6, 0u, win_shell_execute_a },
+    { "shell32.dll", "ShellExecuteExW", 1, 0u, win_shell_execute_ex_w },
+    { "shell32.dll", "ShellExecuteExA", 1, 0u, win_shell_execute_ex_w },
     { "shell32.dll", "SHFileOperationW", 1, 0u, NULL },
     { "shell32.dll", "SHFileOperationA", 1, 0u, NULL },
     { "shell32.dll", "SHGetSpecialFolderPathW", 4, 1u, NULL },
@@ -8540,6 +9950,9 @@ static const Win32Def g_defs[] = {
     { "ole32.dll", "CoTaskMemFree", 1, 0u, win_ole_task_free },
     { "OLEAUT32.dll", "ord_2", 1, 0u, win_sys_alloc_string },
     { "OLEAUT32.dll", "ord_6", 1, 0u, win_sys_free_string },
+    { "OLEAUT32.dll", "ord_8", 1, 0u, win_variant_init },
+    { "OLEAUT32.dll", "ord_9", 1, 0u, win_variant_clear },
+    { "OLEAUT32.dll", "ord_12", 4, 0u, win_variant_change_type_stub },
     { "OLEAUT32.dll", "SysAllocString", 1, 0u, win_sys_alloc_string },
     { "OLEAUT32.dll", "SysFreeString", 1, 0u, win_sys_free_string },
     { "OLEAUT32.dll", "SysStringLen", 1, 0u, NULL },
@@ -8557,6 +9970,11 @@ static const Win32Def g_defs[] = {
     { "OLEAUT32.dll", "SafeArrayUnaccessData", 1, 0u, NULL },
 
     { "comdlg32.dll", "GetOpenFileNameW", 1, 0u, NULL },
+    { "shlwapi.dll", "PathFindFileNameW", 1, 0u, win_path_find_filename_w },
+    { "shlwapi.dll", "PathFindExtensionW", 1, 0u, win_path_find_extension_w },
+    { "winspool.drv", "OpenPrinterW", 3, 0u, win_open_printer_w },
+    { "winspool.drv", "ClosePrinter", 1, 0u, win_close_printer },
+    { "winspool.drv", "DocumentPropertiesW", 6, 0u, win_document_properties_w },
     { "comdlg32.dll", "GetSaveFileNameW", 1, 0u, NULL },
     { "comdlg32.dll", "GetOpenFileNameA", 1, 0u, NULL },
     { "comdlg32.dll", "GetSaveFileNameA", 1, 0u, NULL },
@@ -8796,14 +10214,17 @@ static const Win32Def g_defs[] = {
     K_FN("DeleteFileA", 1, win_delete_file_a),
     K_SIMPLE("FindClose", 1, 1u),
     K_SIMPLE("GetDriveTypeW", 1, 3u),
-    A_SIMPLE("RegOpenKeyExA", 5, 2u),
-    A_SIMPLE("RegOpenKeyExW", 5, 2u),
-    A_SIMPLE("RegOpenKeyA", 3, 2u),
-    A_SIMPLE("RegQueryValueExA", 6, 2u),
-    A_SIMPLE("RegQueryValueExW", 6, 2u),
-    A_SIMPLE("RegSetValueExA", 6, 0u),
-    A_SIMPLE("RegSetValueExW", 6, 0u),
-    A_SIMPLE("RegCloseKey", 1, 0u),
+    A_FN("RegOpenKeyExA", 5, win_reg_open_key_ex_a),
+    A_FN("RegOpenKeyExW", 5, win_reg_open_key_ex_w),
+    A_FN("RegOpenKeyA", 3, win_reg_open_key_a),
+    A_FN("RegOpenKeyW", 3, win_reg_open_key_w),
+    A_FN("RegQueryValueExA", 6, win_reg_query_value_ex_a),
+    A_FN("RegQueryValueExW", 6, win_reg_query_value_ex_w),
+    A_FN("RegQueryValueA", 4, win_reg_query_value_a),
+    A_FN("RegQueryValueW", 4, win_reg_query_value_w),
+    A_FN("RegSetValueExA", 6, win_reg_set_value_ex_a),
+    A_FN("RegSetValueExW", 6, win_reg_set_value_ex_w),
+    A_FN("RegCloseKey", 1, win_reg_close_key),
     W_FN("timeGetTime", 0, win_time_get_time),
     W_FN("timeGetDevCaps", 2, win_time_get_dev_caps),
     W_FN("timeBeginPeriod", 1, win_time_begin_period),
@@ -8830,16 +10251,16 @@ static const Win32Def g_defs[] = {
     U_FN("RegisterClassExW", 1, win_register_class),
     U_SIMPLE("UnregisterClassW", 2, 1u),
     U_FN("CreateWindowExW", 12, win_create_window),
-    U_SIMPLE("ShowWindow", 2, 1u),
+    U_FN("ShowWindow", 2, win_show_window),
     U_SIMPLE("UpdateWindow", 1, 1u),
-    U_SIMPLE("SetWindowPos", 7, 1u),
+    U_FN("SetWindowPos", 7, win_set_window_pos),
     U_SIMPLE("SetWindowTextW", 2, 1u),
     U_FN("GetWindowRect", 2, win_get_window_rect),
     U_FN("GetClientRect", 2, win_get_client_rect),
     U_SIMPLE("ClientToScreen", 2, 1u),
     U_SIMPLE("GetDesktopWindow", 0, 0x00010010u),
-    U_SIMPLE("GetFocus", 0, WIN32_MAIN_HWND),
-    U_SIMPLE("SetFocus", 1, WIN32_MAIN_HWND),
+    U_FN("GetFocus", 0, win_get_focus),
+    U_FN("SetFocus", 1, win_set_focus),
     U_SIMPLE("SetForegroundWindow", 1, 1u),
     U_SIMPLE("BringWindowToTop", 1, 1u),
     U_SIMPLE("IsIconic", 1, 0u),
@@ -8850,6 +10271,7 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("GetCursor", 0, 0x00300001u),
     U_SIMPLE("LoadCursorW", 2, 0x00300001u),
     U_SIMPLE("LoadIconW", 2, 0x00300002u),
+    U_SIMPLE("LoadBitmapW", 2, 0x00300004u),
     U_SIMPLE("LoadImageW", 6, 0x00300003u),
     U_SIMPLE("LoadAcceleratorsW", 2, 0u),
     U_SIMPLE("GetIconInfo", 2, 0u),
@@ -8874,10 +10296,10 @@ static const Win32Def g_defs[] = {
     U_SIMPLE("CharUpperW", 1, 0u),
     U_FN("MessageBoxW", 4, win_message_box_w),
     U_FN("MessageBoxA", 4, win_message_box_a),
-    U_SIMPLE("DialogBoxParamW", 5, 1u),
+    U_FN("DialogBoxParamW", 5, win_create_dialog_param_w),
     U_SIMPLE("EndDialog", 2, 1u),
-    U_SIMPLE("GetDlgItem", 2, 0u),
-    U_SIMPLE("EnableWindow", 2, 1u),
+    U_FN("GetDlgItem", 2, win_get_dlg_item),
+    U_FN("EnableWindow", 2, win_enable_window),
     U_SIMPLE("FindWindowExW", 4, 0u),
     U_SIMPLE("GetProcessWindowStation", 0, 0x00400001u),
     U_SIMPLE("GetUserObjectInformationW", 5, 0u),
@@ -10041,7 +11463,7 @@ void tmnf_win32_log_summary(void) {
     }
 }
 
-void tmnf_win32_reset(const char *game_root) {
+void tmnf_win32_reset_launch(const char *game_root, const char *exe_path, const char *arguments) {
     memset(g_imports, 0, sizeof(g_imports));
     g_import_count = 0;
     g_implemented_imports = 0;
@@ -10171,12 +11593,44 @@ void tmnf_win32_reset(const char *game_root) {
     g_game_root[0] = '\0';
     if (game_root) snprintf(g_game_root, sizeof(g_game_root), "%s", game_root);
     g_image_base = 0x00400000u;
+    const char *base = exe_path ? exe_path : "TmForever.exe";
+    for (const char *p = base; *p; p++) {
+        if (*p == '\\' || *p == '/') base = p + 1;
+    }
+    if (!*base) base = "TmForever.exe";
+    snprintf(g_exe_name, sizeof(g_exe_name), "%s", base);
+    snprintf(g_module_win, sizeof(g_module_win), "C:\\TrackMania\\%s", g_exe_name);
+    snprintf(g_cmd_args, sizeof(g_cmd_args), "%s", arguments ? arguments : "");
+    g_launch_pending = 0;
+    g_launch_exe[0] = '\0';
+    g_launch_args[0] = '\0';
+    win32_reset_ui_state();
     if (g_tmnf_guest_base) {
-        guest_write_cstr(WIN32_CMD_A, "C:\\TrackMania\\TmForever.exe", 256u);
-        guest_write_wstr(WIN32_CMD_W, "C:\\TrackMania\\TmForever.exe", 256u);
+        char cmd[280];
+        snprintf(cmd, sizeof(cmd), "\"%s\"%s%s", g_module_win,
+                 g_cmd_args[0] ? " " : "", g_cmd_args);
+        guest_write_cstr(WIN32_CMD_A, cmd, 1024u);
+        guest_write_wstr(WIN32_CMD_W, cmd, 1024u);
         gw8(WIN32_ENV_A, 0u); gw8(WIN32_ENV_A + 1u, 0u);
         gw16(WIN32_ENV_W, 0u); gw16(WIN32_ENV_W + 2u, 0u);
     }
+}
+
+void tmnf_win32_reset(const char *game_root) {
+    tmnf_win32_reset_launch(game_root, NULL, NULL);
+}
+
+int tmnf_win32_launch_pending(void) {
+    return g_launch_pending;
+}
+
+int tmnf_win32_take_launch_request(char *exe_path, size_t exe_cap,
+                                   char *arguments, size_t args_cap) {
+    if (!g_launch_pending) return 0;
+    if (exe_path && exe_cap > 0u) snprintf(exe_path, exe_cap, "%s", g_launch_exe);
+    if (arguments && args_cap > 0u) snprintf(arguments, args_cap, "%s", g_launch_args);
+    g_launch_pending = 0;
+    return 1;
 }
 
 void tmnf_win32_set_image_base(uint32_t image_base) {

@@ -119,6 +119,10 @@ const char *tmnf_pe_last_log(void);
 /* Step 4 startup path: synthetic import test or an imported app-private exe. */
 const TmnfStartupResult *tmnf_startup_run_synthetic(void);
 const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root);
+/* 0.16.68: run an imported exe with a Win32 command line (the launcher passes
+ * e.g. /bench or userdir=... to TmForever.exe). */
+const TmnfStartupResult *tmnf_startup_run_file_args(const char *exe_path, const char *game_root,
+                                                    const char *arguments);
 /* 0.16.5: frame runner. After the imported game stops at its first Present
  * (STOP_YIELD), these calls resume the CPU for one frame or a per-frame
  * instruction budget, present/yield again, stop cleanly, or report a fault. */
