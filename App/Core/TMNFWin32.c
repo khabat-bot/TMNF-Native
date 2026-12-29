@@ -4,22 +4,32 @@
 #include "TMNFShader.h"
 #include "TMNFDInput8.h"
 #include "TMNFCore.h"
+#include "TMNFNet.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
 #include "x86_mem.h"
 #include "../Audio/TMNFAudio.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -447,6 +457,8 @@ static uint32_t g_temp_seq = 0u;
 static int g_wsa_started = 0;
 static uint32_t g_wsa_last_error = 0u;
 static uint32_t g_wsa_ntoa_ptr = 0u;
+static void wininet_pump(void);
+
 static int gw_valid(uint32_t addr, uint32_t len);
 static uint8_t gr8(uint32_t a);
 static void gw8(uint32_t a, uint8_t v);
@@ -454,25 +466,61 @@ static void gw16(uint32_t a, uint16_t v);
 static void gw32(uint32_t a, uint32_t v);
 static void gzero(uint32_t a, uint32_t n);
 static uint32_t heap_alloc_size(uint32_t size, int zero);
-/* 0.16.7: a small real Winsock state table. The game creates an AF_INET
- * socket during startup; returning INVALID_SOCKET/WSAEOPNOTSUPP made its
- * network init take an error path. We hand out real-looking socket handles
- * and answer the local socket calls, while connects fail cleanly offline. */
+/* 0.16.64: real Winsock 2 sockets. Each Win32 socket handle owns a
+ * non-blocking BSD socket; connect/accept/select/send/recv map host results
+ * and errno values to Winsock handles and WSA error codes. */
 #define WIN32_WS2_MAX_SOCKETS 64
 #define WIN32_WS2_SOCKET_BASE 0x7F00D000u
-#define WIN32_WS2_LOCAL_IP   0x7F000001u /* 127.0.0.1 */
-#define WS2_WSAEINVAL         10022u
-#define WS2_WSAENOTSOCK       10038u
-#define WS2_WSAECONNREFUSED   10061u
-#define WS2_WSAEWOULDBLOCK    10035u
-#define WS2_WSAENOTCONN       10057u
-#define WS2_WSAHOST_NOT_FOUND 11001u
-#define WS2_WSAENETUNREACH    10051u
+#define WIN32_WS2_LOCAL_IP   0x7F000001u /* 127.0.0.1 fallback */
+#define WS2_INVALID_SOCKET      0xFFFFFFFFu
+#define WS2_SOCKET_ERROR        0xFFFFFFFFu
+#define WS2_WSAEACCES           10013u
+#define WS2_WSAEFAULT           10014u
+#define WS2_WSAEINVAL           10022u
+#define WS2_WSAEMFILE           10024u
+#define WS2_WSAEWOULDBLOCK      10035u
+#define WS2_WSAEINPROGRESS      10036u
+#define WS2_WSAEALREADY         10037u
+#define WS2_WSAENOTSOCK         10038u
+#define WS2_WSAEDESTADDRREQ     10039u
+#define WS2_WSAEMSGSIZE         10040u
+#define WS2_WSAEPROTOTYPE       10041u
+#define WS2_WSAENOPROTOOPT      10042u
+#define WS2_WSAEPROTONOSUPPORT  10043u
+#define WS2_WSAESOCKTNOSUPPORT  10044u
+#define WS2_WSAEOPNOTSUPP       10045u
+#define WS2_WSAEPFNOSUPPORT     10046u
+#define WS2_WSAEAFNOSUPPORT     10047u
+#define WS2_WSAEADDRINUSE       10048u
+#define WS2_WSAEADDRNOTAVAIL    10049u
+#define WS2_WSAENETDOWN         10050u
+#define WS2_WSAENETUNREACH      10051u
+#define WS2_WSAENETRESET        10052u
+#define WS2_WSAECONNABORTED     10053u
+#define WS2_WSAECONNRESET       10054u
+#define WS2_WSAENOBUFS          10055u
+#define WS2_WSAEISCONN          10056u
+#define WS2_WSAENOTCONN         10057u
+#define WS2_WSAESHUTDOWN        10058u
+#define WS2_WSAETIMEDOUT        10060u
+#define WS2_WSAECONNREFUSED     10061u
+#define WS2_WSAEHOSTDOWN        10064u
+#define WS2_WSAEHOSTUNREACH     10065u
+#define WS2_WSANOTINITIALISED   10093u
+#define WS2_WSAHOST_NOT_FOUND   11001u
+#define WS2_STATE_NEW        0
+#define WS2_STATE_CONNECTING 1
+#define WS2_STATE_CONNECTED  2
+#define WS2_STATE_LISTENING  3
+#define WS2_STATE_ERROR      4
 typedef struct {
     int used;
     uint32_t handle;
     uint32_t type;
     uint32_t protocol;
+    int fd;
+    int state;
+    uint32_t so_error;
     uint32_t local_ip;
     uint16_t local_port;
     uint32_t remote_ip;
@@ -481,10 +529,19 @@ typedef struct {
     int connected;
     int listening;
     int nonblocking;
+    uint8_t *send_buf;
+    size_t send_len;
+    size_t send_cap;
+    uint64_t tx_bytes;
+    uint64_t rx_bytes;
 } Win32Ws2Socket;
 static Win32Ws2Socket g_ws2_sockets[WIN32_WS2_MAX_SOCKETS];
 static uint32_t g_ws2_hostent_ptr = 0u;
 static double g_ws2_accept_log_ms = -1.0e9;
+static double g_ws2_select_log_ms = -1.0e9;
+static uint64_t g_ws2_io_tx_last = 0u;
+static uint64_t g_ws2_io_rx_last = 0u;
+static double g_ws2_io_log_ms = -1.0e9;
 static Win32Ws2Socket *ws2_find_socket(uint32_t h) {
     for (int i = 0; i < WIN32_WS2_MAX_SOCKETS; i++) {
         if (g_ws2_sockets[i].used && g_ws2_sockets[i].handle == h) return &g_ws2_sockets[i];
@@ -497,11 +554,30 @@ static Win32Ws2Socket *ws2_alloc_socket(void) {
             memset(&g_ws2_sockets[i], 0, sizeof(g_ws2_sockets[i]));
             g_ws2_sockets[i].used = 1;
             g_ws2_sockets[i].handle = WIN32_WS2_SOCKET_BASE + (uint32_t)i;
-            g_ws2_sockets[i].local_ip = WIN32_WS2_LOCAL_IP;
+            g_ws2_sockets[i].fd = -1;
+            g_ws2_sockets[i].state = WS2_STATE_NEW;
+            g_ws2_sockets[i].local_ip = tmnf_net_local_ipv4();
             return &g_ws2_sockets[i];
         }
     }
     return NULL;
+}
+static void ws2_close_socket(Win32Ws2Socket *s) {
+    if (!s) return;
+    if (s->fd >= 0) {
+        close(s->fd);
+        s->fd = -1;
+    }
+    free(s->send_buf);
+    s->send_buf = NULL;
+    s->send_len = 0u;
+    s->send_cap = 0u;
+}
+static void ws2_shutdown_all(void) {
+    for (int i = 0; i < WIN32_WS2_MAX_SOCKETS; i++) {
+        if (g_ws2_sockets[i].used) ws2_close_socket(&g_ws2_sockets[i]);
+    }
+    memset(g_ws2_sockets, 0, sizeof(g_ws2_sockets));
 }
 static void ws2_sockaddr_read(uint32_t ptr, uint32_t *ip, uint16_t *port) {
     if (ip) *ip = 0u;
@@ -4078,6 +4154,7 @@ static int win_dispatch_message(CpuState *c) {
  * timers keep running even when the guest is paused at a Present boundary. */
 int tmnf_win32_pump_messages(void) {
     if (g_quit_posted && !g_quit_delivered) return 1;
+    wininet_pump();
     double now = now_ms();
     for (int i = 0; i < WIN32_MAX_TIMERS; i++) {
         WinTimer *t = &g_timers[i];
@@ -4418,6 +4495,11 @@ static int win_variant_clear(CpuState *c) {
 }
 
 /* IPHLPAPI */
+static void win_ipv4_text(uint32_t ip, char out[32]) {
+    snprintf(out, 32, "%u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+             (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu));
+}
 static int win_get_adapters_info(CpuState *c) {
     uint32_t out = arg(c, 0), lenptr = arg(c, 1);
     const uint32_t need = 640u;
@@ -4425,21 +4507,90 @@ static int win_get_adapters_info(CpuState *c) {
     uint32_t cap = gr32(lenptr);
     if (!out || cap < need) { gw32(lenptr, need); return win_ret(c, 2u, 111u); }
     gzero(out, need);
+    uint32_t ip = tmnf_net_local_ipv4();
+    char ip_text[32], mask_text[32] = "255.255.255.0";
+    win_ipv4_text(ip, ip_text);
+    uint32_t gw = (ip & 0xFFFFFF00u) | 1u;
+    char gw_text[32];
+    win_ipv4_text(gw, gw_text);
     gw32(out + 0u, 0u);
     gw32(out + 4u, 1u);
     guest_write_cstr(out + 8u, "{TMNF-NATIVE-ADAPTER-0001}", 260u);
     guest_write_cstr(out + 268u, "Native Virtual Ethernet Adapter", 132u);
     gw32(out + 400u, 6u);
-    gw8(out + 404u, 0x02); gw8(out + 405u, 0x54); gw8(out + 406u, 0x4D);
-    gw8(out + 407u, 0x4E); gw8(out + 408u, 0x46); gw8(out + 409u, 0x01);
+    gw8(out + 404u, 0x02); gw8(out + 405u, 0x54); gw8(out + 406u, 0x4Du);
+    gw8(out + 407u, 0x4Eu); gw8(out + 408u, 0x46u); gw8(out + 409u, 0x01u);
     gw32(out + 412u, 1u);
     gw32(out + 416u, 6u);
     gw32(out + 420u, 1u);
-    guest_write_cstr(out + 432u, "127.0.0.1", 16u);
-    guest_write_cstr(out + 448u, "255.255.255.0", 16u);
-    guest_write_cstr(out + 472u, "127.0.0.1", 16u);
-    guest_write_cstr(out + 488u, "255.255.255.0", 16u);
+    guest_write_cstr(out + 432u, ip_text, 16u);
+    guest_write_cstr(out + 448u, mask_text, 16u);
+    guest_write_cstr(out + 472u, gw_text, 16u);
+    guest_write_cstr(out + 488u, mask_text, 16u);
     gw32(lenptr, need);
+    g_last_error = 0u;
+    static int adapter_logs = 0;
+    if (adapter_logs++ < 4) {
+        log_append("IPHLPAPI GetAdaptersInfo -> 0 (ip=%s)\n", ip_text);
+    }
+    return win_ret(c, 2u, 0u);
+}
+static int win_get_network_params(CpuState *c) {
+    uint32_t out = arg(c, 0), lenptr = arg(c, 1);
+    const uint32_t need = 584u;
+    if (!lenptr) { g_last_error = 87u; return win_ret(c, 2u, 87u); }
+    uint32_t cap = gr32(lenptr);
+    if (!out || cap < need) { gw32(lenptr, need); g_last_error = 111u; return win_ret(c, 2u, 111u); }
+    gzero(out, need);
+    uint32_t ip = tmnf_net_local_ipv4();
+    uint32_t gw = (ip & 0xFFFFFF00u) | 1u;
+    char gw_text[32];
+    win_ipv4_text(gw, gw_text);
+    guest_write_cstr(out + 0u, "tmnf", 132u);
+    guest_write_cstr(out + 132u, "", 132u);
+    gw32(out + 264u, 0u);
+    guest_write_cstr(out + 272u, gw_text, 16u);
+    guest_write_cstr(out + 288u, "255.255.255.0", 16u);
+    gw32(out + 308u, 1u);
+    guest_write_cstr(out + 312u, "", 260u);
+    gw32(out + 572u, 0u);
+    gw32(out + 576u, 0u);
+    gw32(out + 580u, 1u);
+    gw32(lenptr, need);
+    g_last_error = 0u;
+    return win_ret(c, 2u, 0u);
+}
+static int win_get_ip_addr_table(CpuState *c) {
+    uint32_t out = arg(c, 0), lenptr = arg(c, 1);
+    const uint32_t need = 28u;
+    if (!lenptr) { g_last_error = 87u; return win_ret(c, 3u, 87u); }
+    uint32_t cap = gr32(lenptr);
+    if (!out || cap < need) { gw32(lenptr, need); g_last_error = 122u; return win_ret(c, 3u, 122u); }
+    gzero(out, need);
+    uint32_t ip = tmnf_net_local_ipv4();
+    uint32_t mask = 0xFFFFFF00u;
+    gw32(out + 0u, 1u);
+    gw32(out + 4u, htonl(ip));
+    gw32(out + 8u, 1u);
+    gw32(out + 12u, htonl(mask));
+    gw32(out + 16u, htonl(ip | (~mask)));
+    gw32(out + 20u, 1500u);
+    gw16(out + 24u, 1u);
+    gw16(out + 26u, 0u);
+    gw32(lenptr, need);
+    g_last_error = 0u;
+    return win_ret(c, 3u, 0u);
+}
+static int win_get_number_of_interfaces(CpuState *c) {
+    uint32_t p = arg(c, 0);
+    if (p && gw_valid(p, 4u)) gw32(p, 1u);
+    g_last_error = 0u;
+    return win_ret(c, 1u, 0u);
+}
+static int win_get_best_interface(CpuState *c) {
+    uint32_t p = arg(c, 1);
+    if (p && gw_valid(p, 4u)) gw32(p, 1u);
+    g_last_error = 0u;
     return win_ret(c, 2u, 0u);
 }
 
@@ -5273,20 +5424,185 @@ static int win_direct_draw_create(CpuState *c) {
 }
 
 /* ---- WS2_32: Winsock 2 (the game imports it by ordinal, #115/#116) ---------
- * No real sockets: the game runs offline. WSAStartup and WSACleanup are real
- * so the game gets a filled WSADATA (32-bit layout: wVersion 0x0202,
- * wHighVersion 0x0202, szDescription, szSystemStatus, iMaxSockets 16,
- * iMaxUdpDg 1472, lpVendorInfo 0) and the right stack pop. Every socket call
- * logs a line and returns a fast failure (WSAENETDOWN 10050 / WSAEOPNOTSUPP
- * 10045 / INVALID_SOCKET / NULL) so single-player never waits on the net. */
-#define WS2_INVALID_SOCKET      0xFFFFFFFFu
-#define WS2_SOCKET_ERROR        0xFFFFFFFFu
-#define WS2_WSAENETDOWN         10050u
-#define WS2_WSANOTINITIALISED   10093u
-
+ * 0.16.64: real sockets. Every Win32 handle owns a non-blocking BSD socket;
+ * connect/accept/select work with poll() and the game's guest threads keep
+ * running while data moves. Error codes and stack pops match WinSock 2. */
+static uint32_t ws2_errno_to_wsa(int e) {
+    switch (e) {
+        case EINTR: return 10004u;
+        case EBADF: return 10009u;
+        case EACCES: return WS2_WSAEACCES;
+        case EFAULT: return WS2_WSAEFAULT;
+        case EINVAL: return WS2_WSAEINVAL;
+        case EMFILE: return WS2_WSAEMFILE;
+        case EWOULDBLOCK: case EAGAIN: return WS2_WSAEWOULDBLOCK;
+        case EINPROGRESS: return WS2_WSAEINPROGRESS;
+        case EALREADY: return WS2_WSAEALREADY;
+        case ENOTSOCK: return WS2_WSAENOTSOCK;
+        case EDESTADDRREQ: return WS2_WSAEDESTADDRREQ;
+        case EMSGSIZE: return WS2_WSAEMSGSIZE;
+        case EPROTOTYPE: return WS2_WSAEPROTOTYPE;
+        case ENOPROTOOPT: return WS2_WSAENOPROTOOPT;
+        case EPROTONOSUPPORT: return WS2_WSAEPROTONOSUPPORT;
+        case ESOCKTNOSUPPORT: return WS2_WSAESOCKTNOSUPPORT;
+        case EOPNOTSUPP: return WS2_WSAEOPNOTSUPP;
+        case EPFNOSUPPORT: return WS2_WSAEPFNOSUPPORT;
+        case EAFNOSUPPORT: return WS2_WSAEAFNOSUPPORT;
+        case EADDRINUSE: return WS2_WSAEADDRINUSE;
+        case EADDRNOTAVAIL: return WS2_WSAEADDRNOTAVAIL;
+        case ENETDOWN: return WS2_WSAENETDOWN;
+        case ENETUNREACH: return WS2_WSAENETUNREACH;
+        case ENETRESET: return WS2_WSAENETRESET;
+        case ECONNABORTED: return WS2_WSAECONNABORTED;
+        case ECONNRESET: return WS2_WSAECONNRESET;
+        case ENOBUFS: return WS2_WSAENOBUFS;
+        case EISCONN: return WS2_WSAEISCONN;
+        case ENOTCONN: return WS2_WSAENOTCONN;
+        case ESHUTDOWN: return WS2_WSAESHUTDOWN;
+        case ETIMEDOUT: return WS2_WSAETIMEDOUT;
+        case ECONNREFUSED: return WS2_WSAECONNREFUSED;
+        case EHOSTDOWN: return WS2_WSAEHOSTDOWN;
+        case EHOSTUNREACH: return WS2_WSAEHOSTUNREACH;
+        default: return WS2_WSAECONNRESET;
+    }
+}
+static void ws2_guest_copy_in(uint32_t addr, uint8_t *dst, size_t n) {
+    if (n == 0u) return;
+    if (gw_valid(addr, (uint32_t)n)) {
+        memcpy(dst, g_tmnf_guest_base + addr, n);
+        return;
+    }
+    for (size_t i = 0u; i < n; i++) dst[i] = gr8(addr + (uint32_t)i);
+}
+static void ws2_guest_copy_out(uint32_t addr, const uint8_t *src, size_t n) {
+    if (n == 0u) return;
+    if (gw_valid(addr, (uint32_t)n)) {
+        memcpy(g_tmnf_guest_base + addr, src, n);
+        return;
+    }
+    for (size_t i = 0u; i < n; i++) gw8(addr + (uint32_t)i, src[i]);
+}
+static void ws2_make_sin(uint32_t ip, uint16_t port, struct sockaddr_in *sin) {
+    memset(sin, 0, sizeof(*sin));
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(port);
+    sin->sin_addr.s_addr = ip ? htonl(ip) : htonl(INADDR_ANY);
+}
+static void ws2_update_local(Win32Ws2Socket *s) {
+    if (!s || s->fd < 0) return;
+    struct sockaddr_in sin;
+    socklen_t len = sizeof(sin);
+    if (getsockname(s->fd, (struct sockaddr *)&sin, &len) == 0 && sin.sin_family == AF_INET) {
+        uint32_t ip = ntohl(sin.sin_addr.s_addr);
+        uint16_t port = ntohs(sin.sin_port);
+        if (ip != 0u) s->local_ip = ip;
+        if (port != 0u) s->local_port = port;
+    }
+}
+static int ws2_poll_revents(Win32Ws2Socket *s, short events) {
+    if (!s || s->fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = s->fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 0);
+    return pr > 0 ? (int)pfd.revents : 0;
+}
+static void ws2_check_connect(Win32Ws2Socket *s) {
+    if (!s || s->state != WS2_STATE_CONNECTING || s->fd < 0) return;
+    int rev = ws2_poll_revents(s, POLLOUT);
+    if (rev == 0) return;
+    int so_err = 0;
+    socklen_t slen = sizeof(so_err);
+    if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) so_err = errno;
+    if (so_err == 0 && (rev & (POLLOUT | POLLHUP)) && !(rev & POLLERR)) {
+        s->state = WS2_STATE_CONNECTED;
+        s->connected = 1;
+        s->bound = 1;
+        s->so_error = 0u;
+        ws2_update_local(s);
+        log_append("WS2_32 connected(s=0x%08X) tcp %u.%u.%u.%u:%u\n",
+                   s->handle, (unsigned)((s->remote_ip >> 24) & 0xFFu),
+                   (unsigned)((s->remote_ip >> 16) & 0xFFu),
+                   (unsigned)((s->remote_ip >> 8) & 0xFFu),
+                   (unsigned)(s->remote_ip & 0xFFu), (unsigned)s->remote_port);
+    } else {
+        if (so_err == 0) so_err = ECONNREFUSED;
+        s->state = WS2_STATE_ERROR;
+        s->connected = 0;
+        s->so_error = ws2_errno_to_wsa(so_err);
+        log_append("WS2_32 connect failed(s=0x%08X) err=%u (tcp %u.%u.%u.%u:%u)\n",
+                   s->handle, s->so_error,
+                   (unsigned)((s->remote_ip >> 24) & 0xFFu),
+                   (unsigned)((s->remote_ip >> 16) & 0xFFu),
+                   (unsigned)((s->remote_ip >> 8) & 0xFFu),
+                   (unsigned)(s->remote_ip & 0xFFu), (unsigned)s->remote_port);
+    }
+}
+static void ws2_flush_send(Win32Ws2Socket *s) {
+    if (!s || s->fd < 0 || s->send_len == 0u) return;
+    while (s->send_len > 0u) {
+        ssize_t n = send(s->fd, s->send_buf, s->send_len, 0);
+        if (n > 0) {
+            s->tx_bytes += (uint64_t)n;
+            size_t left = s->send_len - (size_t)n;
+            if (left > 0u) memmove(s->send_buf, s->send_buf + n, left);
+            s->send_len = left;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n < 0) {
+            int e = ws2_errno_to_wsa(errno);
+            s->so_error = (uint32_t)e;
+            if (e == WS2_WSAECONNRESET || e == WS2_WSAECONNREFUSED || e == WS2_WSAESHUTDOWN) {
+                s->state = WS2_STATE_ERROR;
+                s->connected = 0;
+            }
+        }
+        break;
+    }
+}
+static int ws2_queue_send(Win32Ws2Socket *s, const uint8_t *data, size_t len) {
+    if (len == 0u) return 1;
+    if (s->send_len + len > 4u * 1024u * 1024u) return 0;
+    size_t need = s->send_len + len;
+    if (need > s->send_cap) {
+        size_t ncap = s->send_cap ? s->send_cap : 4096u;
+        while (ncap < need) ncap *= 2u;
+        uint8_t *p = (uint8_t *)realloc(s->send_buf, ncap);
+        if (!p) return 0;
+        s->send_buf = p;
+        s->send_cap = ncap;
+    }
+    memcpy(s->send_buf + s->send_len, data, len);
+    s->send_len += len;
+    ws2_flush_send(s);
+    return 1;
+}
+static void ws2_maybe_log_io(void) {
+    double now = now_ms();
+    if (now - g_ws2_io_log_ms < 5000.0) return;
+    g_ws2_io_log_ms = now;
+    uint64_t tx = 0u, rx = 0u;
+    int used = 0;
+    for (int i = 0; i < WIN32_WS2_MAX_SOCKETS; i++) {
+        if (!g_ws2_sockets[i].used) continue;
+        used++;
+        tx += g_ws2_sockets[i].tx_bytes;
+        rx += g_ws2_sockets[i].rx_bytes;
+    }
+    if (tx != g_ws2_io_tx_last || rx != g_ws2_io_rx_last) {
+        g_ws2_io_tx_last = tx;
+        g_ws2_io_rx_last = rx;
+        log_append("WS2_32 io sockets=%d tx_bytes=%llu rx_bytes=%llu\n",
+                   used, (unsigned long long)tx, (unsigned long long)rx);
+    }
+}
 static int win_wsa_startup(CpuState *c) {
     uint32_t requested = arg(c, 0);
     uint32_t lp = arg(c, 1);
+    tmnf_net_global_init();
     g_wsa_started = 1;
     g_wsa_last_error = 0u;
     if (lp && gw_valid(lp, 400u)) {
@@ -5336,28 +5652,96 @@ static int win_wsa_socket(CpuState *c) {
                    af, type, proto);
         return win_ret(c, 3u, WS2_INVALID_SOCKET);
     }
+    int fd = socket(AF_INET, type == 1u ? SOCK_STREAM : SOCK_DGRAM, 0);
+    if (fd < 0) {
+        int err = ws2_errno_to_wsa(errno);
+        s->used = 0;
+        g_wsa_last_error = (uint32_t)err;
+        log_append("WS2_32 socket(af=%u, type=%u, proto=%u) -> INVALID_SOCKET (err=%d, nargs=3)\n",
+                   af, type, proto, err);
+        return win_ret(c, 3u, WS2_INVALID_SOCKET);
+    }
+#ifdef SO_NOSIGPIPE
+    {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     s->type = type;
     s->protocol = proto;
+    s->fd = fd;
+    s->state = WS2_STATE_NEW;
     g_wsa_last_error = 0u;
     log_append("WS2_32 socket(af=%u, type=%u, proto=%u) -> handle 0x%08X (nargs=3)\n",
                af, type, proto, s->handle);
     return win_ret(c, 3u, s->handle);
 }
 static int win_wsa_accept(CpuState *c) {
-    Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
+    uint32_t h = arg(c, 0), addr_ptr = arg(c, 1), len_ptr = arg(c, 2);
+    Win32Ws2Socket *s = ws2_find_socket(h);
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; }
-    else if (!s->listening) { g_wsa_last_error = WS2_WSAEINVAL; }
-    else { g_wsa_last_error = WS2_WSAEWOULDBLOCK; }
-    int log_it = 1;
-    if (g_wsa_last_error == WS2_WSAEWOULDBLOCK) {
-        double now = now_ms();
-        if (now - g_ws2_accept_log_ms >= 5000.0) g_ws2_accept_log_ms = now;
-        else log_it = 0;
+    else if (!s->listening || s->state != WS2_STATE_LISTENING) { g_wsa_last_error = WS2_WSAEINVAL; }
+    else if (s->fd < 0) { g_wsa_last_error = WS2_WSAENOTSOCK; }
+    else {
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        int cfd = accept(s->fd, (struct sockaddr *)&peer, &plen);
+        if (cfd < 0) {
+            int e = errno;
+            if (e == EAGAIN || e == EWOULDBLOCK) {
+                g_wsa_last_error = WS2_WSAEWOULDBLOCK;
+                double now = now_ms();
+                if (now - g_ws2_accept_log_ms >= 5000.0) {
+                    g_ws2_accept_log_ms = now;
+                    log_append("WS2_32 accept(s=0x%X) -> INVALID_SOCKET (err=%u, nargs=3)\n",
+                               h, (unsigned)g_wsa_last_error);
+                }
+                return win_ret(c, 3u, WS2_INVALID_SOCKET);
+            }
+            g_wsa_last_error = ws2_errno_to_wsa(e);
+        } else {
+            Win32Ws2Socket *ns = ws2_alloc_socket();
+            if (!ns) {
+                close(cfd);
+                g_wsa_last_error = WS2_WSAEMFILE;
+            } else {
+#ifdef SO_NOSIGPIPE
+                {
+                    int one = 1;
+                    setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+                }
+#endif
+                int fl = fcntl(cfd, F_GETFL, 0);
+                if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+                ns->fd = cfd;
+                ns->type = s->type;
+                ns->protocol = s->protocol;
+                ns->nonblocking = s->nonblocking;
+                ns->state = WS2_STATE_CONNECTED;
+                ns->connected = 1;
+                ns->bound = 1;
+                ns->remote_ip = ntohl(peer.sin_addr.s_addr);
+                ns->remote_port = ntohs(peer.sin_port);
+                ns->local_ip = s->local_ip;
+                ns->local_port = s->local_port;
+                ws2_update_local(ns);
+                if (addr_ptr) ws2_sockaddr_write(addr_ptr, ns->remote_ip, ns->remote_port);
+                if (len_ptr && gw_valid(len_ptr, 4u)) gw32(len_ptr, 16u);
+                g_wsa_last_error = 0u;
+                log_append("WS2_32 accept(s=0x%08X) -> handle 0x%08X (remote %u.%u.%u.%u:%u)\n",
+                           s->handle, ns->handle,
+                           (unsigned)((ns->remote_ip >> 24) & 0xFFu),
+                           (unsigned)((ns->remote_ip >> 16) & 0xFFu),
+                           (unsigned)((ns->remote_ip >> 8) & 0xFFu),
+                           (unsigned)(ns->remote_ip & 0xFFu), (unsigned)ns->remote_port);
+                return win_ret(c, 3u, ns->handle);
+            }
+        }
     }
-    if (log_it) {
-        log_append("WS2_32 accept(s=0x%X) -> INVALID_SOCKET (err=%u, nargs=3)\n",
-                   arg(c, 0), g_wsa_last_error);
-    }
+    log_append("WS2_32 accept(s=0x%X) -> INVALID_SOCKET (err=%u, nargs=3)\n",
+               arg(c, 0), (unsigned)g_wsa_last_error);
     return win_ret(c, 3u, WS2_INVALID_SOCKET);
 }
 static int win_wsa_bind(CpuState *c) {
@@ -5367,13 +5751,31 @@ static int win_wsa_bind(CpuState *c) {
         log_append("WS2_32 bind(s=0x%X) -> SOCKET_ERROR (WSAENOTSOCK 10038, nargs=3)\n", arg(c, 0));
         return win_ret(c, 3u, WS2_SOCKET_ERROR);
     }
+    if (s->fd < 0) {
+        g_wsa_last_error = WS2_WSAENOTSOCK;
+        return win_ret(c, 3u, WS2_SOCKET_ERROR);
+    }
     uint32_t ip = 0u; uint16_t port = 0u;
     ws2_sockaddr_read(arg(c, 1), &ip, &port);
-    s->local_ip = ip ? ip : WIN32_WS2_LOCAL_IP;
-    s->local_port = port ? port : (uint16_t)(34000u + (s->handle - WIN32_WS2_SOCKET_BASE));
+    struct sockaddr_in sin;
+    ws2_make_sin(ip, port, &sin);
+    if (bind(s->fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+        g_wsa_last_error = ws2_errno_to_wsa(errno);
+        log_append("WS2_32 bind(s=0x%08X, port=%u) -> SOCKET_ERROR (err=%u, nargs=3)\n",
+                   s->handle, (unsigned)port, (unsigned)g_wsa_last_error);
+        return win_ret(c, 3u, WS2_SOCKET_ERROR);
+    }
+    s->local_ip = ip ? ip : tmnf_net_local_ipv4();
+    s->local_port = port;
     s->bound = 1;
+    ws2_update_local(s);
     g_wsa_last_error = 0u;
-    log_append("WS2_32 bind(s=0x%08X, port=%u) -> 0 (nargs=3)\n", s->handle, (unsigned)port);
+    log_append("WS2_32 bind(s=0x%08X, port=%u) -> 0 (local %u.%u.%u.%u:%u, nargs=3)\n",
+               s->handle, (unsigned)port,
+               (unsigned)((s->local_ip >> 24) & 0xFFu),
+               (unsigned)((s->local_ip >> 16) & 0xFFu),
+               (unsigned)((s->local_ip >> 8) & 0xFFu),
+               (unsigned)(s->local_ip & 0xFFu), (unsigned)s->local_port);
     return win_ret(c, 3u, 0u);
 }
 static int win_wsa_connect(CpuState *c) {
@@ -5383,32 +5785,106 @@ static int win_wsa_connect(CpuState *c) {
         log_append("WS2_32 connect(s=0x%X) -> SOCKET_ERROR (WSAENOTSOCK 10038, nargs=3)\n", arg(c, 0));
         return win_ret(c, 3u, WS2_SOCKET_ERROR);
     }
+    if (s->fd < 0) {
+        g_wsa_last_error = WS2_WSAENOTSOCK;
+        return win_ret(c, 3u, WS2_SOCKET_ERROR);
+    }
     uint32_t ip = 0u; uint16_t port = 0u;
     ws2_sockaddr_read(arg(c, 1), &ip, &port);
     s->remote_ip = ip;
     s->remote_port = port;
+    struct sockaddr_in sin;
+    ws2_make_sin(ip, port, &sin);
     if (s->type == 2u) {
-        /* UDP connect just records the peer. */
+        if (connect(s->fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+            int e = errno;
+            if (e != EINPROGRESS && e != EWOULDBLOCK) {
+                g_wsa_last_error = ws2_errno_to_wsa(e);
+                return win_ret(c, 3u, WS2_SOCKET_ERROR);
+            }
+        }
+        s->state = WS2_STATE_CONNECTED;
         s->connected = 1;
+        s->bound = 1;
+        ws2_update_local(s);
         g_wsa_last_error = 0u;
         log_append("WS2_32 connect(s=0x%08X, udp %u.%u.%u.%u:%u) -> 0 (nargs=3)\n",
-                   s->handle, (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu,
-                   ip & 0xFFu, (unsigned)port);
+                   s->handle, (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+                   (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu), (unsigned)port);
         return win_ret(c, 3u, 0u);
     }
-    /* Offline: fail immediately with a clean no-route result. */
-    g_wsa_last_error = WS2_WSAENETUNREACH;
-    log_append("WS2_32 connect(s=0x%08X, tcp %u.%u.%u.%u:%u) -> SOCKET_ERROR (WSAENETUNREACH 10051, nargs=3)\n",
-               s->handle, (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu,
-               ip & 0xFFu, (unsigned)port);
+    if (s->state == WS2_STATE_CONNECTED) {
+        g_wsa_last_error = WS2_WSAEISCONN;
+        return win_ret(c, 3u, WS2_SOCKET_ERROR);
+    }
+    if (s->state == WS2_STATE_CONNECTING) {
+        g_wsa_last_error = WS2_WSAEALREADY;
+        return win_ret(c, 3u, WS2_SOCKET_ERROR);
+    }
+    s->state = WS2_STATE_CONNECTING;
+    s->connected = 0;
+    s->so_error = 0u;
+    int rc = connect(s->fd, (struct sockaddr *)&sin, sizeof(sin));
+    if (rc == 0) {
+        s->state = WS2_STATE_CONNECTED;
+        s->connected = 1;
+        s->bound = 1;
+        ws2_update_local(s);
+        g_wsa_last_error = 0u;
+        log_append("WS2_32 connect(s=0x%08X, tcp %u.%u.%u.%u:%u) -> 0 (nargs=3)\n",
+                   s->handle, (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+                   (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu), (unsigned)port);
+        return win_ret(c, 3u, 0u);
+    }
+    int e = errno;
+    if (e == EINPROGRESS || e == EWOULDBLOCK) {
+        g_wsa_last_error = s->nonblocking ? WS2_WSAEWOULDBLOCK : WS2_WSAEINPROGRESS;
+        log_append("WS2_32 connect(s=0x%08X, tcp %u.%u.%u.%u:%u) -> SOCKET_ERROR (err=%u, nargs=3)\n",
+                   s->handle, (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+                   (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu), (unsigned)port,
+                   (unsigned)g_wsa_last_error);
+        return win_ret(c, 3u, WS2_SOCKET_ERROR);
+    }
+    int err = ws2_errno_to_wsa(e);
+    if (e == EISCONN) {
+        s->state = WS2_STATE_CONNECTED;
+        s->connected = 1;
+        s->bound = 1;
+        ws2_update_local(s);
+        g_wsa_last_error = 0u;
+        return win_ret(c, 3u, 0u);
+    }
+    s->state = WS2_STATE_ERROR;
+    s->so_error = (uint32_t)err;
+    g_wsa_last_error = (uint32_t)err;
+    log_append("WS2_32 connect(s=0x%08X, tcp %u.%u.%u.%u:%u) -> SOCKET_ERROR (err=%d, nargs=3)\n",
+               s->handle, (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+               (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu), (unsigned)port, err);
     return win_ret(c, 3u, WS2_SOCKET_ERROR);
 }
 static int win_wsa_listen(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
-    if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 2u, WS2_SOCKET_ERROR); }
+    int backlog = (int)arg(c, 1);
+    if (!s || s->fd < 0) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 2u, WS2_SOCKET_ERROR); }
+    if (!s->bound) {
+        struct sockaddr_in sin;
+        ws2_make_sin(0u, 0u, &sin);
+        if (bind(s->fd, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+            s->bound = 1;
+            ws2_update_local(s);
+        }
+    }
+    if (listen(s->fd, backlog > 0 ? backlog : 16) != 0) {
+        g_wsa_last_error = ws2_errno_to_wsa(errno);
+        log_append("WS2_32 listen(s=0x%08X) -> SOCKET_ERROR (err=%u, nargs=2)\n",
+                   s->handle, (unsigned)g_wsa_last_error);
+        return win_ret(c, 2u, WS2_SOCKET_ERROR);
+    }
     s->listening = 1;
+    s->state = WS2_STATE_LISTENING;
     g_wsa_last_error = 0u;
-    log_append("WS2_32 listen(s=0x%08X) -> 0 (nargs=2)\n", s->handle);
+    log_append("WS2_32 listen(s=0x%08X, port=%u) -> 0 (nargs=2)\n",
+               s->handle, (unsigned)s->local_port);
     return win_ret(c, 2u, 0u);
 }
 static int win_wsa_closesocket(CpuState *c) {
@@ -5419,79 +5895,289 @@ static int win_wsa_closesocket(CpuState *c) {
         log_append("WS2_32 closesocket(s=0x%X) -> SOCKET_ERROR (WSAENOTSOCK, nargs=1)\n", h);
         return win_ret(c, 1u, WS2_SOCKET_ERROR);
     }
-    s->used = 0;
+    ws2_close_socket(s);
+    memset(s, 0, sizeof(*s));
     g_wsa_last_error = 0u;
     log_append("WS2_32 closesocket(s=0x%08X) -> 0 (nargs=1)\n", h);
     return win_ret(c, 1u, 0u);
 }
+static int32_t ws2_do_send(Win32Ws2Socket *s, uint32_t bufptr, int32_t len) {
+    if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return -1; }
+    if (len <= 0) { g_wsa_last_error = 0u; return 0; }
+    if (s->fd < 0) { g_wsa_last_error = WS2_WSAENOTSOCK; return -1; }
+    uint8_t stackbuf[4096];
+    uint8_t *tmp = stackbuf;
+    size_t want = (size_t)len;
+    if (want > sizeof(stackbuf)) {
+        tmp = (uint8_t *)malloc(want);
+        if (!tmp) { g_wsa_last_error = WS2_WSAENOBUFS; return -1; }
+    }
+    ws2_guest_copy_in(bufptr, tmp, want);
+    if (s->type == 1u) {
+        ws2_check_connect(s);
+        if (s->state == WS2_STATE_CONNECTING) {
+            if (tmp != stackbuf) free(tmp);
+            g_wsa_last_error = WS2_WSAEWOULDBLOCK;
+            return -1;
+        }
+        if (s->state == WS2_STATE_ERROR) {
+            int err = (int)(s->so_error ? s->so_error : WS2_WSAECONNRESET);
+            if (tmp != stackbuf) free(tmp);
+            g_wsa_last_error = (uint32_t)err;
+            return -1;
+        }
+        if (s->state != WS2_STATE_CONNECTED) {
+            if (tmp != stackbuf) free(tmp);
+            g_wsa_last_error = WS2_WSAENOTCONN;
+            return -1;
+        }
+        if (!ws2_queue_send(s, tmp, want)) {
+            if (tmp != stackbuf) free(tmp);
+            g_wsa_last_error = WS2_WSAEWOULDBLOCK;
+            return -1;
+        }
+        if (tmp != stackbuf) free(tmp);
+        g_wsa_last_error = 0u;
+        return len;
+    }
+    if (s->remote_ip == 0u && s->remote_port == 0u) {
+        if (tmp != stackbuf) free(tmp);
+        g_wsa_last_error = WS2_WSAENOTCONN;
+        return -1;
+    }
+    struct sockaddr_in sin;
+    ws2_make_sin(s->remote_ip, s->remote_port, &sin);
+    ssize_t n = sendto(s->fd, tmp, want, 0, (struct sockaddr *)&sin, sizeof(sin));
+    int e = errno;
+    if (tmp != stackbuf) free(tmp);
+    if (n < 0) {
+        g_wsa_last_error = ws2_errno_to_wsa(e);
+        return -1;
+    }
+    s->tx_bytes += (uint64_t)n;
+    g_wsa_last_error = 0u;
+    return (int32_t)n;
+}
 static int win_wsa_send(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 4u, WS2_SOCKET_ERROR); }
-    uint32_t len = arg(c, 2);
-    if (s->type == 1u && !s->connected) {
-        g_wsa_last_error = WS2_WSAENOTCONN;
-        return win_ret(c, 4u, WS2_SOCKET_ERROR);
+    int32_t r = ws2_do_send(s, arg(c, 1), (int32_t)arg(c, 2));
+    return win_ret(c, 4u, r < 0 ? WS2_SOCKET_ERROR : (uint32_t)r);
+}
+static int32_t ws2_do_recv(Win32Ws2Socket *s, uint32_t bufptr, int32_t len, uint32_t flags,
+                           uint32_t from_ptr, uint32_t fromlen_ptr) {
+    if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return -1; }
+    if (len <= 0) { g_wsa_last_error = 0u; return 0; }
+    if (s->fd < 0) { g_wsa_last_error = WS2_WSAENOTSOCK; return -1; }
+    uint8_t stackbuf[4096];
+    uint8_t *tmp = stackbuf;
+    size_t want = (size_t)len;
+    if (want > sizeof(stackbuf)) {
+        tmp = (uint8_t *)malloc(want);
+        if (!tmp) { g_wsa_last_error = WS2_WSAENOBUFS; return -1; }
     }
+    int mflags = (flags & 2u) ? MSG_PEEK : 0;
+    ssize_t n;
+    struct sockaddr_in from;
+    socklen_t flen = sizeof(from);
+    memset(&from, 0, sizeof(from));
+    if (s->type == 1u) {
+        ws2_check_connect(s);
+        if (s->state == WS2_STATE_CONNECTING) {
+            if (tmp != stackbuf) free(tmp);
+            g_wsa_last_error = WS2_WSAEWOULDBLOCK;
+            return -1;
+        }
+        if (s->state == WS2_STATE_ERROR) {
+            int err = (int)(s->so_error ? s->so_error : WS2_WSAECONNRESET);
+            if (tmp != stackbuf) free(tmp);
+            g_wsa_last_error = (uint32_t)err;
+            return -1;
+        }
+        if (s->state != WS2_STATE_CONNECTED) {
+            if (tmp != stackbuf) free(tmp);
+            g_wsa_last_error = WS2_WSAENOTCONN;
+            return -1;
+        }
+        n = recv(s->fd, tmp, want, mflags);
+    } else {
+        n = recvfrom(s->fd, tmp, want, mflags, (struct sockaddr *)&from, &flen);
+    }
+    int e = errno;
+    if (n < 0) {
+        if (tmp != stackbuf) free(tmp);
+        g_wsa_last_error = ws2_errno_to_wsa(e);
+        return -1;
+    }
+    if (!(flags & 2u)) {
+        if (s->type == 1u) s->rx_bytes += (uint64_t)n;
+        else s->rx_bytes += (uint64_t)n;
+    }
+    ws2_guest_copy_out(bufptr, tmp, (size_t)n);
+    if (tmp != stackbuf) free(tmp);
+    if (from_ptr) {
+        uint32_t rip = ntohl(from.sin_addr.s_addr);
+        uint16_t rport = ntohs(from.sin_port);
+        if (!rip) { rip = s->remote_ip; rport = s->remote_port; }
+        ws2_sockaddr_write(from_ptr, rip, rport);
+    }
+    if (fromlen_ptr && gw_valid(fromlen_ptr, 4u)) gw32(fromlen_ptr, 16u);
     g_wsa_last_error = 0u;
-    return win_ret(c, 4u, len);
+    return (int32_t)n;
 }
 static int win_wsa_recv(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 4u, WS2_SOCKET_ERROR); }
-    if (s->type == 1u && !s->connected) {
-        g_wsa_last_error = WS2_WSAENOTCONN;
-        return win_ret(c, 4u, WS2_SOCKET_ERROR);
-    }
-    if (s->type == 2u && !s->nonblocking) {
-        g_wsa_last_error = WS2_WSAEWOULDBLOCK;
-        return win_ret(c, 4u, WS2_SOCKET_ERROR);
-    }
-    g_wsa_last_error = 0u;
-    return win_ret(c, 4u, 0u);
+    int32_t r = ws2_do_recv(s, arg(c, 1), (int32_t)arg(c, 2), arg(c, 3), 0u, 0u);
+    return win_ret(c, 4u, r < 0 ? WS2_SOCKET_ERROR : (uint32_t)r);
 }
 static int win_wsa_sendto(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 6u, WS2_SOCKET_ERROR); }
+    if (s->type == 1u) {
+        int32_t r = ws2_do_send(s, arg(c, 1), (int32_t)arg(c, 2));
+        return win_ret(c, 6u, r < 0 ? WS2_SOCKET_ERROR : (uint32_t)r);
+    }
+    int32_t len = (int32_t)arg(c, 2);
+    if (len < 0) { g_wsa_last_error = WS2_WSAEINVAL; return win_ret(c, 6u, WS2_SOCKET_ERROR); }
+    if (s->fd < 0) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 6u, WS2_SOCKET_ERROR); }
+    uint32_t to_ptr = arg(c, 4);
+    uint32_t ip = s->remote_ip;
+    uint16_t port = s->remote_port;
+    if (to_ptr) ws2_sockaddr_read(to_ptr, &ip, &port);
+    if (!s->bound) {
+        struct sockaddr_in bsin;
+        ws2_make_sin(0u, 0u, &bsin);
+        if (bind(s->fd, (struct sockaddr *)&bsin, sizeof(bsin)) == 0) {
+            s->bound = 1;
+            ws2_update_local(s);
+        }
+    }
+    uint8_t stackbuf[4096];
+    uint8_t *tmp = stackbuf;
+    size_t want = len > 0 ? (size_t)len : 0u;
+    if (want > sizeof(stackbuf)) {
+        tmp = (uint8_t *)malloc(want);
+        if (!tmp) { g_wsa_last_error = WS2_WSAENOBUFS; return win_ret(c, 6u, WS2_SOCKET_ERROR); }
+    }
+    if (want > 0u) ws2_guest_copy_in(arg(c, 1), tmp, want);
+    struct sockaddr_in sin;
+    ws2_make_sin(ip, port, &sin);
+    ssize_t n = sendto(s->fd, tmp, want, 0, (struct sockaddr *)&sin, sizeof(sin));
+    int e = errno;
+    if (tmp != stackbuf) free(tmp);
+    if (n < 0) {
+        g_wsa_last_error = ws2_errno_to_wsa(e);
+        log_append("WS2_32 sendto(s=0x%08X) -> SOCKET_ERROR (err=%u, nargs=6)\n",
+                   s->handle, (unsigned)g_wsa_last_error);
+        return win_ret(c, 6u, WS2_SOCKET_ERROR);
+    }
+    s->tx_bytes += (uint64_t)n;
     g_wsa_last_error = 0u;
-    return win_ret(c, 6u, arg(c, 2));
+    return win_ret(c, 6u, (uint32_t)n);
 }
 static int win_wsa_recvfrom(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 6u, WS2_SOCKET_ERROR); }
-    g_wsa_last_error = WS2_WSAEWOULDBLOCK;
-    return win_ret(c, 6u, WS2_SOCKET_ERROR);
+    int32_t r = ws2_do_recv(s, arg(c, 1), (int32_t)arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5));
+    return win_ret(c, 6u, r < 0 ? WS2_SOCKET_ERROR : (uint32_t)r);
 }
 static int win_wsa_ioctlsocket(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 3u, WS2_SOCKET_ERROR); }
     uint32_t cmd = arg(c, 1), argp = arg(c, 2);
-    if (cmd == 0x8004667Eu) s->nonblocking = (argp && gr32(argp) != 0u) ? 1 : 0;
-    else if (cmd == 0x4004667Fu && argp && gw_valid(argp, 4u)) gw32(argp, 0u);
+    if (cmd == 0x8004667Eu) {
+        s->nonblocking = (argp && gw_valid(argp, 4u) && gr32(argp) != 0u) ? 1 : 0;
+    } else if (cmd == 0x4004667Fu) {
+        uint32_t avail = 0u;
+        if (s->fd >= 0) {
+            if (s->type == 2u) {
+                uint8_t tmp[2048];
+                ssize_t n = recvfrom(s->fd, tmp, sizeof(tmp), MSG_PEEK, NULL, NULL);
+                if (n > 0) avail = (uint32_t)n;
+            } else {
+                int a = 0;
+                if (ioctl(s->fd, FIONREAD, &a) == 0 && a > 0) avail = (uint32_t)a;
+            }
+        }
+        if (argp && gw_valid(argp, 4u)) gw32(argp, avail);
+    }
     g_wsa_last_error = 0u;
     return win_ret(c, 3u, 0u);
 }
 static int win_wsa_getsockopt(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 5u, WS2_SOCKET_ERROR); }
-    uint32_t optval = arg(c, 3), optlen = arg(c, 4);
+    uint32_t level = arg(c, 1), optname = arg(c, 2), optval = arg(c, 3), optlen = arg(c, 4);
+    (void)level;
     uint32_t val = 0u;
-    if (arg(c, 2) == 0x1008u) val = s->type;      /* SO_TYPE */
-    else if (arg(c, 2) == 0x1001u || arg(c, 2) == 0x1002u) val = 65536u;
+    if (optname == 0x1007u) {
+        ws2_check_connect(s);
+        val = s->so_error;
+        s->so_error = 0u;
+    } else if (optname == 0x1008u) val = s->type;
+    else if (optname == 0x1001u || optname == 0x1002u) val = 65536u;
+    else if (optname == 0x0004u) val = s->bound ? 1u : 0u;
     if (optval && gw_valid(optval, 4u)) gw32(optval, val);
     if (optlen && gw_valid(optlen, 4u)) gw32(optlen, 4u);
     g_wsa_last_error = 0u;
     return win_ret(c, 5u, 0u);
 }
 static int win_wsa_setsockopt(CpuState *c) {
-    if (!ws2_find_socket(arg(c, 0))) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 5u, WS2_SOCKET_ERROR); }
+    Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
+    if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 5u, WS2_SOCKET_ERROR); }
+    uint32_t level = arg(c, 1), optname = arg(c, 2), optval = arg(c, 3), optlen = arg(c, 4);
+    if (s->fd >= 0 && optval && optlen >= 4u) {
+        uint8_t buf[16];
+        uint32_t n = optlen > sizeof(buf) ? (uint32_t)sizeof(buf) : optlen;
+        ws2_guest_copy_in(optval, buf, n);
+        if (level == 0xFFFFu) {
+            if (optname == 0x0004u) {
+                int v = (int)gr32(optval) ? 1 : 0;
+                (void)buf;
+                setsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &v, sizeof(v));
+            } else if (optname == 0x0020u) {
+                int v = (int)gr32(optval) ? 1 : 0;
+                setsockopt(s->fd, SOL_SOCKET, SO_BROADCAST, &v, sizeof(v));
+            } else if (optname == 0x0008u) {
+                int v = (int)gr32(optval) ? 1 : 0;
+                setsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, &v, sizeof(v));
+            } else if (optname == 0x1001u || optname == 0x1002u) {
+                int v = (int)gr32(optval);
+                setsockopt(s->fd, SOL_SOCKET, optname == 0x1001u ? SO_SNDBUF : SO_RCVBUF, &v, sizeof(v));
+            } else if (optname == 0x0080u && n >= 4u) {
+                struct linger lg;
+                lg.l_onoff = (int)(buf[0] | (buf[1] << 8));
+                lg.l_linger = (int)(buf[2] | (buf[3] << 8));
+                setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+            }
+        } else if (level == 6u && optname == 1u) {
+            int v = (int)gr32(optval) ? 1 : 0;
+            setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v));
+        }
+    }
     g_wsa_last_error = 0u;
     return win_ret(c, 5u, 0u);
 }
 static int win_wsa_getpeername(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 3u, WS2_SOCKET_ERROR); }
-    if (!s->connected) { g_wsa_last_error = WS2_WSAENOTCONN; return win_ret(c, 3u, WS2_SOCKET_ERROR); }
-    ws2_sockaddr_write(arg(c, 1), s->remote_ip, s->remote_port);
+    ws2_check_connect(s);
+    if (s->state != WS2_STATE_CONNECTED && s->state != WS2_STATE_LISTENING) {
+        g_wsa_last_error = WS2_WSAENOTCONN;
+        return win_ret(c, 3u, WS2_SOCKET_ERROR);
+    }
+    uint32_t ip = s->remote_ip;
+    uint16_t port = s->remote_port;
+    if (s->fd >= 0) {
+        struct sockaddr_in sin;
+        socklen_t slen = sizeof(sin);
+        if (getpeername(s->fd, (struct sockaddr *)&sin, &slen) == 0 && sin.sin_family == AF_INET) {
+            ip = ntohl(sin.sin_addr.s_addr);
+            port = ntohs(sin.sin_port);
+        }
+    }
+    ws2_sockaddr_write(arg(c, 1), ip, port);
     if (arg(c, 2) && gw_valid(arg(c, 2), 4u)) gw32(arg(c, 2), 16u);
     g_wsa_last_error = 0u;
     return win_ret(c, 3u, 0u);
@@ -5499,32 +6185,93 @@ static int win_wsa_getpeername(CpuState *c) {
 static int win_wsa_getsockname(CpuState *c) {
     Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
     if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 3u, WS2_SOCKET_ERROR); }
+    ws2_update_local(s);
     ws2_sockaddr_write(arg(c, 1), s->local_ip, s->local_port);
     if (arg(c, 2) && gw_valid(arg(c, 2), 4u)) gw32(arg(c, 2), 16u);
     g_wsa_last_error = 0u;
     return win_ret(c, 3u, 0u);
 }
 static int win_wsa_shutdown(CpuState *c) {
-    if (!ws2_find_socket(arg(c, 0))) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 2u, WS2_SOCKET_ERROR); }
+    Win32Ws2Socket *s = ws2_find_socket(arg(c, 0));
+    if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 2u, WS2_SOCKET_ERROR); }
+    int how = (int)arg(c, 1);
+    if (s->fd < 0) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 2u, WS2_SOCKET_ERROR); }
+    ws2_flush_send(s);
+    int sh = how == 0 ? SHUT_RD : (how == 1 ? SHUT_WR : SHUT_RDWR);
+    if (shutdown(s->fd, sh) != 0) {
+        g_wsa_last_error = ws2_errno_to_wsa(errno);
+        return win_ret(c, 2u, WS2_SOCKET_ERROR);
+    }
     g_wsa_last_error = 0u;
     return win_ret(c, 2u, 0u);
 }
-static int win_wsa_select(CpuState *c) {
-    static int select_logs = 0;
-    for (int i = 1; i <= 3; i++) {
-        uint32_t p = arg(c, i);
-        if (p && gw_valid(p, 4u)) gw32(p, 0u);
+static int ws2_eval_fdset(uint32_t set_ptr, int mode) {
+    if (!set_ptr || !gw_valid(set_ptr, 4u)) return 0;
+    uint32_t cnt = gr32(set_ptr);
+    if (cnt > 64u) cnt = 64u;
+    uint32_t in[64];
+    uint32_t ready[64];
+    int rn = 0;
+    for (uint32_t i = 0u; i < cnt; i++) {
+        uint32_t p = set_ptr + 4u + i * 4u;
+        in[i] = gw_valid(p, 4u) ? gr32(p) : 0u;
+        if (in[i]) {
+            Win32Ws2Socket *s = ws2_find_socket(in[i]);
+            if (s) ws2_check_connect(s);
+        }
     }
-    g_wsa_last_error = 0u;
-    if (select_logs++ < 4) {
-        log_append("WS2_32 select(nfds=%u) -> 0 (no ready sockets, nargs=5)\n", arg(c, 0));
+    for (uint32_t i = 0u; i < cnt; i++) {
+        uint32_t h = in[i];
+        Win32Ws2Socket *s = h ? ws2_find_socket(h) : NULL;
+        if (!s) continue;
+        int is_ready = 0;
+        if (mode == 0) {
+            if (s->type == 1u) {
+                if (s->state == WS2_STATE_LISTENING) {
+                    is_ready = (ws2_poll_revents(s, POLLIN) & POLLIN) != 0;
+                } else if (s->state == WS2_STATE_CONNECTED) {
+                    int rev = ws2_poll_revents(s, POLLIN);
+                    is_ready = (rev & (POLLIN | POLLHUP | POLLERR)) != 0;
+                }
+            } else {
+                is_ready = (ws2_poll_revents(s, POLLIN) & POLLIN) != 0;
+            }
+            if (s->type == 2u && s->state == WS2_STATE_NEW) {
+                is_ready = (ws2_poll_revents(s, POLLIN) & POLLIN) != 0;
+            }
+        } else if (mode == 1) {
+            if (s->type == 2u) {
+                is_ready = 1;
+            } else if (s->state == WS2_STATE_CONNECTED) {
+                ws2_flush_send(s);
+                is_ready = 1;
+            }
+        } else {
+            if (s->state == WS2_STATE_ERROR) is_ready = 1;
+            else {
+                int rev = ws2_poll_revents(s, 0);
+                if (rev & POLLERR) is_ready = 1;
+            }
+        }
+        if (is_ready && rn < 64) ready[rn++] = h;
     }
-    return win_ret(c, 5u, 0u);
+    gw32(set_ptr, (uint32_t)rn);
+    for (int i = 0; i < rn; i++) gw32(set_ptr + 4u + (uint32_t)i * 4u, ready[i]);
+    return rn;
 }
-static int ws2_host_is_local(const char *name) {
-    if (!name || !name[0]) return 1;
-    return strcasecmp(name, "localhost") == 0 || strcasecmp(name, "tmnf") == 0 ||
-           strcasecmp(name, "tmnf-wasm") == 0 || strcmp(name, "127.0.0.1") == 0;
+static int win_wsa_select(CpuState *c) {
+    int total = 0;
+    total += ws2_eval_fdset(arg(c, 1), 0);
+    total += ws2_eval_fdset(arg(c, 2), 1);
+    total += ws2_eval_fdset(arg(c, 3), 2);
+    g_wsa_last_error = 0u;
+    double now = now_ms();
+    if (total > 0 && now - g_ws2_select_log_ms >= 4000.0) {
+        g_ws2_select_log_ms = now;
+        log_append("WS2_32 select(nfds=%u) -> %d ready\n", arg(c, 0), total);
+    }
+    ws2_maybe_log_io();
+    return win_ret(c, 5u, (uint32_t)total);
 }
 static int win_wsa_gethostbyname(CpuState *c) {
     uint32_t p = arg(c, 0);
@@ -5532,21 +6279,24 @@ static int win_wsa_gethostbyname(CpuState *c) {
     name[0] = '\0';
     if (p && gw_valid(p, 1u)) guest_cstr(p, name, sizeof(name));
     if (!name[0]) snprintf(name, sizeof(name), "tmnf");
-    /* 0.16.29: offline DNS resolves only the phone itself. Answering 127.0.0.1
-     * for every name let the game think nadeo.com was reachable. */
-    if (!ws2_host_is_local(name)) {
+    char *trim = name;
+    while (*trim == ' ' || *trim == '\t') trim++;
+    uint32_t ip = tmnf_net_resolve_ipv4(trim);
+    if (ip == 0u) {
         g_wsa_last_error = WS2_WSAHOST_NOT_FOUND;
-        log_append("WS2_32 gethostbyname(\"%s\") -> NULL (offline, WSAHOST_NOT_FOUND 11001, nargs=1)\n", name);
+        log_append("WS2_32 gethostbyname(\"%s\") -> NULL (WSAHOST_NOT_FOUND 11001, nargs=1)\n", trim);
         return win_ret(c, 1u, 0u);
     }
-    uint32_t he = ws2_hostent(name, WIN32_WS2_LOCAL_IP);
+    uint32_t he = ws2_hostent(trim, ip);
     if (!he) {
         g_wsa_last_error = WS2_WSAHOST_NOT_FOUND;
-        log_append("WS2_32 gethostbyname(\"%s\") -> NULL (no hostent buffer, nargs=1)\n", name);
+        log_append("WS2_32 gethostbyname(\"%s\") -> NULL (no hostent buffer, nargs=1)\n", trim);
         return win_ret(c, 1u, 0u);
     }
     g_wsa_last_error = 0u;
-    log_append("WS2_32 gethostbyname(\"%s\") -> hostent 0x%08X (127.0.0.1, nargs=1)\n", name, he);
+    log_append("WS2_32 gethostbyname(\"%s\") -> hostent 0x%08X (%u.%u.%u.%u, nargs=1)\n",
+               trim, he, (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+               (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu));
     return win_ret(c, 1u, he);
 }
 static int win_wsa_gethostbyaddr(CpuState *c) {
@@ -5556,16 +6306,20 @@ static int win_wsa_gethostbyaddr(CpuState *c) {
         ip = ((uint32_t)gr8(p) << 24) | ((uint32_t)gr8(p + 1u) << 16) |
              ((uint32_t)gr8(p + 2u) << 8) | (uint32_t)gr8(p + 3u);
     }
-    if (ip == 0u) ip = WIN32_WS2_LOCAL_IP;
-    uint32_t he = ws2_hostent("localhost", ip);
+    if (ip == 0u) ip = tmnf_net_local_ipv4();
+    char name[32];
+    if (ip == WIN32_WS2_LOCAL_IP) snprintf(name, sizeof(name), "localhost");
+    else snprintf(name, sizeof(name), "%u.%u.%u.%u", (unsigned)((ip >> 24) & 0xFFu),
+                  (unsigned)((ip >> 16) & 0xFFu), (unsigned)((ip >> 8) & 0xFFu),
+                  (unsigned)(ip & 0xFFu));
+    uint32_t he = ws2_hostent(name, ip);
     if (!he) {
         g_wsa_last_error = WS2_WSAHOST_NOT_FOUND;
         log_append("WS2_32 gethostbyaddr() -> NULL (nargs=3)\n");
         return win_ret(c, 3u, 0u);
     }
     g_wsa_last_error = 0u;
-    log_append("WS2_32 gethostbyaddr(%u.%u.%u.%u) -> hostent 0x%08X (nargs=3)\n",
-               (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu, ip & 0xFFu, he);
+    log_append("WS2_32 gethostbyaddr(%s) -> hostent 0x%08X (nargs=3)\n", name, he);
     return win_ret(c, 3u, he);
 }
 static int win_wsa_gethostname(CpuState *c) {
@@ -5703,6 +6457,155 @@ static int win_wsa_fd_is_set(CpuState *c) {
         }
     }
     return win_ret(c, 2u, isset ? 1u : 0u);
+}
+static int win_wsa_recv_ex(CpuState *c) {
+    uint32_t h = arg(c, 0), bufs_ptr = arg(c, 1), buf_cnt = arg(c, 2);
+    uint32_t recvd_ptr = arg(c, 3), flags_ptr = arg(c, 4);
+    Win32Ws2Socket *s = ws2_find_socket(h);
+    if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 7u, WS2_SOCKET_ERROR); }
+    if (recvd_ptr && gw_valid(recvd_ptr, 4u)) gw32(recvd_ptr, 0u);
+    uint32_t flags = (flags_ptr && gw_valid(flags_ptr, 4u)) ? gr32(flags_ptr) : 0u;
+    if (buf_cnt > 32u) buf_cnt = 32u;
+    size_t total = 0u;
+    for (uint32_t i = 0u; i < buf_cnt; i++) {
+        uint32_t bp = bufs_ptr + i * 8u;
+        if (!gw_valid(bp, 8u)) break;
+        uint32_t blen = gr32(bp);
+        total += blen;
+    }
+    if (total == 0u) { g_wsa_last_error = 0u; return win_ret(c, 7u, 0u); }
+    if (total > 1024u * 1024u) total = 1024u * 1024u;
+    uint8_t *tmp = (uint8_t *)malloc(total);
+    if (!tmp) { g_wsa_last_error = WS2_WSAENOBUFS; return win_ret(c, 7u, WS2_SOCKET_ERROR); }
+    /* Receive into tmp using the socket directly (one datagram for UDP). */
+    int32_t got = -1;
+    if (s->fd >= 0) {
+        if (s->type == 1u) {
+            ws2_check_connect(s);
+            if (s->state == WS2_STATE_CONNECTING) { g_wsa_last_error = WS2_WSAEWOULDBLOCK; }
+            else if (s->state == WS2_STATE_ERROR) g_wsa_last_error = s->so_error ? s->so_error : WS2_WSAECONNRESET;
+            else if (s->state != WS2_STATE_CONNECTED) g_wsa_last_error = WS2_WSAENOTCONN;
+            else {
+                ssize_t n = recv(s->fd, tmp, total, (flags & 2u) ? MSG_PEEK : 0);
+                if (n < 0) g_wsa_last_error = ws2_errno_to_wsa(errno);
+                else { got = (int32_t)n; if (!(flags & 2u)) s->rx_bytes += (uint64_t)n; g_wsa_last_error = 0u; }
+            }
+        } else {
+            ssize_t n = recvfrom(s->fd, tmp, total, (flags & 2u) ? MSG_PEEK : 0, NULL, NULL);
+            if (n < 0) g_wsa_last_error = ws2_errno_to_wsa(errno);
+            else { got = (int32_t)n; if (!(flags & 2u)) s->rx_bytes += (uint64_t)n; g_wsa_last_error = 0u; }
+        }
+    } else {
+        g_wsa_last_error = WS2_WSAENOTSOCK;
+    }
+    if (got < 0) {
+        free(tmp);
+        return win_ret(c, 7u, WS2_SOCKET_ERROR);
+    }
+    size_t off = 0u;
+    for (uint32_t i = 0u; i < buf_cnt && off < (size_t)got; i++) {
+        uint32_t bp = bufs_ptr + i * 8u;
+        if (!gw_valid(bp, 8u)) break;
+        uint32_t blen = gr32(bp);
+        uint32_t bptr = gr32(bp + 4u);
+        size_t n = (size_t)got - off;
+        if (n > blen) n = blen;
+        if (n > 0u) ws2_guest_copy_out(bptr, tmp + off, n);
+        off += n;
+    }
+    free(tmp);
+    if (recvd_ptr && gw_valid(recvd_ptr, 4u)) gw32(recvd_ptr, (uint32_t)off);
+    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 0u);
+    return win_ret(c, 7u, 0u);
+}
+static int win_wsa_send_ex(CpuState *c) {
+    uint32_t h = arg(c, 0), bufs_ptr = arg(c, 1), buf_cnt = arg(c, 2);
+    uint32_t sent_ptr = arg(c, 3);
+    Win32Ws2Socket *s = ws2_find_socket(h);
+    if (!s) { g_wsa_last_error = WS2_WSAENOTSOCK; return win_ret(c, 7u, WS2_SOCKET_ERROR); }
+    if (sent_ptr && gw_valid(sent_ptr, 4u)) gw32(sent_ptr, 0u);
+    if (buf_cnt > 32u) buf_cnt = 32u;
+    size_t total = 0u;
+    for (uint32_t i = 0u; i < buf_cnt; i++) {
+        uint32_t bp = bufs_ptr + i * 8u;
+        if (!gw_valid(bp, 8u)) break;
+        total += gr32(bp);
+    }
+    if (total > 1024u * 1024u) total = 1024u * 1024u;
+    uint8_t *tmp = total ? (uint8_t *)malloc(total) : NULL;
+    if (total && !tmp) { g_wsa_last_error = WS2_WSAENOBUFS; return win_ret(c, 7u, WS2_SOCKET_ERROR); }
+    size_t off = 0u;
+    for (uint32_t i = 0u; i < buf_cnt && off < total; i++) {
+        uint32_t bp = bufs_ptr + i * 8u;
+        if (!gw_valid(bp, 8u)) break;
+        uint32_t blen = gr32(bp);
+        uint32_t bptr = gr32(bp + 4u);
+        size_t n = blen;
+        if (n > total - off) n = total - off;
+        if (n) ws2_guest_copy_in(bptr, tmp + off, n);
+        off += n;
+    }
+    int32_t r = s->type == 1u ? 0 : 0;
+    (void)r;
+    /* Send the gathered bytes from host memory. */
+    int32_t sent = -1;
+    if (total == 0u) {
+        sent = 0;
+        g_wsa_last_error = 0u;
+    } else if (s->type == 1u) {
+        ws2_check_connect(s);
+        if (s->state == WS2_STATE_CONNECTING) g_wsa_last_error = WS2_WSAEWOULDBLOCK;
+        else if (s->state == WS2_STATE_ERROR) g_wsa_last_error = s->so_error ? s->so_error : WS2_WSAECONNRESET;
+        else if (s->state != WS2_STATE_CONNECTED) g_wsa_last_error = WS2_WSAENOTCONN;
+        else if (ws2_queue_send(s, tmp, total)) { sent = (int32_t)total; g_wsa_last_error = 0u; }
+        else g_wsa_last_error = WS2_WSAEWOULDBLOCK;
+    } else if (s->remote_ip == 0u && s->remote_port == 0u) {
+        g_wsa_last_error = WS2_WSAENOTCONN;
+    } else if (s->fd < 0) {
+        g_wsa_last_error = WS2_WSAENOTSOCK;
+    } else {
+        struct sockaddr_in sin;
+        ws2_make_sin(s->remote_ip, s->remote_port, &sin);
+        ssize_t n = sendto(s->fd, tmp, total, 0, (struct sockaddr *)&sin, sizeof(sin));
+        if (n < 0) g_wsa_last_error = ws2_errno_to_wsa(errno);
+        else { s->tx_bytes += (uint64_t)n; sent = (int32_t)n; g_wsa_last_error = 0u; }
+    }
+    free(tmp);
+    if (sent < 0) return win_ret(c, 7u, WS2_SOCKET_ERROR);
+    if (sent_ptr && gw_valid(sent_ptr, 4u)) gw32(sent_ptr, (uint32_t)sent);
+    return win_ret(c, 7u, 0u);
+}
+static int win_wsa_ioctl(CpuState *c) {
+    return win_ret(c, 9u, 0u);
+}
+static int win_wsa_event_select(CpuState *c) {
+    return win_ret(c, 3u, 0u);
+}
+static int win_wsa_enum_events(CpuState *c) {
+    uint32_t out = arg(c, 2);
+    if (out && gw_valid(out, 44u)) gzero(out, 44u);
+    return win_ret(c, 3u, 0u);
+}
+static int win_wsa_create_event(CpuState *c) { return win_ret(c, 0u, 0x00020001u); }
+static int win_wsa_close_event(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 1u); }
+static int win_wsa_reset_event(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 1u); }
+static int win_wsa_set_event(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 1u); }
+static int win_wsa_wait_events(CpuState *c) {
+    for (int i = 0; i < 5; i++) (void)arg(c, i);
+    return win_ret(c, 5u, 0u);
+}
+static int win_wsa_socket_a(CpuState *c) {
+    /* WSASocketA/W(af, type, proto, lpProtocolInfo, g, flags): create a normal
+     * AF_INET socket and pop all six arguments. */
+    uint32_t af = arg(c, 0), type = arg(c, 1), proto = arg(c, 2);
+    uint32_t args[3] = { af, type, proto };
+    uint32_t saved_esp = c->gpr[REG_ESP];
+    (void)saved_esp;
+    int r = win_wsa_socket(c);
+    (void)r;
+    c->gpr[REG_ESP] += 12u;
+    (void)args;
+    return 1;
 }
 
 /* ---- WINMM MMIO (0.16.7) ------------------------------------------------
@@ -5988,145 +6891,363 @@ static int win_mmio_string_to_fourcc_w(CpuState *c) { return win_mmio_string_to_
 
 static int win_time_period(CpuState *c) { (void)arg(c, 0); return win_ret(c, 1u, 0u); }
 
-/* 0.16.6: WININET.dll imports. InternetCheckConnectionA takes 3 stdcall
- * arguments; offline it returns FALSE and sets ERROR_INTERNET_CANNOT_CONNECT
- * (12029). Every WININET handler returns with its exact arg count so the
- * caller's stack stays intact. */
+/* 0.16.64: WININET.dll with real HTTP/HTTPS. Handles follow the Win32
+ * session -> connect -> request model and deliver INTERNET_STATUS_CALLBACK
+ * notifications (HANDLE_CREATED 60, REQUEST_COMPLETE 100, HANDLE_CLOSING 70)
+ * through tmnf_win32_pump_messages(). HTTP runs on a worker thread
+ * (TMNFNet.c) so the game's frame loop never waits on the network; a
+ * synchronous HttpSendRequestA waits for its own job. */
+#define WININET_MAX_HANDLES 64
+#define WININET_HANDLE_BASE 0x0A100001u
+#define WININET_KIND_SESSION 1
+#define WININET_KIND_CONNECT 2
+#define WININET_KIND_REQUEST 3
+#define WININET_FLAG_ASYNC 0x10000000u
+#define WININET_FLAG_SECURE 0x00800000u
+#define WININET_FLAG_NO_AUTO_REDIRECT 0x00200000u
+#define WININET_STATUS_HANDLE_CREATED 60u
+#define WININET_STATUS_HANDLE_CLOSING 70u
+#define WININET_STATUS_REQUEST_COMPLETE 100u
 #define WININET_ERROR_INVALID_HANDLE 6u
+#define WININET_ERROR_INSUFFICIENT_BUFFER 122u
+#define WININET_ERROR_IO_PENDING 997u
 #define WININET_ERROR_CANNOT_CONNECT 12029u
+#define WININET_ERROR_TIMEOUT 12002u
+#define WININET_ERROR_INVALID_URL 12005u
+#define WININET_ERROR_NAME_NOT_RESOLVED 12007u
+#define WININET_ERROR_HTTP_HEADER_NOT_FOUND 12150u
+#define WININET_MAX_CALLBACKS 128
+
+typedef struct {
+    int used;
+    uint32_t handle;
+    uint8_t kind;
+    uint32_t callback;
+    uint32_t context;
+    uint32_t flags;
+    uint32_t parent;
+    char host[256];
+    uint16_t port;
+    char agent[128];
+    char user[128];
+    char pass[128];
+    char method[16];
+    char url[2048];
+    uint32_t req_flags;
+    uint32_t sec_flags;
+    char *extra_headers;
+    TmnfHttpJob *job;
+    TmnfHttpResult response;
+    int have_response;
+    size_t read_pos;
+    int closed;
+} WinInetObj;
+
+typedef struct {
+    uint32_t callback;
+    uint32_t inet;
+    uint32_t context;
+    uint32_t status;
+    uint32_t result;
+    uint32_t error;
+} WinInetCallback;
+
+static WinInetObj g_wininet[WININET_MAX_HANDLES];
+static uint32_t g_wininet_next_handle = WININET_HANDLE_BASE;
+static uint32_t g_wininet_async_res_ptr = 0u;
+static WinInetCallback g_wininet_cb[WININET_MAX_CALLBACKS];
+static int g_wininet_cb_head = 0;
+static int g_wininet_cb_count = 0;
+static int g_wininet_test_capture = 0;
+static WinInetCallback g_wininet_captured[16];
+static int g_wininet_captured_count = 0;
+
 static void wininet_set_last_error(uint32_t err) {
     g_last_error = err;
     if (gw_valid(TEB_DEFAULT_ADDR + 0x34u, 4u)) gw32(TEB_DEFAULT_ADDR + 0x34u, err);
 }
-static int wininet_check_connection_a(CpuState *c) {
+static WinInetObj *wininet_find(uint32_t h) {
+    if (!h) return NULL;
+    for (int i = 0; i < WININET_MAX_HANDLES; i++) {
+        if (g_wininet[i].used && g_wininet[i].handle == h) return &g_wininet[i];
+    }
+    return NULL;
+}
+static WinInetObj *wininet_alloc(uint8_t kind, uint32_t parent) {
+    for (int i = 0; i < WININET_MAX_HANDLES; i++) {
+        if (g_wininet[i].used) continue;
+        WinInetObj *o = &g_wininet[i];
+        memset(o, 0, sizeof(*o));
+        o->used = 1;
+        o->kind = kind;
+        o->parent = parent;
+        uint32_t h = g_wininet_next_handle++;
+        if (h == 0u || h == 0xFFFFFFFFu) {
+            g_wininet_next_handle = WININET_HANDLE_BASE;
+            h = g_wininet_next_handle++;
+        }
+        o->handle = h;
+        return o;
+    }
+    return NULL;
+}
+static void wininet_clear_obj(WinInetObj *o) {
+    if (!o) return;
+    if (o->job) {
+        tmnf_net_http_job_release(o->job);
+        o->job = NULL;
+    }
+    tmnf_net_http_result_free(&o->response);
+    free(o->extra_headers);
+    o->extra_headers = NULL;
+    memset(o, 0, sizeof(*o));
+}
+static void wininet_reset(void) {
+    for (int i = 0; i < WININET_MAX_HANDLES; i++) {
+        if (g_wininet[i].used) wininet_clear_obj(&g_wininet[i]);
+        else memset(&g_wininet[i], 0, sizeof(g_wininet[i]));
+    }
+    memset(g_wininet, 0, sizeof(g_wininet));
+    g_wininet_next_handle = WININET_HANDLE_BASE;
+    g_wininet_async_res_ptr = 0u;
+    g_wininet_cb_head = 0;
+    g_wininet_cb_count = 0;
+    g_wininet_test_capture = 0;
+    g_wininet_captured_count = 0;
+}
+static WinInetObj *wininet_session_for(WinInetObj *o) {
+    WinInetObj *p = o;
+    for (int depth = 0; depth < 8 && p; depth++) {
+        if (p->kind == WININET_KIND_SESSION) return p;
+        p = wininet_find(p->parent);
+    }
+    return NULL;
+}
+static uint32_t wininet_callback_for(WinInetObj *o) {
+    WinInetObj *p = o;
+    for (int depth = 0; depth < 8 && p; depth++) {
+        if (p->callback) return p->callback;
+        p = wininet_find(p->parent);
+    }
+    return 0u;
+}
+static void wininet_queue_cb(uint32_t callback, uint32_t inet, uint32_t context,
+                             uint32_t status, uint32_t result, uint32_t error) {
+    if (!callback) return;
+    if (g_wininet_cb_count >= WININET_MAX_CALLBACKS) {
+        g_wininet_cb_head = (g_wininet_cb_head + 1) % WININET_MAX_CALLBACKS;
+        g_wininet_cb_count--;
+    }
+    int idx = (g_wininet_cb_head + g_wininet_cb_count) % WININET_MAX_CALLBACKS;
+    g_wininet_cb[idx].callback = callback;
+    g_wininet_cb[idx].inet = inet;
+    g_wininet_cb[idx].context = context;
+    g_wininet_cb[idx].status = status;
+    g_wininet_cb[idx].result = result;
+    g_wininet_cb[idx].error = error;
+    g_wininet_cb_count++;
+}
+static void wininet_log_url(const char *url, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (!url) { out[0] = '\0'; return; }
+    size_t n = 0u;
+    while (url[n] && url[n] != '?' && url[n] != '#' && n + 1u < cap) {
+        out[n] = url[n];
+        n++;
+    }
+    out[n] = '\0';
+}
+static void wininet_apply_result(WinInetObj *o, TmnfHttpResult *res) {
+    tmnf_net_http_result_free(&o->response);
+    o->response = *res;
+    memset(res, 0, sizeof(*res));
+    o->have_response = 1;
+    o->read_pos = 0u;
+}
+static void wininet_pump(void) {
+    for (int i = 0; i < WININET_MAX_HANDLES; i++) {
+        WinInetObj *o = &g_wininet[i];
+        if (!o->used || o->kind != WININET_KIND_REQUEST || !o->job) continue;
+        if (!tmnf_net_http_job_done(o->job)) continue;
+        TmnfHttpResult res;
+        memset(&res, 0, sizeof(res));
+        if (tmnf_net_http_job_take(o->job, &res)) {
+            wininet_apply_result(o, &res);
+            char safe[164];
+            wininet_log_url(o->url, safe, sizeof(safe));
+            if (o->response.ok) {
+                log_append("WININET HTTP %s %s -> %d (%zu bytes)\n",
+                           o->method, safe, o->response.status, o->response.body_len);
+            } else {
+                log_append("WININET HTTP %s %s -> ERR %d %s\n",
+                           o->method, safe,
+                           o->response.error ? o->response.error : 12029,
+                           o->response.error_msg);
+            }
+            uint32_t cb = wininet_callback_for(o);
+            if (cb && o->context && !o->closed) {
+                wininet_queue_cb(cb, o->handle, o->context, WININET_STATUS_REQUEST_COMPLETE,
+                                 o->response.ok ? 1u : 0u,
+                                 o->response.ok ? 0u : (uint32_t)(o->response.error ? o->response.error : 12029));
+            }
+        }
+        tmnf_net_http_job_release(o->job);
+        o->job = NULL;
+    }
+    while (g_wininet_cb_count > 0) {
+        WinInetCallback it = g_wininet_cb[g_wininet_cb_head];
+        g_wininet_cb_head = (g_wininet_cb_head + 1) % WININET_MAX_CALLBACKS;
+        g_wininet_cb_count--;
+        if (it.status == WININET_STATUS_REQUEST_COMPLETE) {
+            WinInetObj *o = wininet_find(it.inet);
+            if (!o || o->kind != WININET_KIND_REQUEST || o->closed) continue;
+        }
+        uint32_t async_ptr = 0u;
+        if (it.status == WININET_STATUS_REQUEST_COMPLETE ||
+            it.status == WININET_STATUS_HANDLE_CREATED) {
+            if (!g_wininet_async_res_ptr) g_wininet_async_res_ptr = heap_alloc_size(16u, 1);
+            async_ptr = g_wininet_async_res_ptr;
+            if (async_ptr && gw_valid(async_ptr, 16u)) {
+                gw32(async_ptr, it.result);
+                gw32(async_ptr + 4u, it.error);
+            }
+        }
+        if (g_wininet_test_capture) {
+            if (g_wininet_captured_count < 16) g_wininet_captured[g_wininet_captured_count++] = it;
+            continue;
+        }
+        if (it.callback && g_tmnf_guest_base) {
+            uint32_t args[5];
+            int has_info = (it.status == WININET_STATUS_REQUEST_COMPLETE ||
+                            it.status == WININET_STATUS_HANDLE_CREATED);
+            args[0] = it.inet;
+            args[1] = it.context;
+            args[2] = it.status;
+            args[3] = has_info ? async_ptr : 0u;
+            args[4] = has_info ? 8u : 0u;
+            (void)tmnf_core_call_guest(it.callback, args, 5);
+        }
+    }
+}
+static uint32_t wininet_log_budget(uint32_t *counter) {
+    if (*counter >= 4u) return 0u;
+    (*counter)++;
+    return 1u;
+}
+static int wininet_check_connection_common(CpuState *c, int wide) {
     char url[256];
     url[0] = '\0';
-    if (arg(c, 0)) guest_cstr(arg(c, 0), url, sizeof(url));
-    uint32_t flags = arg(c, 1), reserved = arg(c, 2);
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    log_append("WININET InternetCheckConnectionA(\"%s\", flags=0x%X, reserved=0x%X) -> FALSE (no connection, err=%u, nargs=3)\n",
-               url, flags, reserved, WININET_ERROR_CANNOT_CONNECT);
-    return win_ret(c, 3u, 0u);
+    if (arg(c, 0)) {
+        if (wide) guest_wstr(arg(c, 0), url, sizeof(url));
+        else guest_cstr(arg(c, 0), url, sizeof(url));
+    }
+    wininet_set_last_error(0u);
+    log_append("WININET InternetCheckConnection%s(\"%s\", flags=0x%X, reserved=0x%X) -> TRUE (online, nargs=3)\n",
+               wide ? "W" : "A", url, arg(c, 1), arg(c, 2));
+    return win_ret(c, 3u, 1u);
 }
-static int wininet_check_connection_w(CpuState *c) {
-    char url[256];
-    url[0] = '\0';
-    if (arg(c, 0)) guest_wstr(arg(c, 0), url, sizeof(url));
-    uint32_t flags = arg(c, 1), reserved = arg(c, 2);
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    log_append("WININET InternetCheckConnectionW(\"%s\", flags=0x%X, reserved=0x%X) -> FALSE (no connection, err=%u, nargs=3)\n",
-               url, flags, reserved, WININET_ERROR_CANNOT_CONNECT);
-    return win_ret(c, 3u, 0u);
-}
+static int wininet_check_connection_a(CpuState *c) { return wininet_check_connection_common(c, 0); }
+static int wininet_check_connection_w(CpuState *c) { return wininet_check_connection_common(c, 1); }
 static int wininet_get_connected_state(CpuState *c) {
     uint32_t flags_ptr = arg(c, 0), reserved = arg(c, 1);
-    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 0u);
+    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 2u); /* INTERNET_CONNECTION_LAN */
     wininet_set_last_error(0u);
-    log_append("WININET InternetGetConnectedState(flags=0x%08X, reserved=0x%X) -> FALSE (flags=0)\n",
-               flags_ptr, reserved);
-    return win_ret(c, 2u, 0u);
+    static uint32_t logs = 0u;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET InternetGetConnectedState(flags=0x%08X, reserved=0x%X) -> TRUE (LAN)\n",
+                   flags_ptr, reserved);
+    }
+    return win_ret(c, 2u, 1u);
 }
-static int wininet_get_connected_state_ex_a(CpuState *c) {
+static int wininet_get_connected_state_ex_common(CpuState *c, int wide) {
     uint32_t flags_ptr = arg(c, 0), name_ptr = arg(c, 1), name_len = arg(c, 2), reserved = arg(c, 3);
-    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 0u);
-    if (name_ptr && name_len > 0u && gw_valid(name_ptr, 1u)) gw8(name_ptr, 0u);
+    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 2u);
+    if (name_ptr && name_len > 0u) {
+        if (wide) guest_write_wstr(name_ptr, "Ethernet", name_len);
+        else guest_write_cstr(name_ptr, "Ethernet", name_len);
+    }
     wininet_set_last_error(0u);
-    log_append("WININET InternetGetConnectedStateExA(flags=0x%08X, nameLen=%u, reserved=0x%X) -> FALSE (flags=0)\n",
-               flags_ptr, name_len, reserved);
-    return win_ret(c, 4u, 0u);
+    static uint32_t logs = 0u;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET InternetGetConnectedStateEx%s(flags=0x%08X, nameLen=%u, reserved=0x%X) -> TRUE\n",
+                   wide ? "W" : "A", flags_ptr, name_len, reserved);
+    }
+    return win_ret(c, 4u, 1u);
 }
-static int wininet_get_connected_state_ex_w(CpuState *c) {
-    uint32_t flags_ptr = arg(c, 0), name_ptr = arg(c, 1), name_len = arg(c, 2), reserved = arg(c, 3);
-    if (flags_ptr && gw_valid(flags_ptr, 4u)) gw32(flags_ptr, 0u);
-    if (name_ptr && name_len > 0u) guest_write_wstr(name_ptr, "", name_len);
-    wininet_set_last_error(0u);
-    log_append("WININET InternetGetConnectedStateExW(flags=0x%08X, nameLen=%u, reserved=0x%X) -> FALSE (flags=0)\n",
-               flags_ptr, name_len, reserved);
-    return win_ret(c, 4u, 0u);
-}
+static int wininet_get_connected_state_ex_a(CpuState *c) { return wininet_get_connected_state_ex_common(c, 0); }
+static int wininet_get_connected_state_ex_w(CpuState *c) { return wininet_get_connected_state_ex_common(c, 1); }
 static int wininet_attempt_connect(CpuState *c) {
     uint32_t reserved = arg(c, 0);
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    log_append("WININET InternetAttemptConnect(reserved=0x%X) -> %u (ERROR_INTERNET_CANNOT_CONNECT, nargs=1)\n",
-               reserved, WININET_ERROR_CANNOT_CONNECT);
-    return win_ret(c, 1u, WININET_ERROR_CANNOT_CONNECT);
+    wininet_set_last_error(0u);
+    static uint32_t logs = 0u;
+    if (wininet_log_budget(&logs)) {
+        log_append("WININET InternetAttemptConnect(reserved=0x%X) -> 0 (ERROR_SUCCESS, nargs=1)\n", reserved);
+    }
+    return win_ret(c, 1u, 0u);
 }
-static int wininet_log_budget(uint32_t *counter) {
-    if (*counter >= 4u) return 0;
-    (*counter)++;
-    return 1;
-}
-static int wininet_open_a(CpuState *c) {
+static int wininet_open_common(CpuState *c, int wide) {
     char agent[128];
     agent[0] = '\0';
-    if (arg(c, 0)) guest_cstr(arg(c, 0), agent, sizeof(agent));
+    if (arg(c, 0)) {
+        if (wide) guest_wstr(arg(c, 0), agent, sizeof(agent));
+        else guest_cstr(arg(c, 0), agent, sizeof(agent));
+    }
     uint32_t access = arg(c, 1), flags = arg(c, 4);
+    WinInetObj *o = wininet_alloc(WININET_KIND_SESSION, 0u);
+    if (!o) {
+        wininet_set_last_error(12001u);
+        return win_ret(c, 5u, 0u);
+    }
+    snprintf(o->agent, sizeof(o->agent), "%s", agent[0] ? agent : "GameBox");
+    o->flags = flags;
     wininet_set_last_error(0u);
-    log_append("WININET InternetOpenA(agent=\"%s\", access=%u, flags=0x%X) -> handle 0x0A100001 (nargs=5)\n",
-               agent, access, flags);
-    return win_ret(c, 5u, 0x0A100001u);
+    log_append("WININET InternetOpen%s(agent=\"%s\", access=%u, flags=0x%X) -> handle 0x%08X (nargs=5)\n",
+               wide ? "W" : "A", o->agent, access, flags, o->handle);
+    return win_ret(c, 5u, o->handle);
 }
-static int wininet_open_w(CpuState *c) {
-    char agent[128];
-    agent[0] = '\0';
-    if (arg(c, 0)) guest_wstr(arg(c, 0), agent, sizeof(agent));
-    uint32_t access = arg(c, 1), flags = arg(c, 4);
-    wininet_set_last_error(0u);
-    log_append("WININET InternetOpenW(agent=\"%s\", access=%u, flags=0x%X) -> handle 0x0A100001 (nargs=5)\n",
-               agent, access, flags);
-    return win_ret(c, 5u, 0x0A100001u);
-}
-static int wininet_open_url_a(CpuState *c) {
-    char url[256];
-    url[0] = '\0';
-    if (arg(c, 1)) guest_cstr(arg(c, 1), url, sizeof(url));
-    uint32_t flags = arg(c, 4);
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    log_append("WININET InternetOpenUrlA(handle=0x%08X, url=\"%s\", flags=0x%X) -> NULL (no connection, err=%u, nargs=6)\n",
-               arg(c, 0), url, flags, WININET_ERROR_CANNOT_CONNECT);
-    return win_ret(c, 6u, 0u);
-}
-static int wininet_open_url_w(CpuState *c) {
-    char url[256];
-    url[0] = '\0';
-    if (arg(c, 1)) guest_wstr(arg(c, 1), url, sizeof(url));
-    uint32_t flags = arg(c, 4);
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    log_append("WININET InternetOpenUrlW(handle=0x%08X, url=\"%s\", flags=0x%X) -> NULL (no connection, err=%u, nargs=6)\n",
-               arg(c, 0), url, flags, WININET_ERROR_CANNOT_CONNECT);
-    return win_ret(c, 6u, 0u);
-}
-static int wininet_close_handle(CpuState *c) {
-    uint32_t h = arg(c, 0);
-    wininet_set_last_error(0u);
-    log_append("WININET InternetCloseHandle(0x%08X) -> TRUE (nargs=1)\n", h);
-    return win_ret(c, 1u, 1u);
-}
-/* 0.16.29: every offline WinINet call answers the same way: NULL/FALSE with
- * ERROR_INTERNET_CANNOT_CONNECT (12029) in the TEB last-error slot, so the
- * game never mistakes the phone for an online machine. */
+static int wininet_open_a(CpuState *c) { return wininet_open_common(c, 0); }
+static int wininet_open_w(CpuState *c) { return wininet_open_common(c, 1); }
 static int wininet_connect_common(CpuState *c, int wide) {
+    uint32_t hSession = arg(c, 0);
     char host[256];
     host[0] = '\0';
     if (arg(c, 1)) {
         if (wide) guest_wstr(arg(c, 1), host, sizeof(host));
         else guest_cstr(arg(c, 1), host, sizeof(host));
     }
-    uint32_t port = arg(c, 2) & 0xFFFFu;
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    static uint32_t logs = 0;
-    if (wininet_log_budget(&logs)) {
-        log_append("WININET InternetConnect%s(server=\"%s\", port=%u) -> NULL (no connection, err=%u, nargs=8)\n",
-                   wide ? "W" : "A", host, port, WININET_ERROR_CANNOT_CONNECT);
+    uint16_t port = (uint16_t)(arg(c, 2) & 0xFFFFu);
+    char user[128], pass[128];
+    user[0] = '\0'; pass[0] = '\0';
+    if (arg(c, 3)) { if (wide) guest_wstr(arg(c, 3), user, sizeof(user)); else guest_cstr(arg(c, 3), user, sizeof(user)); }
+    if (arg(c, 4)) { if (wide) guest_wstr(arg(c, 4), pass, sizeof(pass)); else guest_cstr(arg(c, 4), pass, sizeof(pass)); }
+    uint32_t flags = arg(c, 6), context = arg(c, 7);
+    WinInetObj *session = wininet_find(hSession);
+    if (!session || session->kind != WININET_KIND_SESSION) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 8u, 0u);
     }
-    return win_ret(c, 8u, 0u);
+    WinInetObj *o = wininet_alloc(WININET_KIND_CONNECT, hSession);
+    if (!o) {
+        wininet_set_last_error(12001u);
+        return win_ret(c, 8u, 0u);
+    }
+    snprintf(o->host, sizeof(o->host), "%s", host);
+    o->port = port;
+    snprintf(o->user, sizeof(o->user), "%s", user);
+    snprintf(o->pass, sizeof(o->pass), "%s", pass);
+    o->flags = flags;
+    o->context = context;
+    wininet_set_last_error(0u);
+    log_append("WININET InternetConnect%s(server=\"%s\", port=%u) -> handle 0x%08X (nargs=8)\n",
+               wide ? "W" : "A", host, (unsigned)port, o->handle);
+    return win_ret(c, 8u, o->handle);
 }
 static int wininet_connect_a(CpuState *c) { return wininet_connect_common(c, 0); }
 static int wininet_connect_w(CpuState *c) { return wininet_connect_common(c, 1); }
 static int wininet_http_open_request_common(CpuState *c, int wide) {
-    char verb[32], object[256];
-    verb[0] = '\0';
-    object[0] = '\0';
+    uint32_t hConn = arg(c, 0);
+    char verb[16], object[1200];
+    verb[0] = '\0'; object[0] = '\0';
     if (arg(c, 1)) {
         if (wide) guest_wstr(arg(c, 1), verb, sizeof(verb));
         else guest_cstr(arg(c, 1), verb, sizeof(verb));
@@ -6135,97 +7256,665 @@ static int wininet_http_open_request_common(CpuState *c, int wide) {
         if (wide) guest_wstr(arg(c, 2), object, sizeof(object));
         else guest_cstr(arg(c, 2), object, sizeof(object));
     }
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    static uint32_t logs = 0;
-    if (wininet_log_budget(&logs)) {
-        log_append("WININET HttpOpenRequest%s(verb=\"%s\", object=\"%s\") -> NULL (no connection, err=%u, nargs=8)\n",
-                   wide ? "W" : "A", verb, object, WININET_ERROR_CANNOT_CONNECT);
+    uint32_t flags = arg(c, 6), context = arg(c, 7);
+    WinInetObj *conn = wininet_find(hConn);
+    if (!conn || conn->kind != WININET_KIND_CONNECT) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 8u, 0u);
     }
-    return win_ret(c, 8u, 0u);
+    if (!verb[0]) snprintf(verb, sizeof(verb), "GET");
+    if (!object[0]) snprintf(object, sizeof(object), "/");
+    if (object[0] != '/') {
+        size_t ol = strlen(object);
+        if (ol + 2u < sizeof(object)) {
+            memmove(object + 1, object, ol + 1u);
+            object[0] = '/';
+        }
+    }
+    int is_https = ((flags & WININET_FLAG_SECURE) != 0u) || conn->port == 443;
+    int port = conn->port ? conn->port : (is_https ? 443 : 80);
+    const char *scheme = is_https ? "https" : "http";
+    int defport = is_https ? 443 : 80;
+    char url[2048];
+    if (port != defport) {
+        snprintf(url, sizeof(url), "%s://%s:%d%s", scheme, conn->host, port, object);
+    } else {
+        snprintf(url, sizeof(url), "%s://%s%s", scheme, conn->host, object);
+    }
+    WinInetObj *o = wininet_alloc(WININET_KIND_REQUEST, hConn);
+    if (!o) {
+        wininet_set_last_error(12001u);
+        return win_ret(c, 8u, 0u);
+    }
+    snprintf(o->method, sizeof(o->method), "%s", verb);
+    snprintf(o->url, sizeof(o->url), "%s", url);
+    o->req_flags = flags;
+    o->context = context;
+    wininet_set_last_error(0u);
+    uint32_t cb = wininet_callback_for(o);
+    if (cb && o->context) {
+        wininet_queue_cb(cb, o->handle, o->context, WININET_STATUS_HANDLE_CREATED, o->handle, 0u);
+    }
+    log_append("WININET HttpOpenRequest%s(verb=\"%s\", object=\"%s\") -> handle 0x%08X (nargs=8)\n",
+               wide ? "W" : "A", verb, object, o->handle);
+    return win_ret(c, 8u, o->handle);
 }
 static int wininet_http_open_request_a(CpuState *c) { return wininet_http_open_request_common(c, 0); }
 static int wininet_http_open_request_w(CpuState *c) { return wininet_http_open_request_common(c, 1); }
-static int wininet_http_send_request_common(CpuState *c, int wide) {
-    (void)wide;
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    static uint32_t logs = 0;
-    if (wininet_log_budget(&logs)) {
-        log_append("WININET HttpSendRequest%s(handle=0x%08X) -> FALSE (no connection, err=%u, nargs=5)\n",
-                   wide ? "W" : "A", arg(c, 0), WININET_ERROR_CANNOT_CONNECT);
+static int wininet_http_add_request_headers_common(CpuState *c, int wide) {
+    uint32_t hReq = arg(c, 0), hdr_ptr = arg(c, 1), hdr_len = arg(c, 2);
+    WinInetObj *req = wininet_find(hReq);
+    if (!req || req->kind != WININET_KIND_REQUEST) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 4u, 0u);
     }
+    char hdr[4096];
+    hdr[0] = '\0';
+    if (hdr_ptr) {
+        if (wide) {
+            if (hdr_len == 0xFFFFFFFFu || hdr_len == 0u) guest_wstr(hdr_ptr, hdr, sizeof(hdr));
+            else {
+                size_t n = hdr_len < sizeof(hdr) - 1u ? hdr_len : sizeof(hdr) - 1u;
+                for (size_t i = 0u; i < n; i++) hdr[i] = (char)(gr16(hdr_ptr + (uint32_t)i * 2u) & 0xFFu);
+                hdr[n] = '\0';
+            }
+        } else {
+            if (hdr_len == 0xFFFFFFFFu || hdr_len == 0u) guest_cstr(hdr_ptr, hdr, sizeof(hdr));
+            else {
+                size_t n = hdr_len < sizeof(hdr) - 1u ? hdr_len : sizeof(hdr) - 1u;
+                for (size_t i = 0u; i < n; i++) hdr[i] = (char)gr8(hdr_ptr + (uint32_t)i);
+                hdr[n] = '\0';
+            }
+        }
+    }
+    if (hdr[0]) {
+        size_t old_len = req->extra_headers ? strlen(req->extra_headers) : 0u;
+        size_t add_len = strlen(hdr);
+        char *merged = (char *)malloc(old_len + add_len + 4u);
+        if (!merged) {
+            wininet_set_last_error(8u);
+            return win_ret(c, 4u, 0u);
+        }
+        if (old_len > 0u) {
+            memcpy(merged, req->extra_headers, old_len);
+            if (old_len < 2u || merged[old_len - 1u] != '\n') merged[old_len++] = '\r', merged[old_len++] = '\n';
+        }
+        memcpy(merged + old_len, hdr, add_len);
+        merged[old_len + add_len] = '\0';
+        free(req->extra_headers);
+        req->extra_headers = merged;
+    }
+    wininet_set_last_error(0u);
+    return win_ret(c, 4u, 1u);
+}
+static int wininet_http_add_request_headers_a(CpuState *c) { return wininet_http_add_request_headers_common(c, 0); }
+static int wininet_http_add_request_headers_w(CpuState *c) { return wininet_http_add_request_headers_common(c, 1); }
+static int wininet_http_send_request_common(CpuState *c, int wide) {
+    uint32_t hReq = arg(c, 0), hdr_ptr = arg(c, 1), hdr_len = arg(c, 2);
+    uint32_t opt_ptr = arg(c, 3), opt_len = arg(c, 4);
+    WinInetObj *req = wininet_find(hReq);
+    if (!req || req->kind != WININET_KIND_REQUEST) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 5u, 0u);
+    }
+    char hdr[8192];
+    hdr[0] = '\0';
+    if (hdr_ptr) {
+        if (wide) {
+            if (hdr_len == 0xFFFFFFFFu || hdr_len == 0u) guest_wstr(hdr_ptr, hdr, sizeof(hdr));
+            else {
+                size_t n = hdr_len < sizeof(hdr) - 1u ? hdr_len : sizeof(hdr) - 1u;
+                for (size_t i = 0u; i < n; i++) hdr[i] = (char)(gr16(hdr_ptr + (uint32_t)i * 2u) & 0xFFu);
+                hdr[n] = '\0';
+            }
+        } else {
+            if (hdr_len == 0xFFFFFFFFu) guest_cstr(hdr_ptr, hdr, sizeof(hdr));
+            else if (hdr_len > 0u) {
+                size_t n = hdr_len < sizeof(hdr) - 1u ? hdr_len : sizeof(hdr) - 1u;
+                for (size_t i = 0u; i < n; i++) hdr[i] = (char)gr8(hdr_ptr + (uint32_t)i);
+                hdr[n] = '\0';
+            }
+        }
+    }
+    uint8_t *body = NULL;
+    size_t body_len = 0u;
+    if (opt_ptr && opt_len > 0u) {
+        if (opt_len > 16u * 1024u * 1024u) opt_len = 16u * 1024u * 1024u;
+        body = (uint8_t *)malloc(opt_len);
+        if (body) {
+            ws2_guest_copy_in(opt_ptr, body, opt_len);
+            body_len = opt_len;
+        }
+    }
+    size_t e_len = req->extra_headers ? strlen(req->extra_headers) : 0u;
+    size_t h_len = strlen(hdr);
+    char *all_headers = NULL;
+    if (e_len + h_len > 0u) {
+        all_headers = (char *)malloc(e_len + h_len + 4u);
+        if (all_headers) {
+            size_t off = 0u;
+            if (e_len) { memcpy(all_headers, req->extra_headers, e_len); off = e_len; }
+            if (h_len) {
+                if (off > 0u && (off < 2u || all_headers[off - 1u] != '\n')) {
+                    all_headers[off++] = '\r';
+                    all_headers[off++] = '\n';
+                }
+                memcpy(all_headers + off, hdr, h_len);
+                off += h_len;
+            }
+            all_headers[off] = '\0';
+        }
+    }
+    if (req->job) {
+        tmnf_net_http_job_release(req->job);
+        req->job = NULL;
+    }
+    tmnf_net_http_result_free(&req->response);
+    req->have_response = 0;
+    req->read_pos = 0u;
+    TmnfHttpJob *job = tmnf_net_http_start(req->method, req->url, all_headers, body, body_len,
+                                           (req->req_flags & WININET_FLAG_NO_AUTO_REDIRECT) != 0u);
+    free(all_headers);
+    free(body);
+    if (!job) {
+        wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+        log_append("WININET HttpSendRequest%s(handle=0x%08X) -> FALSE (no job, err=%u, nargs=5)\n",
+                   wide ? "W" : "A", hReq, WININET_ERROR_CANNOT_CONNECT);
+        return win_ret(c, 5u, 0u);
+    }
+    req->job = job;
+    WinInetObj *session = wininet_session_for(req);
+    int is_async = ((req->req_flags & WININET_FLAG_ASYNC) != 0u) ||
+                   (session && (session->flags & WININET_FLAG_ASYNC) != 0u);
+    char safe[164];
+    wininet_log_url(req->url, safe, sizeof(safe));
+    if (is_async) {
+        wininet_set_last_error(WININET_ERROR_IO_PENDING);
+        log_append("WININET HttpSendRequest%s(handle=0x%08X, %s %s) -> FALSE (ERROR_IO_PENDING 997, nargs=5)\n",
+                   wide ? "W" : "A", hReq, req->method, safe);
+        return win_ret(c, 5u, 0u);
+    }
+    TmnfHttpResult res;
+    memset(&res, 0, sizeof(res));
+    int done = tmnf_net_http_job_wait(job, 20000);
+    int have = 0;
+    if (done && tmnf_net_http_job_take(job, &res)) have = 1;
+    tmnf_net_http_job_release(job);
+    req->job = NULL;
+    if (!have) {
+        wininet_set_last_error(WININET_ERROR_TIMEOUT);
+        log_append("WININET HttpSendRequest%s(handle=0x%08X, %s %s) -> FALSE (timeout, nargs=5)\n",
+                   wide ? "W" : "A", hReq, req->method, safe);
+        return win_ret(c, 5u, 0u);
+    }
+    wininet_apply_result(req, &res);
+    if (req->response.ok) {
+        wininet_set_last_error(0u);
+        log_append("WININET HttpSendRequest%s(handle=0x%08X, %s %s) -> TRUE (HTTP %d, %zu bytes, nargs=5)\n",
+                   wide ? "W" : "A", hReq, req->method, safe, req->response.status, req->response.body_len);
+        return win_ret(c, 5u, 1u);
+    }
+    uint32_t err = req->response.error ? (uint32_t)req->response.error : WININET_ERROR_CANNOT_CONNECT;
+    wininet_set_last_error(err);
+    log_append("WININET HttpSendRequest%s(handle=0x%08X, %s %s) -> FALSE (err=%u %s, nargs=5)\n",
+               wide ? "W" : "A", hReq, req->method, safe, err, req->response.error_msg);
     return win_ret(c, 5u, 0u);
 }
 static int wininet_http_send_request_a(CpuState *c) { return wininet_http_send_request_common(c, 0); }
 static int wininet_http_send_request_w(CpuState *c) { return wininet_http_send_request_common(c, 1); }
-static int wininet_http_query_info_common(CpuState *c, int wide) {
-    (void)wide;
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    static uint32_t logs = 0;
-    if (wininet_log_budget(&logs)) {
-        log_append("WININET HttpQueryInfo%s(handle=0x%08X, level=%u) -> FALSE (no connection, err=%u, nargs=5)\n",
-                   wide ? "W" : "A", arg(c, 0), arg(c, 1), WININET_ERROR_CANNOT_CONNECT);
+static int wininet_parse_url_simple(const char *url, int *is_https, char *host, size_t host_cap,
+                                    int *port, char *path, size_t path_cap) {
+    if (!url) return 0;
+    while (*url == ' ' || *url == '\t') url++;
+    int https = 0;
+    if (strncasecmp(url, "https://", 8u) == 0) { https = 1; url += 8; }
+    else if (strncasecmp(url, "http://", 7u) == 0) { url += 7; }
+    else if (strstr(url, "://")) return 0;
+    const char *host_end = url;
+    while (*host_end && *host_end != '/' && *host_end != '?' && *host_end != '#') host_end++;
+    const char *colon = NULL;
+    for (const char *q = url; q < host_end; q++) if (*q == ':') { colon = q; break; }
+    size_t hlen = (size_t)((colon ? colon : host_end) - url);
+    if (hlen == 0u || hlen >= host_cap) return 0;
+    memcpy(host, url, hlen);
+    host[hlen] = '\0';
+    int p = https ? 443 : 80;
+    if (colon) {
+        p = 0;
+        for (const char *q = colon + 1; q < host_end; q++) {
+            if (*q < '0' || *q > '9') return 0;
+            p = p * 10 + (*q - '0');
+            if (p > 65535) return 0;
+        }
+        if (p <= 0) return 0;
     }
-    return win_ret(c, 5u, 0u);
-}
-static int wininet_http_query_info_a(CpuState *c) { return wininet_http_query_info_common(c, 0); }
-static int wininet_http_query_info_w(CpuState *c) { return wininet_http_query_info_common(c, 1); }
-static int wininet_query_data_available(CpuState *c) {
-    uint32_t out = arg(c, 1);
-    if (out && gw_valid(out, 4u)) gw32(out, 0u);
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    static uint32_t logs = 0;
-    if (wininet_log_budget(&logs)) {
-        log_append("WININET InternetQueryDataAvailable(handle=0x%08X) -> FALSE (no connection, err=%u, nargs=4)\n",
-                   arg(c, 0), WININET_ERROR_CANNOT_CONNECT);
+    const char *pp = host_end;
+    if (*pp == '\0') snprintf(path, path_cap, "/");
+    else if (*pp == '#') snprintf(path, path_cap, "/");
+    else if (*pp == '?') snprintf(path, path_cap, "/%s", pp + 1);
+    else snprintf(path, path_cap, "%s", pp);
+    char *hash = strchr(path, '#');
+    if (hash) *hash = '\0';
+    if (path[0] != '/') {
+        size_t pl = strlen(path);
+        if (pl + 2u >= path_cap) return 0;
+        memmove(path + 1, path, pl + 1u);
+        path[0] = '/';
     }
-    return win_ret(c, 4u, 0u);
+    *is_https = https;
+    *port = p;
+    return 1;
 }
-static int wininet_read_file_ex_common(CpuState *c, int wide) {
-    (void)wide;
-    uint32_t buffers = arg(c, 1);
-    if (buffers && gw_valid(buffers, 40u)) gw32(buffers + 24u, 0u);
-    wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
-    return win_ret(c, 4u, 0u);
-}
-static int wininet_read_file_ex_a(CpuState *c) { return wininet_read_file_ex_common(c, 0); }
-static int wininet_read_file_ex_w(CpuState *c) { return wininet_read_file_ex_common(c, 1); }
-static int wininet_set_status_callback(CpuState *c) {
+static int wininet_open_url_common(CpuState *c, int wide) {
+    uint32_t hSession = arg(c, 0);
+    char url[2048];
+    url[0] = '\0';
+    if (arg(c, 1)) {
+        if (wide) guest_wstr(arg(c, 1), url, sizeof(url));
+        else guest_cstr(arg(c, 1), url, sizeof(url));
+    }
+    char hdr[4096];
+    hdr[0] = '\0';
+    uint32_t hdr_ptr = arg(c, 2), hdr_len = arg(c, 3);
+    if (hdr_ptr) {
+        if (wide) guest_wstr(hdr_ptr, hdr, sizeof(hdr));
+        else if (hdr_len == 0xFFFFFFFFu || hdr_len == 0u) guest_cstr(hdr_ptr, hdr, sizeof(hdr));
+        else {
+            size_t n = hdr_len < sizeof(hdr) - 1u ? hdr_len : sizeof(hdr) - 1u;
+            for (size_t i = 0u; i < n; i++) hdr[i] = (char)gr8(hdr_ptr + (uint32_t)i);
+            hdr[n] = '\0';
+        }
+    }
+    uint32_t flags = arg(c, 4), context = arg(c, 5);
+    WinInetObj *session = wininet_find(hSession);
+    if (!session || session->kind != WININET_KIND_SESSION) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 6u, 0u);
+    }
+    int https = 0, port = 0;
+    char host[256], path[1200];
+    if (!wininet_parse_url_simple(url, &https, host, sizeof(host), &port, path, sizeof(path))) {
+        wininet_set_last_error(WININET_ERROR_INVALID_URL);
+        log_append("WININET InternetOpenUrl%s(handle=0x%08X, url=\"%s\") -> NULL (invalid URL, nargs=6)\n",
+                   wide ? "W" : "A", hSession, url);
+        return win_ret(c, 6u, 0u);
+    }
+    char clean_url[2048];
+    int defport = https ? 443 : 80;
+    if (port != defport) snprintf(clean_url, sizeof(clean_url), "%s://%s:%d%s", https ? "https" : "http", host, port, path);
+    else snprintf(clean_url, sizeof(clean_url), "%s://%s%s", https ? "https" : "http", host, path);
+    WinInetObj *o = wininet_alloc(WININET_KIND_REQUEST, hSession);
+    if (!o) {
+        wininet_set_last_error(12001u);
+        return win_ret(c, 6u, 0u);
+    }
+    snprintf(o->method, sizeof(o->method), "GET");
+    snprintf(o->url, sizeof(o->url), "%s", clean_url);
+    o->req_flags = flags;
+    o->context = context;
+    if (flags & WININET_FLAG_SECURE) o->req_flags |= WININET_FLAG_SECURE;
+    uint32_t cb = wininet_callback_for(o);
+    if (cb && o->context) {
+        wininet_queue_cb(cb, o->handle, o->context, WININET_STATUS_HANDLE_CREATED, o->handle, 0u);
+    }
+    TmnfHttpJob *job = tmnf_net_http_start("GET", clean_url, hdr[0] ? hdr : NULL, NULL, 0u,
+                                           (flags & WININET_FLAG_NO_AUTO_REDIRECT) != 0u);
+    if (!job) {
+        wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
+        return win_ret(c, 6u, 0u);
+    }
+    o->job = job;
+    int is_async = ((flags & WININET_FLAG_ASYNC) != 0u) || ((session->flags & WININET_FLAG_ASYNC) != 0u);
+    if (is_async) {
+        wininet_set_last_error(0u);
+        log_append("WININET InternetOpenUrl%s(handle=0x%08X, url=\"%s\") -> handle 0x%08X (async, nargs=6)\n",
+                   wide ? "W" : "A", hSession, clean_url, o->handle);
+        return win_ret(c, 6u, o->handle);
+    }
+    TmnfHttpResult res;
+    memset(&res, 0, sizeof(res));
+    int done = tmnf_net_http_job_wait(job, 20000);
+    int have = done && tmnf_net_http_job_take(job, &res);
+    tmnf_net_http_job_release(job);
+    o->job = NULL;
+    if (!have || !res.ok) {
+        uint32_t err = have && res.error ? (uint32_t)res.error : WININET_ERROR_CANNOT_CONNECT;
+        tmnf_net_http_result_free(&res);
+        uint32_t handle = o->handle;
+        wininet_clear_obj(o);
+        wininet_set_last_error(err);
+        log_append("WININET InternetOpenUrl%s(handle=0x%08X, url=\"%s\") -> NULL (err=%u, nargs=6)\n",
+                   wide ? "W" : "A", hSession, clean_url, err);
+        (void)handle;
+        return win_ret(c, 6u, 0u);
+    }
+    wininet_apply_result(o, &res);
     wininet_set_last_error(0u);
-    return win_ret(c, 2u, 0u);
+    log_append("WININET InternetOpenUrl%s(handle=0x%08X, url=\"%s\") -> handle 0x%08X (HTTP %d, nargs=6)\n",
+               wide ? "W" : "A", hSession, clean_url, o->handle, o->response.status);
+    return win_ret(c, 6u, o->handle);
+}
+static int wininet_open_url_a(CpuState *c) { return wininet_open_url_common(c, 0); }
+static int wininet_open_url_w(CpuState *c) { return wininet_open_url_common(c, 1); }
+static int wininet_close_handle(CpuState *c) {
+    uint32_t h = arg(c, 0);
+    WinInetObj *o = wininet_find(h);
+    if (!o) {
+        wininet_set_last_error(0u);
+        return win_ret(c, 1u, 1u);
+    }
+    int was_request = (o->kind == WININET_KIND_REQUEST);
+    uint32_t cb = was_request ? wininet_callback_for(o) : 0u;
+    uint32_t ctx = o->context;
+    wininet_clear_obj(o);
+    if (was_request && cb && ctx) {
+        wininet_queue_cb(cb, h, ctx, WININET_STATUS_HANDLE_CLOSING, 0u, 0u);
+    }
+    wininet_set_last_error(0u);
+    return win_ret(c, 1u, 1u);
+}
+static int wininet_query_data_available(CpuState *c) {
+    uint32_t h = arg(c, 0), out = arg(c, 1);
+    WinInetObj *o = wininet_find(h);
+    if (!o || o->kind != WININET_KIND_REQUEST) {
+        if (out && gw_valid(out, 4u)) gw32(out, 0u);
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 4u, 0u);
+    }
+    uint32_t avail = 0u;
+    if (o->have_response && o->response.body_len > o->read_pos) {
+        size_t left = o->response.body_len - o->read_pos;
+        if (left > 0xFFFFFFFFu) left = 0xFFFFFFFFu;
+        avail = (uint32_t)left;
+    }
+    if (out && gw_valid(out, 4u)) gw32(out, avail);
+    wininet_set_last_error(0u);
+    return win_ret(c, 4u, 1u);
 }
 static int wininet_read_file(CpuState *c) {
     uint32_t h = arg(c, 0), buf = arg(c, 1), want = arg(c, 2), out_read = arg(c, 3);
     if (out_read && gw_valid(out_read, 4u)) gw32(out_read, 0u);
-    if (!h) {
+    WinInetObj *o = wininet_find(h);
+    if (!o || o->kind != WININET_KIND_REQUEST) {
         wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
-        log_append("WININET InternetReadFile(handle=0x%08X, buf=0x%08X, want=%u) -> FALSE (invalid handle, read=0)\n",
-                   h, buf, want);
+        log_append("WININET InternetReadFile(handle=0x%08X) -> FALSE (invalid handle)\n", h);
+        return win_ret(c, 4u, 0u);
+    }
+    uint32_t got = 0u;
+    if (o->have_response && o->read_pos < o->response.body_len && want > 0u) {
+        size_t avail = o->response.body_len - o->read_pos;
+        size_t n = want < avail ? (size_t)want : avail;
+        if (n > 0u && buf) guest_copy_out(buf, o->response.body + o->read_pos, (uint32_t)n);
+        o->read_pos += n;
+        got = (uint32_t)n;
+    }
+    if (out_read && gw_valid(out_read, 4u)) gw32(out_read, got);
+    wininet_set_last_error(0u);
+    return win_ret(c, 4u, 1u);
+}
+static int wininet_read_file_ex_common(CpuState *c, int wide) {
+    (void)wide;
+    uint32_t h = arg(c, 0), buffers = arg(c, 1);
+    WinInetObj *o = wininet_find(h);
+    if (buffers && gw_valid(buffers, 40u)) {
+        uint32_t dst = gr32(buffers + 20u);
+        uint32_t want = gr32(buffers + 24u);
+        uint32_t got = 0u;
+        if (o && o->kind == WININET_KIND_REQUEST && o->have_response &&
+            o->read_pos < o->response.body_len && want > 0u) {
+            size_t avail = o->response.body_len - o->read_pos;
+            size_t n = want < avail ? (size_t)want : avail;
+            if (n > 0u && dst) guest_copy_out(dst, o->response.body + o->read_pos, (uint32_t)n);
+            o->read_pos += n;
+            got = (uint32_t)n;
+        }
+        gw32(buffers + 12u, 0u);
+        gw32(buffers + 24u, got);
+    }
+    if (!o || o->kind != WININET_KIND_REQUEST) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
         return win_ret(c, 4u, 0u);
     }
     wininet_set_last_error(0u);
-    log_append("WININET InternetReadFile(handle=0x%08X, buf=0x%08X, want=%u) -> TRUE (EOF, read=0)\n",
-               h, buf, want);
     return win_ret(c, 4u, 1u);
 }
-static int wininet_query_option_a(CpuState *c) {
+static int wininet_read_file_ex_a(CpuState *c) { return wininet_read_file_ex_common(c, 0); }
+static int wininet_read_file_ex_w(CpuState *c) { return wininet_read_file_ex_common(c, 1); }
+static int wininet_http_query_info_common(CpuState *c, int wide) {
+    uint32_t hReq = arg(c, 0), info_level = arg(c, 1), buf_ptr = arg(c, 2);
+    uint32_t len_ptr = arg(c, 3), index_ptr = arg(c, 4);
+    (void)index_ptr;
+    WinInetObj *req = wininet_find(hReq);
+    if (!req || req->kind != WININET_KIND_REQUEST || !len_ptr || !gw_valid(len_ptr, 4u)) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 5u, 0u);
+    }
+    if (!req->have_response) {
+        wininet_set_last_error(WININET_ERROR_HTTP_HEADER_NOT_FOUND);
+        return win_ret(c, 5u, 0u);
+    }
+    TmnfHttpResult *res = &req->response;
+    uint32_t base = info_level & 0xFFFFu;
+    int want_number = (info_level & 0x20000000u) != 0u;
+    char *raw_headers = NULL;
+    char numbuf[32];
+    numbuf[0] = '\0';
+    const char *val = NULL;
+    if (base == 19u) {
+        snprintf(numbuf, sizeof(numbuf), "%d", res->status);
+        val = numbuf;
+    } else if (base == 20u) {
+        val = res->status_text;
+    } else if (base == 21u || base == 22u) {
+        size_t total = 64u;
+        for (int i = 0; i < res->header_count; i++) {
+            total += strlen(res->headers[i].name) + strlen(res->headers[i].value) + 4u;
+        }
+        raw_headers = (char *)malloc(total + 4u);
+        if (!raw_headers) {
+            wininet_set_last_error(8u);
+            return win_ret(c, 5u, 0u);
+        }
+        size_t used = 0u;
+        int n = snprintf(raw_headers, total + 4u, "HTTP/1.1 %d %s\r\n", res->status, res->status_text);
+        if (n > 0) used += (size_t)n;
+        for (int i = 0; i < res->header_count; i++) {
+            n = snprintf(raw_headers + used, total + 4u - used, "%s: %s\r\n",
+                         res->headers[i].name, res->headers[i].value);
+            if (n > 0) used += (size_t)n;
+            if (used + 4u >= total + 4u) break;
+        }
+        memcpy(raw_headers + used, "\r\n", 3u);
+        val = raw_headers;
+    } else if (base == 5u || base == 29u) {
+        if (base == 29u) val = tmnf_net_http_result_header(res, "content-encoding");
+        if (!val) val = tmnf_net_http_result_header(res, "content-length");
+        if (!val) {
+            snprintf(numbuf, sizeof(numbuf), "%zu", res->body_len);
+            val = numbuf;
+        }
+    } else if (base == 53u) {
+        val = tmnf_net_http_result_header(res, "content-range");
+        if (!val) {
+            free(raw_headers);
+            wininet_set_last_error(0u);
+            return win_ret(c, 5u, 0u);
+        }
+    } else {
+        static const struct { uint32_t id; const char *name; } map[] = {
+            { 1u, "content-type" }, { 2u, "content-transfer-encoding" }, { 3u, "content-id" },
+            { 4u, "content-description" }, { 6u, "content-language" }, { 7u, "allow" },
+            { 8u, "public" }, { 9u, "date" }, { 10u, "expires" }, { 11u, "last-modified" },
+            { 12u, "message-id" }, { 13u, "uri" }, { 14u, "derived-from" }, { 15u, "cost" },
+            { 16u, "link" }, { 17u, "pragma" }, { 18u, "version" }, { 23u, "connection" },
+            { 24u, "accept" }, { 25u, "accept-charset" }, { 26u, "accept-encoding" },
+            { 27u, "accept-language" }, { 28u, "authorization" }, { 30u, "forwarded" },
+            { 31u, "from" }, { 32u, "if-modified-since" }, { 33u, "location" },
+            { 34u, "orig-uri" }, { 35u, "referer" }, { 36u, "retry-after" }, { 37u, "server" },
+            { 38u, "title" }, { 39u, "user-agent" }, { 40u, "www-authenticate" },
+            { 41u, "proxy-authenticate" }, { 42u, "accept-ranges" }, { 43u, "set-cookie" },
+            { 44u, "cookie" }, { 45u, "request-method" }, { 46u, "refresh" },
+            { 47u, "content-disposition" }, { 48u, "age" }, { 49u, "cache-control" },
+            { 50u, "content-base" }, { 51u, "content-location" }, { 52u, "content-md5" },
+            { 54u, "etag" }, { 55u, "host" }, { 56u, "if-match" }, { 57u, "if-none-match" },
+            { 58u, "if-range" }, { 59u, "if-unmodified-since" }, { 60u, "max-forwards" },
+            { 61u, "proxy-authorization" }, { 62u, "range" }, { 63u, "transfer-encoding" },
+            { 64u, "upgrade" }, { 65u, "vary" }, { 66u, "via" }, { 67u, "warning" },
+            { 68u, "expect" }, { 69u, "proxy-connection" }, { 0u, NULL }
+        };
+        for (int i = 0; map[i].name; i++) {
+            if (map[i].id == base) {
+                val = tmnf_net_http_result_header(res, map[i].name);
+                break;
+            }
+        }
+    }
+    if (!val) {
+        free(raw_headers);
+        wininet_set_last_error(WININET_ERROR_HTTP_HEADER_NOT_FOUND);
+        return win_ret(c, 5u, 0u);
+    }
+    if (want_number) {
+        uint32_t cap = gr32(len_ptr);
+        if (!buf_ptr || !gw_valid(buf_ptr, 4u) || cap < 4u) {
+            gw32(len_ptr, 4u);
+            free(raw_headers);
+            wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+            return win_ret(c, 5u, 0u);
+        }
+        uint32_t num = (uint32_t)strtoul(val, NULL, 10);
+        gw32(buf_ptr, num);
+        gw32(len_ptr, 4u);
+        free(raw_headers);
+        wininet_set_last_error(0u);
+        return win_ret(c, 5u, 1u);
+    }
+    size_t vlen = strlen(val);
+    uint32_t cap = gr32(len_ptr);
+    if (wide) {
+        uint32_t wchars = (uint32_t)vlen;
+        if (!buf_ptr || cap < wchars + 1u) {
+            gw32(len_ptr, wchars + 1u);
+            free(raw_headers);
+            wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+            return win_ret(c, 5u, 0u);
+        }
+        for (uint32_t i = 0u; i < wchars; i++) gw16(buf_ptr + i * 2u, (uint16_t)(uint8_t)val[i]);
+        gw16(buf_ptr + wchars * 2u, 0u);
+        gw32(len_ptr, wchars);
+    } else {
+        uint32_t need = (uint32_t)vlen + 1u;
+        if (!buf_ptr || cap < need) {
+            gw32(len_ptr, need);
+            free(raw_headers);
+            wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+            return win_ret(c, 5u, 0u);
+        }
+        for (uint32_t i = 0u; i <= vlen; i++) gw8(buf_ptr + i, (uint8_t)val[i]);
+        gw32(len_ptr, (uint32_t)vlen);
+    }
+    free(raw_headers);
+    wininet_set_last_error(0u);
+    return win_ret(c, 5u, 1u);
+}
+static int wininet_http_query_info_a(CpuState *c) { return wininet_http_query_info_common(c, 0); }
+static int wininet_http_query_info_w(CpuState *c) { return wininet_http_query_info_common(c, 1); }
+static int wininet_set_status_callback(CpuState *c) {
+    uint32_t h = arg(c, 0), cb = arg(c, 1);
+    WinInetObj *o = wininet_find(h);
+    if (!o) return win_ret(c, 2u, 0xFFFFFFFFu);
+    uint32_t prev = o->callback;
+    o->callback = cb;
+    wininet_set_last_error(0u);
+    return win_ret(c, 2u, prev);
+}
+static int wininet_query_option_common(CpuState *c, int wide) {
     uint32_t h = arg(c, 0), opt = arg(c, 1), buf = arg(c, 2), len_ptr = arg(c, 3);
-    (void)buf;
-    if (!h || !len_ptr || !gw_valid(len_ptr, 4u)) {
+    WinInetObj *o = wininet_find(h);
+    if (!o || !len_ptr || !gw_valid(len_ptr, 4u)) {
         wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
         return win_ret(c, 4u, 0u);
     }
-    gw32(len_ptr, gr32(len_ptr));
+    uint32_t cap = gr32(len_ptr);
+    if (opt == 31u) { /* INTERNET_OPTION_SECURITY_FLAGS */
+        if (!buf || cap < 4u || !gw_valid(buf, 4u)) {
+            gw32(len_ptr, 4u);
+            wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+            return win_ret(c, 4u, 0u);
+        }
+        gw32(buf, o->sec_flags);
+        gw32(len_ptr, 4u);
+        wininet_set_last_error(0u);
+        return win_ret(c, 4u, 1u);
+    }
+    if (opt == 34u || opt == 41u) { /* URL / USER_AGENT */
+        const char *val = opt == 34u ? (o->have_response && o->response.final_url[0]
+                                            ? o->response.final_url : o->url) : "";
+        if (opt == 41u) {
+            WinInetObj *session = wininet_session_for(o);
+            if (session) val = session->agent;
+        }
+        size_t vlen = strlen(val);
+        if (wide) {
+            uint32_t wchars = (uint32_t)vlen;
+            if (!buf || cap < wchars + 1u) {
+                gw32(len_ptr, wchars + 1u);
+                wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+                return win_ret(c, 4u, 0u);
+            }
+            for (uint32_t i = 0u; i < wchars; i++) gw16(buf + i * 2u, (uint16_t)(uint8_t)val[i]);
+            gw16(buf + wchars * 2u, 0u);
+            gw32(len_ptr, wchars);
+        } else {
+            uint32_t need = (uint32_t)vlen + 1u;
+            if (!buf || cap < need) {
+                gw32(len_ptr, need);
+                wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+                return win_ret(c, 4u, 0u);
+            }
+            for (uint32_t i = 0u; i <= vlen; i++) gw8(buf + i, (uint8_t)val[i]);
+            gw32(len_ptr, (uint32_t)vlen);
+        }
+        wininet_set_last_error(0u);
+        return win_ret(c, 4u, 1u);
+    }
+    if (opt == 9u || opt == 21u || opt == 45u || opt == 40u || opt == 36u) {
+        uint32_t val = 0u;
+        if (opt == 9u) val = o->kind == WININET_KIND_SESSION ? 1u : (o->kind == WININET_KIND_CONNECT ? 4u : 13u);
+        else if (opt == 21u) val = o->parent;
+        else if (opt == 45u) val = o->context;
+        else if (opt == 40u) val = 0x00060000u; /* version 6.0 */
+        else if (opt == 36u) val = 128u;        /* SECURITY_KEY_BITNESS */
+        if (!buf || cap < 4u || !gw_valid(buf, 4u)) {
+            gw32(len_ptr, 4u);
+            wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+            return win_ret(c, 4u, 0u);
+        }
+        gw32(buf, val);
+        gw32(len_ptr, 4u);
+        wininet_set_last_error(0u);
+        return win_ret(c, 4u, 1u);
+    }
     wininet_set_last_error(0u);
-    log_append("WININET InternetQueryOptionA(handle=0x%08X, option=%u) -> TRUE (nargs=4)\n", h, opt);
     return win_ret(c, 4u, 1u);
 }
-static int wininet_set_option_a(CpuState *c) {
-    uint32_t h = arg(c, 0), opt = arg(c, 1);
-    (void)h;
+static int wininet_query_option_a(CpuState *c) { return wininet_query_option_common(c, 0); }
+static int wininet_query_option_w(CpuState *c) { return wininet_query_option_common(c, 1); }
+static int wininet_set_option_common(CpuState *c, int wide) {
+    (void)wide;
+    uint32_t h = arg(c, 0), opt = arg(c, 1), buf = arg(c, 2);
+    WinInetObj *o = wininet_find(h);
+    if (opt == 31u && o && buf && gw_valid(buf, 4u)) o->sec_flags = gr32(buf);
+    else if (opt == 1u && o && buf && gw_valid(buf, 4u)) o->callback = gr32(buf);
+    else if (opt == 30u && o && buf && gw_valid(buf, 4u)) {
+        if (gr32(buf)) o->flags |= WININET_FLAG_ASYNC;
+        else o->flags &= ~WININET_FLAG_ASYNC;
+    }
     wininet_set_last_error(0u);
-    log_append("WININET InternetSetOptionA(handle=0x%08X, option=%u) -> TRUE (nargs=4)\n", h, opt);
     return win_ret(c, 4u, 1u);
 }
+static int wininet_set_option_a(CpuState *c) { return wininet_set_option_common(c, 0); }
+static int wininet_set_option_w(CpuState *c) { return wininet_set_option_common(c, 1); }
 
 /* 0.16.36: OpenSSL's RAND_poll (called by the game when it creates a profile)
  * resolves NETAPI32.DLL!NetStatisticsGet and NetApiBufferFree. Real Win32:
@@ -6314,6 +8003,8 @@ static int win_get_cursor_info(CpuState *c) {
 #define WS_FN(ord, name, nargs, fn) \
     { "ws2_32.dll", "ord_" #ord, nargs, 0u, fn }, \
     { "ws2_32.dll", name, nargs, 0u, fn }
+#define WS_NAME_FN(name, nargs, fn) { "ws2_32.dll", name, nargs, 0u, fn }
+#define WS_NAME_SIMPLE(name, nargs, ret) { "ws2_32.dll", name, nargs, ret, NULL }
 /* d3dx9_30.dll (April 2006 SDK) exports are stdcall with undecorated names,
  * so the name cannot carry the arg count. This table holds the exact
  * stdcall arg count for the D3DX exports the game can import. */
@@ -6677,8 +8368,10 @@ static const Win32Def g_defs[] = {
     { "comdlg32.dll", "CommDlgExtendedError", 0, 0u, NULL },
 
     { "iphlpapi.dll", "GetAdaptersInfo", 2, 0u, win_get_adapters_info },
-    { "iphlpapi.dll", "GetNetworkParams", 2, 0u, NULL },
-    { "iphlpapi.dll", "GetIpAddrTable", 3, 0u, NULL },
+    { "iphlpapi.dll", "GetNetworkParams", 2, 0u, win_get_network_params },
+    { "iphlpapi.dll", "GetIpAddrTable", 3, 0u, win_get_ip_addr_table },
+    { "iphlpapi.dll", "GetNumberOfInterfaces", 1, 0u, win_get_number_of_interfaces },
+    { "iphlpapi.dll", "GetBestInterface", 2, 0u, win_get_best_interface },
 
     O_SIMPLE("alcOpenDevice", 1, 0x50001u),
     O_SIMPLE("alcCloseDevice", 1, 1u),
@@ -7061,6 +8754,20 @@ static const Win32Def g_defs[] = {
     WS_FN(113, "WSACancelBlockingCall", 0, win_wsa_cancel_blocking_call),
     WS_FN(114, "WSAIsBlocking", 0, win_wsa_is_blocking),
     WS_FN(151, "__WSAFDIsSet", 2, win_wsa_fd_is_set),
+    WS_NAME_FN("WSARecv", 7, win_wsa_recv_ex),
+    WS_NAME_FN("WSASend", 7, win_wsa_send_ex),
+    WS_NAME_FN("WSAIoctl", 9, win_wsa_ioctl),
+    WS_NAME_FN("WSAEventSelect", 3, win_wsa_event_select),
+    WS_NAME_FN("WSAEnumNetworkEvents", 3, win_wsa_enum_events),
+    WS_NAME_FN("WSACreateEvent", 0, win_wsa_create_event),
+    WS_NAME_FN("WSACloseEvent", 1, win_wsa_close_event),
+    WS_NAME_FN("WSAResetEvent", 1, win_wsa_reset_event),
+    WS_NAME_FN("WSASetEvent", 1, win_wsa_set_event),
+    WS_NAME_FN("WSAWaitForMultipleEvents", 5, win_wsa_wait_events),
+    WS_NAME_FN("WSASocketA", 6, win_wsa_socket_a),
+    WS_NAME_FN("WSASocketW", 6, win_wsa_socket_a),
+    WS_NAME_SIMPLE("WSAAccept", 5, WS2_INVALID_SOCKET),
+    WS_NAME_SIMPLE("WSAConnect", 7, WS2_SOCKET_ERROR),
     /* RPCRT4: GUID strings, RPC string free, UUID create (0.14.0). */
     R_FN("UuidToStringA", 2, win_rpc_uuid_to_string_a),
     R_FN("UuidToStringW", 2, win_rpc_uuid_to_string_w),
@@ -7092,11 +8799,15 @@ static const Win32Def g_defs[] = {
     WI_FN("InternetCloseHandle", 1, wininet_close_handle),
     WI_FN("InternetReadFile", 4, wininet_read_file),
     WI_FN("InternetQueryOptionA", 4, wininet_query_option_a),
-    WI_FN("InternetQueryOptionW", 4, wininet_query_option_a),
+    WI_FN("InternetQueryOptionW", 4, wininet_query_option_w),
     WI_FN("InternetSetOptionA", 4, wininet_set_option_a),
-    WI_FN("InternetSetOptionW", 4, wininet_set_option_a),
+    WI_FN("InternetSetOptionW", 4, wininet_set_option_w),
     WI_FN("InternetQueryDataAvailable", 4, wininet_query_data_available),
     WI_FN("InternetSetStatusCallback", 2, wininet_set_status_callback),
+    WI_FN("InternetSetStatusCallbackA", 2, wininet_set_status_callback),
+    WI_FN("InternetSetStatusCallbackW", 2, wininet_set_status_callback),
+    WI_FN("HttpAddRequestHeadersA", 4, wininet_http_add_request_headers_a),
+    WI_FN("HttpAddRequestHeadersW", 4, wininet_http_add_request_headers_w),
     WI_FN("InternetConnectA", 8, wininet_connect_a),
     WI_FN("InternetConnectW", 8, wininet_connect_w),
     WI_FN("HttpOpenRequestA", 8, wininet_http_open_request_a),
@@ -8224,9 +9935,14 @@ void tmnf_win32_reset(const char *game_root) {
     g_wsa_started = 0;
     g_wsa_last_error = 0u;
     g_wsa_ntoa_ptr = 0u;
-    memset(g_ws2_sockets, 0, sizeof(g_ws2_sockets));
+    ws2_shutdown_all();
     g_ws2_hostent_ptr = 0u;
     g_ws2_accept_log_ms = -1.0e9;
+    g_ws2_select_log_ms = -1.0e9;
+    g_ws2_io_tx_last = 0u;
+    g_ws2_io_rx_last = 0u;
+    g_ws2_io_log_ms = -1.0e9;
+    wininet_reset();
     g_gdi_bits_ptr = 0u;
     g_gdi_bits_size = 0u;
     g_missing_total = 0;
@@ -10199,6 +11915,16 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     uint32_t th_last_error = tmnf_win32_register_import("WS2_32.dll", "#111");
     uint32_t th_htons = tmnf_win32_register_import("WS2_32.dll", "#9");
     uint32_t th_htonl = tmnf_win32_register_import("WS2_32.dll", "#8");
+    uint32_t th_send = tmnf_win32_register_import("WS2_32.dll", "#19");
+    uint32_t th_recv = tmnf_win32_register_import("WS2_32.dll", "#16");
+    uint32_t th_sendto = tmnf_win32_register_import("WS2_32.dll", "#20");
+    uint32_t th_recvfrom = tmnf_win32_register_import("WS2_32.dll", "#17");
+    uint32_t th_select = tmnf_win32_register_import("WS2_32.dll", "#18");
+    uint32_t th_ioctl = tmnf_win32_register_import("WS2_32.dll", "#10");
+    uint32_t th_getsockname = tmnf_win32_register_import("WS2_32.dll", "#6");
+    uint32_t th_getpeername = tmnf_win32_register_import("WS2_32.dll", "#5");
+    uint32_t th_wsarecv = tmnf_win32_register_import("WS2_32.dll", "WSARecv");
+    uint32_t th_wsasend = tmnf_win32_register_import("WS2_32.dll", "WSASend");
     CpuState c;
     uint32_t args[8];
     uint32_t wsa = 0x00090000u;
@@ -10221,33 +11947,189 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     uint32_t cleanup_again = win_self_call(&c, th_cleanup, NULL, 0);
     args[0] = 0x0202u; args[1] = wsa;
     (void)win_self_call(&c, th_startup, args, 2);
-    args[0] = 2u; args[1] = 1u; args[2] = 0u;
-    uint32_t sock = win_self_call(&c, th_socket, args, 3);
-    uint32_t last_err = win_self_call(&c, th_last_error, NULL, 0);
+
+    /* Local TCP listener and non-blocking client over loopback. */
     uint32_t sa = 0x00090200u;
     gzero(sa, 16u);
     gw16(sa + 0u, 2u);
-    gw8(sa + 2u, 0x04u); gw8(sa + 3u, 0xD2u);
+    gw8(sa + 2u, 0u); gw8(sa + 3u, 0u);
     gw8(sa + 4u, 127u); gw8(sa + 7u, 1u);
-    args[0] = sock; args[1] = sa; args[2] = 16u;
+    args[0] = 2u; args[1] = 1u; args[2] = 0u;
+    uint32_t listen_sock = win_self_call(&c, th_socket, args, 3);
+    uint32_t last_err = win_self_call(&c, th_last_error, NULL, 0);
+    args[0] = listen_sock; args[1] = sa; args[2] = 16u;
     uint32_t bind_ret = win_self_call(&c, th_bind, args, 3);
-    args[0] = sock; args[1] = 4u;
+    args[0] = listen_sock; args[1] = 4u;
     uint32_t listen_ret = win_self_call(&c, th_listen, args, 2);
-    uint32_t accept_ret = 0u, accept_err = 0u;
-    for (int i = 0; i < 64; i++) {
-        args[0] = sock; args[1] = 0u; args[2] = 0u;
-        accept_ret = win_self_call(&c, th_accept, args, 3);
-        accept_err = win_self_call(&c, th_last_error, NULL, 0);
+    uint32_t peername_sa = 0x00090280u;
+    gzero(peername_sa, 16u);
+    args[0] = listen_sock; args[1] = peername_sa; args[2] = 0u;
+    uint32_t getsockname_ret = win_self_call(&c, th_getsockname, args, 3);
+    uint16_t listen_port = (uint16_t)(((uint32_t)gr8(peername_sa + 2u) << 8) | gr8(peername_sa + 3u));
+    uint32_t accept_bad = win_self_call(&c, th_accept, (uint32_t[]){ listen_sock, 0u, 0u }, 3);
+    uint32_t accept_err = win_self_call(&c, th_last_error, NULL, 0);
+    int accept_wouldblock_ok = (accept_bad == 0xFFFFFFFFu && accept_err == 10035u) ? 1 : 0;
+
+    uint32_t conn_sa = 0x00090300u;
+    gzero(conn_sa, 16u);
+    gw16(conn_sa + 0u, 2u);
+    gw8(conn_sa + 2u, (uint8_t)(listen_port >> 8));
+    gw8(conn_sa + 3u, (uint8_t)(listen_port & 0xFFu));
+    gw8(conn_sa + 4u, 127u); gw8(conn_sa + 7u, 1u);
+    args[0] = 2u; args[1] = 1u; args[2] = 0u;
+    uint32_t conn_sock = win_self_call(&c, th_socket, args, 3);
+    uint32_t fionbio = 0x00090380u;
+    gw32(fionbio, 1u);
+    args[0] = conn_sock; args[1] = 0x8004667Eu; args[2] = fionbio;
+    (void)win_self_call(&c, th_ioctl, args, 3);
+    args[0] = conn_sock; args[1] = conn_sa; args[2] = 16u;
+    uint32_t connect_ret = win_self_call(&c, th_connect, args, 3);
+    uint32_t connect_err = win_self_call(&c, th_last_error, NULL, 0);
+    int connect_started = (connect_ret == 0u ||
+                           (connect_ret == 0xFFFFFFFFu && connect_err == 10035u)) ? 1 : 0;
+    uint32_t fdset = 0x00090400u;
+    uint32_t readable_sa = 0x00090440u;
+    gzero(readable_sa, 16u);
+    int tcp_ready_ok = 0;
+    for (int i = 0; i < 400 && connect_started; i++) {
+        gw32(fdset, 1u);
+        gw32(fdset + 4u, conn_sock);
+        args[0] = 0u; args[1] = 0u; args[2] = fdset; args[3] = 0u; args[4] = 0u;
+        uint32_t sel = win_self_call(&c, th_select, args, 5);
+        if (sel >= 1u) { tcp_ready_ok = 1; break; }
+        usleep(5000);
     }
-    uint32_t phost = 0x00090300u;
+    args[0] = listen_sock; args[1] = 0u; args[2] = 0u;
+    uint32_t accepted_sock = 0xFFFFFFFFu;
+    for (int i = 0; i < 100; i++) {
+        args[0] = listen_sock; args[1] = readable_sa; args[2] = 0u;
+        accepted_sock = win_self_call(&c, th_accept, args, 3);
+        if (accepted_sock != 0xFFFFFFFFu) break;
+        usleep(5000);
+    }
+    uint32_t ping_buf = 0x00090500u;
+    uint32_t pong_buf = 0x00090520u;
+    uint32_t wsa_bufs = 0x00090540u;
+    uint32_t wsa_count = 0x00090580u;
+    uint32_t wsa_flags = 0x00090584u;
+    guest_write_cstr(ping_buf, "ping", 16u);
+    guest_write_cstr(pong_buf, "pong", 16u);
+    gw32(wsa_bufs + 0u, 4u);
+    gw32(wsa_bufs + 4u, ping_buf);
+    gw32(wsa_count, 0xDEADBEEFu);
+    args[0] = conn_sock; args[1] = wsa_bufs; args[2] = 1u; args[3] = wsa_count;
+    args[4] = 0u; args[5] = 0u; args[6] = 0u;
+    uint32_t wsasend_ret = win_self_call(&c, th_wsasend, args, 7);
+    int wsasend_ok = (wsasend_ret == 0u && gr32(wsa_count) == 4u) ? 1 : 0;
+
+    uint32_t recv_buf = 0x00090600u;
+    gzero(recv_buf, 64u);
+    gw32(wsa_bufs + 0u, 16u);
+    gw32(wsa_bufs + 4u, recv_buf);
+    gw32(wsa_count, 0xDEADBEEFu);
+    gw32(wsa_flags, 0u);
+    int wsarecv_ok = 0;
+    for (int i = 0; i < 200; i++) {
+        args[0] = accepted_sock; args[1] = wsa_bufs; args[2] = 1u; args[3] = wsa_count;
+        args[4] = wsa_flags; args[5] = 0u; args[6] = 0u;
+        uint32_t rr = win_self_call(&c, th_wsarecv, args, 7);
+        if (rr == 0u) {
+            if (gr32(wsa_count) == 4u && memcmp(temp + recv_buf, "ping", 4u) == 0) wsarecv_ok = 1;
+            break;
+        }
+        uint32_t e = win_self_call(&c, th_last_error, NULL, 0);
+        if (e != 10035u) break;
+        usleep(5000);
+    }
+    args[0] = accepted_sock; args[1] = pong_buf; args[2] = 4u; args[3] = 0u;
+    uint32_t send_ret = win_self_call(&c, th_send, args, 4);
+    uint32_t back_buf = 0x00090680u;
+    gzero(back_buf, 32u);
+    int recv_ok = 0;
+    for (int i = 0; i < 200; i++) {
+        args[0] = conn_sock; args[1] = back_buf; args[2] = 16u; args[3] = 0u;
+        uint32_t rr = win_self_call(&c, th_recv, args, 4);
+        if (rr == 4u && memcmp(temp + back_buf, "pong", 4u) == 0) { recv_ok = 1; break; }
+        if (rr == 0xFFFFFFFFu) {
+            uint32_t e = win_self_call(&c, th_last_error, NULL, 0);
+            if (e != 10035u) break;
+        }
+        usleep(5000);
+    }
+    uint32_t peer_sa = 0x00090700u;
+    gzero(peer_sa, 16u);
+    args[0] = conn_sock; args[1] = peer_sa; args[2] = 0u;
+    uint32_t getpeername_ret = win_self_call(&c, th_getpeername, args, 3);
+    int peer_ok = (getpeername_ret == 0u && gr16(peer_sa) == 2u &&
+                   gr8(peer_sa + 4u) == 127u && gr8(peer_sa + 7u) == 1u &&
+                   (uint16_t)((gr8(peer_sa + 2u) << 8) | gr8(peer_sa + 3u)) == listen_port) ? 1 : 0;
+    int tcp_ok = (listen_sock != 0u && listen_sock != 0xFFFFFFFFu && last_err == 0u &&
+                  bind_ret == 0u && listen_ret == 0u && getsockname_ret == 0u &&
+                  listen_port != 0u && connect_started && tcp_ready_ok &&
+                  accepted_sock != 0xFFFFFFFFu && wsasend_ok && wsarecv_ok &&
+                  send_ret == 4u && recv_ok && peer_ok) ? 1 : 0;
+    args[0] = accepted_sock; (void)win_self_call(&c, th_close, args, 1);
+    args[0] = conn_sock; (void)win_self_call(&c, th_close, args, 1);
+    args[0] = listen_sock; (void)win_self_call(&c, th_close, args, 1);
+
+    /* UDP sendto/recvfrom over loopback. */
+    uint32_t udp_sa = 0x00090800u;
+    gzero(udp_sa, 16u);
+    gw16(udp_sa + 0u, 2u);
+    gw8(udp_sa + 4u, 127u); gw8(udp_sa + 7u, 1u);
+    args[0] = 2u; args[1] = 2u; args[2] = 0u;
+    uint32_t udp_a = win_self_call(&c, th_socket, args, 3);
+    args[0] = udp_a; args[1] = udp_sa; args[2] = 16u;
+    uint32_t udp_bind = win_self_call(&c, th_bind, args, 3);
+    uint32_t udp_name = 0x00090840u;
+    gzero(udp_name, 16u);
+    args[0] = udp_a; args[1] = udp_name; args[2] = 0u;
+    uint32_t udp_name_ret = win_self_call(&c, th_getsockname, args, 3);
+    uint16_t udp_port = (uint16_t)(((uint32_t)gr8(udp_name + 2u) << 8) | gr8(udp_name + 3u));
+    gw8(udp_sa + 2u, (uint8_t)(udp_port >> 8));
+    gw8(udp_sa + 3u, (uint8_t)(udp_port & 0xFFu));
+    args[0] = 2u; args[1] = 2u; args[2] = 0u;
+    uint32_t udp_b = win_self_call(&c, th_socket, args, 3);
+    uint32_t udp_msg = 0x00090900u;
+    guest_write_cstr(udp_msg, "udp!", 8u);
+    args[0] = udp_b; args[1] = udp_msg; args[2] = 4u; args[3] = 0u;
+    args[4] = udp_sa; args[5] = 16u;
+    uint32_t udp_send_ret = win_self_call(&c, th_sendto, args, 6);
+    uint32_t udp_recv_buf = 0x00090940u;
+    uint32_t udp_from = 0x00090980u;
+    uint32_t udp_from_len = 0x000909C0u;
+    gzero(udp_recv_buf, 32u);
+    gzero(udp_from, 16u);
+    int udp_ok = 0;
+    for (int i = 0; i < 200; i++) {
+        args[0] = udp_a; args[1] = udp_recv_buf; args[2] = 16u; args[3] = 0u;
+        args[4] = udp_from; args[5] = udp_from_len;
+        uint32_t rr = win_self_call(&c, th_recvfrom, args, 6);
+        if (rr == 4u && memcmp(temp + udp_recv_buf, "udp!", 4u) == 0 &&
+            gr16(udp_from) == 2u) { udp_ok = 1; break; }
+        if (rr == 0xFFFFFFFFu) {
+            uint32_t e = win_self_call(&c, th_last_error, NULL, 0);
+            if (e != 10035u) break;
+        }
+        usleep(5000);
+    }
+    udp_ok = (udp_ok && udp_bind == 0u && udp_name_ret == 0u && udp_send_ret == 4u &&
+              udp_port != 0u && udp_a != 0u && udp_b != 0u && udp_a != 0xFFFFFFFFu &&
+              udp_b != 0xFFFFFFFFu) ? 1 : 0;
+    args[0] = udp_a; (void)win_self_call(&c, th_close, args, 1);
+    args[0] = udp_b; (void)win_self_call(&c, th_close, args, 1);
+
+    /* Host names: localhost and the local host name resolve, an invalid name
+     * fails with WSAHOST_NOT_FOUND. */
+    uint32_t phost = 0x00090A00u;
     memset(temp + phost, 0xAA, 64u);
     args[0] = phost; args[1] = 64u;
     uint32_t hostname_ret = win_self_call(&c, th_hostname, args, 2);
     int hostname_ok = (hostname_ret == 0u && temp[phost] == 't' && temp[phost + 1u] == 'm' &&
                        temp[phost + 2u] == 'n' && temp[phost + 3u] == 'f' &&
                        temp[phost + 4u] == 0u && temp[phost + 10u] == 0xAAu) ? 1 : 0;
-    uint32_t pname = 0x00090400u;
-    guest_write_cstr(pname, "tmnf", 64u);
+    uint32_t pname = 0x00090B00u;
+    guest_write_cstr(pname, "localhost", 64u);
     args[0] = pname;
     uint32_t host_ret = win_self_call(&c, th_gethost, args, 1);
     int hostent_ok = 0;
@@ -10259,29 +12141,21 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
         if (hname && gw_valid(hname, 1u)) guest_cstr(hname, hn, sizeof(hn));
         uint32_t addr = (alist && gw_valid(alist, 4u)) ? gr32(alist) : 0u;
         hostent_ok = (gr16(host_ret + 8u) == 2u && gr16(host_ret + 10u) == 4u &&
-                      strcmp(hn, "tmnf") == 0 && addr && gw_valid(addr, 4u) &&
+                      strcmp(hn, "localhost") == 0 && addr && gw_valid(addr, 4u) &&
                       gr8(addr) == 127u && gr8(addr + 1u) == 0u &&
                       gr8(addr + 2u) == 0u && gr8(addr + 3u) == 1u) ? 1 : 0;
     }
-    args[0] = sock;
-    uint32_t close_ret = win_self_call(&c, th_close, args, 1);
-    /* 0.16.29: a non-local name must not resolve and a TCP connect must fail
-     * with WSAENETUNREACH, so the game sees a consistent offline phone. */
-    uint32_t pname2 = 0x00090500u;
-    guest_write_cstr(pname2, "test.nadeo.com", 64u);
-    args[0] = pname2;
-    uint32_t off_host = win_self_call(&c, th_gethost, args, 1);
-    uint32_t off_host_err = win_self_call(&c, th_last_error, NULL, 0);
-    int offline_dns_ok = (off_host == 0u && off_host_err == 11001u) ? 1 : 0;
-    args[0] = 2u; args[1] = 1u; args[2] = 0u;
-    uint32_t tcp_sock = win_self_call(&c, th_socket, args, 3);
-    args[0] = tcp_sock; args[1] = sa; args[2] = 16u;
-    uint32_t connect_ret = win_self_call(&c, th_connect, args, 3);
-    uint32_t connect_err = win_self_call(&c, th_last_error, NULL, 0);
-    int offline_connect_ok = (tcp_sock != 0u && tcp_sock != 0xFFFFFFFFu &&
-                              connect_ret == 0xFFFFFFFFu && connect_err == 10051u) ? 1 : 0;
-    args[0] = tcp_sock;
-    (void)win_self_call(&c, th_close, args, 1);
+    uint32_t pname_local = 0x00090B40u;
+    guest_write_cstr(pname_local, "tmnf", 64u);
+    args[0] = pname_local;
+    uint32_t local_host_ret = win_self_call(&c, th_gethost, args, 1);
+    uint32_t pname_bad = 0x00090B80u;
+    guest_write_cstr(pname_bad, "no-such-host.invalid", 64u);
+    args[0] = pname_bad;
+    uint32_t bad_host = win_self_call(&c, th_gethost, args, 1);
+    uint32_t bad_host_err = win_self_call(&c, th_last_error, NULL, 0);
+    int dns_ok = (hostent_ok && local_host_ret != 0u && bad_host == 0u && bad_host_err == 11001u) ? 1 : 0;
+
     args[0] = 0x1234u;
     uint32_t htons_ret = win_self_call(&c, th_htons, args, 1);
     args[0] = 0x12345678u;
@@ -10292,27 +12166,21 @@ int tmnf_win32_ws2_self_test(char *log, size_t log_cap) {
     int pass = (startup_ret == 0u && wVersion == 0x0202u && wHigh == 0x0202u &&
                 strcmp(desc, "WinSock 2.0") == 0 && strcmp(status, "Running") == 0 &&
                 maxSockets == 16u && maxUdp == 1472u && vendor == 0u && cleared &&
-                cleanup_ret == 0u && esp_ok &&
-                cleanup_again == 0xFFFFFFFFu &&
-                sock != 0u && sock != 0xFFFFFFFFu && last_err == 0u &&
-                bind_ret == 0u && close_ret == 0u &&
-                listen_ret == 0u && accept_ret == 0xFFFFFFFFu && accept_err == 10035u &&
-                host_ret != 0u && hostent_ok && hostname_ok &&
-                offline_dns_ok && offline_connect_ok &&
-                htons_ret == 0x3412u &&
-                htonl_ret == 0x78563412u) ? 1 : 0;
+                cleanup_ret == 0u && esp_ok && cleanup_again == 0xFFFFFFFFu &&
+                accept_wouldblock_ok && tcp_ok && udp_ok && dns_ok &&
+                htons_ret == 0x3412u && htonl_ret == 0x78563412u) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "WS2 self-test %s: WSAStartup=%u v=%04X/%04X desc=\"%s\" status=\"%s\" "
                  "maxSockets=%u maxUdp=%u vendor=%u cleared=%d WSACleanup=%u again=0x%08X "
-                 "esp_ok=%d socket=0x%08X lastError=%u bind=%u close=%u gethostbyname=0x%08X "
-                 "hostent_ok=%d hostname_ok=%d htons=0x%04X htonl=0x%08X listen=%u accept=0x%08X accept_err=%u "
-                 "offline_dns_ok=%d offline_connect_ok=%d offline_connect_err=%u",
+                 "esp_ok=%d listen=%u accept_wouldblock_ok=%d accept_err=%u tcp_ok=%d udp_ok=%d "
+                 "dns_ok=%d hostent_ok=%d hostname_ok=%d htons=0x%04X htonl=0x%08X "
+                 "connect_started=%d connect_err=%u",
                  pass ? "PASS" : "FAIL", startup_ret, wVersion, wHigh, desc, status,
                  maxSockets, maxUdp, vendor, cleared, cleanup_ret, cleanup_again,
-                 esp_ok, sock, last_err, bind_ret, close_ret, host_ret, hostent_ok,
-                 hostname_ok, htons_ret, htonl_ret, listen_ret, accept_ret, accept_err,
-                 offline_dns_ok, offline_connect_ok, connect_err);
+                 esp_ok, listen_ret, accept_wouldblock_ok, accept_err, tcp_ok, udp_ok,
+                 dns_ok, hostent_ok, hostname_ok, htons_ret, htonl_ret,
+                 connect_started, connect_err);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -12903,8 +14771,92 @@ int tmnf_win32_d3dx_semantics_self_test(char *log, size_t log_cap) {
 }
 
 
-/* 0.16.6: WININET imports use exact stdcall arg counts. InternetCheckConnectionA
- * takes 3 args and returns FALSE offline with the stack intact. */
+/* Local HTTP server used by the WININET self-test (loopback only). */
+static volatile int g_wi_test_srv_stop = 0;
+static int g_wi_test_srv_fd = -1;
+static void wi_test_srv_send(int fd, const char *s) {
+    size_t len = strlen(s);
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = send(fd, s + off, len - off, 0);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+}
+static void *wi_test_server_main(void *arg) {
+    (void)arg;
+    while (!g_wi_test_srv_stop) {
+        struct pollfd pfd;
+        pfd.fd = g_wi_test_srv_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 100);
+        if (pr <= 0) continue;
+        int cfd = accept(g_wi_test_srv_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        struct timeval tv;
+        tv.tv_sec = 2;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char buf[4096];
+        size_t len = 0u;
+        while (len + 1u < sizeof(buf)) {
+            ssize_t n = recv(cfd, buf + len, sizeof(buf) - 1u - len, 0);
+            if (n <= 0) break;
+            len += (size_t)n;
+            buf[len] = '\0';
+            if (strstr(buf, "\r\n\r\n")) break;
+        }
+        char *hdr_end = strstr(buf, "\r\n\r\n");
+        size_t hlen = hdr_end ? (size_t)(hdr_end - buf) + 4u : len;
+        size_t want = 0u;
+        char *clp = strcasestr(buf, "Content-Length:");
+        if (clp && clp < buf + hlen) {
+            clp += 15;
+            while (*clp == ' ' || *clp == '\t') clp++;
+            want = (size_t)atoi(clp);
+        }
+        while (len < hlen + want && len + 1u < sizeof(buf)) {
+            ssize_t n = recv(cfd, buf + len, sizeof(buf) - 1u - len, 0);
+            if (n <= 0) break;
+            len += (size_t)n;
+            buf[len] = '\0';
+        }
+        const char *body = (hdr_end && len >= hlen) ? buf + hlen : "";
+        if (strncmp(buf, "POST /echo", 10u) == 0) {
+            if (strcmp(body, "alpha=1") == 0) {
+                wi_test_srv_send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Reply: echo\r\nContent-Length: 7\r\nConnection: close\r\n\r\npost-ok");
+            } else {
+                wi_test_srv_send(cfd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbadbody");
+            }
+        } else if (strncmp(buf, "GET /hello", 10u) == 0) {
+            wi_test_srv_send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Reply: yes\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhello native");
+        } else {
+            wi_test_srv_send(cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+static uint32_t wi_test_call(uint32_t thunk, const uint32_t *args, int nargs, CpuState *c) {
+    uint32_t esp = 0x00100000u;
+    gw32(esp, 0x00001000u);
+    for (int i = 0; i < nargs; i++) gw32(esp + 4u + (uint32_t)i * 4u, args ? args[i] : 0u);
+    gw32(esp + 4u + (uint32_t)nargs * 4u, 0xCAFEBABEu);
+    memset(c, 0, sizeof(*c));
+    c->gpr[REG_ESP] = esp;
+    (void)tmnf_win32_thunk(NULL, c, (thunk - THUNK_BASE_ADDR) / THUNK_STRIDE);
+    return c->gpr[REG_EAX];
+}
+static int wi_test_stack_ok(const CpuState *c, int nargs) {
+    return (c->gpr[REG_ESP] == 0x00100000u + 4u + (uint32_t)(nargs + 1) * 4u &&
+            gr32(0x00100000u + 4u + (uint32_t)nargs * 4u) == 0xCAFEBABEu) ? 1 : 0;
+}
+
+/* 0.16.64: WININET imports use exact stdcall arg counts and run real HTTP
+ * against a loopback test server: async callback flow (HANDLE_CREATED and
+ * REQUEST_COMPLETE), headers/body queries, chunked-like reads and a
+ * synchronous POST. */
 int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     if (log && log_cap > 0u) log[0] = '\0';
     uint8_t *saved_base = NULL;
@@ -12914,186 +14866,287 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
         if (log && log_cap > 0u) snprintf(log, log_cap, "WININET self-test FAIL: no temp guest memory");
         return 0;
     }
-    static char wlog[16384];
+    static char wlog[32768];
     wlog[0] = '\0';
     tmnf_win32_set_log(wlog, sizeof(wlog));
+
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    int server_ok = 0;
+    int port = 0;
+    pthread_t srv_thread;
+    if (listen_fd >= 0) {
+        int one = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(listen_fd, (struct sockaddr *)&sin, sizeof(sin)) == 0 && listen(listen_fd, 8) == 0) {
+            socklen_t slen = sizeof(sin);
+            if (getsockname(listen_fd, (struct sockaddr *)&sin, &slen) == 0) port = ntohs(sin.sin_port);
+            g_wi_test_srv_fd = listen_fd;
+            g_wi_test_srv_stop = 0;
+            if (port > 0 && pthread_create(&srv_thread, NULL, wi_test_server_main, NULL) == 0) server_ok = 1;
+        }
+        if (!server_ok) close(listen_fd);
+    }
+
     uint32_t th_check = tmnf_win32_register_import("WININET.dll", "InternetCheckConnectionA");
     uint32_t th_state = tmnf_win32_register_import("WININET.dll", "InternetGetConnectedState");
     uint32_t th_open = tmnf_win32_register_import("WININET.dll", "InternetOpenA");
-    uint32_t th_open_url = tmnf_win32_register_import("WININET.dll", "InternetOpenUrlA");
     uint32_t th_close = tmnf_win32_register_import("WININET.dll", "InternetCloseHandle");
     uint32_t th_read = tmnf_win32_register_import("WININET.dll", "InternetReadFile");
     uint32_t th_attempt = tmnf_win32_register_import("WININET.dll", "InternetAttemptConnect");
     uint32_t th_connect = tmnf_win32_register_import("WININET.dll", "InternetConnectA");
     uint32_t th_http_open = tmnf_win32_register_import("WININET.dll", "HttpOpenRequestA");
     uint32_t th_http_send = tmnf_win32_register_import("WININET.dll", "HttpSendRequestA");
+    uint32_t th_query_info = tmnf_win32_register_import("WININET.dll", "HttpQueryInfoA");
     uint32_t th_query = tmnf_win32_register_import("WININET.dll", "InternetQueryDataAvailable");
-    const uint32_t url_ptr = 0x00350000u, flags_ptr = 0x00350100u, read_ptr = 0x00350104u;
-    const uint32_t buf_ptr = 0x00350200u;
-    t_d3dx_puts(url_ptr, "http://www.trackmania.com/");
-    gw32(flags_ptr, 0xDEADBEEFu);
-    gw32(read_ptr, 0xDEADBEEFu);
-    const uint32_t base_esp = 0x00100000u;
+    uint32_t th_set_cb = tmnf_win32_register_import("WININET.dll", "InternetSetStatusCallback");
+    const uint32_t host_ptr = 0x00350000u, agent_ptr = 0x00350100u;
+    const uint32_t url_ptr = 0x00350200u, flags_ptr = 0x00350300u;
+    const uint32_t read_ptr = 0x00350304u, buf_ptr = 0x00350400u;
+    const uint32_t hdr_ptr = 0x00351000u, body_ptr = 0x00351100u;
+    const uint32_t num_ptr = 0x00351200u;
+    guest_write_cstr(host_ptr, "127.0.0.1", 64u);
+    guest_write_cstr(agent_ptr, "tmnf-test", 64u);
+    char url_hello[128], url_echo[128];
+    snprintf(url_hello, sizeof(url_hello), "http://127.0.0.1:%d/hello", port);
+    snprintf(url_echo, sizeof(url_echo), "http://127.0.0.1:%d/echo", port);
+    guest_write_cstr(url_ptr, url_hello, 128u);
+    guest_write_cstr(hdr_ptr, "Accept: */*", 128u);
+    guest_write_cstr(body_ptr, "alpha=1", 64u);
+    const uint32_t fake_cb = 0x00359000u;
     CpuState c;
-    uint32_t a[8];
+    uint32_t args[8];
+    uint32_t stack_all_ok = 1;
+    int check_ok = 0, state_ok = 0, attempt_ok = 0, open_ok = 0;
+    int handle_created_ok = 0, send_async_ok = 0, complete_ok = 0, query_ok = 0;
+    int read_ok = 0, close_ok = 0, sync_ok = 0, post_ok = 0;
 
-    /* InternetCheckConnectionA(url, flags, reserved) -> FALSE, pops 3. */
-    memset(a, 0, sizeof(a));
-    a[0] = url_ptr;
-    gw32(base_esp + 0u, 0x00001000u);
-    for (int i = 0; i < 3; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
-    gw32(base_esp + 4u + 3u * 4u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_check - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    uint32_t esp = c.gpr[REG_ESP], eax = c.gpr[REG_EAX], eip = c.eip;
-    uint32_t canary = gr32(base_esp + 16u);
-    int check_ok = (eax == 0u && eip == 0x00001000u && esp == base_esp + 16u &&
-                    canary == 0xCAFEBABEu && gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
-    int state_ok = 0, open_ok = 0, read_ok = 0, close_ok = 0, openurl_ok = 0;
-
-    /* InternetGetConnectedState(flags, 0) -> FALSE, writes flags 0, pops 2. */
-    memset(&c, 0, sizeof(c));
+    memset(args, 0, sizeof(args));
+    args[0] = url_ptr;
+    uint32_t r = wi_test_call(th_check, args, 3, &c);
+    check_ok = (r == 1u && wi_test_stack_ok(&c, 3) &&
+                gr32(TEB_DEFAULT_ADDR + 0x34u) == 0u) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 3);
     gw32(flags_ptr, 0xDEADBEEFu);
-    gw32(base_esp + 0u, 0x00001000u);
-    gw32(base_esp + 4u, flags_ptr);
-    gw32(base_esp + 8u, 0u);
-    gw32(base_esp + 12u, 0xCAFEBABEu);
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_state - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    state_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 12u &&
-                gr32(flags_ptr) == 0u && gr32(base_esp + 12u) == 0xCAFEBABEu) ? 1 : 0;
+    args[0] = flags_ptr; args[1] = 0u;
+    r = wi_test_call(th_state, args, 2, &c);
+    state_ok = (r == 1u && wi_test_stack_ok(&c, 2) && gr32(flags_ptr) != 0u) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 2);
+    args[0] = 0u;
+    r = wi_test_call(th_attempt, args, 1, &c);
+    attempt_ok = (r == 0u && wi_test_stack_ok(&c, 1) &&
+                  gr32(TEB_DEFAULT_ADDR + 0x34u) == 0u) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 1);
 
-    /* InternetOpenA(agent, access, proxy, bypass, flags) -> handle, pops 5. */
-    memset(a, 0, sizeof(a));
-    a[0] = url_ptr;
-    gw32(base_esp + 0u, 0x00001000u);
-    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
-    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_open - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    uint32_t handle = c.gpr[REG_EAX];
-    open_ok = (handle != 0u && c.gpr[REG_ESP] == base_esp + 24u &&
-               gr32(base_esp + 24u) == 0xCAFEBABEu) ? 1 : 0;
+    memset(args, 0, sizeof(args));
+    args[0] = agent_ptr; args[1] = 0u; args[4] = 0x10000000u; /* INTERNET_FLAG_ASYNC */
+    uint32_t session = wi_test_call(th_open, args, 5, &c);
+    open_ok = (session != 0u && wi_test_stack_ok(&c, 5)) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 5);
+    args[0] = session; args[1] = fake_cb;
+    r = wi_test_call(th_set_cb, args, 2, &c);
+    int setcb_ok = (r == 0u && wi_test_stack_ok(&c, 2)) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 2);
 
-    /* InternetOpenUrlA(handle, url, headers, len, flags, ctx) -> NULL, pops 6. */
-    memset(a, 0, sizeof(a));
-    a[0] = handle; a[1] = url_ptr;
-    gw32(base_esp + 0u, 0x00001000u);
-    for (int i = 0; i < 6; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
-    gw32(base_esp + 4u + 6u * 4u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_open_url - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    openurl_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 28u &&
-                  gr32(base_esp + 28u) == 0xCAFEBABEu) ? 1 : 0;
+    memset(args, 0, sizeof(args));
+    args[0] = session; args[1] = host_ptr; args[2] = (uint32_t)port; args[5] = 3u;
+    uint32_t conn = wi_test_call(th_connect, args, 8, &c);
+    int connect_ok = (conn != 0u && wi_test_stack_ok(&c, 8)) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 8);
 
-    /* InternetReadFile(handle, buf, want, &read) -> TRUE EOF, writes read=0, pops 4. */
+    memset(args, 0, sizeof(args));
+    args[0] = conn; args[1] = url_ptr; /* "GET" placeholder overwritten below */
+    guest_write_cstr(0x00352000u, "GET", 16u);
+    guest_write_cstr(0x00352040u, "/hello", 64u);
+    args[1] = 0x00352000u; args[2] = 0x00352040u; args[7] = 0x1234u;
+    uint32_t req = wi_test_call(th_http_open, args, 8, &c);
+    int http_open_ok = (req != 0u && wi_test_stack_ok(&c, 8)) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 8);
+
+    g_wininet_test_capture = 1;
+    g_wininet_captured_count = 0;
+    wininet_pump();
+    if (g_wininet_captured_count >= 1 && g_wininet_captured[0].status == WININET_STATUS_HANDLE_CREATED &&
+        g_wininet_captured[0].inet == req && g_wininet_captured[0].context == 0x1234u &&
+        g_wininet_captured[0].result == req && g_wininet_captured[0].callback == fake_cb) {
+        handle_created_ok = 1;
+    }
+
+    memset(args, 0, sizeof(args));
+    args[0] = req;
+    r = wi_test_call(th_http_send, args, 5, &c);
+    send_async_ok = (r == 0u && wi_test_stack_ok(&c, 5) &&
+                     gr32(TEB_DEFAULT_ADDR + 0x34u) == 997u) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 5);
+    for (int i = 0; i < 500; i++) {
+        wininet_pump();
+        if (g_wininet_captured_count >= 2 &&
+            g_wininet_captured[1].status == WININET_STATUS_REQUEST_COMPLETE) break;
+        usleep(10000);
+    }
+    if (g_wininet_captured_count >= 2 &&
+        g_wininet_captured[1].status == WININET_STATUS_REQUEST_COMPLETE &&
+        g_wininet_captured[1].inet == req && g_wininet_captured[1].context == 0x1234u &&
+        g_wininet_captured[1].result == 1u && g_wininet_captured[1].error == 0u &&
+        g_wininet_async_res_ptr && gr32(g_wininet_async_res_ptr) == 1u &&
+        gr32(g_wininet_async_res_ptr + 4u) == 0u) {
+        complete_ok = 1;
+    }
+
+    gw32(num_ptr, 4u);
+    args[0] = req; args[1] = 19u | 0x20000000u; args[2] = flags_ptr; args[3] = num_ptr; args[4] = 0u;
+    r = wi_test_call(th_query_info, args, 5, &c);
+    int status_ok = (r == 1u && wi_test_stack_ok(&c, 5) && gr32(flags_ptr) == 200u) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 5);
+    gw32(num_ptr, 64u);
+    args[0] = req; args[1] = 1u; args[2] = buf_ptr; args[3] = num_ptr; args[4] = 0u;
+    r = wi_test_call(th_query_info, args, 5, &c);
+    char ctype[64];
+    ctype[0] = '\0';
+    guest_cstr(buf_ptr, ctype, sizeof(ctype));
+    int ctype_ok = (r == 1u && wi_test_stack_ok(&c, 5) && strcmp(ctype, "text/plain") == 0) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 5);
+    gw32(num_ptr, 256u);
+    args[0] = req; args[1] = 22u; args[2] = buf_ptr; args[3] = num_ptr; args[4] = 0u;
+    r = wi_test_call(th_query_info, args, 5, &c);
+    char rawhdr[260];
+    rawhdr[0] = '\0';
+    guest_cstr(buf_ptr, rawhdr, sizeof(rawhdr));
+    int raw_ok = (r == 1u && wi_test_stack_ok(&c, 5) &&
+                  strcasestr(rawhdr, "x-reply: yes") != NULL) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 5);
+    args[0] = req; args[1] = flags_ptr; args[2] = 0u; args[3] = 0u;
+    r = wi_test_call(th_query, args, 4, &c);
+    int avail_ok = (r == 1u && wi_test_stack_ok(&c, 4) && gr32(flags_ptr) == 12u) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 4);
+    query_ok = status_ok && ctype_ok && raw_ok && avail_ok;
+
+    gzero(buf_ptr, 64u);
     gw32(read_ptr, 0xDEADBEEFu);
-    gw32(base_esp + 0u, 0x00001000u);
-    gw32(base_esp + 4u, handle);
-    gw32(base_esp + 8u, buf_ptr);
-    gw32(base_esp + 12u, 16u);
-    gw32(base_esp + 16u, read_ptr);
-    gw32(base_esp + 20u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_read - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    read_ok = (c.gpr[REG_EAX] == 1u && c.gpr[REG_ESP] == base_esp + 20u &&
-               gr32(read_ptr) == 0u && gr32(base_esp + 20u) == 0xCAFEBABEu) ? 1 : 0;
+    args[0] = req; args[1] = buf_ptr; args[2] = 5u; args[3] = read_ptr;
+    r = wi_test_call(th_read, args, 4, &c);
+    int read1 = (r == 1u && wi_test_stack_ok(&c, 4) && gr32(read_ptr) == 5u &&
+                 memcmp(temp + buf_ptr, "hello", 5u) == 0) ? 1 : 0;
+    gzero(buf_ptr, 64u);
+    gw32(read_ptr, 0xDEADBEEFu);
+    args[0] = req; args[1] = buf_ptr; args[2] = 16u; args[3] = read_ptr;
+    r = wi_test_call(th_read, args, 4, &c);
+    int read2 = (r == 1u && wi_test_stack_ok(&c, 4) && gr32(read_ptr) == 7u &&
+                 memcmp(temp + buf_ptr, " native", 7u) == 0) ? 1 : 0;
+    gw32(read_ptr, 0xDEADBEEFu);
+    args[0] = req; args[1] = buf_ptr; args[2] = 16u; args[3] = read_ptr;
+    r = wi_test_call(th_read, args, 4, &c);
+    int read3 = (r == 1u && wi_test_stack_ok(&c, 4) && gr32(read_ptr) == 0u) ? 1 : 0;
+    read_ok = read1 && read2 && read3;
+    stack_all_ok &= wi_test_stack_ok(&c, 4);
 
-    /* InternetCloseHandle(handle) -> TRUE, pops 1. */
-    gw32(base_esp + 0u, 0x00001000u);
-    gw32(base_esp + 4u, handle);
-    gw32(base_esp + 8u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_close - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    close_ok = (c.gpr[REG_EAX] == 1u && c.gpr[REG_ESP] == base_esp + 8u &&
-                gr32(base_esp + 8u) == 0xCAFEBABEu) ? 1 : 0;
+    args[0] = req;
+    r = wi_test_call(th_close, args, 1, &c);
+    close_ok = (r == 1u && wi_test_stack_ok(&c, 1)) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 1);
+    wininet_pump();
+    int closing_ok = 0;
+    for (int i = 0; i < g_wininet_captured_count; i++) {
+        if (g_wininet_captured[i].status == WININET_STATUS_HANDLE_CLOSING &&
+            g_wininet_captured[i].inet == req && g_wininet_captured[i].context == 0x1234u) {
+            closing_ok = 1;
+        }
+    }
+    g_wininet_test_capture = 0;
+    args[0] = conn;
+    (void)wi_test_call(th_close, args, 1, &c);
+    args[0] = session;
+    (void)wi_test_call(th_close, args, 1, &c);
 
-    /* 0.16.29: InternetAttemptConnect returns the Win32 error code 12029 (not
-     * 1) and every offline WinINet handle call is NULL/FALSE with 12029. */
-    int attempt_ok = 0, connect_ok = 0, httpopen_ok = 0, send_ok = 0, query_ok = 0;
-    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
-    gw32(base_esp + 0u, 0x00001000u);
-    gw32(base_esp + 4u, 0u);
-    gw32(base_esp + 8u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_attempt - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    attempt_ok = (c.gpr[REG_EAX] == 12029u && c.gpr[REG_ESP] == base_esp + 8u &&
-                  gr32(base_esp + 8u) == 0xCAFEBABEu &&
-                  gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+    /* Synchronous session: HttpSendRequestA blocks for the response and a
+     * POST body reaches the server. */
+    memset(args, 0, sizeof(args));
+    args[0] = agent_ptr;
+    uint32_t sync_session = wi_test_call(th_open, args, 5, &c);
+    int sync_open = (sync_session != 0u && wi_test_stack_ok(&c, 5)) ? 1 : 0;
+    memset(args, 0, sizeof(args));
+    args[0] = sync_session; args[1] = host_ptr; args[2] = (uint32_t)port; args[5] = 3u;
+    uint32_t sync_conn = wi_test_call(th_connect, args, 8, &c);
+    int sync_connect = (sync_conn != 0u && wi_test_stack_ok(&c, 8)) ? 1 : 0;
+    memset(args, 0, sizeof(args));
+    args[0] = sync_conn; args[1] = 0x00352000u; args[2] = 0x00352040u;
+    uint32_t sync_req = wi_test_call(th_http_open, args, 8, &c);
+    int sync_http = (sync_req != 0u && wi_test_stack_ok(&c, 8)) ? 1 : 0;
+    memset(args, 0, sizeof(args));
+    args[0] = sync_req; args[1] = hdr_ptr; args[2] = 0xFFFFFFFFu;
+    r = wi_test_call(th_http_send, args, 5, &c);
+    int sync_send = (r == 1u && wi_test_stack_ok(&c, 5)) ? 1 : 0;
+    gw32(num_ptr, 4u);
+    args[0] = sync_req; args[1] = 19u | 0x20000000u; args[2] = flags_ptr;
+    args[3] = num_ptr; args[4] = 0u;
+    r = wi_test_call(th_query_info, args, 5, &c);
+    int sync_status = (r == 1u && wi_test_stack_ok(&c, 5) && gr32(flags_ptr) == 200u) ? 1 : 0;
+    gzero(buf_ptr, 64u);
+    gw32(read_ptr, 0xDEADBEEFu);
+    args[0] = sync_req; args[1] = buf_ptr; args[2] = 32u; args[3] = read_ptr;
+    r = wi_test_call(th_read, args, 4, &c);
+    int sync_read = (r == 1u && wi_test_stack_ok(&c, 4) && gr32(read_ptr) == 12u &&
+                     memcmp(temp + buf_ptr, "hello native", 12u) == 0) ? 1 : 0;
+    sync_ok = sync_open && sync_connect && sync_http && sync_send && sync_status && sync_read;
+    args[0] = sync_req;
+    (void)wi_test_call(th_close, args, 1, &c);
 
-    memset(a, 0, sizeof(a));
-    a[0] = handle; a[1] = url_ptr; a[2] = 80u; a[6] = 3u;
-    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
-    gw32(base_esp + 0u, 0x00001000u);
-    for (int i = 0; i < 8; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
-    gw32(base_esp + 4u + 8u * 4u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_connect - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    connect_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 36u &&
-                  gr32(base_esp + 36u) == 0xCAFEBABEu &&
-                  gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
-
-    memset(a, 0, sizeof(a));
-    a[1] = url_ptr; a[2] = url_ptr;
-    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
-    gw32(base_esp + 0u, 0x00001000u);
-    for (int i = 0; i < 8; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, a[i]);
-    gw32(base_esp + 4u + 8u * 4u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_http_open - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    httpopen_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 36u &&
-                   gr32(base_esp + 36u) == 0xCAFEBABEu &&
-                   gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
-
-    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
-    gw32(base_esp + 0u, 0x00001000u);
-    for (int i = 0; i < 5; i++) gw32(base_esp + 4u + (uint32_t)i * 4u, 0u);
-    gw32(base_esp + 4u + 5u * 4u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_http_send - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    send_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 24u &&
-               gr32(base_esp + 24u) == 0xCAFEBABEu &&
-               gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
-
-    gw32(flags_ptr, 0xDEADBEEFu);
-    gw32(TEB_DEFAULT_ADDR + 0x34u, 0u);
-    gw32(base_esp + 0u, 0x00001000u);
-    gw32(base_esp + 4u, 0u);
-    gw32(base_esp + 8u, flags_ptr);
-    gw32(base_esp + 12u, 0u);
-    gw32(base_esp + 16u, 0u);
-    gw32(base_esp + 20u, 0xCAFEBABEu);
-    memset(&c, 0, sizeof(c));
-    c.gpr[REG_ESP] = base_esp;
-    (void)tmnf_win32_thunk(NULL, &c, (th_query - THUNK_BASE_ADDR) / THUNK_STRIDE);
-    query_ok = (c.gpr[REG_EAX] == 0u && c.gpr[REG_ESP] == base_esp + 20u &&
-                gr32(flags_ptr) == 0u && gr32(base_esp + 20u) == 0xCAFEBABEu &&
-                gr32(TEB_DEFAULT_ADDR + 0x34u) == 12029u) ? 1 : 0;
+    memset(args, 0, sizeof(args));
+    guest_write_cstr(0x00352000u, "POST", 16u);
+    guest_write_cstr(0x00352040u, "/echo", 64u);
+    args[0] = sync_conn; args[1] = 0x00352000u; args[2] = 0x00352040u;
+    uint32_t post_req = wi_test_call(th_http_open, args, 8, &c);
+    guest_write_cstr(0x00352100u, "Content-Type: text/plain", 128u);
+    memset(args, 0, sizeof(args));
+    args[0] = post_req; args[1] = 0x00352100u; args[2] = 0xFFFFFFFFu;
+    args[3] = body_ptr; args[4] = 7u;
+    r = wi_test_call(th_http_send, args, 5, &c);
+    int post_send_ok = (r == 1u && wi_test_stack_ok(&c, 5)) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 5);
+    gzero(buf_ptr, 64u);
+    gw32(read_ptr, 0xDEADBEEFu);
+    args[0] = post_req; args[1] = buf_ptr; args[2] = 32u; args[3] = read_ptr;
+    uint32_t rr = wi_test_call(th_read, args, 4, &c);
+    post_ok = (post_send_ok && rr == 1u && wi_test_stack_ok(&c, 4) &&
+               gr32(read_ptr) == 7u &&
+               memcmp(temp + buf_ptr, "post-ok", 7u) == 0) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 4);
+    args[0] = post_req;
+    (void)wi_test_call(th_close, args, 1, &c);
+    args[0] = sync_conn;
+    (void)wi_test_call(th_close, args, 1, &c);
+    args[0] = sync_session;
+    (void)wi_test_call(th_close, args, 1, &c);
 
     int log_ok = (strstr(wlog, "WININET InternetCheckConnectionA") != NULL &&
                   strstr(wlog, "nargs=3") != NULL &&
-                  strstr(wlog, "InternetAttemptConnect") != NULL &&
-                  strstr(wlog, "-> 12029 (ERROR_INTERNET_CANNOT_CONNECT") != NULL) ? 1 : 0;
-    int pass = (check_ok && state_ok && open_ok && openurl_ok && read_ok &&
-                close_ok && attempt_ok && connect_ok && httpopen_ok && send_ok &&
-                query_ok && log_ok) ? 1 : 0;
+                  strstr(wlog, "WININET HttpSendRequestA") != NULL &&
+                  strstr(wlog, "ERROR_IO_PENDING 997") != NULL &&
+                  strstr(wlog, "-> 200") != NULL) ? 1 : 0;
+    int pass = (server_ok && check_ok && state_ok && attempt_ok && open_ok && setcb_ok &&
+                connect_ok && http_open_ok && handle_created_ok && send_async_ok &&
+                complete_ok && query_ok && read_ok && close_ok && closing_ok &&
+                sync_ok && post_ok && stack_all_ok && log_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
-                 "WININET self-test %s: check3_ok=%d stack=0x%X eax=0x%X eip=0x%X canary=0x%X "
-                 "state_ok=%d open_ok=%d openurl_ok=%d read_ok=%d close_ok=%d "
-                 "attempt_ok=%d connect_ok=%d httpopen_ok=%d send_ok=%d query_ok=%d log_ok=%d",
-                 pass ? "PASS" : "FAIL", check_ok, esp, eax, eip, canary,
-                 state_ok, open_ok, openurl_ok, read_ok, close_ok,
-                 attempt_ok, connect_ok, httpopen_ok, send_ok, query_ok, log_ok);
+                 "WININET self-test %s: check3_ok=%d state_ok=%d attempt_ok=%d open_ok=%d "
+                 "setcb_ok=%d connect_ok=%d httpopen_ok=%d handle_created_ok=%d "
+                 "send_async_ok=%d complete_ok=%d query_ok=%d read_ok=%d close_ok=%d "
+                 "closing_ok=%d sync_ok=%d post_ok=%d stack_ok=%u log_ok=%d",
+                 pass ? "PASS" : "FAIL", check_ok, state_ok, attempt_ok, open_ok,
+                 setcb_ok, connect_ok, http_open_ok, handle_created_ok,
+                 send_async_ok, complete_ok, query_ok, read_ok, close_ok,
+                 closing_ok, sync_ok, post_ok, stack_all_ok, log_ok);
+    }
+    if (server_ok) {
+        g_wi_test_srv_stop = 1;
+        pthread_join(srv_thread, NULL);
+        if (g_wi_test_srv_fd >= 0) close(g_wi_test_srv_fd);
+        g_wi_test_srv_fd = -1;
     }
     tmnf_win32_set_log(NULL, 0);
     t_d3dx_guest_end(temp, saved_base, saved_size);
