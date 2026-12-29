@@ -1432,6 +1432,36 @@ final class SteamPresenceTests: XCTestCase {
     }
 
     @MainActor
+    func testStartWithoutPasswordCanBeRetried() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { _ in
+            SteamHTTPResponse(statusCode: 500, headers: [:], body: Data())
+        }
+        var logs: [String] = []
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: FakeSocketFactory(),
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            savedSignIn: MemorySavedSignInStore(),
+            log: { line in logs.append(line) }
+        )
+        defer { runtime.stop() }
+        runtime.setCredentials(account: "test_user", password: "")
+        runtime.start()
+        XCTAssertEqual(SteamPresenceStatusBox.shared.state, SteamPresenceState.failed.rawValue)
+        XCTAssertTrue(logs.contains("sign-in: account name and password are required"))
+
+        // A failed validation must not leave the runtime marked as running.
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        runtime.start()
+        let attempted = await waitUntil {
+            logs.contains("begin: signing in as test_user")
+        }
+        XCTAssertTrue(attempted, "second start was ignored; logs: \(logs)")
+    }
+
+    @MainActor
     func testStopThenImmediateStartKeepsTheNewConnection() async throws {
         let stub = StubHTTPTransport()
         stub.handler = { request in
