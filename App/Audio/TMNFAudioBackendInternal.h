@@ -36,7 +36,10 @@
 @end
 
 @interface TmnfAudioBackend : NSObject
-@property (nonatomic, strong) AVAudioEngine *engine;
+/* The engine, running flag and output format are read from the game thread
+ * (C entry points and the self-test) while the work queue updates them, so
+ * these properties use atomic accessors. */
+@property (atomic, strong) AVAudioEngine *engine;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfBackendSource *> *sources;
 /* 0.16.49: stopped source chains stay attached and connected so a new source
  * reuses one instead of stopping/reconnecting the engine mid-game. */
@@ -44,7 +47,7 @@
 /* 0.16.49: converted canonical-format buffers, keyed by OpenAL buffer id and
  * checked against the buffer data revision. */
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfAudioClipCacheEntry *> *clipCache;
-@property (nonatomic, assign) BOOL running;
+@property (atomic, assign) BOOL running;
 /* 0.16.51: all AVAudioEngine node work (play, stop, pause, schedule, graph
  * changes) runs on this serial queue. The OpenAL entry points convert the
  * clip and enqueue, then return at once: starting or stopping an
@@ -53,8 +56,8 @@
 @property (nonatomic, strong) dispatch_queue_t workQueue;
 @property (nonatomic, strong) NSLock *paramLock;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfAudioPendingParams *> *pendingParams;
-@property (nonatomic, assign) double outputRate;
-@property (nonatomic, assign) unsigned outputChannels;
+@property (atomic, assign) double outputRate;
+@property (atomic, assign) unsigned outputChannels;
 
 /* 0.16.50: voices (player -> varispeed -> main mixer chains) are built
  * before the engine starts, because attaching and connecting a node to a
