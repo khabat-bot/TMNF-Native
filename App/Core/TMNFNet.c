@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -497,7 +498,7 @@ static int net_contains_ci(const char *hay, const char *needle) {
     return 0;
 }
 
-static void job_set_result_error(TmnfHttpResult *res, int err, const char *msg) {
+/* ---- TLS I/O callbacks --------------------------------------------------- */
 
 static int net_entropy(void *ctx, unsigned char *out, size_t len) {
     (void)ctx;
