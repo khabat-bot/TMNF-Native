@@ -77,6 +77,10 @@ typedef struct TmnfMetalShaderPipeline {
     uint32_t input_regs[16];
     uint32_t input_count;
     const float *vertices; /* input_count float4s per vertex */
+    /* 0.16.66: fixed-function vertex data (TmnfMetalVertex) paired with a
+     * translated pixel shader; vertex_msl/input_count/vertices are unused. */
+    uint32_t fixed_vertex;
+    const TmnfMetalVertex *fixed_vertices;
     uint32_t vertex_count;
     const float *vs_constants;
     uint32_t vs_constant_count;

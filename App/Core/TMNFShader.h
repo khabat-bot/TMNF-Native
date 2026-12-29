@@ -40,7 +40,13 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
 
 /* 0.16.60: depth_mask marks bytecode samplers bound to D3D9 depth-stencil
  * textures (shadow maps); they compile to Metal depth2d<float> and sample with
- * hardware sample_compare. */
+ * hardware sample_compare.
+ * 0.16.64: cube_mask marks samplers bound to cube textures. SM1 shaders have
+ * no dcl_cube token, so the bound stage texture decides the sampler type. */
+int tmnf_translate_dx9_shader_masks(const uint32_t *tokens, uint32_t count, int is_pixel,
+                                    uint32_t depth_mask, uint32_t cube_mask,
+                                    char *out_msl, size_t out_cap,
+                                    char *log, size_t log_cap);
 int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int is_pixel,
                                     uint32_t depth_mask, char *out_msl, size_t out_cap,
                                     char *log, size_t log_cap);

@@ -21,6 +21,14 @@ ContinueExecution and both RtlUnwind paths; 16.67
 
 ### step 16.66
 
+Fixes the car still turning white on parts of the map when its SM1 pixel shaders ran with fixed-function
+vertex processing (`D3DVS_NULL`): D3D9 allows a pixel shader with no vertex shader, but `d3d9_prepare_draw`
+only enabled the Metal shader pipeline when a vertex shader was present, so car draws fell back to the
+fixed-function pixel stage and ignored the car material shaders. Draws with a pixel shader and no vertex
+shader now keep the fixed-function vertex transform and texture-coordinate generation (including
+camera-space reflection vectors for cube stages) and pair them with the translated pixel shader in the
+Metal scene pipeline; a self-test covers the fixed-vertex pixel-shader draw; 16.66
+
 Signing in with a Nadeo account no longer faults in the game's RSA math: the 0.16.65
 phone log stopped right after the login screen at eip=0x00A350DA with eax=0xFFFFFFFF
 inside OpenSSL's `_bn_mul_mont` (0x00A34ED0), where the bytes there are the upper half
@@ -40,6 +48,10 @@ mbedTLS 2.28.9 legacy TLS 1.0 for the Nadeo master servers (built by
 loopback TCP/UDP and DNS, and the WinINet self-test runs a loopback HTTP server with
 async callbacks, header/body reads and a synchronous POST; the human docs now cover
 online play and `docs/agents/network.md` holds the technical detail; 16.65
+
+### step 16.64
+
+Cars no longer turn white on parts of the map: SM1 pixel shaders (`ps_1_1`/`ps_1_4`) have no `dcl_cube` token, so the shader translator declared every stage sampler as `texture2d` and sampled `xy` even when the stage was bound to a cube map (the car's environment reflection). The bound stage texture now selects a cube-sampler shader variant, which declares `texturecube`, samples `xyz` and tells the Metal renderer to bind the cube map; the shader translation self-test covers the SM1 cube variant; 16.64
 
 ### step 16.63
 

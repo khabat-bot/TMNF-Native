@@ -2,6 +2,9 @@
 
 Environment: Linux x86_64 host, gcc 13.3, vkd3d 2.2 (libvkd3d-shader),
 repo main at 2bd499c. Harness: `Tests/Vkd3dShaderProbe/run_cases.sh`.
+The harness selects the shader sources by variable name and content (and
+extracts the TMNFD3DX.c functions by name), so it can be re-run on newer
+checkouts; the measurements below were taken at 2bd499c.
 
 ## Compilation and translation results
 
