@@ -6,7 +6,7 @@ The x86 core, the x86 translator and the Windows side come from [tmnf-wasm](http
 
 The game itself is **not** in this repo. You must own TrackMania Nations Forever on Steam and import your own `TmForever.exe` or game files. The repo does not include game files or Steam content.
 
-Version: **0.16.63** (build 93)
+Version: **0.16.64** (build 94)
 
 ## Get the unsigned IPA
 
@@ -53,7 +53,7 @@ You need an iPhone with iOS 16.4 or newer, a free Apple ID, and your own game fi
 
 Open an issue: https://github.com/khabat-bot/TMNF-Native/issues
 
-Please include the app version (0.16.63), your iPhone model and iOS version, and the log from the app (**Menu → Log → Export**). Do **not** attach game files, `TmForever.exe`, installers, or Steam account details.
+Please include the app version (0.16.64), your iPhone model and iOS version, and the log from the app (**Menu → Log → Export**). Do **not** attach game files, `TmForever.exe`, installers, or Steam account details.
 
 ## How it works
 

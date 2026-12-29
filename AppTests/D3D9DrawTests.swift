@@ -246,6 +246,7 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(log.contains("uv1_ok=1"), log)
         XCTAssertTrue(log.contains("ops_ok=1"), log)
         XCTAssertTrue(log.contains("input_mask_ok=1"), log)
+        XCTAssertTrue(log.contains("cube_ok=1"), log)
     }
 
     func testTexturePoolReclaimsReleasedTextures() {

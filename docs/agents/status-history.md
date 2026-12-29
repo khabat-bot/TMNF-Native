@@ -1,9 +1,13 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.63 (build 93). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.64 (build 94). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.64
+
+Cars no longer turn white on parts of the map: SM1 pixel shaders (`ps_1_1`/`ps_1_4`) have no `dcl_cube` token, so the shader translator declared every stage sampler as `texture2d` and sampled `xy` even when the stage was bound to a cube map (the car's environment reflection). The bound stage texture now selects a cube-sampler shader variant, which declares `texturecube`, samples `xyz` and tells the Metal renderer to bind the cube map; the shader translation self-test covers the SM1 cube variant; 16.64
 
 ### step 16.63
 

@@ -521,11 +521,14 @@ typedef struct {
     char *msl;
     uint64_t msl_hash;
     /* 0.16.60: depth-sampler shader variants (shadow maps), keyed by the
-     * sampler mask bound to D3D9 depth textures. */
-    uint32_t msl_depth_mask[4];
-    char *msl_depth[4];
-    uint64_t msl_depth_hash[4];
-    int msl_depth_count;
+     * sampler mask bound to D3D9 depth textures.
+     * 0.16.64: also cube-sampler variants for SM1 pixel shaders whose
+     * texture stage is bound to a cube map; the key packs depth in the low
+     * 16 bits and cube in the high 16 bits. */
+    uint32_t msl_variant_key[8];
+    char *msl_variant[8];
+    uint64_t msl_variant_hash[8];
+    int msl_variant_count;
 } D3D9Shader;
 
 typedef struct {
@@ -1003,21 +1006,28 @@ static uint64_t d3d9_msl_hash(const char *buf) {
 }
 
 /* 0.16.60: translates a pixel-shader variant whose masked samplers are D3D9
- * depth textures (Metal depth2d sample_compare). Returns the cached MSL and
- * its hash. */
+ * depth textures (Metal depth2d sample_compare). 0.16.64 also emits a variant
+ * for cube-sampler stages (SM1 shaders have no dcl_cube token). Returns the
+ * cached MSL and its hash. */
 static int d3d9_shader_ensure_msl_mask(D3D9Shader *s, int is_pixel, uint32_t depth_mask,
-                                       const char **out_msl, uint64_t *out_hash) {
+                                       uint32_t cube_mask, const char **out_msl,
+                                       uint64_t *out_hash) {
     if (!d3d9_shader_ensure_msl(s, is_pixel)) return 0;
-    if (depth_mask == 0u) {
+    if (!is_pixel) {
+        depth_mask &= 0xFu;
+        cube_mask &= 0xFu;
+    }
+    cube_mask &= ~s->info.cube_sampler_mask;
+    if (depth_mask == 0u && cube_mask == 0u) {
         if (out_msl) *out_msl = s->msl;
         if (out_hash) *out_hash = s->msl_hash;
         return s->msl ? 1 : 0;
     }
-    if (!is_pixel) depth_mask &= 0xFu;
-    for (int i = 0; i < s->msl_depth_count && i < 4; i++) {
-        if (s->msl_depth_mask[i] == depth_mask && s->msl_depth[i]) {
-            if (out_msl) *out_msl = s->msl_depth[i];
-            if (out_hash) *out_hash = s->msl_depth_hash[i];
+    uint32_t key = (depth_mask & 0xFFFFu) | ((cube_mask & 0xFFFFu) << 16);
+    for (int i = 0; i < s->msl_variant_count && i < 8; i++) {
+        if (s->msl_variant_key[i] == key && s->msl_variant[i]) {
+            if (out_msl) *out_msl = s->msl_variant[i];
+            if (out_hash) *out_hash = s->msl_variant_hash[i];
             return 1;
         }
     }
@@ -1026,26 +1036,27 @@ static int d3d9_shader_ensure_msl_mask(D3D9Shader *s, int is_pixel, uint32_t dep
     if (!buf) return 0;
     char slog[256];
     slog[0] = '\0';
-    int ok = tmnf_translate_dx9_shader_depth(tokens, s->token_count, is_pixel, depth_mask,
-                                             buf, 65536u, slog, sizeof(slog));
+    int ok = tmnf_translate_dx9_shader_masks(tokens, s->token_count, is_pixel, depth_mask,
+                                             cube_mask, buf, 65536u, slog, sizeof(slog));
     if (!ok) {
         free(buf);
-        static int depth_fail_logs = 0;
-        if (depth_fail_logs < 4) {
-            depth_fail_logs++;
-            log_line("D3D9 pixel shader 0x%08X depth-sampler variant failed: %s\n",
-                     s->obj, slog[0] ? slog : "unsupported bytecode");
+        static int variant_fail_logs = 0;
+        if (variant_fail_logs < 4) {
+            variant_fail_logs++;
+            log_line("D3D9 %s shader 0x%08X sampler variant failed: %s\n",
+                     is_pixel ? "pixel" : "vertex", s->obj,
+                     slog[0] ? slog : "unsupported bytecode");
         }
         return 0;
     }
-    int slot = s->msl_depth_count < 4 ? s->msl_depth_count : 0;
-    if (s->msl_depth_count < 4) s->msl_depth_count++;
-    if (s->msl_depth[slot]) free(s->msl_depth[slot]);
-    s->msl_depth[slot] = buf;
-    s->msl_depth_mask[slot] = depth_mask;
-    s->msl_depth_hash[slot] = d3d9_msl_hash(buf);
+    int slot = s->msl_variant_count < 8 ? s->msl_variant_count : 0;
+    if (s->msl_variant_count < 8) s->msl_variant_count++;
+    if (s->msl_variant[slot]) free(s->msl_variant[slot]);
+    s->msl_variant[slot] = buf;
+    s->msl_variant_key[slot] = key;
+    s->msl_variant_hash[slot] = d3d9_msl_hash(buf);
     if (out_msl) *out_msl = buf;
-    if (out_hash) *out_hash = s->msl_depth_hash[slot];
+    if (out_hash) *out_hash = s->msl_variant_hash[slot];
     return 1;
 }
 
@@ -1196,13 +1207,13 @@ static void d3d9_free_resources(void) {
     }
     for (int i = 0; i < D3D9_MAX_VS; i++) {
         if (g_d3d9_vs[i].msl) { free(g_d3d9_vs[i].msl); g_d3d9_vs[i].msl = NULL; }
-        for (int k = 0; k < 4; k++)
-            if (g_d3d9_vs[i].msl_depth[k]) { free(g_d3d9_vs[i].msl_depth[k]); g_d3d9_vs[i].msl_depth[k] = NULL; }
+        for (int k = 0; k < 8; k++)
+            if (g_d3d9_vs[i].msl_variant[k]) { free(g_d3d9_vs[i].msl_variant[k]); g_d3d9_vs[i].msl_variant[k] = NULL; }
     }
     for (int i = 0; i < D3D9_MAX_PS; i++) {
         if (g_d3d9_ps[i].msl) { free(g_d3d9_ps[i].msl); g_d3d9_ps[i].msl = NULL; }
-        for (int k = 0; k < 4; k++)
-            if (g_d3d9_ps[i].msl_depth[k]) { free(g_d3d9_ps[i].msl_depth[k]); g_d3d9_ps[i].msl_depth[k] = NULL; }
+        for (int k = 0; k < 8; k++)
+            if (g_d3d9_ps[i].msl_variant[k]) { free(g_d3d9_ps[i].msl_variant[k]); g_d3d9_ps[i].msl_variant[k] = NULL; }
     }
     memset(g_d3d9_tex, 0, sizeof(g_d3d9_tex));
     memset(g_d3d9_vb, 0, sizeof(g_d3d9_vb));
@@ -3341,6 +3352,25 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
     D3D9Shader *ps = d3d9_ps_from_obj(d->ps_obj);
     int vs_ok = (vs && d3d9_shader_ensure_msl(vs, 0)) ? 1 : 0;
     int ps_ok = (ps && d3d9_shader_ensure_msl(ps, 1)) ? 1 : 0;
+    /* 0.16.64: SM1 pixel shaders have no dcl_cube token; the texture bound to
+     * the stage decides whether its sampler is a cube map. */
+    uint32_t ps_depth_mask = 0u, ps_cube_mask = 0u;
+    if (ps_ok) {
+        ps_cube_mask = ps->info.cube_sampler_mask;
+        if (ps->info.version_major < 2) {
+            for (int k = 0; k < 16; k++) {
+                if (!(ps->info.used_sampler_mask & (1u << k))) continue;
+                D3D9Texture *ct = d3d9_tex_from_obj(ctx->stage_tex_obj[k]);
+                if (ct && ct->is_cube) ps_cube_mask |= 1u << k;
+            }
+        }
+        for (int k = 0; k < 16; k++) {
+            if (!(ps->info.used_sampler_mask & (1u << k))) continue;
+            if (ps_cube_mask & (1u << k)) continue;
+            D3D9Texture *dt = d3d9_tex_from_obj(ctx->stage_tex_obj[k]);
+            if (dt && ((dt->usage & 2u) || d3d9_format_is_depth(dt->format))) ps_depth_mask |= 1u << k;
+        }
+    }
     {
         D3D9Texture *ds_game = d3d9_tex_from_obj(d->textures[0]);
         D3D9Texture *ds_draw = d3d9_tex_from_obj(ctx->stage_tex_obj[0]);
@@ -3392,25 +3422,20 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
         ctx->ps_msl_hash = (ps_ok && ps->msl) ? ps->msl_hash : 0u;
         if (ps_ok && ps->msl) {
             /* 0.16.60: pick the depth-compare MSL variant when a sampler is
-             * bound to a D3D9 depth-stencil texture (shadow map). */
-            uint32_t dmask = 0u;
-            for (int k = 0; k < 16; k++) {
-                if (!(ps->info.used_sampler_mask & (1u << k))) continue;
-                if (ps->info.cube_sampler_mask & (1u << k)) continue;
-                D3D9Texture *dt = d3d9_tex_from_obj(ctx->stage_tex_obj[k]);
-                if (dt && ((dt->usage & 2u) || d3d9_format_is_depth(dt->format))) dmask |= 1u << k;
-            }
-            if (dmask != 0u) {
+             * bound to a D3D9 depth-stencil texture (shadow map).
+             * 0.16.64: also pick the cube-sampler variant for SM1 stages. */
+            if (ps_depth_mask != 0u || (ps_cube_mask & ~ps->info.cube_sampler_mask) != 0u) {
                 const char *vmsl = NULL;
                 uint64_t vhash = 0u;
-                if (d3d9_shader_ensure_msl_mask(ps, 1, dmask, &vmsl, &vhash) && vmsl) {
+                if (d3d9_shader_ensure_msl_mask(ps, 1, ps_depth_mask, ps_cube_mask, &vmsl, &vhash) &&
+                    vmsl) {
                     ctx->ps_msl = vmsl;
                     ctx->ps_msl_hash = vhash;
-                    static int depth_variant_logs = 0;
-                    if (depth_variant_logs < 4) {
-                        depth_variant_logs++;
-                        log_line("D3D9 pixel shader 0x%08X uses depth-compare variant mask=0x%X\n",
-                                 ps->obj, dmask);
+                    static int variant_logs = 0;
+                    if (variant_logs < 4) {
+                        variant_logs++;
+                        log_line("D3D9 pixel shader 0x%08X uses sampler variant depth=0x%X cube=0x%X\n",
+                                 ps->obj, ps_depth_mask, ps_cube_mask);
                     }
                 }
             }
@@ -3426,7 +3451,7 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
             if (vs->info.cube_sampler_mask & (1u << k)) vscube |= 1u << (k & 3);
         }
         ctx->vs_cube_mask = vscube;
-        ctx->ps_cube_mask = ps_ok ? ps->info.cube_sampler_mask : 0u;
+        ctx->ps_cube_mask = ps_ok ? ps_cube_mask : 0u;
         uint32_t mask = vs->info.used_input_mask;
         if (mask == 0u) mask = 1u;
         for (int reg = 0; reg < 16; reg++) {
@@ -8893,7 +8918,7 @@ int tmnf_d3d9_shader_translation_self_test(char *log, size_t log_cap) {
     elog[0] = '\0';
     int ps_ok = 0, vs_ok = 0, sampler_ok = 0, fog_uniform_ok = 0, alpha_test_ok = 0;
     int uv1_ok = 0, ops_ok = 0, input_mask_ok = 0;
-    int ps14_ok = 0, ps14_sampler_ok = 0;
+    int ps14_ok = 0, ps14_sampler_ok = 0, cube_ok = 0;
     const char *stage = "init";
 
     static const char ps_asm[] =
@@ -8960,6 +8985,30 @@ int tmnf_d3d9_shader_translation_self_test(char *log, size_t log_cap) {
                strstr(msl, "unimpl dx9 op 63") == NULL &&
                strstr(msl, "in.color") != NULL) ? 1 : 0;
 
+    /* 0.16.64: ps_1_1 cube-sampler stage. SM1 shaders have no dcl_cube
+     * token, so the bound stage texture decides the sampler type; the cube
+     * variant must declare texturecube and sample xyz. */
+    static const char ps11_cube_asm[] =
+        "ps_1_1\n"
+        "tex t0\n"
+        "tex t1\n"
+        "mul r0, t0, t1\n";
+    n = 0u;
+    stage = "ps11_cube_assemble";
+    if (!tmnf_d3dx_assemble_shader(ps11_cube_asm, (uint32_t)strlen(ps11_cube_asm),
+                                   toks, 4096u, &n, elog, sizeof(elog))) {
+        goto done;
+    }
+    msl[0] = '\0';
+    slog[0] = '\0';
+    stage = "ps11_cube_translate";
+    if (!tmnf_translate_dx9_shader_masks(toks, n, 1, 0u, 1u << 1, msl, sizeof(msl),
+                                         slog, sizeof(slog))) goto done;
+    cube_ok = (strstr(msl, "texture2d<float> u_samp0") != NULL &&
+               strstr(msl, "u_samp0.sample(u_samp0_sampler, (in.uv).xy)") != NULL &&
+               strstr(msl, "texturecube<float> u_samp1") != NULL &&
+               strstr(msl, "u_samp1.sample(u_samp1_sampler, (in.uv1).xyz)") != NULL) ? 1 : 0;
+
     static const char vs_asm[] =
         "vs_2_0\n"
         "dcl_position v0\n"
@@ -8987,14 +9036,16 @@ int tmnf_d3d9_shader_translation_self_test(char *log, size_t log_cap) {
 
 done:
     int pass = (ps_ok && vs_ok && sampler_ok && fog_uniform_ok && alpha_test_ok &&
-                uv1_ok && ops_ok && input_mask_ok && ps14_ok && ps14_sampler_ok) ? 1 : 0;
+                uv1_ok && ops_ok && input_mask_ok && ps14_ok && ps14_sampler_ok &&
+                cube_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3D9 shader translation self-test %s: ps_ok=%d vs_ok=%d sampler_ok=%d "
                  "fog_uniform_ok=%d alpha_test_ok=%d uv1_ok=%d ops_ok=%d input_mask_ok=%d "
-                 "ps14_ok=%d ps14_sampler_ok=%d stage=%s",
+                 "ps14_ok=%d ps14_sampler_ok=%d cube_ok=%d stage=%s",
                  pass ? "PASS" : "FAIL", ps_ok, vs_ok, sampler_ok, fog_uniform_ok,
-                 alpha_test_ok, uv1_ok, ops_ok, input_mask_ok, ps14_ok, ps14_sampler_ok, stage);
+                 alpha_test_ok, uv1_ok, ops_ok, input_mask_ok, ps14_ok, ps14_sampler_ok,
+                 cube_ok, stage);
     }
     return pass;
 }
