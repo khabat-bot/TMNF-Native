@@ -520,6 +520,12 @@ typedef struct {
     int xlate_state; /* 0 untried, 1 ok, -1 failed */
     char *msl;
     uint64_t msl_hash;
+    /* 0.16.60: depth-sampler shader variants (shadow maps), keyed by the
+     * sampler mask bound to D3D9 depth textures. */
+    uint32_t msl_depth_mask[4];
+    char *msl_depth[4];
+    uint64_t msl_depth_hash[4];
+    int msl_depth_count;
 } D3D9Shader;
 
 typedef struct {
@@ -575,10 +581,16 @@ typedef struct {
     uint32_t clear_stencil;
     /* 0.16.59: render target this draw/clear applies to: 0 = backbuffer,
      * otherwise the container texture or standalone render-target surface
-     * object. rt_w/rt_h are its dimensions. */
+     * object. rt_w/rt_h are its dimensions. rt_face is 0xFFFFFFFF for a 2D
+     * target and 0..5 for a cube-map face. ds_* describe the depth-stencil
+     * target (0 = the color target's own depth buffer). */
     uint32_t rt_obj;
     uint32_t rt_w;
     uint32_t rt_h;
+    uint32_t rt_face;
+    uint32_t ds_obj;
+    uint32_t ds_w;
+    uint32_t ds_h;
     /* 0.16.59: content hashes of the translated shader sources for the Metal
      * pipeline cache. */
     uint64_t shader_vs_hash;
@@ -647,6 +659,8 @@ typedef struct {
     uint32_t active_query_obj;
     uint32_t active_query_serial;
     uint32_t active_query_slot;
+    /* 0.16.60: implicit backbuffer depth surface created with the device. */
+    uint32_t default_depth_obj;
 } D3D9DeviceState;
 
 static D3D9Texture g_d3d9_tex[D3D9_MAX_TEX];
@@ -780,6 +794,10 @@ static void read_matrix(uint32_t ptr, float out[16]) {
     for (int i = 0; i < 16; i++) out[i] = grf32(ptr + (uint32_t)i * 4u);
 }
 
+static int d3d9_format_is_depth(uint32_t fmt) {
+    return (fmt >= 70u && fmt <= 80u) ? 1 : 0;
+}
+
 static uint32_t bytes_per_pixel_fmt(uint32_t fmt) {
     switch (fmt) {
         case 20u: return 3u;
@@ -879,35 +897,67 @@ static D3D9Surface *d3d9_surf_from_obj(uint32_t obj) {
 /* 0.16.59: identifies the render target currently bound to the device. The
  * Metal renderer keys its GPU render targets on the id: 0 is the swap-chain
  * backbuffer, a texture's container object is that texture, and a standalone
- * render target uses its surface object. */
+ * render target uses its surface object.
+ * 0.16.60: also reports the cube face (0xFFFFFFFF for 2D) and the bound
+ * depth-stencil target (0 = the color target's own depth buffer, otherwise a
+ * depth texture's container object or a standalone depth surface). */
 static void d3d9_current_render_target(const D3D9DeviceState *d, uint32_t *out_obj,
-                                       uint32_t *out_w, uint32_t *out_h) {
+                                       uint32_t *out_w, uint32_t *out_h,
+                                       uint32_t *out_face, uint32_t *out_ds_obj,
+                                       uint32_t *out_ds_w, uint32_t *out_ds_h) {
     *out_obj = 0u;
     *out_w = d ? d->width : g_d3d9_display_w;
     *out_h = d ? d->height : g_d3d9_display_h;
+    if (out_face) *out_face = 0xFFFFFFFFu;
+    if (out_ds_obj) *out_ds_obj = 0u;
+    if (out_ds_w) *out_ds_w = d ? d->width : g_d3d9_display_w;
+    if (out_ds_h) *out_ds_h = d ? d->height : g_d3d9_display_h;
     if (!d) return;
     D3D9Surface *s = d3d9_surf_from_obj(d->render_target_obj);
-    if (!s) return;
-    if (s->container_obj) {
-        D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
-        *out_obj = s->container_obj;
-        if (t) {
-            t->rt_used = 1;
-            if (t->width > 0u && t->height > 0u) {
-                *out_w = t->width;
-                *out_h = t->height;
+    if (s) {
+        if (s->container_obj) {
+            D3D9Texture *t = d3d9_tex_from_obj(s->container_obj);
+            *out_obj = s->container_obj;
+            if (t) {
+                t->rt_used = 1;
+                if (t->width > 0u && t->height > 0u) {
+                    *out_w = t->width;
+                    *out_h = t->height;
+                } else {
+                    *out_w = s->width;
+                    *out_h = s->height;
+                }
+                if (out_face && t->is_cube) *out_face = s->face & 7u;
             } else {
                 *out_w = s->width;
                 *out_h = s->height;
             }
-        } else {
+        } else if (!s->is_backbuffer) {
+            *out_obj = s->obj;
             *out_w = s->width;
             *out_h = s->height;
         }
-    } else if (!s->is_backbuffer) {
-        *out_obj = s->obj;
-        *out_w = s->width;
-        *out_h = s->height;
+    }
+    if (d->depth_obj != 0u && d->depth_obj != d->default_depth_obj) {
+        D3D9Surface *ds = d3d9_surf_from_obj(d->depth_obj);
+        if (ds) {
+            if (ds->container_obj) {
+                D3D9Texture *dt = d3d9_tex_from_obj(ds->container_obj);
+                if (out_ds_obj) *out_ds_obj = ds->container_obj;
+                if (dt) {
+                    dt->rt_used = 1;
+                    if (out_ds_w) *out_ds_w = dt->width ? dt->width : ds->width;
+                    if (out_ds_h) *out_ds_h = dt->height ? dt->height : ds->height;
+                } else {
+                    if (out_ds_w) *out_ds_w = ds->width;
+                    if (out_ds_h) *out_ds_h = ds->height;
+                }
+            } else {
+                if (out_ds_obj) *out_ds_obj = ds->obj;
+                if (out_ds_w) *out_ds_w = ds->width;
+                if (out_ds_h) *out_ds_h = ds->height;
+            }
+        }
     }
 }
 
@@ -943,6 +993,62 @@ static D3D9Shader *d3d9_ps_from_obj(uint32_t obj) {
 
 /* 0.16.7: analyses and translates a compiled D3D9 shader to Metal source on
  * first use. The result is cached in the shader object. */
+static int d3d9_shader_ensure_msl(D3D9Shader *s, int is_pixel);
+
+static uint64_t d3d9_msl_hash(const char *buf) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)buf; *p; p++)
+        h = (h ^ *p) * 1099511628211ULL;
+    return h ? h : 1ULL;
+}
+
+/* 0.16.60: translates a pixel-shader variant whose masked samplers are D3D9
+ * depth textures (Metal depth2d sample_compare). Returns the cached MSL and
+ * its hash. */
+static int d3d9_shader_ensure_msl_mask(D3D9Shader *s, int is_pixel, uint32_t depth_mask,
+                                       const char **out_msl, uint64_t *out_hash) {
+    if (!d3d9_shader_ensure_msl(s, is_pixel)) return 0;
+    if (depth_mask == 0u) {
+        if (out_msl) *out_msl = s->msl;
+        if (out_hash) *out_hash = s->msl_hash;
+        return s->msl ? 1 : 0;
+    }
+    if (!is_pixel) depth_mask &= 0xFu;
+    for (int i = 0; i < s->msl_depth_count && i < 4; i++) {
+        if (s->msl_depth_mask[i] == depth_mask && s->msl_depth[i]) {
+            if (out_msl) *out_msl = s->msl_depth[i];
+            if (out_hash) *out_hash = s->msl_depth_hash[i];
+            return 1;
+        }
+    }
+    const uint32_t *tokens = (const uint32_t *)(guest_base() + s->tokens_ptr);
+    char *buf = (char *)malloc(65536u);
+    if (!buf) return 0;
+    char slog[256];
+    slog[0] = '\0';
+    int ok = tmnf_translate_dx9_shader_depth(tokens, s->token_count, is_pixel, depth_mask,
+                                             buf, 65536u, slog, sizeof(slog));
+    if (!ok) {
+        free(buf);
+        static int depth_fail_logs = 0;
+        if (depth_fail_logs < 4) {
+            depth_fail_logs++;
+            log_line("D3D9 pixel shader 0x%08X depth-sampler variant failed: %s\n",
+                     s->obj, slog[0] ? slog : "unsupported bytecode");
+        }
+        return 0;
+    }
+    int slot = s->msl_depth_count < 4 ? s->msl_depth_count : 0;
+    if (s->msl_depth_count < 4) s->msl_depth_count++;
+    if (s->msl_depth[slot]) free(s->msl_depth[slot]);
+    s->msl_depth[slot] = buf;
+    s->msl_depth_mask[slot] = depth_mask;
+    s->msl_depth_hash[slot] = d3d9_msl_hash(buf);
+    if (out_msl) *out_msl = buf;
+    if (out_hash) *out_hash = s->msl_depth_hash[slot];
+    return 1;
+}
+
 static int d3d9_shader_ensure_msl(D3D9Shader *s, int is_pixel) {
     if (!s || !s->used) return 0;
     if (!s->tokens_ptr || s->token_count == 0u ||
@@ -962,8 +1068,8 @@ static int d3d9_shader_ensure_msl(D3D9Shader *s, int is_pixel) {
     if (!buf) { s->xlate_state = -1; return 0; }
     char slog[256];
     slog[0] = '\0';
-    int ok = tmnf_translate_dx9_shader(tokens, s->token_count, is_pixel,
-                                       buf, 65536u, slog, sizeof(slog));
+    int ok = tmnf_translate_dx9_shader_depth(tokens, s->token_count, is_pixel, 0u,
+                                             buf, 65536u, slog, sizeof(slog));
     if (!ok) {
         free(buf);
         s->xlate_state = -1;
@@ -973,12 +1079,7 @@ static int d3d9_shader_ensure_msl(D3D9Shader *s, int is_pixel) {
     }
     s->msl = buf;
     s->xlate_state = 1;
-    {
-        uint64_t h = 1469598103934665603ULL;
-        for (const unsigned char *p = (const unsigned char *)buf; *p; p++)
-            h = (h ^ *p) * 1099511628211ULL;
-        s->msl_hash = h ? h : 1ULL;
-    }
+    s->msl_hash = d3d9_msl_hash(buf);
     /* 0.16.18: log the translated Metal source once per shader kind so the
      * phone log shows how the game's vertex shader constants and texture
      * coordinate outputs were translated. */
@@ -1095,9 +1196,13 @@ static void d3d9_free_resources(void) {
     }
     for (int i = 0; i < D3D9_MAX_VS; i++) {
         if (g_d3d9_vs[i].msl) { free(g_d3d9_vs[i].msl); g_d3d9_vs[i].msl = NULL; }
+        for (int k = 0; k < 4; k++)
+            if (g_d3d9_vs[i].msl_depth[k]) { free(g_d3d9_vs[i].msl_depth[k]); g_d3d9_vs[i].msl_depth[k] = NULL; }
     }
     for (int i = 0; i < D3D9_MAX_PS; i++) {
         if (g_d3d9_ps[i].msl) { free(g_d3d9_ps[i].msl); g_d3d9_ps[i].msl = NULL; }
+        for (int k = 0; k < 4; k++)
+            if (g_d3d9_ps[i].msl_depth[k]) { free(g_d3d9_ps[i].msl_depth[k]); g_d3d9_ps[i].msl_depth[k] = NULL; }
     }
     memset(g_d3d9_tex, 0, sizeof(g_d3d9_tex));
     memset(g_d3d9_vb, 0, sizeof(g_d3d9_vb));
@@ -2723,6 +2828,7 @@ static void d3d9_create_device_impl(CpuState *c) {
     d->scissor_set = 1;
     d->backbuffer_obj = d3d9_create_surface_resource(w, h, 21u, 1u, 0u, 0u, 0u, 0u, 0, 1);
     d->depth_obj = d3d9_create_surface_resource(w, h, 75u, 2u, 0u, 0u, 0u, 0u, 1, 0);
+    d->default_depth_obj = d->depth_obj;
     d->render_target_obj = d->backbuffer_obj;
     if (out) gw32(out, D3D9_DEV_OBJ);
     log_line("D3D9 CreateDevice(%ux%u) -> IDirect3DDevice9 0x%08X\n", w, h, D3D9_DEV_OBJ);
@@ -2887,6 +2993,7 @@ typedef struct {
     D3D9Shader *ps_shader;
     const char *vs_msl;
     const char *ps_msl;
+    uint64_t ps_msl_hash;
     uint32_t shader_input_count;
     D3D9ShaderInput shader_inputs[16];
     uint32_t stream_base[16];
@@ -3282,6 +3389,32 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
         ctx->ps_shader = ps_ok ? ps : NULL;
         ctx->vs_msl = vs->msl;
         ctx->ps_msl = (ps_ok && ps->msl) ? ps->msl : NULL;
+        ctx->ps_msl_hash = (ps_ok && ps->msl) ? ps->msl_hash : 0u;
+        if (ps_ok && ps->msl) {
+            /* 0.16.60: pick the depth-compare MSL variant when a sampler is
+             * bound to a D3D9 depth-stencil texture (shadow map). */
+            uint32_t dmask = 0u;
+            for (int k = 0; k < 16; k++) {
+                if (!(ps->info.used_sampler_mask & (1u << k))) continue;
+                if (ps->info.cube_sampler_mask & (1u << k)) continue;
+                D3D9Texture *dt = d3d9_tex_from_obj(ctx->stage_tex_obj[k]);
+                if (dt && ((dt->usage & 2u) || d3d9_format_is_depth(dt->format))) dmask |= 1u << k;
+            }
+            if (dmask != 0u) {
+                const char *vmsl = NULL;
+                uint64_t vhash = 0u;
+                if (d3d9_shader_ensure_msl_mask(ps, 1, dmask, &vmsl, &vhash) && vmsl) {
+                    ctx->ps_msl = vmsl;
+                    ctx->ps_msl_hash = vhash;
+                    static int depth_variant_logs = 0;
+                    if (depth_variant_logs < 4) {
+                        depth_variant_logs++;
+                        log_line("D3D9 pixel shader 0x%08X uses depth-compare variant mask=0x%X\n",
+                                 ps->obj, dmask);
+                    }
+                }
+            }
+        }
         uint32_t vsmask = 0u;
         for (int k = 0; k < 16; k++) {
             if (vs->info.used_sampler_mask & (1u << k)) vsmask |= 1u << (k & 3);
@@ -3790,7 +3923,8 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
     memset(fd, 0, sizeof(*fd));
     fd->first_vertex = first_vertex;
     fd->vertex_count = vertex_count;
-    d3d9_current_render_target(d, &fd->rt_obj, &fd->rt_w, &fd->rt_h);
+    d3d9_current_render_target(d, &fd->rt_obj, &fd->rt_w, &fd->rt_h, &fd->rt_face,
+                               &fd->ds_obj, &fd->ds_w, &fd->ds_h);
     fd->vs_obj = ctx->vs_obj;
     fd->ps_obj = ctx->ps_obj;
     fd->tex_obj = ctx->tex_obj;
@@ -3837,7 +3971,7 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
         fd->shader_vs_msl = ctx->vs_msl;
         fd->shader_ps_msl = ctx->ps_msl;
         fd->shader_vs_hash = ctx->vs_shader ? ctx->vs_shader->msl_hash : 0u;
-        fd->shader_ps_hash = ctx->ps_shader && ctx->ps_msl ? ctx->ps_shader->msl_hash : 0u;
+        fd->shader_ps_hash = ctx->ps_msl ? ctx->ps_msl_hash : 0u;
         fd->shader_input_count = ctx->shader_input_count;
         for (uint32_t i = 0u; i < ctx->shader_input_count && i < 16u; i++) {
             fd->shader_input_regs[i] = ctx->shader_inputs[i].reg;
@@ -3887,7 +4021,8 @@ static void d3d9_append_clear_marker(uint32_t flags, uint32_t color, float z, ui
     fd->clear_color = color;
     fd->clear_z = z;
     fd->clear_stencil = stencil;
-    d3d9_current_render_target(&g_d3d9_dev, &fd->rt_obj, &fd->rt_w, &fd->rt_h);
+    d3d9_current_render_target(&g_d3d9_dev, &fd->rt_obj, &fd->rt_w, &fd->rt_h, &fd->rt_face,
+                               &fd->ds_obj, &fd->ds_w, &fd->ds_h);
 }
 
 /* 0.16.16: once per run, when the steady menu frame has been collected, log a
@@ -5028,8 +5163,15 @@ typedef struct {
     uint32_t obj;
     uint32_t qtype;
     /* 0.16.57: occlusion query results are delivered asynchronously from the
-     * Metal renderer; serial tells a reused slot's old result apart. */
+     * Metal renderer; serial tells a reused slot's old result apart.
+     * 0.16.60: accept the newest delivered result even after the game has
+     * re-issued the same IDirect3DQuery9 (otherwise late GPU results were
+     * dropped and lights stayed visible behind walls). */
     uint32_t serial;
+    uint32_t birth_serial;
+    uint32_t result_serial;
+    uint32_t issued;
+    uint32_t issued_present;
     uint32_t last_val;
 } D3D9Query;
 static D3D9StateBlock g_d3d9_sb[D3D9_MAX_STATEMB];
@@ -5194,6 +5336,8 @@ uint32_t tmnf_d3d9_d3dx_create_buffer(const void *data, uint32_t size) {
     return b->obj;
 }
 
+static void d3d9_collect_occlusion_results(void);
+
 static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t slot) {
     uint32_t type = gr32(this_ptr + 8u);
     if (type == D3D9_TYPE_STATEMB) {
@@ -5250,6 +5394,8 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
                     /* New serial so a result from an earlier issue of this
                      * query object cannot be mistaken for the new one. */
                     q->serial = ++g_d3d9_query_serial_seq;
+                    q->issued = 1u;
+                    q->issued_present = (uint32_t)g_d3d9_present_count;
                     g_d3d9_dev.active_query_obj = this_ptr;
                     g_d3d9_dev.active_query_serial = q->serial;
                     g_d3d9_dev.active_query_slot = 0u;
@@ -5267,7 +5413,24 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
             return 1;
         }
         if (slot == 7u) {
-            uint32_t p = com_arg(c, 0), sz = com_arg(c, 1);
+            uint32_t p = com_arg(c, 0), sz = com_arg(c, 1), flags = com_arg(c, 2);
+            if (q->qtype == 9u) {
+                d3d9_collect_occlusion_results();
+                /* 0.16.60: report S_FALSE until the result of the latest issue
+                 * has arrived, like a real driver. The engine then keeps its
+                 * previous visibility decision instead of using a stale count
+                 * (which made lens flares draw over walls). A blocking flush
+                 * poll of a query issued in the current, not yet presented
+                 * frame would spin forever because the scene is submitted at
+                 * Present, so that one case still reports S_OK. */
+                int ready = (q->result_serial != 0u && q->result_serial >= q->serial);
+                if (q->issued && !ready &&
+                    !((flags & 1u) && (uint32_t)g_d3d9_present_count == q->issued_present)) {
+                    if (p && sz >= 4u) gw32(p, q->last_val);
+                    com_ret(c, 3u, 1u); /* S_FALSE */
+                    return 1;
+                }
+            }
             uint32_t val = (q->qtype == 9u) ? q->last_val : 1u;
             if (p && sz >= 4u) gw32(p, val);
             com_ret(c, 3u, 0u);
@@ -5331,8 +5494,11 @@ static void d3d9_collect_occlusion_results(void) {
             uint32_t idx = off / D3D9_RES_STRIDE;
             if (idx >= D3D9_MAX_QUERY) continue;
             D3D9Query *q = &g_d3d9_query[idx];
-            if (!q->used || q->obj != obj || q->serial != qserials[i]) continue;
+            if (!q->used || q->obj != obj) continue;
+            if (qserials[i] < q->birth_serial) continue;
+            if (q->result_serial != 0u && qserials[i] < q->result_serial) continue;
             q->last_val = counts[i];
+            q->result_serial = qserials[i];
         }
     }
 }
@@ -5343,13 +5509,26 @@ static void d3d9_fill_shader_texture(TmnfMetalShaderTexture *out, uint32_t tex_o
     if (!t) return;
     /* 0.16.59: a render-target texture is sampled from the Metal render-target
      * cache (the game rendered into it with SetRenderTarget), not from CPU
-     * pixels. */
-    if ((t->usage & 1u) && t->rt_used && !t->is_cube && t->width > 0u && t->height > 0u) {
+     * pixels. 0.16.60 adds cube render targets (dynamic reflections) and
+     * depth-stencil shadow-map textures (sampled as Metal depth textures). */
+    if (d3d9_format_is_depth(t->format) || (t->usage & 2u)) {
+        if (t->width > 0u && t->height > 0u) {
+            out->rt_obj = t->obj;
+            out->is_depth = 1u;
+            out->width = t->width;
+            out->height = t->height;
+            out->revision = t->rgba_revision;
+            out->mip_levels = 1u;
+        }
+        return;
+    }
+    if ((t->usage & 1u) && t->rt_used && t->width > 0u && t->height > 0u) {
         out->rt_obj = t->obj;
         out->width = t->width;
         out->height = t->height;
         out->revision = t->rgba_revision;
         out->mip_levels = 1u;
+        out->is_cube = t->is_cube ? 1u : 0u;
         return;
     }
     if (t->is_cube) {
@@ -5438,6 +5617,10 @@ static int d3d9_present_device(void) {
         mc->rt_obj = fd->rt_obj;
         mc->rt_w = fd->rt_w;
         mc->rt_h = fd->rt_h;
+        mc->rt_face = fd->rt_face;
+        mc->ds_obj = fd->ds_obj;
+        mc->ds_w = fd->ds_w;
+        mc->ds_h = fd->ds_h;
         if (fd->is_clear) {
             mc->is_clear = 1u;
             mc->clear_flags = fd->clear_flags;
@@ -5557,7 +5740,28 @@ static int d3d9_present_device(void) {
         }
         g_d3d9_capture_next = 0;
     }
+    uint64_t bd_wait0 = 0u, bd_pipe0 = 0u, bd_upload0 = 0u;
+    uint32_t bd_pipes0 = 0u;
+    tmnf_metal_scene_breakdown(&bd_wait0, &bd_pipe0, &bd_upload0, &bd_pipes0);
+    uint64_t scene_started_us = d3d9_now_us();
     int ok = tmnf_metal_render_scene(&scene, rb, rb_cap, metal_log, sizeof(metal_log));
+    uint64_t scene_ended_us = d3d9_now_us();
+    if (scene_ended_us >= scene_started_us) {
+        uint64_t scene_us = scene_ended_us - scene_started_us;
+        static int slow_scene_logs = 0;
+        if (scene_us >= 12000u && slow_scene_logs < 12) {
+            slow_scene_logs++;
+            uint64_t bd_wait1 = 0u, bd_pipe1 = 0u, bd_upload1 = 0u;
+            uint32_t bd_pipes1 = 0u;
+            tmnf_metal_scene_breakdown(&bd_wait1, &bd_pipe1, &bd_upload1, &bd_pipes1);
+            log_line("D3D9 Present #%d slow scene %llums: wait=%llums newpipe=%llums (%u) upload=%llums draws=%u\n",
+                     g_d3d9_present_count, (unsigned long long)(scene_us / 1000u),
+                     (unsigned long long)((bd_wait1 - bd_wait0) / 1000u),
+                     (unsigned long long)((bd_pipe1 - bd_pipe0) / 1000u),
+                     (unsigned)(bd_pipes1 - bd_pipes0),
+                     (unsigned long long)((bd_upload1 - bd_upload0) / 1000u), dc);
+        }
+    }
     if (rb && g_d3d9_present_count == 25) d3d9_log_capture_grid(g_d3d9_capture, g_d3d9_capture_w, g_d3d9_capture_h);
     if (!ok) {
         log_line("D3D9 Present #%d -> Metal present FAILED: %s elapsed_ms=%llu\n",
@@ -5678,6 +5882,8 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 if (bb) { bb->width = d->width; bb->height = d->height; }
                 D3D9Surface *ds = d3d9_surf_from_obj(d->depth_obj);
                 if (ds) { ds->width = d->width; ds->height = d->height; }
+                d->render_target_obj = d->backbuffer_obj;
+                if (d->default_depth_obj) d->depth_obj = d->default_depth_obj;
             }
             log_line("D3D9 Reset(%ux%u)\n", d->width, d->height);
             com_ret(c, 1u, 0u);
@@ -5727,6 +5933,14 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                              w, h, fmt, lvls, obj, nt && nt->name[0] ? nt->name : "-",
                              (nt && !nt->data_ptr) ? " NO-DATA" : "",
                              tmnf_win32_heap_available());
+                    if (usage & 3u) {
+                        static int rt_tex_logs = 0;
+                        if (rt_tex_logs < 32) {
+                            rt_tex_logs++;
+                            log_line("D3D9 CreateTexture RT/DS usage=0x%X fmt=%u %ux%u -> 0x%08X\n",
+                                     usage, fmt, w, h, obj);
+                        }
+                    }
                 }
             } else {
                 static int tex_fail_logs = 0;
@@ -5972,7 +6186,17 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
             com_ret(c, 2u, 0u);
             return 1;
         }
-        case 39u: d->depth_obj = com_arg(c, 0); com_ret(c, 1u, 0u); return 1;
+        case 39u: {
+            d->depth_obj = com_arg(c, 0);
+            static int ds_logs = 0;
+            if (ds_logs < 16) {
+                ds_logs++;
+                log_line("D3D9 SetDepthStencilSurface surf=0x%08X p=%d d=%u\n",
+                         d->depth_obj, g_d3d9_present_count, g_d3d9_frame_draw_count);
+            }
+            com_ret(c, 1u, 0u);
+            return 1;
+        }
         case 40u: { uint32_t out = com_arg(c, 0); if (out) gw32(out, d->depth_obj); com_ret(c, 1u, 0u); return 1; }
         case 41u: d->in_scene = 1; com_ret(c, 0u, 0u); return 1;
         case 42u: d->in_scene = 0; com_ret(c, 0u, 0u); return 1;
@@ -6580,6 +6804,10 @@ static int d3d9_device_dispatch(CpuState *c, uint32_t slot) {
                 g_d3d9_query[idx].refs = 1;
                 g_d3d9_query[idx].qtype = qtype;
                 g_d3d9_query[idx].serial = ++g_d3d9_query_serial_seq;
+                g_d3d9_query[idx].birth_serial = g_d3d9_query[idx].serial;
+                g_d3d9_query[idx].result_serial = 0u;
+                g_d3d9_query[idx].issued = 0u;
+                g_d3d9_query[idx].issued_present = 0u;
                 g_d3d9_query[idx].last_val = 0u;
                 g_d3d9_query[idx].obj = D3D9_QUERY_BASE + (uint32_t)idx * D3D9_RES_STRIDE;
                 d3d9_init_res_obj(g_d3d9_query[idx].obj, D3D9_TYPE_QUERY, (uint32_t)idx);
@@ -6698,23 +6926,28 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
             uint32_t adapter = com_arg(c, 0), devtype = com_arg(c, 1);
             uint32_t usage = com_arg(c, 3), rtype = com_arg(c, 4), fmt = com_arg(c, 5);
             uint32_t hr = 0u;
-            /* 0.16.59: 2D colour render targets are supported now (persistent
-             * Metal render-target cache), so the game's shadow-map passes and
-             * render-to-texture lighting work. Volume textures, cube render
-             * targets, depth textures, float render targets and vendor depth
-             * FourCCs stay unsupported. */
+            /* 0.16.60: shadows and dynamic reflections are enabled now:
+             * 8-bit RGBA render-target textures (2D and cube faces), D3D9
+             * depth-stencil shadow-map textures (D24S8 / D24X8 / D16 on 2D
+             * textures) and the D3DFMT_NULL depth-only colour target are
+             * available. Volume textures, cube depth textures, float render
+             * targets and vendor depth FourCCs stay unsupported. */
+            int rgba8 = (fmt == 21u || fmt == 22u || fmt == 32u || fmt == 33u);
             if (rtype == 4u) hr = 0x8876086Au;
-            else if (fmt == 0x5A544E49u || fmt == 0x36314644u || fmt == 0x34324644u ||
-                     fmt == 0x5A574152u || fmt == 0x4C4C554Eu) hr = 0x8876086Au;
-            else if ((usage & 2u) && (rtype == 3u || rtype == 5u)) hr = 0x8876086Au;
-            else if ((usage & 1u) && rtype == 5u) hr = 0x8876086Au;
-            else if ((usage & 1u) && rtype == 3u) {
-                /* Render-target textures are supported for plain 8-bit RGBA
-                 * formats (the Metal RT cache is RGBA8); cube targets, float,
-                 * compressed and other odd texture formats stay unavailable. */
-                int color_rt = (fmt == 21u || fmt == 22u || fmt == 32u || fmt == 33u);
-                if (!color_rt) hr = 0x8876086Au;
-            } else if ((usage & 1u) && fmt >= 111u && fmt <= 116u) hr = 0x8876086Au;
+            else if (fmt == 0x5A544E49u || fmt == 0x36314644u ||
+                     fmt == 0x34324644u || fmt == 0x5A574152u) hr = 0x8876086Au;
+            else if (usage & 2u) {
+                int depth_ok = (rtype == 3u && (fmt == 70u || fmt == 75u || fmt == 77u || fmt == 80u));
+                if (!depth_ok) hr = 0x8876086Au;
+            } else if (usage & 1u) {
+                if (rtype == 5u) {
+                    if (!rgba8) hr = 0x8876086Au;
+                } else if (rtype == 3u) {
+                    if (!rgba8 && fmt != 0x4C4C554Eu) hr = 0x8876086Au;
+                } else if (fmt >= 111u && fmt <= 116u) {
+                    hr = 0x8876086Au;
+                }
+            }
             if (!g_d3d9_probe_logs[0]++ || hr != 0u) {
                 log_line("D3D9 IDirect3D9::CheckDeviceFormat(adapter=%u, format=%u, usage=%u, rtype=%u, check=%u) -> %s\n",
                          adapter, com_arg(c, 2), usage, rtype, fmt,
@@ -9831,9 +10064,18 @@ int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
             memset(a, 0, sizeof(a));
             a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 1u; a[4] = 3u; a[5] = 21u;
             uint32_t hr_rt = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
-            /* 0.16.59: 2D colour render targets are supported now, so
-             * CheckDeviceFormat reports them available. */
-            format_ok = (hr_ds != 0u && hr_tex == 0u && hr_rt == 0u) ? 1 : 0;
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 1u; a[4] = 5u; a[5] = 21u;
+            uint32_t hr_cube_rt = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
+            memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 1u; a[4] = 3u; a[5] = 0x4C4C554Eu;
+            uint32_t hr_null = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
+            /* 0.16.60: 2D and cube colour render targets, D3DFMT_NULL
+             * depth-only targets and D24S8 depth-texture shadow maps are
+             * available; volume textures and vendor depth FourCCs still are
+             * not. */
+            format_ok = (hr_ds == 0u && hr_tex == 0u && hr_rt == 0u &&
+                         hr_cube_rt == 0u && hr_null == 0u) ? 1 : 0;
 
             stage = "SamplerAniso";
             memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = 5u; a[2] = 3u; (void)d3d9_st_call(dev, 69u, a, 3);
@@ -9947,14 +10189,16 @@ int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap) {
         if (log && log_cap > 0u) snprintf(log, log_cap, "D3D9 occlusion self-test FAIL: no guest memory");
         return 0;
     }
-    int setup_ok = 0, visible_ok = 0, hidden_ok = 0;
-    uint32_t visible_count = 0u, hidden_count = 0u;
+    int setup_ok = 0, visible_ok = 0, hidden_ok = 0, point_ok = 0, pending_ok = 0;
+    uint32_t visible_count = 0u, hidden_count = 0u, point_visible_count = 0u, point_hidden_count = 0u;
+    uint32_t pending_hr = 0xFFFFFFFFu;
     uint8_t p_center[4] = {0,0,0,0};
     const char *stage = "init";
     d3d9_init_if_needed();
     (void)tmnf_d3d9_direct3d_create9(0x20u);
     uint32_t a[8];
     uint32_t outDev = 0x00310000u, pp = 0x00311000u, outQ1 = 0x00310010u, outQ2 = 0x00310014u;
+    uint32_t outQ3 = 0x00310018u, outQ4 = 0x0031001cu;
     uint32_t qval = 0x00310020u;
     gzero(0x00310000u, 0x400u);
     gw32(pp + 0u, 64u);
@@ -9978,16 +10222,23 @@ int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap) {
     stage = "Queries";
     memset(a, 0, sizeof(a)); a[0] = 9u; a[1] = outQ1; (void)d3d9_st_call(dev, 118u, a, 2);
     memset(a, 0, sizeof(a)); a[0] = 9u; a[1] = outQ2; (void)d3d9_st_call(dev, 118u, a, 2);
-    uint32_t q1 = gr32(outQ1), q2 = gr32(outQ2);
-    if (!q1 || !q2) goto done;
+    memset(a, 0, sizeof(a)); a[0] = 9u; a[1] = outQ3; (void)d3d9_st_call(dev, 118u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 9u; a[1] = outQ4; (void)d3d9_st_call(dev, 118u, a, 2);
+    uint32_t q1 = gr32(outQ1), q2 = gr32(outQ2), q3 = gr32(outQ3), q4 = gr32(outQ4);
+    if (!q1 || !q2 || !q3 || !q4) goto done;
 
     uint32_t vbuf_front = 0x00321000u, vbuf_behind = 0x00321100u, vbuf_occ = 0x00321200u;
+    uint32_t vbuf_pt_front = 0x00321300u, vbuf_pt_behind = 0x00321340u;
     static const float full_front[3][3] = { { -1.0f, -1.0f, 0.1f }, { 3.0f, -1.0f, 0.1f }, { -1.0f, 3.0f, 0.1f } };
     static const float full_behind[3][3] = { { -1.0f, -1.0f, 0.8f }, { 3.0f, -1.0f, 0.8f }, { -1.0f, 3.0f, 0.8f } };
     static const float full_occ[3][3] = { { -1.0f, -1.0f, 0.3f }, { 3.0f, -1.0f, 0.3f }, { -1.0f, 3.0f, 0.3f } };
     d3d9_test_put_xyz_color(vbuf_front, full_front, 0xFFFF0000u);
     d3d9_test_put_xyz_color(vbuf_behind, full_behind, 0xFF0000FFu);
     d3d9_test_put_xyz_color(vbuf_occ, full_occ, 0xFFFF0000u);
+    gwf32(vbuf_pt_front + 0u, 0.0f); gwf32(vbuf_pt_front + 4u, 0.0f); gwf32(vbuf_pt_front + 8u, 0.1f);
+    gw32(vbuf_pt_front + 12u, 0xFFFF0000u);
+    gwf32(vbuf_pt_behind + 0u, 0.0f); gwf32(vbuf_pt_behind + 4u, 0.0f); gwf32(vbuf_pt_behind + 8u, 0.8f);
+    gw32(vbuf_pt_behind + 12u, 0xFF0000FFu);
 
     stage = "Occluder";
     memset(a, 0, sizeof(a));
@@ -10011,9 +10262,27 @@ int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap) {
     memset(a, 0, sizeof(a)); a[0] = 4u; a[1] = 1u; a[2] = vbuf_behind; a[3] = 16u;
     (void)d3d9_st_call(dev, 83u, a, 4);
     memset(a, 0, sizeof(a)); a[0] = 1u; (void)d3d9_st_call(q2, 6u, a, 1); /* END */
+
+    stage = "QueryPointVisible";
+    memset(a, 0, sizeof(a)); a[0] = 2u; (void)d3d9_st_call(q3, 6u, a, 1); /* BEGIN */
+    memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = 1u; a[2] = vbuf_pt_front; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4); /* D3DPT_POINTLIST: fixed-function flare probe */
+    memset(a, 0, sizeof(a)); a[0] = 1u; (void)d3d9_st_call(q3, 6u, a, 1); /* END */
+
+    stage = "QueryPointHidden";
+    memset(a, 0, sizeof(a)); a[0] = 2u; (void)d3d9_st_call(q4, 6u, a, 1); /* BEGIN */
+    memset(a, 0, sizeof(a)); a[0] = 1u; a[1] = 1u; a[2] = vbuf_pt_behind; a[3] = 16u;
+    (void)d3d9_st_call(dev, 83u, a, 4);
+    memset(a, 0, sizeof(a)); a[0] = 1u; (void)d3d9_st_call(q4, 6u, a, 1); /* END */
+
     memset(a, 0, sizeof(a)); a[0] = 168u; a[1] = 0xFu; (void)d3d9_st_call(dev, 57u, a, 2);
     (void)d3d9_st_call(dev, 42u, NULL, 0);
     setup_ok = 1;
+
+    stage = "QueryPending";
+    memset(a, 0, sizeof(a)); a[0] = qval; a[1] = 4u; a[2] = 0u;
+    pending_hr = d3d9_st_call(q1, 7u, a, 3);
+    pending_ok = (pending_hr == 1u) ? 1 : 0;
 
     stage = "Present";
     if (!d3d9_present_capture_center(dev, p_center)) goto done;
@@ -10025,17 +10294,27 @@ int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap) {
     memset(a, 0, sizeof(a)); a[0] = qval; a[1] = 4u; a[2] = 0u;
     (void)d3d9_st_call(q2, 7u, a, 3);
     hidden_count = gr32(qval);
+    memset(a, 0, sizeof(a)); a[0] = qval; a[1] = 4u; a[2] = 0u;
+    (void)d3d9_st_call(q3, 7u, a, 3);
+    point_visible_count = gr32(qval);
+    memset(a, 0, sizeof(a)); a[0] = qval; a[1] = 4u; a[2] = 0u;
+    (void)d3d9_st_call(q4, 7u, a, 3);
+    point_hidden_count = gr32(qval);
     visible_ok = visible_count > 0u ? 1 : 0;
     hidden_ok = hidden_count == 0u ? 1 : 0;
+    point_ok = (point_visible_count > 0u && point_hidden_count == 0u) ? 1 : 0;
 
 done:
-    int pass = (setup_ok && visible_ok && hidden_ok) ? 1 : 0;
+    int pass = (setup_ok && visible_ok && hidden_ok && point_ok && pending_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
-                 "D3D9 occlusion self-test %s: setup_ok=%d visible_ok=%d hidden_ok=%d "
-                 "visible=%u hidden=%u center=(%u,%u,%u,%u) stage=%s",
-                 pass ? "PASS" : "FAIL", setup_ok, visible_ok, hidden_ok,
-                 visible_count, hidden_count, p_center[0], p_center[1], p_center[2], p_center[3], stage);
+                 "D3D9 occlusion self-test %s: setup_ok=%d visible_ok=%d hidden_ok=%d point_ok=%d "
+                 "pending_ok=%d pending_hr=0x%08X visible=%u hidden=%u point_visible=%u "
+                 "point_hidden=%u center=(%u,%u,%u,%u) stage=%s",
+                 pass ? "PASS" : "FAIL", setup_ok, visible_ok, hidden_ok, point_ok,
+                 pending_ok, pending_hr,
+                 visible_count, hidden_count, point_visible_count, point_hidden_count,
+                 p_center[0], p_center[1], p_center[2], p_center[3], stage);
     }
     d3d9_reset_state();
     if (temp) {

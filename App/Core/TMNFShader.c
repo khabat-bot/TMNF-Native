@@ -31,6 +31,9 @@ typedef struct {
     uint8_t vs_out_usage_index[16];
     uint8_t vs_out_valid[16];
     uint32_t cube_mask;
+    /* 0.16.60: D3D9 depth-stencil textures bound to these samplers compile as
+     * Metal depth2d<float> with hardware sample_compare (shadow maps). */
+    uint32_t depth_mask;
     int ps1_r0_used;
 } ShaderCtx;
 
@@ -94,6 +97,9 @@ static int valid_ps_sampler(int sn) { return sn >= 0 && sn < 16; }
 static int valid_vs_sampler(int sn) { return sn >= 0 && sn < 4; }
 static int shader_sampler_is_cube(const ShaderCtx *ctx, int sn) {
     return ctx && sn >= 0 && sn < 16 && (ctx->cube_mask & (1u << (uint32_t)sn)) != 0u;
+}
+static int shader_sampler_is_depth(const ShaderCtx *ctx, int sn) {
+    return ctx && sn >= 0 && sn < 16 && (ctx->depth_mask & (1u << (uint32_t)sn)) != 0u;
 }
 
 static void texcoord_name(int idx, char *out, size_t cap) {
@@ -516,9 +522,9 @@ static void build_cmp01(char *out, size_t cap, const char *s0, const char *s1,
     snprintf(out, cap, "float4(%s, %s, %s, %s)", p[0], p[1], p[2], p[3]);
 }
 
-int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pixel,
-                              char *out_msl, size_t out_cap,
-                              char *log, size_t log_cap) {
+int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int is_pixel,
+                                    uint32_t depth_mask, char *out_msl, size_t out_cap,
+                                    char *log, size_t log_cap) {
     if (!tokens || count < 2u || !out_msl || out_cap == 0u) return 0;
     if (log && log_cap) log[0] = '\0';
     out_msl[0] = '\0';
@@ -534,6 +540,8 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
     ctx.is_pixel = is_pixel;
     ctx.major = info.version_major;
     ctx.minor = info.version_minor;
+    if (!is_pixel) depth_mask &= 0xFu;
+    ctx.depth_mask = depth_mask;
     for (int i = 0; i < 16; i++) {
         if (info.ps_dcl_valid[i]) {
             ctx.ps_valid[i] = 1;
@@ -622,10 +630,11 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
         append_text(out_msl, out_cap, &used, "vertex VSOut tmnf_vertex(VSIn in [[stage_in]]");
         for (int i = 0; i < 4; i++) {
             if (sampler_mask & (1u << i)) {
+                const char *kind = (ctx.cube_mask & (1u << i)) ? "texturecube" :
+                                   (shader_sampler_is_depth(&ctx, i) ? "depth2d" : "texture2d");
                 append_text(out_msl, out_cap, &used,
                             ", %s<float> u_samp%d [[texture(%d)]], sampler u_samp%d_sampler [[sampler(%d)]]",
-                            (ctx.cube_mask & (1u << i)) ? "texturecube" : "texture2d",
-                            i, i, i, i);
+                            kind, i, i, i, i);
             }
         }
         append_text(out_msl, out_cap, &used, ", constant float4 *vc [[buffer(1)]]) {\n");
@@ -669,10 +678,11 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
         append_text(out_msl, out_cap, &used, "fragment float4 tmnf_fragment(PSIn in [[stage_in]]");
         for (int i = 0; i < 16; i++) {
             if (sampler_mask & (1u << i)) {
+                const char *kind = (ctx.cube_mask & (1u << i)) ? "texturecube" :
+                                   (shader_sampler_is_depth(&ctx, i) ? "depth2d" : "texture2d");
                 append_text(out_msl, out_cap, &used,
                             ", %s<float> u_samp%d [[texture(%d)]], sampler u_samp%d_sampler [[sampler(%d)]]",
-                            (ctx.cube_mask & (1u << i)) ? "texturecube" : "texture2d",
-                            i, i, i, i);
+                            kind, i, i, i, i);
             }
         }
         append_text(out_msl, out_cap, &used,
@@ -807,8 +817,12 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             else if (!valid_ps_sampler(sn)) sn = 0;
             read_src(&ctx, tokens, count, &pos, end, ddx, sizeof(ddx));
             read_src(&ctx, tokens, count, &pos, end, ddy, sizeof(ddy));
-            char expr[3600];
-            if (shader_sampler_is_cube(&ctx, sn)) {
+            char expr[6000];
+            if (shader_sampler_is_depth(&ctx, sn)) {
+                snprintf(expr, sizeof(expr),
+                         "float4(u_samp%d.sample_compare(u_samp%d_sampler, (%s).xy, clamp((%s).z, 0.0, 1.0)))",
+                         sn, sn, coord, coord);
+            } else if (shader_sampler_is_cube(&ctx, sn)) {
                 snprintf(expr, sizeof(expr),
                          "u_samp%d.sample(u_samp%d_sampler, (%s).xyz)",
                          sn, sn, coord);
@@ -831,8 +845,12 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
             int sn = reg_num(samp);
             if (!is_pixel) { if (!valid_vs_sampler(sn)) sn &= 3; }
             else if (!valid_ps_sampler(sn)) sn = 0;
-            char expr[2200];
-            if (shader_sampler_is_cube(&ctx, sn)) {
+            char expr[3600];
+            if (shader_sampler_is_depth(&ctx, sn)) {
+                snprintf(expr, sizeof(expr),
+                         "float4(u_samp%d.sample_compare(u_samp%d_sampler, (%s).xy, clamp((%s).z, 0.0, 1.0)))",
+                         sn, sn, coord, coord);
+            } else if (shader_sampler_is_cube(&ctx, sn)) {
                 snprintf(expr, sizeof(expr),
                          "u_samp%d.sample(u_samp%d_sampler, (%s).xyz, level((%s).w))",
                          sn, sn, coord, coord);
@@ -869,7 +887,26 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                 int proj = (inst & 0x00010000u) != 0;
                 int bias = (inst & 0x00020000u) != 0;
                 int cube = shader_sampler_is_cube(&ctx, sn);
+                int depth = shader_sampler_is_depth(&ctx, sn);
                 char coordbuf[1400];
+                if (depth && !cube) {
+                    char expr[7000];
+                    if (proj) {
+                        snprintf(expr, sizeof(expr),
+                                 "float4(u_samp%d.sample_compare(u_samp%d_sampler, "
+                                 "((%s).xy / ((%s).w == 0.0 ? 1e-6 : (%s).w)), "
+                                 "clamp(((%s).z / ((%s).w == 0.0 ? 1e-6 : (%s).w)), 0.0, 1.0)))",
+                                 sn, sn, coord, coord, coord, coord, coord, coord);
+                    } else {
+                        snprintf(expr, sizeof(expr),
+                                 "float4(u_samp%d.sample_compare(u_samp%d_sampler, (%s).xy, "
+                                 "clamp((%s).z, 0.0, 1.0)))",
+                                 sn, sn, coord, coord);
+                    }
+                    emit_assign(&ctx, out_msl, out_cap, &used, dst, expr, log, log_cap, &ok);
+                    p = end;
+                    continue;
+                }
                 if (cube) {
                     if (proj) snprintf(coordbuf, sizeof(coordbuf), "((%s).xyz / ((%s).w == 0.0 ? 1e-6 : (%s).w))", coord, coord, coord);
                     else snprintf(coordbuf, sizeof(coordbuf), "(%s).xyz", coord);
@@ -1057,4 +1094,11 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                    is_pixel ? "pixel" : "vertex", info.version_major);
     }
     return 1;
+}
+
+int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pixel,
+                              char *out_msl, size_t out_cap,
+                              char *log, size_t log_cap) {
+    return tmnf_translate_dx9_shader_depth(tokens, count, is_pixel, 0u,
+                                           out_msl, out_cap, log, log_cap);
 }

@@ -12,6 +12,7 @@ final class RendererTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(result.centerG, 250)
         XCTAssertLessThanOrEqual(result.centerB, 5)
         XCTAssertGreaterThanOrEqual(result.centerA, 250)
+        XCTAssertTrue(result.logText.contains("Metal shadow/reflection test PASS"), result.logText)
     }
 
     func testLatestRenderedSceneIsKeptForTheMetalViewPresent() {

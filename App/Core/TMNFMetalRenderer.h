@@ -33,6 +33,9 @@ typedef struct TmnfMetalShaderTexture {
      * renderer resolves it from its persistent render-target cache instead of
      * uploading rgba. */
     uint32_t rt_obj;
+    /* 0.16.60: depth-stencil texture (shadow map), sampled as Metal
+     * depth2d<float> with hardware compare. */
+    uint32_t is_depth;
 } TmnfMetalShaderTexture;
 
 /* 0.16.8: fixed-function pixel stage texture stage state (one stage). The
@@ -140,10 +143,18 @@ typedef struct TmnfMetalDrawCall {
     uint32_t stencil_pass;
     /* 0.16.59: render target this draw/clear applies to (0 = the scene's
      * backbuffer; otherwise a persistent off-screen render target keyed by
-     * the D3D9 object id). rt_w/rt_h are its dimensions. */
+     * the D3D9 object id). rt_w/rt_h are its dimensions. rt_face is 0xFFFFFFFF
+     * for a 2D target and 0..5 when rendering into a cube-map face. */
     uint32_t rt_obj;
     uint32_t rt_w;
     uint32_t rt_h;
+    uint32_t rt_face;
+    /* 0.16.60: D3D9 depth-stencil target bound for this draw/clear (0 = the
+     * color target's own depth buffer; otherwise the depth texture or
+     * standalone depth surface object id). */
+    uint32_t ds_obj;
+    uint32_t ds_w;
+    uint32_t ds_h;
 } TmnfMetalDrawCall;
 
 typedef struct TmnfMetalScene {
@@ -207,6 +218,10 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                             size_t readback_cap, char *log, size_t log_cap);
 /* 0.16.45: cumulative microseconds spent rendering scenes. */
 uint64_t tmnf_metal_render_us_total(void);
+/* 0.16.60: cumulative timing breakdown of scene rendering (GPU slot wait,
+ * Metal pipeline compilation, texture upload) for slow-frame diagnostics. */
+void tmnf_metal_scene_breakdown(uint64_t *wait_us, uint64_t *new_pipe_us,
+                                uint64_t *upload_us, uint32_t *new_pipes);
 /* 0.16.47: cumulative microseconds spent presenting the latest scene into the
  * MTKView drawable on the main thread. */
 uint64_t tmnf_metal_view_present_us_total(void);

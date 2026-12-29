@@ -34,6 +34,8 @@ final class GraphicsQualityTests: XCTestCase {
         XCTAssertTrue(log.contains("setup_ok=1"), log)
         XCTAssertTrue(log.contains("visible_ok=1"), log)
         XCTAssertTrue(log.contains("hidden_ok=1"), log)
+        XCTAssertTrue(log.contains("point_ok=1"), log)
+        XCTAssertTrue(log.contains("pending_ok=1"), log)
     }
 
     func testDepthBiasDecalAndStencilMask() {
@@ -128,6 +130,7 @@ final class GraphicsQualityTests: XCTestCase {
         let sigB = GameDisplayMode.signature(for: .init(width: 1280, height: 720))
         XCTAssertNotEqual(sigA, sigB)
         XCTAssertTrue(sigA.contains("pc2"))
+        XCTAssertTrue(sigA.contains("pc2:v3"))
     }
 
     @MainActor

@@ -52,6 +52,255 @@ typedef struct {
     float uv[4];
 } TestVertex;
 
+/* 0.16.60: validates the shadow-map and dynamic-reflection Metal paths on the
+ * simulator and device: rendering depth into a sampleable depth texture,
+ * sampling it with hardware sample_compare (less-equal, like D3D9 tex2Dproj),
+ * and attaching a cube-map face as a render target. */
+static int scene_metal_shadow_test(id<MTLDevice> device) {
+    if (!device) return 0;
+    static const char *src =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct SVOut { float4 pos [[position]]; };\n"
+        "vertex SVOut tmnf_shadow_vs(uint vid [[vertex_id]]) {\n"
+        "    float2 p = float2(vid == 1u ? 3.0 : -1.0, vid == 2u ? 3.0 : -1.0);\n"
+        "    SVOut o; o.pos = float4(p, 0.5, 1.0); return o;\n"
+        "}\n"
+        "fragment float4 tmnf_shadow_ps() { return float4(0.0, 0.0, 1.0, 1.0); }\n"
+        "struct ScanOut { float4 pos [[position]]; };\n"
+        "vertex ScanOut tmnf_scan_vs(uint vid [[vertex_id]]) {\n"
+        "    float2 p = float2(vid == 1u ? 3.0 : -1.0, vid == 2u ? 3.0 : -1.0);\n"
+        "    ScanOut o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+        "}\n"
+        "fragment float4 tmnf_scan_ps(depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]], "
+        "constant float &refz [[buffer(0)]]) {\n"
+        "    return float4(d.sample_compare(s, float2(0.5, 0.5), clamp(refz, 0.0, 1.0)));\n"
+        "}\n";
+    NSError *error = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src]
+                                              options:nil
+                                                error:&error];
+    if (!lib) {
+        metal_log("Metal shadow test FAIL: shader compile: %s\n",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        return 0;
+    }
+    id<MTLFunction> svs = [lib newFunctionWithName:@"tmnf_shadow_vs"];
+    id<MTLFunction> sps = [lib newFunctionWithName:@"tmnf_shadow_ps"];
+    id<MTLFunction> cvs = [lib newFunctionWithName:@"tmnf_scan_vs"];
+    id<MTLFunction> cps = [lib newFunctionWithName:@"tmnf_scan_ps"];
+    if (!svs || !sps || !cvs || !cps) {
+        metal_log("Metal shadow test FAIL: shader function missing\n");
+        return 0;
+    }
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!queue) {
+        metal_log("Metal shadow test FAIL: command queue\n");
+        return 0;
+    }
+    MTLTextureDescriptor *dmDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                       width:16
+                                                                                      height:16
+                                                                                   mipmapped:NO];
+    dmDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    dmDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> dmTex = [device newTextureWithDescriptor:dmDesc];
+    MTLTextureDescriptor *colDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:16
+                                                                                     height:16
+                                                                                  mipmapped:NO];
+    colDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    colDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> shadowColor = [device newTextureWithDescriptor:colDesc];
+    id<MTLTexture> outTrue = [device newTextureWithDescriptor:colDesc];
+    id<MTLTexture> outFalse = [device newTextureWithDescriptor:colDesc];
+    if (!dmTex || !shadowColor || !outTrue || !outFalse) {
+        metal_log("Metal shadow test FAIL: render target/depth textures\n");
+        return 0;
+    }
+    MTLRenderPipelineDescriptor *spd = [[MTLRenderPipelineDescriptor alloc] init];
+    spd.vertexFunction = svs;
+    spd.fragmentFunction = sps;
+    spd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    spd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    spd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    error = nil;
+    id<MTLRenderPipelineState> shadowPipe = [device newRenderPipelineStateWithDescriptor:spd error:&error];
+    if (!shadowPipe) {
+        metal_log("Metal shadow test FAIL: depth pipeline: %s\n",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        return 0;
+    }
+    MTLRenderPipelineDescriptor *cpd = [[MTLRenderPipelineDescriptor alloc] init];
+    cpd.vertexFunction = cvs;
+    cpd.fragmentFunction = cps;
+    cpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    error = nil;
+    id<MTLRenderPipelineState> scanPipe = [device newRenderPipelineStateWithDescriptor:cpd error:&error];
+    if (!scanPipe) {
+        metal_log("Metal shadow test FAIL: compare pipeline: %s\n",
+                  error ? [[error localizedDescription] UTF8String] : "unknown");
+        return 0;
+    }
+    MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
+    dsd.depthCompareFunction = MTLCompareFunctionLessEqual;
+    dsd.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> dss = [device newDepthStencilStateWithDescriptor:dsd];
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterNearest;
+    sd.magFilter = MTLSamplerMinMagFilterNearest;
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.compareFunction = MTLCompareFunctionLessEqual;
+    id<MTLSamplerState> shadowSamp = [device newSamplerStateWithDescriptor:sd];
+    id<MTLBuffer> rb = [device newBufferWithLength:16 * 16 * 4 * 2 options:MTLResourceStorageModeShared];
+    if (!dss || !shadowSamp || !rb) {
+        metal_log("Metal shadow test FAIL: depth state/sampler/readback\n");
+        return 0;
+    }
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    MTLRenderPassDescriptor *rp1 = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp1.colorAttachments[0].texture = shadowColor;
+    rp1.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp1.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+    rp1.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    rp1.depthAttachment.texture = dmTex;
+    rp1.depthAttachment.loadAction = MTLLoadActionClear;
+    rp1.depthAttachment.storeAction = MTLStoreActionStore;
+    rp1.depthAttachment.clearDepth = 1.0;
+    rp1.stencilAttachment.texture = dmTex;
+    rp1.stencilAttachment.loadAction = MTLLoadActionClear;
+    rp1.stencilAttachment.storeAction = MTLStoreActionStore;
+    rp1.stencilAttachment.clearStencil = 0;
+    id<MTLRenderCommandEncoder> e1 = [cmd renderCommandEncoderWithDescriptor:rp1];
+    if (!e1) {
+        metal_log("Metal shadow test FAIL: depth encoder\n");
+        return 0;
+    }
+    [e1 setRenderPipelineState:shadowPipe];
+    [e1 setDepthStencilState:dss];
+    [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e1 endEncoding];
+    float refs[2] = { 0.4f, 0.6f };
+    for (int i = 0; i < 2; i++) {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = (i == 0) ? outTrue : outFalse;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:rp];
+        if (!e) {
+            metal_log("Metal shadow test FAIL: compare encoder\n");
+            return 0;
+        }
+        [e setRenderPipelineState:scanPipe];
+        [e setFragmentTexture:dmTex atIndex:0];
+        [e setFragmentSamplerState:shadowSamp atIndex:0];
+        [e setFragmentBytes:&refs[i] length:sizeof(float) atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    }
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromTexture:outTrue
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(16, 16, 1)
+                 toBuffer:rb
+        destinationOffset:0
+   destinationBytesPerRow:16 * 4
+ destinationBytesPerImage:16 * 16 * 4];
+    [blit copyFromTexture:outFalse
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(16, 16, 1)
+                 toBuffer:rb
+        destinationOffset:16 * 16 * 4
+   destinationBytesPerRow:16 * 4
+ destinationBytesPerImage:16 * 16 * 4];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.error) {
+        metal_log("Metal shadow test FAIL: command buffer: %s\n",
+                  [[cmd.error localizedDescription] UTF8String]);
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)rb.contents;
+    uint8_t trueVal = p[(8 * 16 + 8) * 4];
+    uint8_t falseVal = p[16 * 16 * 4 + (8 * 16 + 8) * 4];
+    int depth_ok = (trueVal >= 250u && falseVal <= 5u) ? 1 : 0;
+
+    MTLTextureDescriptor *cubeDesc = [[MTLTextureDescriptor alloc] init];
+    cubeDesc.textureType = MTLTextureTypeCube;
+    cubeDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    cubeDesc.width = 4;
+    cubeDesc.height = 4;
+    cubeDesc.mipmapLevelCount = 1;
+    cubeDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    cubeDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> cubeTex = [device newTextureWithDescriptor:cubeDesc];
+    id<MTLBuffer> cubeRb = [device newBufferWithLength:4 * 4 * 4 * 2 options:MTLResourceStorageModeShared];
+    if (!cubeTex || !cubeRb) {
+        metal_log("Metal shadow test FAIL: cube render target textures\n");
+        return 0;
+    }
+    id<MTLCommandBuffer> ccmd = [queue commandBuffer];
+    for (int i = 0; i < 2; i++) {
+        MTLRenderPassDescriptor *crp = [MTLRenderPassDescriptor renderPassDescriptor];
+        crp.colorAttachments[0].texture = cubeTex;
+        crp.colorAttachments[0].slice = (i == 0) ? 2u : 5u;
+        crp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        crp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        crp.colorAttachments[0].clearColor = (i == 0) ? MTLClearColorMake(0.0, 1.0, 0.0, 1.0)
+                                                       : MTLClearColorMake(1.0, 0.0, 1.0, 1.0);
+        id<MTLRenderCommandEncoder> ce = [ccmd renderCommandEncoderWithDescriptor:crp];
+        if (!ce) {
+            metal_log("Metal shadow test FAIL: cube encoder\n");
+            return 0;
+        }
+        [ce endEncoding];
+    }
+    id<MTLBlitCommandEncoder> cblit = [ccmd blitCommandEncoder];
+    [cblit copyFromTexture:cubeTex
+              sourceSlice:2
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(4, 4, 1)
+                 toBuffer:cubeRb
+        destinationOffset:0
+   destinationBytesPerRow:4 * 4
+ destinationBytesPerImage:4 * 4 * 4];
+    [cblit copyFromTexture:cubeTex
+              sourceSlice:5
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(4, 4, 1)
+                 toBuffer:cubeRb
+        destinationOffset:4 * 4 * 4
+   destinationBytesPerRow:4 * 4
+ destinationBytesPerImage:4 * 4 * 4];
+    [cblit endEncoding];
+    [ccmd commit];
+    [ccmd waitUntilCompleted];
+    if (ccmd.error) {
+        metal_log("Metal shadow test FAIL: cube command buffer: %s\n",
+                  [[ccmd.error localizedDescription] UTF8String]);
+        return 0;
+    }
+    const uint8_t *cp = (const uint8_t *)cubeRb.contents;
+    const uint8_t *f2 = cp + (2 * 4 + 2) * 4;
+    const uint8_t *f5 = cp + 4 * 4 * 4 + (2 * 4 + 2) * 4;
+    int cube_ok = (f2[0] <= 5u && f2[1] >= 250u && f2[2] <= 5u &&
+                   f5[0] >= 250u && f5[1] <= 5u && f5[2] >= 250u) ? 1 : 0;
+    metal_log("Metal shadow/reflection test %s: depth_compare=(%u,%u) cube_face2=(%u,%u,%u,%u) "
+              "cube_face5=(%u,%u,%u,%u)\n",
+              (depth_ok && cube_ok) ? "PASS" : "FAIL", trueVal, falseVal,
+              f2[0], f2[1], f2[2], f2[3], f5[0], f5[1], f5[2], f5[3]);
+    return (depth_ok && cube_ok) ? 1 : 0;
+}
+
 const TmnfRenderTestResult *tmnf_metal_self_test_run(void) {
     memset(&g_result, 0, sizeof(g_result));
     g_metal_log[0] = '\0';
@@ -265,6 +514,7 @@ destinationBytesPerImage:16 * 16 * 4];
               g_result.passed ? "PASS" : "FAIL",
               g_result.center_r, g_result.center_g, g_result.center_b, g_result.center_a,
               g_result.expected_r, g_result.expected_g, g_result.expected_b, g_result.expected_a);
+    if (!scene_metal_shadow_test(device)) g_result.passed = 0;
     char d3d9_test_log[512];
     int d3d9_test_ok = tmnf_d3d9_self_test(d3d9_test_log, sizeof(d3d9_test_log));
     if (d3d9_test_log[0]) metal_log("%s\n", d3d9_test_log);
@@ -346,7 +596,7 @@ static int g_scene_ready = 0;
  * texture cache cleared once it held 128 textures (re-uploading the race
  * scenery's textures). These fixed C caches are lock-free lookups on the
  * render thread and keep the retained Metal objects until replaced. */
-#define SCENE_TEXTURE_CACHE_SETS 128u
+#define SCENE_TEXTURE_CACHE_SETS 512u
 #define SCENE_TEXTURE_CACHE_WAYS 4u
 typedef struct {
     const uint8_t *rgba;
@@ -357,20 +607,25 @@ typedef struct {
 static SceneTextureCacheEntry g_scene_texture_cache[SCENE_TEXTURE_CACHE_SETS][SCENE_TEXTURE_CACHE_WAYS];
 static uint32_t g_scene_texture_cache_clock = 0u;
 
-#define SCENE_SHADER_PIPE_CACHE_SIZE 256u
+/* 0.16.60: set-associative LRU pipeline cache (256 sets x 4 ways = 1024
+ * entries). The old 256-entry linear cache replaced entries round-robin, so a
+ * race frame with more shader/state combinations recompiled Metal pipelines
+ * every frame (tens of milliseconds in the frame-rate log). */
+#define SCENE_SHADER_PIPE_SETS 256u
+#define SCENE_SHADER_PIPE_WAYS 4u
 typedef struct {
-    char *vs;
-    char *fs;
+    uint8_t valid;
     uint32_t state_key;
     uint32_t input_count;
     uint32_t input_regs[16];
     uint64_t vs_hash;
     uint64_t fs_hash;
+    uint32_t last_use;
     void *pipeline;
     int fixed_fragment;
 } SceneShaderPipeCacheEntry;
-static SceneShaderPipeCacheEntry g_shader_pipe_cache[SCENE_SHADER_PIPE_CACHE_SIZE];
-static uint32_t g_shader_pipe_cache_next = 0u;
+static SceneShaderPipeCacheEntry g_shader_pipe_cache[SCENE_SHADER_PIPE_SETS][SCENE_SHADER_PIPE_WAYS];
+static uint32_t g_shader_pipe_cache_clock = 0u;
 
 #define SCENE_TARGET_SLOTS 4u
 static id<MTLBuffer> g_scene_frame_vb[SCENE_TARGET_SLOTS];
@@ -378,6 +633,12 @@ static size_t g_scene_frame_vb_cap[SCENE_TARGET_SLOTS];
 static id<MTLCommandBuffer> g_scene_frame_cmd[SCENE_TARGET_SLOTS];
 static uint32_t g_scene_frame_next = 0u;
 static uint64_t g_scene_render_us_total = 0u;
+/* 0.16.60: breakdown of slow scene renders (GPU slot wait, Metal pipeline
+ * compilation and texture uploads) for the frame-rate log. */
+static uint64_t g_scene_wait_us_total = 0u;
+static uint64_t g_scene_pipe_us_total = 0u;
+static uint64_t g_scene_upload_us_total = 0u;
+static uint32_t g_scene_new_pipe_count = 0u;
 /* 0.16.47: updated on the main thread by tmnf_metal_present_latest_to_view. */
 static uint64_t g_metal_view_present_us_total = 0u;
 
@@ -393,6 +654,14 @@ uint64_t tmnf_metal_render_us_total(void) {
     return g_scene_render_us_total;
 }
 
+void tmnf_metal_scene_breakdown(uint64_t *wait_us, uint64_t *new_pipe_us,
+                                uint64_t *upload_us, uint32_t *new_pipes) {
+    if (wait_us) *wait_us = g_scene_wait_us_total;
+    if (new_pipe_us) *new_pipe_us = g_scene_pipe_us_total;
+    if (upload_us) *upload_us = g_scene_upload_us_total;
+    if (new_pipes) *new_pipes = g_scene_new_pipe_count;
+}
+
 /* 0.16.47: cumulative microseconds spent presenting the latest scene into the
  * MTKView drawable (main thread; includes any drawable wait). */
 uint64_t tmnf_metal_view_present_us_total(void) {
@@ -404,14 +673,13 @@ uint64_t tmnf_metal_view_present_us_total(void) {
  * NSNumber boxing or dictionary lookups per draw and allocates no render
  * target and depth textures per frame. The four target slots keep the frame
  * on screen safe from being overwritten while the main thread presents it. */
-#define SCENE_FIXED_PIPE_SLOTS 128u
+#define SCENE_FIXED_PIPE_SLOTS 512u
 typedef struct {
     uint32_t key;
     uint8_t valid;
     void *pipeline;
 } SceneFixedPipeEntry;
 static SceneFixedPipeEntry g_scene_fixed_pipes[SCENE_FIXED_PIPE_SLOTS];
-static uint32_t g_scene_fixed_pipe_next = 0u;
 
 /* 0.16.57: D3D9 depth/stencil state cache. The key includes the stencil test
  * fields as well as depth test/write/func, so the encoder can switch between
@@ -467,12 +735,17 @@ static void scene_release_cached_object(void *ptr) {
 }
 
 /* 0.16.59: persistent off-screen render targets keyed by the D3D9 object id.
- * The game renders shadow maps and other off-screen passes into these with
- * SetRenderTarget and samples them later with SetTexture; they survive across
- * frames so a shadow map rendered before the main pass stays valid. */
-#define SCENE_RT_CACHE_SLOTS 64u
+ * 0.16.60: entries also cover cube-map render targets (dynamic reflections)
+ * and depth-stencil textures (shadow maps). A color entry owns its default
+ * depth buffer; a depth entry owns a sampleable depth texture shared by the
+ * render pass and the shadow-map pixel shader. */
+#define SCENE_RT_CACHE_SLOTS 96u
+#define SCENE_RT_COLOR2D 0u
+#define SCENE_RT_CUBE    1u
+#define SCENE_RT_DEPTH   2u
 typedef struct {
     uint32_t obj;
+    uint32_t kind;
     uint32_t w, h;
     uint32_t last_use;
     void *color;
@@ -481,48 +754,83 @@ typedef struct {
 static SceneRTCacheEntry g_scene_rt_cache[SCENE_RT_CACHE_SLOTS];
 static uint32_t g_scene_rt_clock = 0u;
 
-static int scene_rt_get(uint32_t obj, uint32_t w, uint32_t h,
+static int scene_rt_get(uint32_t obj, uint32_t w, uint32_t h, uint32_t kind,
                         id<MTLTexture> *out_color, id<MTLTexture> *out_depth, int create) {
     if (obj == 0u || w == 0u || h == 0u) return 0;
     SceneRTCacheEntry *free_entry = NULL, *oldest = NULL, *found = NULL;
     for (uint32_t i = 0u; i < SCENE_RT_CACHE_SLOTS; i++) {
         SceneRTCacheEntry *e = &g_scene_rt_cache[i];
-        if (e->color && e->obj == obj && e->w == w && e->h == h) { found = e; break; }
+        if (e->obj == obj && (e->color || e->depth)) { found = e; break; }
         if (!e->color && !e->depth && !free_entry) free_entry = e;
-        if (e->color && (!oldest || e->last_use < oldest->last_use)) oldest = e;
+        if ((e->color || e->depth) && (!oldest || e->last_use < oldest->last_use)) oldest = e;
     }
     if (found) {
-        found->last_use = ++g_scene_rt_clock;
-        if (out_color) *out_color = (__bridge id<MTLTexture>)found->color;
-        if (out_depth) *out_depth = (__bridge id<MTLTexture>)found->depth;
-        return 1;
+        if (found->kind == kind && found->w == w && found->h == h) {
+            found->last_use = ++g_scene_rt_clock;
+            if (out_color) *out_color = found->color ? (__bridge id<MTLTexture>)found->color : nil;
+            if (out_depth) *out_depth = found->depth ? (__bridge id<MTLTexture>)found->depth : nil;
+            return 1;
+        }
+        if (!create) return 0;
+        if (found->color) { scene_release_cached_object(found->color); found->color = NULL; }
+        if (found->depth) { scene_release_cached_object(found->depth); found->depth = NULL; }
+        found->obj = 0u; found->w = found->h = 0u;
     }
     if (!create) return 0;
-    SceneRTCacheEntry *e = free_entry ? free_entry : oldest;
+    SceneRTCacheEntry *e = found ? found : (free_entry ? free_entry : oldest);
     if (!e) return 0;
     if (e->color) { scene_release_cached_object(e->color); e->color = NULL; }
     if (e->depth) { scene_release_cached_object(e->depth); e->depth = NULL; }
-    e->obj = 0u; e->w = e->h = 0u;
-    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                    width:w
-                                                                                   height:h
-                                                                                mipmapped:NO];
-    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    desc.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> color = [g_scene_device newTextureWithDescriptor:desc];
-    if (!color) return 0;
-    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
-                                                                                         width:w
-                                                                                        height:h
-                                                                                     mipmapped:NO];
-    depthDesc.usage = MTLTextureUsageRenderTarget;
-    depthDesc.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> depth = [g_scene_device newTextureWithDescriptor:depthDesc];
-    if (!depth) return 0;
+    e->obj = 0u; e->kind = 0u; e->w = e->h = 0u;
+    id<MTLTexture> color = nil;
+    if (kind == SCENE_RT_CUBE) {
+        uint32_t edge = w < h ? w : h;
+        MTLTextureDescriptor *cd = [[MTLTextureDescriptor alloc] init];
+        cd.textureType = MTLTextureTypeCube;
+        cd.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        cd.width = edge;
+        cd.height = edge;
+        cd.mipmapLevelCount = 1;
+        cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        cd.storageMode = MTLStorageModePrivate;
+        color = [g_scene_device newTextureWithDescriptor:cd];
+        if (!color) return 0;
+        w = h = edge;
+    } else if (kind == SCENE_RT_COLOR2D) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                        width:w
+                                                                                       height:h
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        color = [g_scene_device newTextureWithDescriptor:desc];
+        if (!color) return 0;
+    }
+    id<MTLTexture> depth = nil;
+    if (kind != SCENE_RT_DEPTH) {
+        MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                             width:w
+                                                                                            height:h
+                                                                                         mipmapped:NO];
+        depthDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        depthDesc.storageMode = MTLStorageModePrivate;
+        depth = [g_scene_device newTextureWithDescriptor:depthDesc];
+        if (!depth) { color = nil; return 0; }
+    } else {
+        MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                             width:w
+                                                                                            height:h
+                                                                                         mipmapped:NO];
+        depthDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        depthDesc.storageMode = MTLStorageModePrivate;
+        depth = [g_scene_device newTextureWithDescriptor:depthDesc];
+        if (!depth) return 0;
+    }
     e->obj = obj;
+    e->kind = kind;
     e->w = w;
     e->h = h;
-    e->color = (__bridge_retained void *)color;
+    if (color) e->color = (__bridge_retained void *)color;
     e->depth = (__bridge_retained void *)depth;
     e->last_use = ++g_scene_rt_clock;
     if (out_color) *out_color = color;
@@ -905,7 +1213,7 @@ static int scene_init(char *log, size_t cap) {
     memset(g_scene_texture_cache, 0, sizeof(g_scene_texture_cache));
     g_scene_texture_cache_clock = 0u;
     memset(g_shader_pipe_cache, 0, sizeof(g_shader_pipe_cache));
-    g_shader_pipe_cache_next = 0u;
+    g_shader_pipe_cache_clock = 0u;
     g_scene_ready = 1;
     return 1;
 }
@@ -988,16 +1296,11 @@ static void scene_apply_pipeline_state(MTLRenderPipelineDescriptor *pd,
 
 static id<MTLRenderPipelineState> scene_pipeline(const TmnfMetalDrawCall *dc, char *log, size_t cap) {
     uint32_t key = scene_draw_state_key(dc);
-    SceneFixedPipeEntry *ce = NULL;
-    for (uint32_t i = 0u; i < SCENE_FIXED_PIPE_SLOTS; i++) {
-        SceneFixedPipeEntry *e = &g_scene_fixed_pipes[i];
-        if (e->valid && e->key == key) return (__bridge id<MTLRenderPipelineState>)e->pipeline;
-        if (!e->valid && !ce) ce = e;
-    }
-    if (!ce) {
-        ce = &g_scene_fixed_pipes[g_scene_fixed_pipe_next % SCENE_FIXED_PIPE_SLOTS];
-        g_scene_fixed_pipe_next++;
-    }
+    uint32_t slot = (key * 2654435761u) >> 23;
+    SceneFixedPipeEntry *ce = &g_scene_fixed_pipes[slot % SCENE_FIXED_PIPE_SLOTS];
+    if (ce->valid && ce->key == key && ce->pipeline)
+        return (__bridge id<MTLRenderPipelineState>)ce->pipeline;
+    uint64_t pipe_started = scene_now_us();
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
     pd.vertexFunction = g_scene_vs;
     pd.fragmentFunction = g_scene_ps;
@@ -1009,6 +1312,9 @@ static id<MTLRenderPipelineState> scene_pipeline(const TmnfMetalDrawCall *dc, ch
         scene_log(log, cap, "Metal scene FAIL: pipeline: %s", error ? [[error localizedDescription] UTF8String] : "unknown");
         return nil;
     }
+    uint64_t pipe_ended = scene_now_us();
+    if (pipe_ended >= pipe_started) g_scene_pipe_us_total += pipe_ended - pipe_started;
+    g_scene_new_pipe_count++;
     if (ce->valid && ce->pipeline) scene_release_cached_object(ce->pipeline);
     ce->valid = 1u;
     ce->key = key;
@@ -1049,8 +1355,19 @@ static uint32_t scene_texture_level_count(const TmnfMetalShaderTexture *st) {
 static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
     if (!st) return nil;
     if (st->rt_obj) {
-        id<MTLTexture> rt = nil;
-        if (scene_rt_get(st->rt_obj, st->width, st->height, &rt, NULL, 1)) return rt;
+        id<MTLTexture> tex = nil;
+        if (st->is_depth) {
+            if (scene_rt_get(st->rt_obj, st->width, st->height, SCENE_RT_DEPTH,
+                             NULL, &tex, 1)) return tex;
+            return nil;
+        }
+        if (st->is_cube) {
+            if (scene_rt_get(st->rt_obj, st->width, st->height, SCENE_RT_CUBE,
+                             &tex, NULL, 1)) return tex;
+            return nil;
+        }
+        if (scene_rt_get(st->rt_obj, st->width, st->height, SCENE_RT_COLOR2D,
+                         &tex, NULL, 1)) return tex;
         return nil;
     }
     if (!st->rgba || st->width == 0u || st->height == 0u) return nil;
@@ -1089,6 +1406,7 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
             if (cand->texture && (!oldest || cand->last_use < oldest->last_use)) oldest = cand;
         }
         if (!ce) ce = oldest ? oldest : &g_scene_texture_cache[set][0];
+        uint64_t upload_started = scene_now_us();
         if (st->is_cube) {
             if (st->width != st->height) return nil;
             MTLTextureDescriptor *cd = [[MTLTextureDescriptor alloc] init];
@@ -1119,6 +1437,8 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
             ce->is_cube = 1u;
             ce->last_use = use_clock;
             ce->texture = (__bridge_retained void *)ct;
+            uint64_t upload_ended = scene_now_us();
+            if (upload_ended >= upload_started) g_scene_upload_us_total += upload_ended - upload_started;
             return ct;
         }
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -1185,13 +1505,16 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
         ce->is_cube = 0u;
         ce->last_use = use_clock;
         ce->texture = (__bridge_retained void *)t;
+        uint64_t upload_ended = scene_now_us();
+        if (upload_ended >= upload_started) g_scene_upload_us_total += upload_ended - upload_started;
         return t;
     }
     return nil;
 }
 
-static id<MTLSamplerState> scene_shader_sampler(uint32_t packed, int has_mips) {
-    uint64_t cacheKey = (uint64_t)packed | ((uint64_t)(has_mips ? 1u : 0u) << 32);
+static id<MTLSamplerState> scene_shader_sampler(uint32_t packed, int has_mips, int is_depth) {
+    uint64_t cacheKey = (uint64_t)packed | ((uint64_t)(has_mips ? 1u : 0u) << 32) |
+                        ((uint64_t)(is_depth ? 1u : 0u) << 33);
     uint32_t slot = (uint32_t)((cacheKey * 11400714819323198485ULL) >> 57);
     SceneSamplerEntry *ce = &g_sampler_cache[slot];
     if (ce->valid && ce->key == cacheKey) return (__bridge id<MTLSamplerState>)ce->sampler;
@@ -1206,12 +1529,18 @@ static id<MTLSamplerState> scene_shader_sampler(uint32_t packed, int has_mips) {
      * nearest-filtered textures keep 1x). Slanted road and wall textures stay
      * sharp instead of collapsing to the lowest mip level. */
     uint32_t aniso = TMNF_SAMPLER_ANISO(packed);
-    if (magRaw == 1u || minRaw == 1u) aniso = 1u;
+    if (is_depth) aniso = 1u;
+    else if (magRaw == 1u || minRaw == 1u) aniso = 1u;
     else if (aniso <= 1u) aniso = 16u;
     if (aniso < 1u) aniso = 1u;
     if (aniso > 16u) aniso = 16u;
     sd.maxAnisotropy = aniso;
-    if (has_mips && mipRaw != 0u) {
+    if (is_depth) {
+        /* 0.16.60: hardware shadow-map compare (D3D9 tex2Dproj on a D24S8
+         * texture returns the depth test result). */
+        sd.compareFunction = MTLCompareFunctionLessEqual;
+        sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    } else if (has_mips && mipRaw != 0u) {
         sd.mipFilter = (mipRaw == 1u) ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
     } else {
         sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
@@ -1378,19 +1707,36 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
         for (const unsigned char *p = (const unsigned char *)fsKey; *p; p++)
             fs_hash = (fs_hash ^ *p) * 1099511628211ULL;
     }
-    for (uint32_t i = 0u; i < SCENE_SHADER_PIPE_CACHE_SIZE; i++) {
-        SceneShaderPipeCacheEntry *e = &g_shader_pipe_cache[i];
-        if (!e->pipeline || e->state_key != state_key || e->input_count != sp->input_count) continue;
-        if (e->vs_hash != vs_hash || e->fs_hash != fs_hash) continue;
-        int same = 1;
-        for (uint32_t k = 0u; k < sp->input_count; k++) {
-            if (e->input_regs[k] != sp->input_regs[k]) { same = 0; break; }
+    uint64_t mix = vs_hash ^ (fs_hash * 0x9E3779B97F4A7C15ULL) ^
+                   ((uint64_t)state_key * 0xBF58476D1CE4E5B9ULL) ^
+                   ((uint64_t)sp->input_count << 17);
+    uint32_t set = (uint32_t)((mix ^ (mix >> 32)) & (SCENE_SHADER_PIPE_SETS - 1u));
+    uint32_t use_clock = ++g_shader_pipe_cache_clock;
+    SceneShaderPipeCacheEntry *entry = NULL;
+    SceneShaderPipeCacheEntry *oldest = NULL;
+    for (uint32_t way = 0u; way < SCENE_SHADER_PIPE_WAYS; way++) {
+        SceneShaderPipeCacheEntry *e = &g_shader_pipe_cache[set][way];
+        if (!e->pipeline) {
+            if (!entry) entry = e;
+            continue;
         }
-        if (!same) continue;
-        *out_pipe = (__bridge id<MTLRenderPipelineState>)e->pipeline;
-        *out_fixed = e->fixed_fragment;
-        return 1;
+        if (e->state_key == state_key && e->input_count == sp->input_count &&
+            e->vs_hash == vs_hash && e->fs_hash == fs_hash) {
+            int same = 1;
+            for (uint32_t k = 0u; k < sp->input_count; k++) {
+                if (e->input_regs[k] != sp->input_regs[k]) { same = 0; break; }
+            }
+            if (same) {
+                e->last_use = use_clock;
+                *out_pipe = (__bridge id<MTLRenderPipelineState>)e->pipeline;
+                *out_fixed = e->fixed_fragment;
+                return 1;
+            }
+        }
+        if (!oldest || e->last_use < oldest->last_use) oldest = e;
     }
+    if (!entry) entry = oldest ? oldest : &g_shader_pipe_cache[set][0];
+    uint64_t pipe_started = scene_now_us();
     NSString *vsSrc = [NSString stringWithUTF8String:sp->vertex_msl];
     NSString *fsSrc = fsKey ? [NSString stringWithUTF8String:fsKey] : @"";
     if (!vsSrc) return 0;
@@ -1453,34 +1799,18 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
                   error ? [[error localizedDescription] UTF8String] : "unknown");
         return 0;
     }
-    SceneShaderPipeCacheEntry *entry = NULL;
-    for (uint32_t i = 0u; i < SCENE_SHADER_PIPE_CACHE_SIZE; i++) {
-        if (!g_shader_pipe_cache[i].pipeline) { entry = &g_shader_pipe_cache[i]; break; }
-    }
-    if (!entry) {
-        entry = &g_shader_pipe_cache[g_shader_pipe_cache_next % SCENE_SHADER_PIPE_CACHE_SIZE];
-        g_shader_pipe_cache_next++;
-    }
-    char *vs_copy = strdup(sp->vertex_msl);
-    char *fs_copy = fsKey ? strdup(fsKey) : NULL;
-    if (!vs_copy || (fsKey && !fs_copy)) {
-        free(vs_copy);
-        free(fs_copy);
-        *out_pipe = pipe;
-        *out_fixed = fixed_fragment;
-        return 1;
-    }
+    uint64_t pipe_ended = scene_now_us();
+    if (pipe_ended >= pipe_started) g_scene_pipe_us_total += pipe_ended - pipe_started;
+    g_scene_new_pipe_count++;
     if (entry->pipeline) scene_release_cached_object(entry->pipeline);
-    free(entry->vs);
-    free(entry->fs);
     memset(entry, 0, sizeof(*entry));
-    entry->vs = vs_copy;
-    entry->fs = fs_copy;
+    entry->valid = 1u;
     entry->state_key = state_key;
     entry->input_count = sp->input_count;
     for (uint32_t i = 0u; i < sp->input_count; i++) entry->input_regs[i] = sp->input_regs[i];
     entry->vs_hash = vs_hash;
     entry->fs_hash = fs_hash;
+    entry->last_use = use_clock;
     entry->pipeline = (__bridge_retained void *)pipe;
     entry->fixed_fragment = fixed_fragment;
     *out_pipe = pipe;
@@ -1501,7 +1831,10 @@ static void scene_bind_fixed_pixel(id<MTLRenderCommandEncoder> enc,
             if (tex && textures[i].is_cube) {
                 texcube = tex;
             } else if (tex) {
-                tex2d = tex;
+                /* The fixed pixel stage declares texture2d<float>; a depth
+                 * texture would break pipeline/argument validation. */
+                if (textures[i].is_depth) tex2d = g_scene_white;
+                else tex2d = tex;
                 has_mips = scene_texture_level_count(&textures[i]) > 1u ? 1 : 0;
             }
             state = textures[i].sampler_state;
@@ -1509,7 +1842,7 @@ static void scene_bind_fixed_pixel(id<MTLRenderCommandEncoder> enc,
         if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);
         [enc setFragmentTexture:tex2d atIndex:i];
         [enc setFragmentTexture:texcube atIndex:4u + i];
-        id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips);
+        id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips, 0);
         if (samp) [enc setFragmentSamplerState:samp atIndex:i];
     }
     [enc setFragmentBytes:fp length:sizeof(*fp) atIndex:0];
@@ -1551,7 +1884,7 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
         uint32_t state = sp->vertex_textures[i].sampler_state;
         if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);
         int has_mips = scene_texture_level_count(&sp->vertex_textures[i]) > 1u ? 1 : 0;
-        id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips);
+        id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips, sp->vertex_textures[i].is_depth ? 1 : 0);
         if (samp) [enc setVertexSamplerState:samp atIndex:i];
         [enc setVertexTexture:tex atIndex:i];
     }
@@ -1575,7 +1908,7 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
             uint32_t state = sp->fragment_textures[i].sampler_state;
             if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);
             int has_mips = scene_texture_level_count(&sp->fragment_textures[i]) > 1u ? 1 : 0;
-            id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips);
+            id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips, sp->fragment_textures[i].is_depth ? 1 : 0);
             if (samp) [enc setFragmentSamplerState:samp atIndex:i];
         }
         if (sp->ps_constants && sp->ps_constant_count > 0u) {
@@ -1628,13 +1961,15 @@ static int scene_get_targets(uint32_t slot, uint32_t w, uint32_t h, id<MTLTextur
     return 1;
 }
 
-static MTLRenderPassDescriptor *scene_pass_descriptor(id<MTLTexture> color, id<MTLTexture> depth,
+static MTLRenderPassDescriptor *scene_pass_descriptor(id<MTLTexture> color, uint32_t color_slice,
+                                                      id<MTLTexture> depth,
                                                       BOOL clear_color, MTLClearColor ccol,
                                                       BOOL clear_depth, double cz,
                                                       BOOL clear_stencil, uint32_t cs,
                                                       id<MTLBuffer> vis_buf) {
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = color;
+    rp.colorAttachments[0].slice = (NSUInteger)color_slice;
     rp.colorAttachments[0].loadAction = clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rp.colorAttachments[0].clearColor = ccol;
@@ -1648,6 +1983,36 @@ static MTLRenderPassDescriptor *scene_pass_descriptor(id<MTLTexture> color, id<M
     rp.stencilAttachment.clearStencil = cs;
     rp.visibilityResultBuffer = vis_buf;
     return rp;
+}
+
+/* Per-frame bookkeeping of color targets (texture + cube slice) and depth
+ * targets already initialized by a pass, so later passes on the same target
+ * load instead of clearing. */
+#define SCENE_SEEN_MAX 96u
+static int scene_seen_color(void *const *texs, const uint32_t *slices, uint32_t n,
+                            id<MTLTexture> tex, uint32_t slice) {
+    void *key = (__bridge void *)tex;
+    for (uint32_t i = 0u; i < n; i++)
+        if (texs[i] == key && slices[i] == slice) return 1;
+    return 0;
+}
+static void scene_mark_color(void **texs, uint32_t *slices, uint32_t *n,
+                             id<MTLTexture> tex, uint32_t slice) {
+    if (*n >= SCENE_SEEN_MAX) return;
+    texs[*n] = (__bridge void *)tex;
+    slices[*n] = slice;
+    (*n)++;
+}
+static int scene_seen_depth(void *const *texs, uint32_t n, id<MTLTexture> tex) {
+    void *key = (__bridge void *)tex;
+    for (uint32_t i = 0u; i < n; i++)
+        if (texs[i] == key) return 1;
+    return 0;
+}
+static void scene_mark_depth(void **texs, uint32_t *n, id<MTLTexture> tex) {
+    if (*n >= SCENE_SEEN_MAX) return;
+    texs[*n] = (__bridge void *)tex;
+    (*n)++;
 }
 
 int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
@@ -1669,7 +2034,10 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
     if (prev_cmd) {
         if (prev_cmd.status != MTLCommandBufferStatusCompleted &&
             prev_cmd.status != MTLCommandBufferStatusError) {
+            uint64_t wait_started = scene_now_us();
             [prev_cmd waitUntilCompleted];
+            uint64_t wait_ended = scene_now_us();
+            if (wait_ended >= wait_started) g_scene_wait_us_total += wait_ended - wait_started;
         }
         SceneOccResult drained[SCENE_OCC_MAX];
         uint32_t drained_count = 0u;
@@ -1772,40 +2140,75 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
     id<MTLTexture> cur_depth = nil;
     id<MTLRenderCommandEncoder> enc = nil;
     uint32_t cur_target = 0u;
+    uint32_t cur_slice = 0u;
     int have_target = 0;
     uint32_t cur_occ = 0u;
-    uint32_t seen_objs[16];
-    uint32_t seen_count = 0u;
+    void *seen_colors[SCENE_SEEN_MAX];
+    uint32_t seen_color_slices[SCENE_SEEN_MAX];
+    uint32_t seen_color_count = 0u;
+    void *seen_depths[SCENE_SEEN_MAX];
+    uint32_t seen_depth_count = 0u;
     uint32_t triangles = 0u;
     size_t vb_cursor = 0u;
     for (uint32_t i = 0u; i < scene->draw_count; i++) {
         const TmnfMetalDrawCall *dc = &scene->draws[i];
-        /* 0.16.59: every draw/clear carries its D3D9 render target. Off-screen
-         * targets (shadow maps) come from the persistent RT cache; 0 is the
+        /* 0.16.60: every draw/clear carries its D3D9 render target (2D or
+         * cube face), its depth-stencil target and its backbuffer fallback.
+         * Off-screen targets come from the persistent RT cache; 0 is the
          * frame slot's backbuffer. A target switch ends the current pass and
          * opens a pass on the new target, keeping earlier draws. */
         uint32_t want_target = dc->rt_obj;
+        uint32_t want_face = dc->rt_face;
         uint32_t pass_w = want_target ? dc->rt_w : scene->width;
         uint32_t pass_h = want_target ? dc->rt_h : scene->height;
         id<MTLTexture> want_color = nil;
+        id<MTLTexture> want_default_depth = nil;
         id<MTLTexture> want_depth = nil;
+        uint32_t want_slice = 0u;
         if (want_target == 0u) {
             want_color = target;
-            want_depth = depthTex;
-        } else if (!scene_rt_get(want_target, pass_w, pass_h, &want_color, &want_depth, 1)) {
+            want_default_depth = depthTex;
+        } else {
+            int is_cube = (want_face != 0xFFFFFFFFu);
+            if (!scene_rt_get(want_target, pass_w, pass_h,
+                              is_cube ? SCENE_RT_CUBE : SCENE_RT_COLOR2D,
+                              &want_color, &want_default_depth, 1) ||
+                !want_color) {
+                if (dc->is_clear) continue;
+                want_target = 0u;
+                want_face = 0xFFFFFFFFu;
+                pass_w = scene->width;
+                pass_h = scene->height;
+                want_color = target;
+                want_default_depth = depthTex;
+            } else if (is_cube) {
+                want_slice = (want_face <= 5u) ? want_face : 0u;
+            }
+        }
+        want_depth = want_default_depth;
+        if (dc->ds_obj != 0u) {
+            id<MTLTexture> dtex = nil;
+            uint32_t dw = dc->ds_w ? dc->ds_w : pass_w;
+            uint32_t dh = dc->ds_h ? dc->ds_h : pass_h;
+            if (scene_rt_get(dc->ds_obj, dw, dh, SCENE_RT_DEPTH, NULL, &dtex, 1) && dtex)
+                want_depth = dtex;
+        }
+        if (!want_color || !want_depth) {
             if (dc->is_clear) continue;
             want_target = 0u;
+            want_face = 0xFFFFFFFFu;
+            want_slice = 0u;
             pass_w = scene->width;
             pass_h = scene->height;
             want_color = target;
             want_depth = depthTex;
         }
+        int color_seen = scene_seen_color(seen_colors, seen_color_slices, seen_color_count,
+                                          want_color, want_slice);
+        int depth_seen = scene_seen_depth(seen_depths, seen_depth_count, want_depth);
         if (dc->is_clear) {
             if (dc->clear_flags == 0u) continue;
             if (enc) { [enc endEncoding]; enc = nil; }
-            int seen = 0;
-            for (uint32_t s = 0u; s < seen_count; s++)
-                if (seen_objs[s] == want_target) { seen = 1; break; }
             uint32_t cc = dc->clear_color;
             MTLClearColor ccol = MTLClearColorMake(
                 (double)((cc >> 16) & 0xFFu) / 255.0,
@@ -1815,11 +2218,11 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
             BOOL clear_color = (dc->clear_flags & 1u) != 0u;
             BOOL clear_depth = (dc->clear_flags & 2u) != 0u;
             BOOL clear_stencil = (dc->clear_flags & 4u) != 0u;
-            /* The first pass on a target this frame always initializes the
-             * depth (and stencil) buffer, and the backbuffer colour too: a
+            /* The first pass on a target this frame always initializes its
+             * depth (and stencil) buffer, and the colour target too: a
              * colour-only D3D9 Clear would otherwise depth-test against an
              * uninitialized or stale depth texture. */
-            if (!seen) {
+            if (!color_seen) {
                 if (!clear_color) {
                     clear_color = YES;
                     if (want_target == 0u) {
@@ -1829,11 +2232,16 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                         ccol = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
                     }
                 }
+                scene_mark_color(seen_colors, seen_color_slices, &seen_color_count,
+                                 want_color, want_slice);
+            }
+            if (!depth_seen) {
                 clear_depth = YES;
                 clear_stencil = YES;
+                scene_mark_depth(seen_depths, &seen_depth_count, want_depth);
             }
             MTLRenderPassDescriptor *rp2 = scene_pass_descriptor(
-                want_color, want_depth,
+                want_color, want_slice, want_depth,
                 clear_color, ccol,
                 clear_depth, clear_depth && !(dc->clear_flags & 2u) ? 1.0 : (double)dc->clear_z,
                 clear_stencil, (dc->clear_flags & 4u) ? (dc->clear_stencil & 0xFFu) : 0u,
@@ -1843,9 +2251,9 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
             cur_color = want_color;
             cur_depth = want_depth;
             cur_target = want_target;
+            cur_slice = want_slice;
             have_target = 1;
             cur_occ = 0u;
-            if (!seen && seen_count < 16u) seen_objs[seen_count++] = want_target;
             continue;
         }
         int skip_draw = 0;
@@ -1855,13 +2263,11 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
             skip_draw = 1;
         }
         if (skip_draw) continue;
-        if (!have_target || cur_target != want_target ||
+        if (!have_target || cur_target != want_target || cur_slice != want_slice ||
             cur_color != want_color || cur_depth != want_depth) {
             if (enc) { [enc endEncoding]; enc = nil; }
-            int seen = 0;
-            for (uint32_t s = 0u; s < seen_count; s++)
-                if (seen_objs[s] == want_target) { seen = 1; break; }
-            BOOL first_open = seen ? NO : YES;
+            BOOL clear_color = color_seen ? NO : YES;
+            BOOL clear_depth = depth_seen ? NO : YES;
             MTLClearColor bcol;
             if (want_target == 0u)
                 bcol = MTLClearColorMake(scene->clear_color[0], scene->clear_color[1],
@@ -1869,19 +2275,24 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
             else
                 bcol = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             MTLRenderPassDescriptor *rn = scene_pass_descriptor(
-                want_color, want_depth,
-                first_open, bcol,
-                first_open, 1.0,
-                first_open, 0u,
+                want_color, want_slice, want_depth,
+                clear_color, bcol,
+                clear_depth, 1.0,
+                clear_depth, 0u,
                 vis_buf);
             enc = [cmd renderCommandEncoderWithDescriptor:rn];
             if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: encoder"); return 0; }
             cur_color = want_color;
             cur_depth = want_depth;
             cur_target = want_target;
+            cur_slice = want_slice;
             have_target = 1;
             cur_occ = 0u;
-            if (first_open && seen_count < 16u) seen_objs[seen_count++] = want_target;
+            if (!color_seen)
+                scene_mark_color(seen_colors, seen_color_slices, &seen_color_count,
+                                 want_color, want_slice);
+            if (!depth_seen)
+                scene_mark_depth(seen_depths, &seen_depth_count, want_depth);
         }
         if (occ_count > 0u && vis_buf && i < ts->vis_draws) {
             uint32_t want_occ = ts->vis_draw_query[i];
@@ -1931,7 +2342,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         MTLClearColor bcol = MTLClearColorMake(scene->clear_color[0], scene->clear_color[1],
                                                scene->clear_color[2], scene->clear_color[3]);
         MTLRenderPassDescriptor *re = scene_pass_descriptor(
-            target, depthTex, YES, bcol, YES, 1.0, YES, 0u, vis_buf);
+            target, 0u, depthTex, YES, bcol, YES, 1.0, YES, 0u, vis_buf);
         enc = [cmd renderCommandEncoderWithDescriptor:re];
     }
     if (enc) [enc endEncoding];

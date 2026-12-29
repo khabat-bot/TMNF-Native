@@ -38,4 +38,11 @@ int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pix
                               char *out_msl, size_t out_cap,
                               char *log, size_t log_cap);
 
+/* 0.16.60: depth_mask marks bytecode samplers bound to D3D9 depth-stencil
+ * textures (shadow maps); they compile to Metal depth2d<float> and sample with
+ * hardware sample_compare. */
+int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int is_pixel,
+                                    uint32_t depth_mask, char *out_msl, size_t out_cap,
+                                    char *log, size_t log_cap);
+
 #endif
