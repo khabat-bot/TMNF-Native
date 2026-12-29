@@ -498,6 +498,106 @@ static int net_contains_ci(const char *hay, const char *needle) {
     return 0;
 }
 
+static int net_chunked_complete(const uint8_t *body, size_t len) {
+    size_t pos = 0u;
+    for (;;) {
+        size_t line_end = pos;
+        while (line_end + 1u < len && !(body[line_end] == '\r' && body[line_end + 1u] == '\n')) line_end++;
+        if (line_end + 1u >= len) return 0;
+        char num[32];
+        size_t n = line_end - pos;
+        if (n >= sizeof(num)) return 0;
+        memcpy(num, body + pos, n);
+        num[n] = '\0';
+        char *semi = strchr(num, ';');
+        if (semi) *semi = '\0';
+        char *endp = NULL;
+        unsigned long long sz = strtoull(num, &endp, 16);
+        if (endp == num) return 0;
+        pos = line_end + 2u;
+        if (sz == 0ull) {
+            for (;;) {
+                size_t te = pos;
+                while (te + 1u < len && !(body[te] == '\r' && body[te + 1u] == '\n')) te++;
+                if (te + 1u >= len) return 0;
+                if (te == pos) return 1;
+                pos = te + 2u;
+            }
+        }
+        if (sz > (unsigned long long)(len - pos)) return 0;
+        pos += (size_t)sz;
+        if (pos + 1u >= len || body[pos] != '\r' || body[pos + 1u] != '\n') return 0;
+        pos += 2u;
+    }
+}
+
+/* Returns 1 once a complete HTTP response (headers plus any Content-Length
+ * body, or a terminal chunk) is in the buffer, so a keep-alive server does
+ * not hold the request open until the 15 s socket timeout. */
+static int net_response_complete(const NetBuf *b) {
+    if (!b || !b->data || b->len == 0u) return 0;
+    size_t pos = 0u;
+    for (;;) {
+        size_t hdr_end = (size_t)-1;
+        for (size_t i = pos; i + 3u < b->len; i++) {
+            if (b->data[i] == '\r' && b->data[i + 1u] == '\n' &&
+                b->data[i + 2u] == '\r' && b->data[i + 3u] == '\n') {
+                hdr_end = i;
+                break;
+            }
+        }
+        if (hdr_end == (size_t)-1) return 0;
+        if (pos + 5u > b->len || strncasecmp((const char *)b->data + pos, "HTTP/", 5u) != 0) return 0;
+        const char *line = (const char *)b->data + pos;
+        const char *sp = memchr(line, ' ', hdr_end - pos);
+        if (!sp) return 0;
+        int status = atoi(sp + 1);
+        size_t body_start = hdr_end + 4u;
+        if (status >= 100 && status < 200 && status != 101) {
+            pos = body_start;
+            if (pos >= b->len) return 0;
+            continue;
+        }
+        int chunked = 0;
+        int has_cl = 0;
+        unsigned long long cl = 0ull;
+        size_t l = pos;
+        while (l < hdr_end) {
+            size_t ls = l;
+            size_t le = l;
+            while (le + 1u < hdr_end && !(b->data[le] == '\r' && b->data[le + 1u] == '\n')) le++;
+            size_t len;
+            if (le + 1u >= hdr_end) {
+                len = hdr_end - l;
+                l = hdr_end;
+            } else {
+                len = le - l;
+                l = le + 2u;
+            }
+            if (len >= 15u && strncasecmp((const char *)b->data + ls, "content-length:", 15u) == 0) {
+                char tmp[32];
+                size_t n = len - 15u;
+                if (n > sizeof(tmp) - 1u) n = sizeof(tmp) - 1u;
+                memcpy(tmp, b->data + ls + 15u, n);
+                tmp[n] = '\0';
+                cl = strtoull(tmp, NULL, 10);
+                has_cl = 1;
+            } else if (len >= 18u && strncasecmp((const char *)b->data + ls, "transfer-encoding:", 18u) == 0) {
+                char tmp[128];
+                size_t n = len - 18u;
+                if (n > sizeof(tmp) - 1u) n = sizeof(tmp) - 1u;
+                memcpy(tmp, b->data + ls + 18u, n);
+                tmp[n] = '\0';
+                if (net_contains_ci(tmp, "chunked")) chunked = 1;
+            }
+        }
+        if (chunked) return net_chunked_complete(b->data + body_start, b->len - body_start);
+        if (has_cl) return (unsigned long long)(b->len - body_start) >= cl;
+        if (status == 204 || status == 304) return 1;
+        return 0;
+    }
+}
+
 /* ---- TLS I/O callbacks --------------------------------------------------- */
 
 static int net_entropy(void *ctx, unsigned char *out, size_t len) {
@@ -653,6 +753,7 @@ static int net_recv_all(int fd, NetBuf *out) {
         ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
         if (n > 0) {
             if (!buf_append(out, chunk, (size_t)n, NET_MAX_RESPONSE_BYTES)) return 0;
+            if (net_response_complete(out)) return 1;
             continue;
         }
         if (n == 0) return 1;
@@ -679,6 +780,7 @@ static int tls_recv_all(mbedtls_ssl_context *ssl, NetBuf *out) {
         int r = mbedtls_ssl_read(ssl, chunk, sizeof(chunk));
         if (r > 0) {
             if (!buf_append(out, chunk, (size_t)r, NET_MAX_RESPONSE_BYTES)) return -1;
+            if (net_response_complete(out)) return 0;
             continue;
         }
         if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
@@ -745,7 +847,7 @@ static int http_exchange(const NetUrl *u, const NetBuf *req, NetBuf *raw,
     }
     if (ret == 0) {
         int r = tls_recv_all(&ssl, raw);
-        if (r < 0) ret = r;
+        if (r != 0) ret = r;
     }
     if (ret != 0 || raw->len == 0u) {
         char text[96];
