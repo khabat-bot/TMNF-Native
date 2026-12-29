@@ -126,6 +126,7 @@ final class GameSessionTests: XCTestCase {
         XCTAssertEqual(model.gameState, .running)
         XCTAssertEqual(model.phase, .running)
         XCTAssertTrue(model.isGameActive)
+        XCTAssertFalse(model.showLog)
         XCTAssertTrue(model.logLines.contains("[startup] stub startup line"))
         XCTAssertTrue(model.logLines.contains("[game] game running"))
         XCTAssertTrue(model.logLines.contains(where: { $0.hasPrefix("[launch] Version ") }))

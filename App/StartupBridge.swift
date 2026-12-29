@@ -77,7 +77,9 @@ enum StartupRunner {
 
     static func runAtLaunch() -> StartupResult {
         if let exe = GameFileStore.findExecutable() {
-            return runImported(exeURL: exe, gameRoot: GameFileStore.gameDirectory)
+            let root = GameFileStore.gameDirectory
+            GameDisplayMode.prepare(gameRoot: root)
+            return runImported(exeURL: exe, gameRoot: root)
         }
         return runSynthetic()
     }

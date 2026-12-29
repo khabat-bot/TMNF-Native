@@ -1868,6 +1868,1033 @@ static void hle_blowfish_cbc_read(CpuState *c) {
     g_hle_bcbc_stats[3] += len;
 }
 
+/* =========================================================================
+ * 0.16.58: zlib inflate fast-HLE + the remaining load-window leaf getters.
+ *
+ * The 0.16.56 log's load windows (frames 1140-1440 and 4800-5280, ~25 s
+ * each) were dominated by the game's own zlib inflate (inflate_fast /
+ * longest_match / inflate ran millions of guest instructions per compressed
+ * block). The game's only zlib entry points are _inflateInit_/_inflateInit2_,
+ * _inflate, _inflateReset (inside init) and _inflateEnd: the pack/zip readers
+ * ("CClassicBufferZlib" and minizip's _unz*). Each is patched at its entry;
+ * our own streaming inflate lives here, keyed by the guest z_stream address.
+ *
+ * Wrapper modes: zlib (adler32), gzip (crc32 + isize), raw deflate (zip
+ * members via minizip, -15) and auto (31). The decoder is resumable across
+ * calls: the guest passes 0x100-byte input chunks and a 0x400-byte output
+ * buffer (Z_SYNC_FLUSH), so bit-buffer, block/table state, pending match copy
+ * and the 32 KB history window all persist in the stream state. Output,
+ * status codes, strm->total_in/total_out/next_in/avail_in/next_out/avail_out
+ * and the check value (strm->adler) follow zlib. Unsupported args at init
+ * decline before touching state, so the guest zlib still runs that stream.
+ * ========================================================================= */
+#define HLE_FASTBUF_GETCOUNT    85 /* CFastBuffer<T>::GetCount 0x0081af00 */
+#define HLE_FASTBUF_IDX_SKIN    86 /* CFastBuffer<USSkinIndex>::operator[] 0x009353f0 */
+#define HLE_FASTBUF_IDX_VERTEX  87 /* CFastBuffer<VGxVertex>::operator[] 0x005cf2e0 */
+#define HLE_FASTBUF_IDX_VERTEX2 88 /* CFastBuffer<VGxVertex2>::operator[] 0x006f6510 */
+#define HLE_FASTBUF_IDX_VISLOC  89 /* CFastBuffer<USVisualLocation>::operator[] 0x008c06b0 */
+#define HLE_GETELEM_IN_CAT      90 /* CFastBufferCat<SParam*,SFastCatSmall>::GetElemInCat 0x004171d0 */
+#define HLE_GETELEM_IN_ALL      91 /* CFastBufferCat<CMwId,SFastCat>::GetElemInAll 0x004287c0 */
+#define HLE_SPARAM_FIDS_COMPARE 92 /* SParam_Fids::Compare 0x00428510 */
+#define HLE_ZLIB_INIT2          93 /* _inflateInit2_ 0x00917670 */
+#define HLE_ZLIB_INIT           94 /* _inflateInit_ 0x00917740 */
+#define HLE_ZLIB_INFLATE        95 /* _inflate 0x00917870 */
+#define HLE_ZLIB_RESET          96 /* _inflateReset 0x00917610 */
+#define HLE_ZLIB_END            97 /* _inflateEnd 0x00918e60 */
+
+/* fid/leaf2 counters: 0 getcount, 1 idxskin, 2 idxvertex, 3 idxvertex2,
+ * 4 idxvisloc, 5 getelemcat, 6 getelemall, 7 sparam_fids_compare */
+static uint32_t g_hle_fid_stats[8];
+/* zlib counters: 0 inflate calls, 1 inits, 2 stream ends, 3 bytes in,
+ * 4 bytes out, 5 declined */
+static uint32_t g_hle_zlib_stats[6];
+
+/* copy of the 0.16.56 fastbuf operator[] for non-power-of-two strides:
+ * mov eax,[esp+4]; imul/lea stride; add eax,[ecx+4]; ret 4 */
+static void hle_fastbuf_index_stride(CpuState *c, int stat, uint32_t stride) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 8u, ml) || !hle_leaf_ok(self, 8u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t idx = hle_leaf_u32(gb, esp + 4u);
+    uint32_t data = hle_leaf_u32(gb, self + 4u);
+    c->gpr[REG_EAX] = data + idx * stride;
+    c->gpr[REG_ESP] = esp + 8u;
+    c->eip = ret_eip;
+    g_hle_fid_stats[stat]++;
+}
+
+/* CFastBuffer<T>::GetCount (0x0081af00): mov eax,[ecx]; ret */
+static void hle_fastbuf_getcount(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 4u, ml) || !hle_leaf_ok(self, 4u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    c->gpr[REG_EAX] = hle_leaf_u32(gb, self);
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret_eip;
+    g_hle_fid_stats[0]++;
+}
+
+/* CFastBufferCat<...>::GetElemInCat(unsigned sub, unsigned catId) ret 8:
+ *   idx = u16[ u32(this+4) + catId*2 ] low byte + sub
+ *   return u32(this+0x10) + idx*4 */
+static void hle_get_elem_in_cat(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 12u, ml) || !hle_leaf_ok(self, 0x14u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t sub = hle_leaf_u32(gb, esp + 4u);
+    uint32_t cat = hle_leaf_u32(gb, esp + 8u);
+    uint32_t descs = hle_leaf_u32(gb, self + 4u);
+    uint32_t elems = hle_leaf_u32(gb, self + 0x10u);
+    if (descs < 0x1000u || elems < 0x1000u) return;
+    uint64_t da = (uint64_t)descs + (uint64_t)cat * 2u;
+    if (da + 1u > (uint64_t)ml) return;
+    uint32_t idx = (uint32_t)gb[da] + sub;
+    uint32_t res = elems + idx * 4u;
+    if (res < 0x1000u || (uint64_t)res + 4u > (uint64_t)ml) return;
+    c->gpr[REG_EAX] = res;
+    c->gpr[REG_ESP] = esp + 12u;
+    c->eip = ret_eip;
+    g_hle_fid_stats[5]++;
+}
+
+/* CFastBufferCat<...>::GetElemInAll(unsigned i) ret 4: add ecx,0xc ;
+ * jmp CFastBuffer<...>::operator[] -> return u32(this+0x10) + i*4 */
+static void hle_get_elem_in_all(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 8u, ml) || !hle_leaf_ok(self, 0x14u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t idx = hle_leaf_u32(gb, esp + 4u);
+    uint32_t elems = hle_leaf_u32(gb, self + 0x10u);
+    uint32_t res = elems + idx * 4u;
+    if (res < 0x1000u || (uint64_t)res + 4u > (uint64_t)ml) return;
+    c->gpr[REG_EAX] = res;
+    c->gpr[REG_ESP] = esp + 8u;
+    c->eip = ret_eip;
+    g_hle_fid_stats[6]++;
+}
+
+/* SParam_Fids::Compare(const SParam& other, int& equal, int& earlyOut) ret 0xc
+ * (0x00428510): compares type fields this+4 / other+4 and this+0x24 /
+ * other+0x24 (mismatch sets earlyOut=1, equal=0 and stops), else earlyOut is
+ * set 0 and the fields this+0x14, +0x10, the CFastString length at +0x18 and
+ * the NUL-terminated string data at +0x1c decide equal (0 or 1). */
+static void hle_sparam_fids_compare(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t self = c->gpr[REG_ECX];
+    if (!hle_leaf_ok(esp, 16u, ml) || !hle_leaf_ok(self, 0x28u, ml)) return;
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t other = hle_leaf_u32(gb, esp + 4u);
+    uint32_t out_equal = hle_leaf_u32(gb, esp + 8u);
+    uint32_t out_early = hle_leaf_u32(gb, esp + 12u);
+    if (!hle_leaf_ok(other, 0x28u, ml) || !hle_leaf_ok(out_equal, 4u, ml) ||
+        !hle_leaf_ok(out_early, 4u, ml)) return;
+    uint32_t res_early = 0u, res_equal = 0u;
+    if (hle_leaf_u32(gb, self + 4u) != hle_leaf_u32(gb, other + 4u) ||
+        hle_leaf_u32(gb, self + 0x24u) != hle_leaf_u32(gb, other + 0x24u)) {
+        res_early = 1u;
+        res_equal = 0u;
+    } else if (hle_leaf_u32(gb, self + 0x14u) == hle_leaf_u32(gb, other + 0x14u) &&
+               hle_leaf_u32(gb, self + 0x10u) == hle_leaf_u32(gb, other + 0x10u) &&
+               hle_leaf_u32(gb, self + 0x18u) == hle_leaf_u32(gb, other + 0x18u)) {
+        uint32_t adata = hle_leaf_u32(gb, self + 0x1cu);
+        uint32_t bdata = hle_leaf_u32(gb, other + 0x1cu);
+        if (adata == bdata) {
+            res_equal = 1u;
+        } else {
+            if (!hle_leaf_ok(adata, 1u, ml) || !hle_leaf_ok(bdata, 1u, ml)) return;
+            const uint8_t *pa = gb + adata, *pb = gb + bdata;
+            uint64_t la = (uint64_t)ml - adata, lb = (uint64_t)ml - bdata;
+            uint64_t i = 0u;
+            int eq = 0;
+            for (;;) {
+                if (i >= la || i >= lb) return; /* no terminator: decline */
+                uint8_t ca = pa[i], cb = pb[i];
+                if (ca != cb) { eq = 0; break; }
+                if (ca == 0u) { eq = 1; break; }
+                i++;
+            }
+            res_equal = (uint32_t)eq;
+        }
+    }
+    hle_leaf_w32(gb, out_equal, res_equal);
+    hle_leaf_w32(gb, out_early, res_early);
+    /* eax as the guest leaves it: the out_equal pointer on the early
+     * mismatch branch, else the equal flag (the caller ignores it). */
+    c->gpr[REG_EAX] = res_early ? out_equal : res_equal;
+    c->gpr[REG_ESP] = esp + 16u;
+    c->eip = ret_eip;
+    g_hle_fid_stats[7]++;
+}
+
+/* ---- zlib inflate ---- */
+#define HLE_Z_MAX        8
+#define HLE_Z_WINSIZE    32768u
+#define HLE_Z_TBLBITS    11
+#define HLE_Z_TBLSIZE    (1u << HLE_Z_TBLBITS)
+#define HLE_Z_TBLMASK    (HLE_Z_TBLSIZE - 1u)
+
+#define HLE_Z_OK           0
+#define HLE_Z_STREAM_END   1
+#define HLE_Z_NEED_DICT    2
+#define HLE_Z_DATA_ERROR (-3)
+
+#define HLE_Z_MODE_ZLIB 0
+#define HLE_Z_MODE_GZIP 1
+#define HLE_Z_MODE_RAW  2
+#define HLE_Z_MODE_AUTO 3
+
+#define HLE_Z_PH_HEADER     0
+#define HLE_Z_PH_GZIP_HDR   1
+#define HLE_Z_PH_BLOCK      2
+#define HLE_Z_PH_STORED_LEN 3
+#define HLE_Z_PH_STORED     4
+#define HLE_Z_PH_TABLE      5
+#define HLE_Z_PH_SYMBOL     6
+#define HLE_Z_PH_LEN        7
+#define HLE_Z_PH_DIST       8
+#define HLE_Z_PH_DIST_EXTRA 9
+#define HLE_Z_PH_COPY       10
+#define HLE_Z_PH_TRAILER    11
+#define HLE_Z_PH_DONE       12
+#define HLE_Z_PH_NEED_DICT  13
+
+typedef struct {
+    uint16_t count[16];
+    uint16_t symbol[288];
+    uint32_t fast[HLE_Z_TBLSIZE];
+} HleZHuff;
+
+typedef struct {
+    uint8_t  in_use;
+    uint8_t  mode;
+    uint8_t  phase;
+    uint8_t  bfinal;
+    uint32_t strm;
+    uint32_t hold;
+    int      bits;
+    int      step;
+    uint32_t check;
+    uint32_t chk_addr;
+    uint64_t out_total;
+    uint32_t hist_len;
+    uint32_t wpos;
+    uint32_t hdr_n;
+    uint8_t  hdr[12];
+    uint32_t gz_skip;
+    uint8_t  gz_flags;
+    uint32_t tmpn;
+    uint8_t  tmp[8];
+    int      nlit, ndist, ncode;
+    int      cl_idx, cl_prev, cl_step;
+    int      pend_sym;
+    int      copy_len, copy_dist;
+    uint8_t  lens[320];
+    HleZHuff lit_dyn;
+    HleZHuff dist_dyn;
+    const HleZHuff *lit;
+    const HleZHuff *dist;
+    uint8_t  win[HLE_Z_WINSIZE];
+} HleZStream;
+
+static HleZStream g_hle_z[HLE_Z_MAX];
+static HleZHuff g_hle_z_fixed_lit;
+static HleZHuff g_hle_z_fixed_dist;
+static int g_hle_z_fixed_ready;
+
+typedef struct {
+    uint8_t *gb;
+    uint32_t in_addr, in_avail, in_taken;
+    uint32_t out_addr, out_avail, out_written;
+    uint32_t hold;
+    int bits;
+} HleZBr;
+
+static inline uint32_t hle_z_bitrev(uint32_t c, int len) {
+    uint32_t r = 0u;
+    for (int i = 0; i < len; i++) { r = (r << 1) | (c & 1u); c >>= 1; }
+    return r;
+}
+
+static int hle_z_build(HleZHuff *h, const uint8_t *lens, int nsym) {
+    __builtin_memset(h->count, 0, sizeof(h->count));
+    for (int i = 0; i < nsym; i++) {
+        if (lens[i] > 15u) return -1;
+        if (lens[i] != 0u) h->count[lens[i]]++;
+    }
+    int left = 1;
+    for (int len = 1; len <= 15; len++) {
+        left <<= 1;
+        left -= h->count[len];
+        if (left < 0) return -1;
+    }
+    uint16_t offs[16];
+    offs[1] = 0;
+    for (int len = 1; len < 15; len++) offs[len + 1] = (uint16_t)(offs[len] + h->count[len]);
+    for (int sym = 0; sym < nsym; sym++) {
+        if (lens[sym] != 0u) h->symbol[offs[lens[sym]]++] = (uint16_t)sym;
+    }
+    __builtin_memset(h->fast, 0, sizeof(h->fast));
+    int code = 0, idx = 0;
+    for (int len = 1; len <= 15; len++) {
+        int cnt = h->count[len];
+        for (int k = 0; k < cnt; k++) {
+            int sym = h->symbol[idx++];
+            if (len <= HLE_Z_TBLBITS) {
+                uint32_t rev = hle_z_bitrev((uint32_t)code, len);
+                uint32_t stepb = 1u << len;
+                for (uint32_t t = rev; t < HLE_Z_TBLSIZE; t += stepb) {
+                    h->fast[t] = ((uint32_t)len << 16) | (uint32_t)sym;
+                }
+            }
+            code++;
+        }
+        code <<= 1;
+    }
+    return 0;
+}
+
+static void hle_z_fixed_setup(void) {
+    if (g_hle_z_fixed_ready) return;
+    uint8_t l[288], d[32];
+    for (int i = 0; i < 144; i++) l[i] = 8;
+    for (int i = 144; i < 256; i++) l[i] = 9;
+    for (int i = 256; i < 280; i++) l[i] = 7;
+    for (int i = 280; i < 288; i++) l[i] = 8;
+    for (int i = 0; i < 32; i++) d[i] = 5;
+    (void)hle_z_build(&g_hle_z_fixed_lit, l, 288);
+    (void)hle_z_build(&g_hle_z_fixed_dist, d, 32);
+    g_hle_z_fixed_ready = 1;
+}
+
+static inline int hle_z_pull(HleZBr *br) {
+    if (br->in_avail == 0u) return 0;
+    br->hold |= (uint32_t)br->gb[br->in_addr++] << br->bits;
+    br->bits += 8;
+    br->in_avail--;
+    br->in_taken++;
+    return 1;
+}
+static int hle_z_ensure(HleZBr *br, int n) {
+    while (br->bits < n) { if (!hle_z_pull(br)) return 0; }
+    return 1;
+}
+static inline int hle_z_get(HleZBr *br, int n) {
+    uint32_t v = br->hold & ((1u << n) - 1u);
+    br->hold >>= n;
+    br->bits -= n;
+    return (int)v;
+}
+static int hle_z_read_byte(HleZBr *br, uint8_t *out) {
+    if (br->bits >= 8) { *out = (uint8_t)hle_z_get(br, 8); return 1; }
+    if (br->in_avail == 0u) return 0;
+    *out = br->gb[br->in_addr++];
+    br->in_avail--;
+    br->in_taken++;
+    return 1;
+}
+
+/* Canonical Huffman decode, atomic on NEED (-2) / bad (-1). */
+static int hle_z_decode(HleZBr *br, const HleZHuff *h) {
+    while (br->bits < HLE_Z_TBLBITS) { if (!hle_z_pull(br)) break; }
+    if (br->bits >= HLE_Z_TBLBITS) {
+        uint32_t e = h->fast[br->hold & HLE_Z_TBLMASK];
+        if (e != 0u) {
+            int len = (int)(e >> 16);
+            br->hold >>= len;
+            br->bits -= len;
+            return (int)(e & 0xffffu);
+        }
+    }
+    uint32_t sh = br->hold, sa = br->in_addr, sv = br->in_avail, st = br->in_taken;
+    int sb = br->bits;
+    int code = 0, first = 0, index = 0;
+    for (int len = 1; len <= 15; len++) {
+        if (br->bits == 0) {
+            if (!hle_z_pull(br)) {
+                br->hold = sh; br->bits = sb;
+                br->in_addr = sa; br->in_avail = sv; br->in_taken = st;
+                return -2;
+            }
+        }
+        code |= (int)(br->hold & 1u);
+        br->hold >>= 1;
+        br->bits--;
+        int cnt = h->count[len];
+        if (code - cnt < first) return (int)h->symbol[index + (code - first)];
+        index += cnt;
+        first += cnt;
+        first <<= 1;
+        code <<= 1;
+    }
+    return -1;
+}
+
+static uint32_t hle_z_adler32(uint32_t adler, const uint8_t *p, uint32_t len) {
+    uint32_t s1 = adler & 0xffffu, s2 = (adler >> 16) & 0xffffu;
+    while (len) {
+        uint32_t n = len < 5552u ? len : 5552u;
+        len -= n;
+        while (n--) { s1 += *p++; s2 += s1; }
+        s1 %= 65521u;
+        s2 %= 65521u;
+    }
+    return (s2 << 16) | s1;
+}
+static uint32_t hle_z_crc32(uint32_t crc, const uint8_t *p, uint32_t len) {
+    if (!hle_crc32_inited) {
+        for (uint32_t i = 0; i < 256u; i++) {
+            uint32_t v = i;
+            for (int k = 0; k < 8; k++) v = (v & 1u) ? (0xEDB88320u ^ (v >> 1)) : (v >> 1);
+            hle_crc32_table[i] = v;
+        }
+        hle_crc32_inited = 1;
+    }
+    uint32_t acc = ~crc;
+    while (len--) acc = hle_crc32_table[(acc ^ *p++) & 0xffu] ^ (acc >> 8);
+    return ~acc;
+}
+
+static inline void hle_z_put(HleZStream *z, HleZBr *br, uint8_t v) {
+    br->gb[br->out_addr++] = v;
+    br->out_avail--;
+    br->out_written++;
+    z->win[z->wpos] = v;
+    z->wpos = (z->wpos + 1u) & (HLE_Z_WINSIZE - 1u);
+    if (z->hist_len < HLE_Z_WINSIZE) z->hist_len++;
+}
+
+/* Fold the output produced since the last sync into the running check value. */
+static void hle_z_sync_check(HleZStream *z, HleZBr *br) {
+    if (br->out_addr == z->chk_addr) return;
+    uint32_t n = br->out_addr - z->chk_addr;
+    const uint8_t *p = br->gb + z->chk_addr;
+    if (z->mode == HLE_Z_MODE_ZLIB) z->check = hle_z_adler32(z->check, p, n);
+    else if (z->mode == HLE_Z_MODE_GZIP) z->check = hle_z_crc32(z->check, p, n);
+    z->chk_addr = br->out_addr;
+    z->out_total += n;
+}
+
+static HleZStream *hle_z_find(uint32_t strm) {
+    for (int i = 0; i < HLE_Z_MAX; i++) {
+        if (g_hle_z[i].in_use && g_hle_z[i].strm == strm) return &g_hle_z[i];
+    }
+    return NULL;
+}
+
+static void hle_z_reset_state(HleZStream *z, int mode) {
+    uint32_t strm = z->strm;
+    __builtin_memset(z, 0, sizeof(*z));
+    z->in_use = 1;
+    z->strm = strm;
+    z->mode = (uint8_t)mode;
+    z->phase = (mode == HLE_Z_MODE_RAW) ? HLE_Z_PH_BLOCK : HLE_Z_PH_HEADER;
+    z->check = (mode == HLE_Z_MODE_ZLIB) ? 1u : 0u;
+}
+
+/* Parse windowBits for inflateInit2_ (zlib semantics): 8..15 zlib, -8..-15
+ * raw, 16+8..16+15 gzip, 32+8..32+15 auto, 0 -> zlib 15. */
+static int hle_z_parse_wbits(int wb, int *out_mode) {
+    if (wb == 0) { *out_mode = HLE_Z_MODE_ZLIB; return 15; }
+    if (wb >= 32 && wb <= 47) {
+        int w = wb - 32;
+        if (w == 0) w = 15;
+        if (w < 8 || w > 15) return 0;
+        *out_mode = HLE_Z_MODE_AUTO;
+        return w;
+    }
+    if (wb >= 16 && wb <= 31) {
+        int w = wb - 16;
+        if (w == 0) w = 15;
+        if (w < 8 || w > 15) return 0;
+        *out_mode = HLE_Z_MODE_GZIP;
+        return w;
+    }
+    if (wb >= 8 && wb <= 15) { *out_mode = HLE_Z_MODE_ZLIB; return wb; }
+    if (wb <= -8 && wb >= -15) { *out_mode = HLE_Z_MODE_RAW; return -wb; }
+    return 0;
+}
+
+static int hle_z_init_common(CpuState *c, uint32_t strm, int wbits, uint32_t ver_va,
+                             uint32_t stream_size) {
+    uint8_t *gb = g_tmnf_guest_base;
+    uint32_t ml = c->mem_limit;
+    if (!gb) return 0;
+    if (stream_size != 0x38u) return 0;
+    if (!hle_leaf_ok(strm, 0x38u, ml)) return 0;
+    if (ver_va != 0u) {
+        if (!hle_leaf_ok(ver_va, 1u, ml) || gb[ver_va] != '1') return 0;
+    }
+    int mode = 0;
+    if (!hle_z_parse_wbits(wbits, &mode)) return 0;
+    HleZStream *z = hle_z_find(strm);
+    if (!z) {
+        for (int i = 0; i < HLE_Z_MAX; i++) {
+            if (!g_hle_z[i].in_use) { z = &g_hle_z[i]; break; }
+        }
+    }
+    if (!z) return 0;
+    z->strm = strm;
+    hle_z_reset_state(z, mode);
+    /* zlib's inflateInit_ resets these fields of the caller's z_stream. */
+    hle_leaf_w32(gb, strm + 0x08u, 0u); /* total_in */
+    hle_leaf_w32(gb, strm + 0x14u, 0u); /* total_out */
+    hle_leaf_w32(gb, strm + 0x18u, 0u); /* msg */
+    hle_leaf_w32(gb, strm + 0x1cu, 1u); /* state (non-NULL marker) */
+    hle_leaf_w32(gb, strm + 0x2cu, 0u); /* data_type */
+    hle_leaf_w32(gb, strm + 0x30u, z->check); /* adler */
+    g_hle_zlib_stats[1]++;
+    return 1;
+}
+
+static void hle_z_inflate_init2(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_leaf_ok(esp, 20u, c->mem_limit)) return;
+    uint32_t strm = hle_leaf_u32(gb, esp + 4u);
+    int wbits = (int)hle_leaf_u32(gb, esp + 8u);
+    uint32_t ver_va = hle_leaf_u32(gb, esp + 12u);
+    uint32_t stream_size = hle_leaf_u32(gb, esp + 16u);
+    if (!hle_z_init_common(c, strm, wbits, ver_va, stream_size)) {
+        g_hle_zlib_stats[5]++;
+        return;
+    }
+    hle_cdecl_ret(c, HLE_Z_OK);
+}
+static void hle_z_inflate_init(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_leaf_ok(esp, 16u, c->mem_limit)) return;
+    uint32_t strm = hle_leaf_u32(gb, esp + 4u);
+    uint32_t ver_va = hle_leaf_u32(gb, esp + 8u);
+    uint32_t stream_size = hle_leaf_u32(gb, esp + 12u);
+    if (!hle_z_init_common(c, strm, 15, ver_va, stream_size)) {
+        g_hle_zlib_stats[5]++;
+        return;
+    }
+    hle_cdecl_ret(c, HLE_Z_OK);
+}
+static void hle_z_inflate_reset(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_leaf_ok(esp, 8u, c->mem_limit)) return;
+    uint32_t strm = hle_leaf_u32(gb, esp + 4u);
+    HleZStream *z = hle_z_find(strm);
+    if (!z) { g_hle_zlib_stats[5]++; return; }
+    int mode = z->mode;
+    if (mode == HLE_Z_MODE_AUTO) mode = HLE_Z_MODE_ZLIB;
+    hle_z_reset_state(z, mode);
+    hle_leaf_w32(gb, strm + 0x08u, 0u);
+    hle_leaf_w32(gb, strm + 0x14u, 0u);
+    hle_leaf_w32(gb, strm + 0x18u, 0u);
+    hle_leaf_w32(gb, strm + 0x2cu, 0u);
+    hle_leaf_w32(gb, strm + 0x30u, z->check);
+    hle_cdecl_ret(c, HLE_Z_OK);
+}
+static void hle_z_inflate_end(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!hle_leaf_ok(esp, 8u, c->mem_limit)) return;
+    uint32_t strm = hle_leaf_u32(gb, esp + 4u);
+    HleZStream *z = hle_z_find(strm);
+    if (!z) { g_hle_zlib_stats[5]++; return; }
+    z->in_use = 0;
+    z->strm = 0u;
+    hle_leaf_w32(gb, strm + 0x1cu, 0u);
+    hle_cdecl_ret(c, HLE_Z_OK);
+}
+
+static int hle_z_run(HleZStream *z, HleZBr *br) {
+    uint8_t *gb = br->gb;
+    int status = HLE_Z_OK;
+    for (;;) {
+        switch (z->phase) {
+        case HLE_Z_PH_HEADER: {
+            while (z->hdr_n < 2u) {
+                uint8_t b;
+                if (!hle_z_read_byte(br, &b)) goto suspend;
+                z->hdr[z->hdr_n++] = b;
+            }
+            if (z->mode == HLE_Z_MODE_AUTO) {
+                z->mode = (z->hdr[0] == 0x1fu && z->hdr[1] == 0x8bu) ? HLE_Z_MODE_GZIP : HLE_Z_MODE_ZLIB;
+            }
+            if (z->mode == HLE_Z_MODE_ZLIB) {
+                if (z->step == 0) {
+                    uint32_t cmf = z->hdr[0], flg = z->hdr[1];
+                    if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u ||
+                        ((cmf * 256u + flg) % 31u) != 0u) {
+                        status = HLE_Z_DATA_ERROR; break;
+                    }
+                    z->check = 1u;
+                    z->step = (flg & 0x20u) ? 1 : 2;
+                    z->tmpn = 0;
+                }
+                if (z->step == 1) {
+                    /* dictionary id follows: consume its 4 bytes, Z_NEED_DICT */
+                    uint8_t b;
+                    while (z->tmpn < 4u) {
+                        if (!hle_z_read_byte(br, &b)) goto suspend;
+                        z->tmpn++;
+                    }
+                    z->phase = HLE_Z_PH_NEED_DICT;
+                    status = HLE_Z_NEED_DICT;
+                    break;
+                }
+                z->phase = HLE_Z_PH_BLOCK;
+                continue;
+            }
+            /* gzip: 10-byte header (the first 2 are already in hdr) */
+            while (z->hdr_n < 10u) {
+                uint8_t b;
+                if (!hle_z_read_byte(br, &b)) goto suspend;
+                z->hdr[z->hdr_n++] = b;
+            }
+            if (z->hdr[0] != 0x1fu || z->hdr[1] != 0x8bu || z->hdr[2] != 8u ||
+                (z->hdr[3] & 0xe0u) != 0u) {
+                status = HLE_Z_DATA_ERROR; break;
+            }
+            z->gz_flags = z->hdr[3];
+            z->step = 0;
+            z->phase = HLE_Z_PH_GZIP_HDR;
+            continue;
+        }
+        case HLE_Z_PH_GZIP_HDR: {
+            for (;;) {
+                if (z->step == 0) z->step = (z->gz_flags & 0x04u) ? 1 : 3;
+                if (z->step == 1) {
+                    uint8_t b;
+                    z->tmpn = 0;
+                    while (z->tmpn < 2u) {
+                        if (!hle_z_read_byte(br, &b)) goto suspend;
+                        z->tmp[z->tmpn++] = b;
+                    }
+                    z->gz_skip = (uint32_t)z->tmp[0] | ((uint32_t)z->tmp[1] << 8);
+                    z->step = 2;
+                }
+                if (z->step == 2) {
+                    while (z->gz_skip > 0u) {
+                        uint8_t b;
+                        if (!hle_z_read_byte(br, &b)) goto suspend;
+                        z->gz_skip--;
+                    }
+                    z->step = 3;
+                }
+                if (z->step == 3) z->step = (z->gz_flags & 0x08u) ? 4 : 5;
+                if (z->step == 4) {
+                    for (;;) {
+                        uint8_t b;
+                        if (!hle_z_read_byte(br, &b)) goto suspend;
+                        if (b == 0u) break;
+                    }
+                    z->step = 5;
+                }
+                if (z->step == 5) z->step = (z->gz_flags & 0x10u) ? 6 : 7;
+                if (z->step == 6) {
+                    for (;;) {
+                        uint8_t b;
+                        if (!hle_z_read_byte(br, &b)) goto suspend;
+                        if (b == 0u) break;
+                    }
+                    z->step = 7;
+                }
+                if (z->step == 7) {
+                    if (z->gz_flags & 0x02u) { z->step = 8; z->tmpn = 0; }
+                    else z->step = 9;
+                }
+                if (z->step == 8) {
+                    uint8_t b;
+                    while (z->tmpn < 2u) {
+                        if (!hle_z_read_byte(br, &b)) goto suspend;
+                        z->tmpn++;
+                    }
+                    z->step = 9;
+                }
+                if (z->step == 9) {
+                    z->check = 0u;
+                    z->phase = HLE_Z_PH_BLOCK;
+                    z->step = 0;
+                    break;
+                }
+            }
+            continue;
+        }
+        case HLE_Z_PH_BLOCK: {
+            if (!hle_z_ensure(br, 3)) goto suspend;
+            z->bfinal = (uint8_t)hle_z_get(br, 1);
+            int btype = hle_z_get(br, 2);
+            if (btype == 0) {
+                int drop = br->bits & 7;
+                if (drop) { br->hold >>= drop; br->bits -= drop; }
+                z->tmpn = 0;
+                z->phase = HLE_Z_PH_STORED_LEN;
+                continue;
+            }
+            if (btype == 1) {
+                hle_z_fixed_setup();
+                z->lit = &g_hle_z_fixed_lit;
+                z->dist = &g_hle_z_fixed_dist;
+                z->phase = HLE_Z_PH_SYMBOL;
+                continue;
+            }
+            if (btype == 2) {
+                z->step = 0;
+                z->phase = HLE_Z_PH_TABLE;
+                continue;
+            }
+            status = HLE_Z_DATA_ERROR;
+            break;
+        }
+        case HLE_Z_PH_STORED_LEN: {
+            uint8_t b;
+            while (z->tmpn < 4u) {
+                if (!hle_z_read_byte(br, &b)) goto suspend;
+                z->tmp[z->tmpn++] = b;
+            }
+            uint32_t len = (uint32_t)z->tmp[0] | ((uint32_t)z->tmp[1] << 8);
+            uint32_t nlen = (uint32_t)z->tmp[2] | ((uint32_t)z->tmp[3] << 8);
+            if ((len ^ 0xffffu) != nlen) { status = HLE_Z_DATA_ERROR; break; }
+            z->copy_len = (int)len;
+            if (len == 0u) {
+                if (z->bfinal) { z->tmpn = 0; z->phase = HLE_Z_PH_TRAILER; }
+                else z->phase = HLE_Z_PH_BLOCK;
+            } else {
+                z->phase = HLE_Z_PH_STORED;
+            }
+            continue;
+        }
+        case HLE_Z_PH_STORED: {
+            int n = z->copy_len;
+            if (n <= 0) {
+                if (z->bfinal) { z->tmpn = 0; z->phase = HLE_Z_PH_TRAILER; }
+                else z->phase = HLE_Z_PH_BLOCK;
+                continue;
+            }
+            if (br->out_avail == 0u) goto suspend;
+            while (n > 0 && br->bits >= 8) {
+                uint8_t v = (uint8_t)hle_z_get(br, 8);
+                hle_z_put(z, br, v);
+                n--;
+            }
+            if (n > 0 && br->bits == 0 && br->in_avail > 0u && br->out_avail > 0u) {
+                uint32_t k = (uint32_t)n;
+                if (k > br->in_avail) k = br->in_avail;
+                if (k > br->out_avail) k = br->out_avail;
+                __builtin_memcpy(gb + br->out_addr, gb + br->in_addr, k);
+                uint32_t w = HLE_Z_WINSIZE - z->wpos;
+                if (w > k) w = k;
+                __builtin_memcpy(z->win + z->wpos, gb + br->in_addr, w);
+                if (k > w) __builtin_memcpy(z->win, gb + br->in_addr + w, k - w);
+                z->wpos = (z->wpos + k) & (HLE_Z_WINSIZE - 1u);
+                uint32_t nh = z->hist_len + k;
+                if (nh > HLE_Z_WINSIZE) nh = HLE_Z_WINSIZE;
+                z->hist_len = nh;
+                br->in_addr += k;
+                br->in_avail -= k;
+                br->in_taken += k;
+                br->out_addr += k;
+                br->out_avail -= k;
+                br->out_written += k;
+                n -= (int)k;
+            }
+            z->copy_len = n;
+            if (n == 0) {
+                if (z->bfinal) { z->tmpn = 0; z->phase = HLE_Z_PH_TRAILER; }
+                else z->phase = HLE_Z_PH_BLOCK;
+                continue;
+            }
+            goto suspend;
+        }
+        case HLE_Z_PH_TABLE: {
+            if (z->step == 0) {
+                if (!hle_z_ensure(br, 5)) goto suspend;
+                z->nlit = hle_z_get(br, 5) + 257;
+                z->step = 1;
+            }
+            if (z->step == 1) {
+                if (!hle_z_ensure(br, 5)) goto suspend;
+                z->ndist = hle_z_get(br, 5) + 1;
+                z->step = 2;
+            }
+            if (z->step == 2) {
+                if (!hle_z_ensure(br, 4)) goto suspend;
+                z->ncode = hle_z_get(br, 4) + 4;
+                z->cl_idx = 0;
+                z->cl_step = 0;
+                __builtin_memset(z->lens, 0, 19u);
+                z->step = 3;
+            }
+            if (z->step == 3) {
+                static const uint8_t ord[19] = {
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+                };
+                while (z->cl_idx < z->ncode) {
+                    if (!hle_z_ensure(br, 3)) goto suspend;
+                    z->lens[ord[z->cl_idx++]] = (uint8_t)hle_z_get(br, 3);
+                }
+                if (z->nlit > 286 || z->ndist > 30) { status = HLE_Z_DATA_ERROR; break; }
+                if (hle_z_build(&z->lit_dyn, z->lens, 19) != 0) { status = HLE_Z_DATA_ERROR; break; }
+                z->cl_idx = 0;
+                z->cl_prev = 0;
+                z->step = 4;
+            }
+            if (z->step == 4) {
+                int total = z->nlit + z->ndist;
+                while (z->cl_idx < total) {
+                    int sym = hle_z_decode(br, &z->lit_dyn);
+                    if (sym == -2) goto suspend;
+                    if (sym < 0) { status = HLE_Z_DATA_ERROR; break; }
+                    if (sym < 16) {
+                        z->lens[z->cl_idx++] = (uint8_t)sym;
+                        z->cl_prev = sym;
+                    } else if (sym <= 18) {
+                        if (sym == 16 && z->cl_idx == 0) { status = HLE_Z_DATA_ERROR; break; }
+                        z->pend_sym = sym;
+                        z->step = 5;
+                        break;
+                    } else {
+                        status = HLE_Z_DATA_ERROR;
+                        break;
+                    }
+                }
+                if (status != HLE_Z_OK) break;
+                if (z->step == 5) continue;
+                if (z->cl_idx >= total) {
+                    if (z->lens[256] == 0u) { status = HLE_Z_DATA_ERROR; break; }
+                    if (hle_z_build(&z->lit_dyn, z->lens, z->nlit) != 0) {
+                        status = HLE_Z_DATA_ERROR; break;
+                    }
+                    if (hle_z_build(&z->dist_dyn, z->lens + z->nlit, z->ndist) != 0) {
+                        status = HLE_Z_DATA_ERROR; break;
+                    }
+                    z->lit = &z->lit_dyn;
+                    z->dist = &z->dist_dyn;
+                    z->phase = HLE_Z_PH_SYMBOL;
+                    continue;
+                }
+            }
+            if (z->step == 5) {
+                int sym = z->pend_sym;
+                int eb = (sym == 16) ? 2 : (sym == 17) ? 3 : 7;
+                if (!hle_z_ensure(br, eb)) goto suspend;
+                int extra = hle_z_get(br, eb);
+                int cnt = (sym == 16) ? (3 + extra) : (sym == 17) ? (3 + extra) : (11 + extra);
+                int total = z->nlit + z->ndist;
+                if (z->cl_idx + cnt > total) { status = HLE_Z_DATA_ERROR; break; }
+                uint8_t val = (sym == 16) ? (uint8_t)z->cl_prev : 0u;
+                if (sym != 16) z->cl_prev = 0;
+                while (cnt-- > 0) z->lens[z->cl_idx++] = val;
+                z->step = 4;
+            }
+            continue;
+        }
+        case HLE_Z_PH_SYMBOL: {
+            for (;;) {
+                if (br->out_avail == 0u) goto suspend;
+                int sym = hle_z_decode(br, z->lit);
+                if (sym == -2) goto suspend;
+                if (sym < 0) { status = HLE_Z_DATA_ERROR; break; }
+                if (sym < 256) {
+                    hle_z_put(z, br, (uint8_t)sym);
+                    continue;
+                }
+                if (sym == 256) {
+                    if (z->bfinal) { z->tmpn = 0; z->phase = HLE_Z_PH_TRAILER; }
+                    else z->phase = HLE_Z_PH_BLOCK;
+                    break;
+                }
+                if (sym > 285) { status = HLE_Z_DATA_ERROR; break; }
+                z->pend_sym = sym;
+                z->phase = HLE_Z_PH_LEN;
+                break;
+            }
+            if (status != HLE_Z_OK) break;
+            continue;
+        }
+        case HLE_Z_PH_LEN: {
+            static const uint16_t kLenBase[29] = {
+                3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+            };
+            static const uint8_t kLenExtra[29] = {
+                0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+                3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+            };
+            int i = z->pend_sym - 257;
+            int eb = kLenExtra[i];
+            if (eb > 0) {
+                if (!hle_z_ensure(br, eb)) goto suspend;
+            }
+            z->copy_len = (int)kLenBase[i] + (eb > 0 ? hle_z_get(br, eb) : 0);
+            z->phase = HLE_Z_PH_DIST;
+            continue;
+        }
+        case HLE_Z_PH_DIST: {
+            int sym = hle_z_decode(br, z->dist);
+            if (sym == -2) goto suspend;
+            if (sym < 0 || sym > 29) { status = HLE_Z_DATA_ERROR; break; }
+            z->pend_sym = sym;
+            z->phase = HLE_Z_PH_DIST_EXTRA;
+            continue;
+        }
+        case HLE_Z_PH_DIST_EXTRA: {
+            static const uint16_t kDistBase[30] = {
+                1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193,
+                12289, 16385, 24577
+            };
+            static const uint8_t kDistExtra[30] = {
+                0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+                7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+            };
+            int i = z->pend_sym;
+            int eb = kDistExtra[i];
+            if (eb > 0) {
+                if (!hle_z_ensure(br, eb)) goto suspend;
+            }
+            uint32_t dist = (uint32_t)kDistBase[i] + (uint32_t)(eb > 0 ? hle_z_get(br, eb) : 0);
+            if (dist > z->hist_len) { status = HLE_Z_DATA_ERROR; break; }
+            z->copy_dist = (int)dist;
+            z->phase = HLE_Z_PH_COPY;
+            continue;
+        }
+        case HLE_Z_PH_COPY: {
+            int remaining = z->copy_len;
+            uint32_t dist = (uint32_t)z->copy_dist;
+            while (remaining > 0) {
+                if (br->out_avail == 0u) { z->copy_len = remaining; goto suspend; }
+                uint8_t v = z->win[(z->wpos - dist) & (HLE_Z_WINSIZE - 1u)];
+                hle_z_put(z, br, v);
+                remaining--;
+            }
+            z->copy_len = 0;
+            z->phase = HLE_Z_PH_SYMBOL;
+            continue;
+        }
+        case HLE_Z_PH_TRAILER: {
+            int drop = br->bits & 7;
+            if (drop) { br->hold >>= drop; br->bits -= drop; }
+            if (z->mode == HLE_Z_MODE_RAW) {
+                z->phase = HLE_Z_PH_DONE;
+                status = HLE_Z_STREAM_END;
+                break;
+            }
+            hle_z_sync_check(z, br);
+            uint32_t need = (z->mode == HLE_Z_MODE_GZIP) ? 8u : 4u;
+            while (z->tmpn < need) {
+                uint8_t b;
+                if (!hle_z_read_byte(br, &b)) goto suspend;
+                z->tmp[z->tmpn++] = b;
+            }
+            if (z->mode == HLE_Z_MODE_ZLIB) {
+                uint32_t a = ((uint32_t)z->tmp[0] << 24) | ((uint32_t)z->tmp[1] << 16) |
+                             ((uint32_t)z->tmp[2] << 8) | (uint32_t)z->tmp[3];
+                if (a != z->check) { status = HLE_Z_DATA_ERROR; break; }
+            } else {
+                uint32_t crc = (uint32_t)z->tmp[0] | ((uint32_t)z->tmp[1] << 8) |
+                               ((uint32_t)z->tmp[2] << 16) | ((uint32_t)z->tmp[3] << 24);
+                uint32_t isz = (uint32_t)z->tmp[4] | ((uint32_t)z->tmp[5] << 8) |
+                               ((uint32_t)z->tmp[6] << 16) | ((uint32_t)z->tmp[7] << 24);
+                if (crc != z->check || isz != (uint32_t)(z->out_total & 0xffffffffu)) {
+                    status = HLE_Z_DATA_ERROR; break;
+                }
+            }
+            z->phase = HLE_Z_PH_DONE;
+            status = HLE_Z_STREAM_END;
+            break;
+        }
+        case HLE_Z_PH_DONE:
+            status = HLE_Z_STREAM_END;
+            break;
+        case HLE_Z_PH_NEED_DICT:
+            status = HLE_Z_NEED_DICT;
+            break;
+        default:
+            status = HLE_Z_DATA_ERROR;
+            break;
+        }
+        break;
+    suspend:
+        status = HLE_Z_OK;
+        break;
+    }
+    return status;
+}
+
+static void hle_z_inflate(CpuState *c) {
+    uint8_t *gb = g_tmnf_guest_base;
+    if (!gb) return;
+    uint32_t ml = c->mem_limit;
+    uint32_t esp = c->gpr[REG_ESP];
+    g_hle_zlib_stats[0]++;
+    if (!hle_leaf_ok(esp, 12u, ml)) { g_hle_zlib_stats[5]++; return; }
+    uint32_t ret_eip = hle_leaf_u32(gb, esp);
+    uint32_t strm = hle_leaf_u32(gb, esp + 4u);
+    HleZStream *z = hle_z_find(strm);
+    if (!z || !hle_leaf_ok(strm, 0x38u, ml)) { g_hle_zlib_stats[5]++; return; }
+    uint32_t t_in = hle_leaf_u32(gb, strm + 0x08u);
+    uint32_t t_out = hle_leaf_u32(gb, strm + 0x14u);
+    HleZBr br;
+    br.gb = gb;
+    br.in_addr = hle_leaf_u32(gb, strm + 0x00u);
+    br.in_avail = hle_leaf_u32(gb, strm + 0x04u);
+    br.in_taken = 0u;
+    br.out_addr = hle_leaf_u32(gb, strm + 0x0cu);
+    br.out_avail = hle_leaf_u32(gb, strm + 0x10u);
+    br.out_written = 0u;
+    br.hold = z->hold;
+    br.bits = z->bits;
+    if (br.in_avail > 0u) {
+        uint64_t end = (uint64_t)br.in_addr + br.in_avail;
+        if (end > (uint64_t)ml) br.in_avail = (br.in_addr < ml) ? (ml - br.in_addr) : 0u;
+    }
+    if (br.out_avail > 0u) {
+        uint64_t end = (uint64_t)br.out_addr + br.out_avail;
+        if (end > (uint64_t)ml) br.out_avail = (br.out_addr < ml) ? (ml - br.out_addr) : 0u;
+    }
+    z->chk_addr = br.out_addr;
+    int status = hle_z_run(z, &br);
+    if (status == HLE_Z_DATA_ERROR) z->phase = 255; /* sticky error state */
+    hle_z_sync_check(z, &br);
+    hle_leaf_w32(gb, strm + 0x00u, br.in_addr);
+    hle_leaf_w32(gb, strm + 0x04u, br.in_avail);
+    hle_leaf_w32(gb, strm + 0x08u, t_in + br.in_taken);
+    hle_leaf_w32(gb, strm + 0x0cu, br.out_addr);
+    hle_leaf_w32(gb, strm + 0x10u, br.out_avail);
+    hle_leaf_w32(gb, strm + 0x14u, t_out + br.out_written);
+    if (z->mode != HLE_Z_MODE_RAW) hle_leaf_w32(gb, strm + 0x30u, z->check);
+    z->hold = br.hold;
+    z->bits = br.bits;
+    g_hle_zlib_stats[3] += br.in_taken;
+    g_hle_zlib_stats[4] += br.out_written;
+    if (status == HLE_Z_STREAM_END) g_hle_zlib_stats[2]++;
+    if (status == HLE_Z_OK && br.in_taken == 0u && br.out_written == 0u) status = -5; /* Z_BUF_ERROR */
+    c->gpr[REG_EAX] = (uint32_t)status;
+    c->gpr[REG_ESP] = esp + 4u;
+    c->eip = ret_eip;
+}
+
 static inline void exec_hle_op(CpuState *c, uint8_t id) {
     /* IDs 0x80..0xFF belong to the native host callback table. */
     if (id >= 0x80u && tmnf_core_dispatch_hle(c, id)) return;
@@ -2980,6 +4007,20 @@ static inline void exec_hle_op(CpuState *c, uint8_t id) {
         case HLE_CFASTSTRING_COMPARE: hle_cfaststring_compare(c); return;
         case HLE_SYSPACKDESC_ISNULL:  hle_syspackdesc_ischecksum_null(c); return;
         case HLE_BLOWFISH_CBC_READ:   hle_blowfish_cbc_read(c); return;
+        /* 0.16.58: remaining load-window leaf getters and zlib inflate */
+        case HLE_FASTBUF_GETCOUNT:    hle_fastbuf_getcount(c); return;
+        case HLE_FASTBUF_IDX_SKIN:    hle_fastbuf_index_stride(c, 1, 1u); return;
+        case HLE_FASTBUF_IDX_VERTEX:  hle_fastbuf_index_stride(c, 2, 0x28u); return;
+        case HLE_FASTBUF_IDX_VERTEX2: hle_fastbuf_index_stride(c, 3, 0x20u); return;
+        case HLE_FASTBUF_IDX_VISLOC:  hle_fastbuf_index_stride(c, 4, 0xa4u); return;
+        case HLE_GETELEM_IN_CAT:      hle_get_elem_in_cat(c); return;
+        case HLE_GETELEM_IN_ALL:      hle_get_elem_in_all(c); return;
+        case HLE_SPARAM_FIDS_COMPARE: hle_sparam_fids_compare(c); return;
+        case HLE_ZLIB_INIT2:          hle_z_inflate_init2(c); return;
+        case HLE_ZLIB_INIT:           hle_z_inflate_init(c); return;
+        case HLE_ZLIB_INFLATE:        hle_z_inflate(c); return;
+        case HLE_ZLIB_RESET:          hle_z_inflate_reset(c); return;
+        case HLE_ZLIB_END:            hle_z_inflate_end(c); return;
         default:
             /* 0.16.55: test-only handler (JIT self-test for a 0F 3F handler
              * that stops the run with its own eip, like D3D9 Present). */

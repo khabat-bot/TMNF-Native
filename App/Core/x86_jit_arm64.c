@@ -65,6 +65,9 @@ static void jit_test_logf(const char *fmt, ...) {
 void x86_init(uint32_t mem_limit);
 uint32_t x86_run(uint32_t max_steps);
 extern int js_dispatch_thunk(void);
+#ifndef X86_JIT_HOST_FREESTANDING
+extern int tmnf_win32_try_fast_thunk(void *cpu, uint32_t thunk_id);
+#endif
 
 
 /* ---------------------------------------------------------------- offsets */
@@ -2806,6 +2809,34 @@ static void emit_div_helper(Ctx *x, uint8_t op, uint32_t op_after, uint32_t afte
     bind_label(x, ok);
 }
 
+/* 0.16.58: when a CALL rel32 targets a fast-HLE patched function entry (the
+ * patch is `E9 rel32` to a 32-byte aligned trampoline stub `0F 3F <id>`),
+ * return the handler id and the address after the 0F 3F opcode. The caller
+ * emits the handler call inside its own block instead of exiting to the
+ * stub's block and back, which was three block transitions per HLE call.
+ * Id 77 is excluded: its patch replaced a call instruction inside a function
+ * (0x00561D3D) and its handler expects the pushed arguments without a return
+ * address, so a call into it keeps the normal chain path. */
+static int jit_hle_direct_id(Ctx *x, uint32_t target, uint32_t *stub_after) {
+    const uint8_t *gb = x->gbase;
+    if (!gb || target < 0x1000u) return -1;
+    if ((uint64_t)target + 5u > (uint64_t)x->mem_limit) return -1;
+    const uint8_t *p = gb + target;
+    if (p[0] != 0xE9u) return -1;
+    int32_t rel;
+    __builtin_memcpy(&rel, p + 1u, 4u);
+    uint32_t stub = target + 5u + (uint32_t)rel;
+    /* TMNF_HLE_TRAMP_BASE 0x01911000, 32 bytes per stub (TMNFCore.c) */
+    if ((stub & 31u) != 0u) return -1;
+    if ((uint64_t)stub + 3u > (uint64_t)x->mem_limit) return -1;
+    const uint8_t *q = gb + stub;
+    if (q[0] != 0x0Fu || q[1] != 0x3Fu) return -1;
+    uint8_t id = q[2];
+    if (id == 77u) return -1;
+    if (stub_after) *stub_after = stub + 3u;
+    return (int)id;
+}
+
 /* Translate one x86 instruction at x->ip. Returns 1 on success, 0 if the
  * instruction is unsupported/bad (caller stops the block before it). */
 static int translate_one(Ctx *x) {
@@ -3299,9 +3330,54 @@ static int translate_one(Ctx *x) {
             int32_t rel = (int32_t)fetch32v(x);
             if (x->bad) return 0;
             uint32_t next = x->ip;
+            uint32_t target = next + (uint32_t)rel;
+            uint32_t stub_after = 0u;
+            int hid = jit_hle_direct_id(x, target, &stub_after);
+            if (hid >= 0) {
+                /* 0.16.58: fast-HLE function entry: push the return address
+                 * and run the handler in C from this block. The sentinel in
+                 * CpuState.eip tells a handled call (eip set to the return
+                 * address by the handler) from a declined one (eip left
+                 * alone), which resumes at the trampoline's displaced
+                 * prologue bytes like the guest's 0F 3F decline. */
+                em_const32(x, 3, next);
+                em_push32(x, 3);
+                em_store_cached(x);
+                em_const32(x, 16, 0xFFFFFFFEu);
+                EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+                EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+                em_const32(x, 1, (uint32_t)hid);
+                em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_hle_step);
+                EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+                for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+                EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+                int hnostop = new_label(x);
+                em_cbz_fix(x, 0, 0, 9, hnostop);
+                EM(x, enc_ldr32_imm(16, C_REGS, OFF_EIP));
+                em_exit_dyn(x, x->epilogue, 16, x->insn_index + 1u, JEXIT_FALLTHROUGH);
+                bind_label(x, hnostop);
+                EM(x, enc_ldr32_imm(9, C_REGS, OFF_EIP));
+                em_const32(x, 10, next);
+                EM(x, enc_addsub_reg(1, 1, 0, 31, 9, 10, 0, 0)); /* cmp w9, w10 */
+                int hcont = new_label(x);
+                em_bc_fix(x, COND_EQ, hcont);
+                em_const32(x, 10, 0xFFFFFFFEu);
+                EM(x, enc_addsub_reg(1, 1, 0, 31, 9, 10, 0, 0));
+                int hdecl = new_label(x);
+                em_bc_fix(x, COND_EQ, hdecl);
+                em_update_counts(x, x->insn_index + 1u);
+                em_chain_jump(x);
+                bind_label(x, hdecl);
+                em_const32(x, 16, stub_after);
+                EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+                em_update_counts(x, x->insn_index + 1u);
+                em_chain_jump(x);
+                bind_label(x, hcont);
+                break;
+            }
             em_const32(x, 3, next);
             em_push32(x, 3);
-            em_exit_chain_to(x, next + (uint32_t)rel, x->insn_index + 1);
+            em_exit_chain_to(x, target, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -4305,6 +4381,15 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         if (eip == HOST_RETURN_ADDR) break;
         if (eip >= THUNK_BASE_ADDR && eip < THUNK_END_ADDR) {
             c->thunk_id = (eip - THUNK_BASE_ADDR) / THUNK_STRIDE;
+#ifndef X86_JIT_HOST_FREESTANDING
+            /* 0.16.59: hot kernel32 thunks are handled right here without the
+             * generic thunk callbacks and stop-reason checks. */
+            if (tmnf_win32_try_fast_thunk(c, c->thunk_id)) {
+                blocks++;
+                if (blocks >= JIT_MAX_BLOCKS_PER_HOOK) break;
+                continue;
+            }
+#endif
             if (js_dispatch_thunk()) { c->stop_reason = STOP_YIELD; break; }
             if (c->stop_reason != STOP_LIMIT) break;
             blocks++;
@@ -4616,6 +4701,116 @@ int x86_jit_arm64_test_hle_stop(uint32_t *out_yields) {
     return stop == STOP_HLT && c->eip == (uint32_t)kEnd && yields == 20 &&
            c->gpr[REG_EBX] == 20u * 0x11u && c->gpr[REG_ECX] == 0u &&
            c->gpr[REG_ESP] == 0x003FF000u;
+}
+
+/* 0.16.58: CALL rel32 into a fast-HLE patched entry runs the handler inline
+ * from the caller's compiled block. Id 0x7E is a handled stdcall(1) function
+ * (eax = arg + 100), id 0x7D declines (returns without touching state) so the
+ * block continues at the trampoline's displaced prologue bytes. */
+static uint32_t g_jit_test_inline_calls;
+static uint32_t g_jit_test_inline_declines;
+static int jit_test_hle_inline_handler(CpuState *c, uint8_t id) {
+    if (!c || !g_tmnf_guest_base) return 0;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (esp < 0x1000u || (uint64_t)esp + 8u > (uint64_t)g_tmnf_guest_size) return 0;
+    if (id == 0x7Eu) {
+        uint32_t ret, a1;
+        __builtin_memcpy(&ret, g_tmnf_guest_base + esp, 4u);
+        __builtin_memcpy(&a1, g_tmnf_guest_base + esp + 4u, 4u);
+        if (c->eip == 0xFFFFFFFEu) g_jit_test_inline_calls++;
+        c->gpr[REG_EAX] = a1 + 100u;
+        c->gpr[REG_ESP] = esp + 8u;
+        c->eip = ret;
+        return 1;
+    }
+    if (id == 0x7Du) {
+        if (c->eip == 0xFFFFFFFEu) g_jit_test_inline_declines++;
+        return 1;
+    }
+    return 0;
+}
+
+static void jit_test_put_patched(uint32_t func, uint8_t id, uint32_t stub) {
+    static const uint8_t body[7] = { 0x8B,0x44,0x24,0x04, 0x83,0xC0,0x01 };
+    uint8_t *gb = g_tmnf_guest_base;
+    __builtin_memcpy(gb + func, (const uint8_t[7]){ 0xE9,0,0,0,0, 0x90,0x90 }, 7);
+    int32_t rel = (int32_t)(stub - (func + 5u));
+    __builtin_memcpy(gb + func + 1u, &rel, 4u);
+    gb[func + 7u] = 0xC3u;
+    uint8_t *s = gb + stub;
+    s[0] = 0x0Fu; s[1] = 0x3Fu; s[2] = id;
+    __builtin_memcpy(s + 3u, body, 7u);
+    int32_t back = (int32_t)((func + 7u) - (stub + 10u + 5u));
+    s[10] = 0xE9u;
+    __builtin_memcpy(s + 11u, &back, 4u);
+}
+
+/* Runs push 7 ; call func ; add eax,3 ; mov [mark],eax ; hlt once from the
+ * compiled block and returns 1 when the handler ran inline and the guest
+ * state shows its result (handled) or the displaced prologue result
+ * (declined). */
+static int jit_test_run_inline(uint32_t base, uint32_t func, uint8_t id,
+                               uint32_t expect, uint32_t expect_esp,
+                               uint32_t *out_inline) {
+    const uint32_t stub = 0x000B0000u, mark = 0x000B3000u;
+    uint8_t *gb = g_tmnf_guest_base;
+    __builtin_memset(gb + 0x000B0000u, 0, 0x4000u);
+    jit_test_put_patched(func, id, stub);
+    uint8_t code[48];
+    int o = 0;
+    code[o++] = 0x6A; code[o++] = 0x07;                                   /* push 7 */
+    uint32_t at_call = base + (uint32_t)o;
+    code[o++] = 0xE8;
+    int32_t rel = (int32_t)(func - (at_call + 5u));
+    __builtin_memcpy(code + o, &rel, 4u); o += 4;
+    code[o++] = 0x83; code[o++] = 0xC0; code[o++] = 0x03;                 /* add eax,3 */
+    code[o++] = 0xA3;
+    uint32_t ma = mark;
+    __builtin_memcpy(code + o, &ma, 4u); o += 4;                           /* mov [mark],eax */
+    code[o++] = 0xF4;                                                      /* hlt */
+    __builtin_memcpy(gb + base, code, (size_t)o);
+
+    x86_init((uint32_t)g_tmnf_guest_size);
+    CpuState *c = CPU;
+    c->gpr[REG_ESP] = 0x003FF000u;
+    c->eip = base;
+    int saved_enabled = J.enabled;
+    J.enabled = 1;
+    g_x86_test_hle = jit_test_hle_inline_handler;
+    g_jit_test_threshold = 1;
+    uint64_t compiled0 = J.stats.blocks_compiled;
+    uint32_t stop = x86_run(10000u);
+    uint64_t compiled = J.stats.blocks_compiled - compiled0;
+    g_jit_test_threshold = 0;
+    g_x86_test_hle = NULL;
+    J.enabled = saved_enabled;
+    uint32_t markv = 0;
+    __builtin_memcpy(&markv, gb + mark, 4u);
+    if (out_inline) *out_inline = (id == 0x7Eu) ? g_jit_test_inline_calls : g_jit_test_inline_declines;
+    jit_test_logf("JITTEST hle_inline id=0x%02X stop=%u eip=0x%08X eax=0x%08X mark=0x%08X inline=%u compiled=%llu",
+                  id, stop, c->eip, c->gpr[REG_EAX], markv,
+                  id == 0x7Eu ? g_jit_test_inline_calls : g_jit_test_inline_declines,
+                  (unsigned long long)compiled);
+    return stop == STOP_HLT && c->eip == base + (uint32_t)o &&
+           c->gpr[REG_EAX] == expect && markv == expect &&
+           c->gpr[REG_ESP] == expect_esp && compiled > 0;
+}
+
+int x86_jit_arm64_test_hle_inline(uint32_t *out_calls, uint32_t *out_declines) {
+    if (!g_tmnf_guest_base || g_tmnf_guest_size < 0x00420000u) return 0;
+    if (!jit_init() || !x86_jit_arm64_available()) return 0;
+    g_jit_test_inline_calls = 0;
+    g_jit_test_inline_declines = 0;
+    /* handled: the handler pops the return address and its argument; declined:
+     * the guest body only does `ret`, leaving the pushed argument on the stack */
+    int ok1 = jit_test_run_inline(0x000B2000u, 0x000B1000u, 0x7Eu, 110u, 0x003FF000u, NULL);
+    int ok2 = jit_test_run_inline(0x000B2000u, 0x000B1000u, 0x7Du, 11u, 0x003FEFFCu, NULL);
+    if (out_calls) *out_calls = g_jit_test_inline_calls;
+    if (out_declines) *out_declines = g_jit_test_inline_declines;
+    int ok = ok1 && ok2 && g_jit_test_inline_calls == 1u && g_jit_test_inline_declines == 1u;
+    jit_test_logf("JITTEST hle_inline handled=%d declined=%d calls=%u declines=%u",
+                  ok1, ok2, g_jit_test_inline_calls, g_jit_test_inline_declines);
+    return ok;
 }
 
 /* -------------------------------------------------------------- logging -- */

@@ -30,6 +30,10 @@ void tmnf_win32_note_d3d9_call(uint32_t obj_type, uint32_t slot, uint32_t ret);
 int tmnf_win32_fault_calls(char *out, size_t cap);
 uint32_t tmnf_win32_register_import(const char *dll, const char *name);
 int tmnf_win32_thunk(void *context, void *cpu, uint32_t thunk_id);
+/* 0.16.59: inline handler for the hot kernel32 imports (GetLastError,
+ * SetLastError, Tls/Fls get/set, QPC, Enter/LeaveCriticalSection, ...).
+ * Returns 1 when handled without the generic thunk bookkeeping. */
+int tmnf_win32_try_fast_thunk(void *cpu, uint32_t thunk_id);
 void tmnf_win32_get_stats(TmnfWin32Stats *out);
 void tmnf_win32_log_line(const char *line);
 void tmnf_win32_log_summary(void);
@@ -93,5 +97,6 @@ int tmnf_win32_locale_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_vs_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_extra_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_matrix_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_hlsl_wrapper_self_test(char *log, size_t log_cap);
 
 #endif

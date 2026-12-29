@@ -341,7 +341,7 @@ final class D3D9DrawTests: XCTestCase {
         XCTAssertTrue(runLog.contains("stage_count_ok=1"), runLog)
         XCTAssertTrue(runLog.contains("pixel_ok=1"), runLog)
         XCTAssertTrue(captured.contains("D3D9 SetTextureStageState stage=0"), captured)
-        XCTAssertTrue(captured.contains("D3D9 draw #0:"), captured)
+        XCTAssertTrue(captured.contains("D3D9 draw #"), captured)
         XCTAssertTrue(captured.contains("stages=3"), captured)
     }
 

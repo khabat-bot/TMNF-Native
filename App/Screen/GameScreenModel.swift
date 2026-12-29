@@ -57,6 +57,44 @@ private final class PendingLogBuffer: @unchecked Sendable {
     }
 }
 
+/// The game log kept out of `GameScreenModel`'s published state and refreshed
+/// at most a few times a second, so a burst of log lines never re-renders the
+/// game overlay menu (which reset its scroll and hit boxes while it was open).
+@MainActor
+final class GameLogStore: ObservableObject {
+    static let maxLines = 20000
+    @Published private(set) var lines: [String] = []
+    private var allLines: [String] = []
+    private var publishScheduled = false
+
+    /// Complete in-memory log, capped at `maxLines`, available immediately to
+    /// callers that copy or export it.
+    var snapshot: [String] { allLines }
+
+    func append(_ newLines: [String]) {
+        guard !newLines.isEmpty else { return }
+        allLines.append(contentsOf: newLines)
+        if allLines.count > Self.maxLines {
+            allLines.removeFirst(allLines.count - Self.maxLines)
+        }
+        guard !publishScheduled else { return }
+        publishScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            self?.publish()
+        }
+    }
+
+    private func publish() {
+        publishScheduled = false
+        lines = allLines
+    }
+
+    func publishNow() {
+        lines = allLines
+    }
+}
+
 /// Small lock-protected flag so `commands.isRunning` can be read from any
 /// thread without touching the main-actor model.
 final class GameScreenStateBox: @unchecked Sendable {
@@ -135,9 +173,11 @@ final class GameScreenBridge: @unchecked Sendable {
 final class GameScreenModel: ObservableObject {
     @Published private(set) var phase: GamePhase = .idle
     @Published private(set) var gameState: GameSessionState = .idle
-    @Published var logLines: [String] = []
+    let log = GameLogStore()
     @Published var showLog = false
     @Published private(set) var startupLine: String?
+    /// Complete log lines, read synchronously by tests and diagnostics.
+    var logLines: [String] { log.snapshot }
 
     /// JIT on/off, persisted; applied when the game starts (diagnostics toggle).
     @Published var jitEnabled: Bool = {
@@ -302,10 +342,7 @@ final class GameScreenModel: ObservableObject {
 
     private func appendLogBatch(_ lines: [String]) {
         guard !lines.isEmpty else { return }
-        logLines.append(contentsOf: lines)
-        if logLines.count > 20000 {
-            logLines.removeFirst(logLines.count - 20000)
-        }
+        log.append(lines)
         PersistentLogFile.append(lines)
     }
 
@@ -327,7 +364,7 @@ final class GameScreenModel: ObservableObject {
     /// Whole log as text (oldest first, newest last), kept in memory after
     /// the run so it can be copied at any time.
     var logText: String {
-        logLines.joined(separator: "\n") + "\n"
+        log.snapshot.joined(separator: "\n") + "\n"
     }
 
     /// Copies the whole log to the clipboard.
@@ -339,7 +376,7 @@ final class GameScreenModel: ObservableObject {
     /// Writes the whole log to `TMNF-Native-log.txt` and opens the share
     /// sheet with the file.
     func exportLog() {
-        guard let url = LogFileExporter.write(logLines) else {
+        guard let url = LogFileExporter.write(log.snapshot) else {
             appendLog("[export] FAILED: could not write log file")
             return
         }
@@ -361,7 +398,6 @@ final class GameScreenModel: ObservableObject {
 
     private func requestStart() {
         guard !isGameActive else { return }
-        showLog = true
         x86_jit_arm64_set_enabled(jitEnabled ? 1 : 0)
         appendLog("[launch] Version \(versionLine)")
         appendLog("[game] start requested")

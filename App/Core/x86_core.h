@@ -133,6 +133,11 @@ void x86_hle_plspot_stats(uint32_t out[6]);
  * bytes, declined), for the frame log. */
 void x86_hle_leaf_stats(uint32_t out[6]);
 void x86_hle_bcbc_stats(uint32_t out[5]);
+/* 0.16.58: fid/leaf getter counters (getcount, idxskin, idxvertex, idxvertex2,
+ * idxvisloc, getelemcat, getelemall, sparam_fids_compare) and zlib inflate
+ * counters (calls, inits, stream ends, bytes in, bytes out, declined). */
+void x86_hle_fid_stats(uint32_t out[8]);
+void x86_hle_zlib_stats(uint32_t out[6]);
 /* 0.16.54: the 0F 3F HLE opcode called from compiled blocks (x86_hle.h). */
 int x86_jit_hle_step(CpuState *c, uint32_t id);
 

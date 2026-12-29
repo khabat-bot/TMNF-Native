@@ -73,5 +73,23 @@ uint64_t tmnf_d3d9_draw_us_total(void);
 /* Creates an ID3DXBuffer object holding a copy of data (for D3DXAssembleShader
  * and the D3DX buffer APIs). Returns the guest object address, or 0. */
 uint32_t tmnf_d3d9_d3dx_create_buffer(const void *data, uint32_t size);
+/* 0.16.58: returns 1 and the face/mip level when surf belongs to a cube
+ * texture, so D3DXLoadSurfaceFromFileInMemory can pick the right DDS face. */
+int tmnf_d3d9_get_surface_cube_info(uint32_t surf_obj, uint32_t *face, uint32_t *level);
+/* 0.16.57: the display mode the emulated Direct3D device advertises and
+ * renders at. Set from the device screen before the game starts; the default
+ * is 800x600. Width and height are rounded to even values. */
+void tmnf_d3d9_set_display_mode(uint32_t width, uint32_t height);
+uint32_t tmnf_d3d9_display_width(void);
+uint32_t tmnf_d3d9_display_height(void);
+/* 0.16.59: the active device's backbuffer/client size (the game can change
+ * resolution in its own options via Reset); falls back to the display mode. */
+uint32_t tmnf_d3d9_client_width(void);
+uint32_t tmnf_d3d9_client_height(void);
+/* 0.16.57: graphics quality self-tests: adapter/caps/display mode/sampler
+ * anisotropy, occlusion queries, and depth bias + stencil state. */
+int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap);
+int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap);
+int tmnf_d3d9_graphics_state_self_test(char *log, size_t log_cap);
 
 #endif

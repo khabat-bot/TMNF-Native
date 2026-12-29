@@ -27,6 +27,15 @@ typedef struct TmnfMetalShaderTexture {
     uint32_t revision;
     /* Number of texture levels D3D9 created; >1 enables generated mipmaps. */
     uint32_t mip_levels;
+    /* 0.16.58: cube map (rgba holds 6 faces, face-major edge*edge*4). */
+    uint32_t is_cube;
+    /* 0.16.59: non-zero when this is a D3D9 render-target texture; the
+     * renderer resolves it from its persistent render-target cache instead of
+     * uploading rgba. */
+    uint32_t rt_obj;
+    /* 0.16.60: depth-stencil texture (shadow map), sampled as Metal
+     * depth2d<float> with hardware compare. */
+    uint32_t is_depth;
 } TmnfMetalShaderTexture;
 
 /* 0.16.8: fixed-function pixel stage texture stage state (one stage). The
@@ -44,6 +53,7 @@ typedef struct TmnfMetalFixedStage {
     uint32_t alpha_arg2;
     uint32_t tci;
     uint32_t projected;
+    uint32_t is_cube;
 } TmnfMetalFixedStage;
 
 typedef struct TmnfMetalFixedPixel {
@@ -60,6 +70,10 @@ typedef struct TmnfMetalFixedPixel {
 typedef struct TmnfMetalShaderPipeline {
     const char *vertex_msl;
     const char *fragment_msl; /* NULL = fixed-function pixel stage */
+    /* 0.16.59: content hashes of the MSL sources so the pipeline cache can
+     * match entries without strcmp on multi-kilobyte shader text each draw. */
+    uint64_t vs_hash;
+    uint64_t fs_hash;
     uint32_t input_regs[16];
     uint32_t input_count;
     const float *vertices; /* input_count float4s per vertex */
@@ -70,6 +84,8 @@ typedef struct TmnfMetalShaderPipeline {
     uint32_t ps_constant_count;
     uint32_t vertex_sampler_mask;
     uint32_t fragment_sampler_mask;
+    uint32_t vertex_cube_mask;
+    uint32_t fragment_cube_mask;
     TmnfMetalShaderTexture vertex_textures[4];
     TmnfMetalShaderTexture fragment_textures[16];
     TmnfMetalFixedPixel fixed_pixel;
@@ -104,11 +120,41 @@ typedef struct TmnfMetalDrawCall {
     uint32_t alpha_func;
     /* 0.16.16: mid-frame D3D9 Clear marker (0 = a normal draw). A marker ends
      * the current pass and starts the next one on the same targets, clearing
-     * the colour (flags & 1) and/or depth (flags & 2). */
+     * the colour (flags & 1) and/or depth (flags & 2) and/or stencil (flags & 4). */
     uint32_t is_clear;
     uint32_t clear_flags;
     uint32_t clear_color;
     float clear_z;
+    uint32_t clear_stencil;
+    /* 0.16.57: 1-based slot in the scene's occlusion_queries list when the draw
+     * runs inside a D3D9 occlusion query (0 = no query). */
+    uint32_t occlusion_query;
+    /* 0.16.57: D3DRS_DEPTHBIAS (195) and D3DRS_SLOPESCALEDEPTHBIAS (175). */
+    float depth_bias;
+    float slope_depth_bias;
+    /* 0.16.57: D3DRS_STENCILENABLE (52) .. STENCILWRITEMASK (59). */
+    uint32_t stencil_enable;
+    uint32_t stencil_func;
+    uint32_t stencil_ref;
+    uint32_t stencil_mask;
+    uint32_t stencil_write_mask;
+    uint32_t stencil_fail;
+    uint32_t stencil_zfail;
+    uint32_t stencil_pass;
+    /* 0.16.59: render target this draw/clear applies to (0 = the scene's
+     * backbuffer; otherwise a persistent off-screen render target keyed by
+     * the D3D9 object id). rt_w/rt_h are its dimensions. rt_face is 0xFFFFFFFF
+     * for a 2D target and 0..5 when rendering into a cube-map face. */
+    uint32_t rt_obj;
+    uint32_t rt_w;
+    uint32_t rt_h;
+    uint32_t rt_face;
+    /* 0.16.60: D3D9 depth-stencil target bound for this draw/clear (0 = the
+     * color target's own depth buffer; otherwise the depth texture or
+     * standalone depth surface object id). */
+    uint32_t ds_obj;
+    uint32_t ds_w;
+    uint32_t ds_h;
 } TmnfMetalDrawCall;
 
 typedef struct TmnfMetalScene {
@@ -117,6 +163,13 @@ typedef struct TmnfMetalScene {
     float clear_color[4];
     uint32_t draw_count;
     const TmnfMetalDrawCall *draws;
+    /* 0.16.57: occlusion query objects (guest ids and per-create serials) whose
+     * draws carry occlusion_query slot numbers. The renderer counts the samples
+     * that pass the depth/stencil tests and reports them back through
+     * tmnf_metal_collect_occlusion_results a few frames later. */
+    uint32_t occlusion_count;
+    const uint32_t *occlusion_queries;
+    const uint32_t *occlusion_serials;
 } TmnfMetalScene;
 
 #define TMNF_BLEND_ENABLE        0x00000001u
@@ -130,9 +183,13 @@ typedef struct TmnfMetalScene {
 #define TMNF_SAMPLER_MAG(s)      ((uint32_t)(((s) >> 8) & 0xFu))
 #define TMNF_SAMPLER_MIN(s)      ((uint32_t)(((s) >> 12) & 0xFu))
 #define TMNF_SAMPLER_MIP(s)      ((uint32_t)(((s) >> 16) & 0xFu))
-#define TMNF_SAMPLER_PACK_MIP(u, v, mag, min, mip) \
+#define TMNF_SAMPLER_ANISO(s)    ((uint32_t)(((s) >> 20) & 0x1Fu))
+#define TMNF_SAMPLER_PACK_MIP_ANISO(u, v, mag, min, mip, aniso) \
     ((uint32_t)(((u) & 0xFu) | (((v) & 0xFu) << 4) | (((mag) & 0xFu) << 8) | \
-                (((min) & 0xFu) << 12) | (((mip) & 0xFu) << 16)))
+                (((min) & 0xFu) << 12) | (((mip) & 0xFu) << 16) | \
+                (((aniso) & 0x1Fu) << 20)))
+#define TMNF_SAMPLER_PACK_MIP(u, v, mag, min, mip) \
+    TMNF_SAMPLER_PACK_MIP_ANISO((u), (v), (mag), (min), (mip), 0u)
 #define TMNF_SAMPLER_PACK(u, v, mag, min) \
     TMNF_SAMPLER_PACK_MIP((u), (v), (mag), (min), 2u)
 
@@ -161,6 +218,10 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                             size_t readback_cap, char *log, size_t log_cap);
 /* 0.16.45: cumulative microseconds spent rendering scenes. */
 uint64_t tmnf_metal_render_us_total(void);
+/* 0.16.60: cumulative timing breakdown of scene rendering (GPU slot wait,
+ * Metal pipeline compilation, texture upload) for slow-frame diagnostics. */
+void tmnf_metal_scene_breakdown(uint64_t *wait_us, uint64_t *new_pipe_us,
+                                uint64_t *upload_us, uint32_t *new_pipes);
 /* 0.16.47: cumulative microseconds spent presenting the latest scene into the
  * MTKView drawable on the main thread. */
 uint64_t tmnf_metal_view_present_us_total(void);
@@ -170,5 +231,16 @@ uint64_t tmnf_metal_view_present_us_total(void);
 int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap);
 int tmnf_metal_has_latest(void);
 void tmnf_metal_clear_latest(void);
+/* 0.16.57: drained occlusion query sample counts (one per submitted query,
+ * with the query object id and its create serial), and a wait for all
+ * in-flight scene command buffers (diagnostics and self-tests). */
+int tmnf_metal_collect_occlusion_results(uint32_t *queries, uint32_t *serials,
+                                         uint32_t *counts, uint32_t max_results,
+                                         uint32_t *out_count);
+/* 0.16.62: checks whether an occlusion query is still pending in an
+ * unfinished frame command buffer; wait nonzero waits for that command buffer
+ * and drains its results first. Returns 1 if the result is still in flight. */
+int tmnf_metal_occlusion_query_pending(uint32_t query_obj, uint32_t serial, int wait);
+void tmnf_metal_wait_idle(void);
 
 #endif

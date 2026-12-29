@@ -10,3 +10,4 @@ TMNF-Native.xcodeproj/
 App/Info.plist
 *.exe
 *.dll
+*.log

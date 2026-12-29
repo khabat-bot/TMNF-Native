@@ -85,6 +85,10 @@ int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_i
  * D3D9 Present does) on a stub called from a guest loop so it also runs from
  * a compiled stub block. Returns 1 when every yield kept the handler's eip. */
 int x86_jit_arm64_test_hle_stop(uint32_t *out_yields);
+/* 0.16.58: a CALL into a fast-HLE patched entry runs the handler inline from
+ * the caller's compiled block (handled and declined cases). Returns 1 when
+ * both matched the guest result and ran inline. */
+int x86_jit_arm64_test_hle_inline(uint32_t *out_calls, uint32_t *out_declines);
 void x86_jit_arm64_test_trace_start(void);
 int x86_jit_arm64_test_trace_contains(const char *needle);
 int x86_jit_arm64_test_last_code(const uint8_t **out, uint32_t *len);
