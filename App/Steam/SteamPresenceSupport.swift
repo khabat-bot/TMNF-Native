@@ -147,53 +147,54 @@ final class SteamReconnectLoop {
 // MARK: - Objective-C facade for SteamPresence.h
 
 @objc final class SteamPresenceFacade: NSObject {
+    /// Runs the runtime call synchronously when already on the main thread so
+    /// callers that read state right after (such as disconnect in the sign-in
+    /// sheet) see the new state at once, and hops to the main actor otherwise.
+    private static func onMain(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                work()
+            }
+        } else {
+            Task { @MainActor in
+                work()
+            }
+        }
+    }
+
     @objc(setCredentialsWithAccount:password:)
     static func setCredentials(account: String, password: String) {
-        Task { @MainActor in
-            SteamPresenceRuntime.shared.setCredentials(account: account, password: password)
-        }
+        onMain { SteamPresenceRuntime.shared.setCredentials(account: account, password: password) }
     }
 
     @objc(setRememberPassword:)
     static func setRememberPassword(_ remember: Bool) {
-        Task { @MainActor in
-            SteamPresenceRuntime.shared.setRememberPassword(remember)
-        }
+        onMain { SteamPresenceRuntime.shared.setRememberPassword(remember) }
     }
 
     @objc(start)
     static func start() {
-        Task { @MainActor in
-            SteamPresenceRuntime.shared.start()
-        }
+        onMain { SteamPresenceRuntime.shared.start() }
     }
 
     @objc(stop)
     static func stop() {
-        Task { @MainActor in
-            SteamPresenceRuntime.shared.stop()
-        }
+        onMain { SteamPresenceRuntime.shared.stop() }
     }
 
     @objc(setGameWithAppID:name:playing:)
     static func setGame(appID: UInt64, name: String, playing: Bool) {
-        Task { @MainActor in
-            SteamPresenceRuntime.shared.setGame(appID: appID, name: name, playing: playing)
-        }
+        onMain { SteamPresenceRuntime.shared.setGame(appID: appID, name: name, playing: playing) }
     }
 
     @objc(submitGuardCode:)
     static func submitGuardCode(_ code: String) {
-        Task { @MainActor in
-            SteamPresenceRuntime.shared.submitGuardCode(code)
-        }
+        onMain { SteamPresenceRuntime.shared.submitGuardCode(code) }
     }
 
     @objc(forgetSavedSignIn)
     static func forgetSavedSignIn() {
-        Task { @MainActor in
-            SteamPresenceRuntime.shared.forgetSavedSignIn()
-        }
+        onMain { SteamPresenceRuntime.shared.forgetSavedSignIn() }
     }
 
     @objc(hasSavedSignIn)

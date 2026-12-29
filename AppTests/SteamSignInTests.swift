@@ -358,4 +358,12 @@ final class SteamSignInTests: XCTestCase {
 
         XCTAssertEqual(model.statusText, "Steam presence: signing in")
     }
+
+    @MainActor
+    func testLiveFacadeStopUpdatesStateSynchronouslyOnMainThread() {
+        SteamPresenceFacade.stop()
+
+        XCTAssertEqual(SteamPresenceFacade.getState(), SteamPresenceState.idle.rawValue)
+        XCTAssertEqual(SteamPresenceFacade.statusLine(), "Steam presence: stopped")
+    }
 }
