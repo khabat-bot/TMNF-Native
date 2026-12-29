@@ -321,15 +321,16 @@ final class GameScreenModel: ObservableObject {
             let result = StartupRunner.runAtLaunch()
             let lines = result.logLines.map { "[startup] \($0)" }
             let line = result.summaryLine
+            let render = MetalRenderer.runSelfTest()
+            let metalLines = render.logLines.map { "[metal] \($0)" }
+            // The Metal self-test renders its own test scene; do not leave
+            // that as the latest frame before the game starts. Clear it here,
+            // before the queue can run a Start that renders a real frame.
+            tmnf_metal_clear_latest()
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.startupLine = line
-                self.appendLogBatch(lines)
-                let render = MetalRenderer.runSelfTest()
-                self.appendLogBatch(render.logLines.map { "[metal] \($0)" })
-                // The Metal self-test renders its own test scene; do not leave
-                // that as the latest frame before the game starts.
-                tmnf_metal_clear_latest()
+                self.appendLogBatch(lines + metalLines)
             }
         }
     }
