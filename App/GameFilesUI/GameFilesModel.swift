@@ -28,6 +28,7 @@ final class GameFilesModel: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var scanGeneration = 0
     private var unpackRun = 0
+    private var isImporting = false
 
     init(
         inspector: GameFilesInspector = LiveGameFilesInspector(),
@@ -84,10 +85,12 @@ final class GameFilesModel: ObservableObject {
     }
 
     func handleImport(_ source: URL) async {
-        guard !isUnpacking else {
+        guard !isUnpacking, !isImporting else {
             logger.append("[import] busy: already unpacking")
             return
         }
+        isImporting = true
+        defer { isImporting = false }
 
         let didAccess = source.startAccessingSecurityScopedResource()
         defer { if didAccess { source.stopAccessingSecurityScopedResource() } }
