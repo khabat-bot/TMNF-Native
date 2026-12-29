@@ -248,6 +248,11 @@ void tmnf_audio_set_win32_log(int enabled);
 
 int tmnf_audio_engine_running(void);
 
+/* 0.16.49: cumulative diagnostics for the frame log: source starts/stops,
+ * backend source connects (new node or format change) and engine restarts. */
+void tmnf_audio_get_diag(uint64_t *source_starts, uint64_t *source_stops,
+                         uint32_t *backend_connects, uint32_t *engine_restarts);
+
 /* Stops the engine and releases every source. Safe to call at any time. */
 void tmnf_audio_shutdown(void);
 

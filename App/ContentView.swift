@@ -326,8 +326,10 @@ struct ContentView: View {
     @MainActor
     private func runStartupAfterImport() {
         if let exe = GameFileStore.findExecutable() {
+            let root = GameFileStore.gameDirectory
+            GameDisplayMode.prepare(gameRoot: root)
             appendLog("[import] found TmForever.exe at Game/\(GameFileStore.relativePath(for: exe))")
-            let result = StartupRunner.runImported(exeURL: exe, gameRoot: GameFileStore.gameDirectory)
+            let result = StartupRunner.runImported(exeURL: exe, gameRoot: root)
             appendStartup(result)
         } else {
             appendLog("[import] TmForever.exe not found; running synthetic import PE instead")

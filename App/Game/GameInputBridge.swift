@@ -50,10 +50,13 @@ final class DirectInputSink: GameInputSink {
     }
 
     func moveMouse(dx: Int32, dy: Int32) {
-        // DirectInput mouse axes are client pixels (the game client is
-        // 800x600); the bridge counts 1000 units across the client.
-        let px = Int32((Double(dx) * 800.0 / 1000.0).rounded())
-        let py = Int32((Double(dy) * 600.0 / 1000.0).rounded())
+        // DirectInput mouse axes are client pixels (the game client follows the
+        // D3D9 display mode, 800x600 by default); the bridge counts 1000 units
+        // across the client.
+        let width = max(1.0, Double(tmnf_d3d9_client_width()))
+        let height = max(1.0, Double(tmnf_d3d9_client_height()))
+        let px = Int32((Double(dx) * width / 1000.0).rounded())
+        let py = Int32((Double(dy) * height / 1000.0).rounded())
         tmnf_dinput8_move_mouse(px, py)
     }
 
@@ -72,8 +75,10 @@ final class DirectInputSink: GameInputSink {
     func setWin32Pointer(nx: Float, ny: Float) {
         let cx = Double(min(1, max(0, nx)))
         let cy = Double(min(1, max(0, ny)))
-        let x = Int32((cx * 799.0).rounded())
-        let y = Int32((cy * 599.0).rounded())
+        let width = max(1.0, Double(tmnf_d3d9_client_width()))
+        let height = max(1.0, Double(tmnf_d3d9_client_height()))
+        let x = Int32((cx * (width - 1.0)).rounded())
+        let y = Int32((cy * (height - 1.0)).rounded())
         tmnf_win32_input_mouse_move(x, y)
     }
 
@@ -115,9 +120,14 @@ final class GameInputBridge: GameInputDelegate {
     /// Size of the view that shows the game (points, full screen), reported
     /// by the input layer so taps map through the aspect-fit game frame.
     var viewSize = CGSize(width: 800, height: 600)
-    /// The game's window client area (GetClientRect and the menu's 800x600
-    /// coordinate space).
-    let clientSize = CGSize(width: 800, height: 600)
+    /// The game's window client area (GetClientRect and the menu's coordinate
+    /// space). It follows the active D3D9 device, so a resolution changed in
+    /// the game's own options updates the pointer mapping too.
+    var clientSize: CGSize {
+        let w = tmnf_d3d9_client_width()
+        let h = tmnf_d3d9_client_height()
+        return CGSize(width: CGFloat(w == 0 ? 800 : w), height: CGFloat(h == 0 ? 600 : h))
+    }
     /// How many normalized units make one relative mouse unit (0...1 is one
     /// client width, so 1000 units across the width).
     private let relativeScale: CGFloat = 1000

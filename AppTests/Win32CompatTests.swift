@@ -13,8 +13,9 @@ final class Win32CompatTests: XCTestCase {
         XCTAssertTrue(log.contains("timeGetDevCaps=0/1/1000000"), log)
         XCTAssertTrue(log.contains("timeBeginPeriod=0"), log)
         XCTAssertTrue(log.contains("timeEndPeriod=0"), log)
-        XCTAssertTrue(log.contains("DirectDrawCreateEx=0x80004005 out_ex=0"), log)
-        XCTAssertTrue(log.contains("DirectDrawCreate=0x80004005 out_dd=0"), log)
+        XCTAssertTrue(log.contains("DirectDrawCreateEx=0x00000000 out_ex=0x000B0000"), log)
+        XCTAssertTrue(log.contains("DirectDrawCreate=0x00000000 out_dd=0x000B0000"), log)
+        XCTAssertTrue(log.contains("ddraw_vidmem_ok=1"), log)
         XCTAssertTrue(log.contains("show_cursor=1"), log)
         print(log)
     }

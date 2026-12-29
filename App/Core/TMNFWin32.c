@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -77,9 +78,42 @@ typedef struct {
     char name[96];
     uint32_t thunk_addr;
     const Win32Def *def;
+    uint32_t nargs;
+    uint32_t args_shown;
     uint8_t logged;
     uint8_t gpa_logged;
+    uint8_t is_cdecl;
+    uint8_t is_openal;
+    uint8_t has_stub;
+    uint8_t name_nargs;
+    uint8_t openal_get_error;
+    uint8_t fast_kind;
 } Win32Import;
+
+/* 0.16.59: hot kernel32 calls handled inline by the thunk without the generic
+ * bookkeeping (argument formatting, fault/recent call rings, allocation-site
+ * bookkeeping). Race frames make ~35k each of GetLastError/SetLastError/
+ * TlsGetValue/FlsGetValue and ~26k QueryPerformanceCounter calls. */
+enum {
+    WIN32_FAST_NONE = 0,
+    WIN32_FAST_GET_LAST_ERROR,
+    WIN32_FAST_SET_LAST_ERROR,
+    WIN32_FAST_TLS_GET,
+    WIN32_FAST_TLS_SET,
+    WIN32_FAST_FLS_GET,
+    WIN32_FAST_FLS_SET,
+    WIN32_FAST_QPC,
+    WIN32_FAST_QPC_FREQ,
+    WIN32_FAST_GET_TICK_COUNT,
+    WIN32_FAST_ENCODE_POINTER,
+    WIN32_FAST_DECODE_POINTER,
+    WIN32_FAST_ENTER_CS,
+    WIN32_FAST_LEAVE_CS,
+    WIN32_FAST_INTERLOCKED_INC,
+    WIN32_FAST_INTERLOCKED_DEC,
+    WIN32_FAST_INTERLOCKED_XCHG,
+    WIN32_FAST_INTERLOCKED_CMPXCHG
+};
 
 typedef struct {
     DIR *dir;
@@ -104,13 +138,34 @@ static int g_import_count = 0;
 static int g_implemented_imports = 0;
 static int g_call_count = 0;
 static int g_missing_calls = 0;
-static char g_last20[20][384];
+/* 0.16.45: the game calls Win32/OpenAL imports and D3D9 methods millions of
+ * times per level load (HeapAlloc/HeapFree alone are ~4.5M per 200M guest
+ * instructions). The thunk used to format the call line, its arguments and
+ * the fault/last-20 rings with several snprintf calls on every call. The
+ * rings now store raw fields and build strings only when the summary or the
+ * fault report actually prints them. */
+typedef struct {
+    int call_no;
+    uint32_t thunk_id;
+    uint32_t ret;
+    uint32_t args[8];
+    uint8_t nargs;
+} WinRecentCall;
+static WinRecentCall g_last20[20];
 static int g_last20_count = 0;
 static int g_last20_next = 0;
 /* 0.15.8: last 4 Win32 or D3D9 calls with their guest ret addresses, copied
  * into the startup log when the game stops on a fault. */
 #define WIN32_FAULT_CALLS 4
-static char g_fault_calls[WIN32_FAULT_CALLS][160];
+typedef struct {
+    uint8_t kind; /* 0 formatted text, 1 Win32 import, 2 D3D9 method */
+    int call_no;
+    uint32_t a;   /* thunk id or D3D9 slot */
+    uint32_t b;   /* D3D9 object type */
+    uint32_t ret;
+    char text[160];
+} WinFaultEntry;
+static WinFaultEntry g_fault_calls[WIN32_FAULT_CALLS];
 static int g_fault_call_count = 0;
 static int g_fault_call_next = 0;
 static uint32_t g_last_error = 0;
@@ -148,6 +203,9 @@ typedef struct {
     WinHeapFreeBlock *blocks;
     int count;
     int cap;
+    /* 0.16.53: upper bound on the largest block in this class, so a request
+     * larger than the class can skip it without scanning its list. */
+    uint32_t max_total;
 } WinHeapClass;
 static WinHeapClass g_heap_free_cls[WIN32_HEAP_CLASSES];
 static int heap_free_class_of(uint32_t total) {
@@ -181,6 +239,7 @@ static uint32_t g_alloc_call_eip = 0u;
 static const char *g_alloc_call_api = NULL;
 static int g_alloc_in_win32_call = 0;
 static uint32_t g_epoch_calls[WIN32_MAX_IMPORTS];
+static int g_slow_openal_logs = 0;
 static int g_alloc_site_last = -1;
 static void alloc_site_note(uint32_t req, uint32_t total) {
     uint32_t eip = g_alloc_in_win32_call ? g_alloc_call_eip : 0u;
@@ -280,6 +339,17 @@ int tmnf_win32_heap_report(char *out, size_t cap) {
                      calls[0] ? calls : "none", sites);
     return n < 0 ? 0 : n;
 }
+/* 0.16.53: the Win32 calls of the last 60-frame window for the frame log, so
+ * a loading log shows which API the game hammers (HeapAlloc/HeapFree or the
+ * file calls) even when no frame is long enough for a "frame running long"
+ * report. Clears the per-import counters. */
+int tmnf_win32_calls_report(char *out, size_t cap, int max_calls) {
+    if (!out || cap == 0u) return 0;
+    out[0] = '\0';
+    epoch_calls_report(out, cap, max_calls);
+    memset(g_epoch_calls, 0, sizeof(g_epoch_calls));
+    return (int)strlen(out);
+}
 /* 0.16.17: heap blocks are zeroed on every allocation, even without
  * HEAP_ZERO_MEMORY. The old bump arena always handed out zeroed memory (guest
  * memory is cleared at run start and never reused); reusing a freed block
@@ -292,6 +362,10 @@ static int g_map_view_count = 0;
 static int g_va_logs = 0, g_vf_logs = 0, g_map_view_logs = 0, g_unmap_view_logs = 0;
 static int g_gfattr_diag_logs = 0;
 static int g_find_long_logs = 0;
+static int g_file_open_logs = 0;
+#define WIN32_D3DX_SRC_SEEN 32
+static uint32_t g_d3dx_src_seen[WIN32_D3DX_SRC_SEEN];
+static int g_d3dx_src_seen_count = 0;
 static FILE *g_files[WIN32_MAX_FILES];
 static int g_file_readonly[WIN32_MAX_FILES];
 static char g_modules[WIN32_MAX_MODULES][128];
@@ -353,6 +427,9 @@ static int g_input_read_logs = 0;
 static int g_input_dispatch_logs = 0;
 static int32_t g_cursor_log_x = -1;
 static int32_t g_cursor_log_y = -1;
+/* 0.16.59: the touch overlay updates cursor, key and message state from the
+ * main thread while the game's frame loop reads it on its own thread. */
+static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
 static WinFind g_finds[WIN32_MAX_FINDS];
 static WinMapping g_mappings[WIN32_MAX_MAPPINGS];
 static uint64_t g_missing_total = 0;
@@ -494,8 +571,8 @@ static uint16_t gr16(uint32_t a) {
 }
 static uint32_t gr32(uint32_t a) {
     if (!gw_valid(a, 4u)) return 0u;
-    return (uint32_t)gr8(a) | ((uint32_t)gr8(a + 1u) << 8) |
-           ((uint32_t)gr8(a + 2u) << 16) | ((uint32_t)gr8(a + 3u) << 24);
+    uint8_t *p = g_tmnf_guest_base + a;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 static uint64_t gr64(uint32_t a) {
     return (uint64_t)gr32(a) | ((uint64_t)gr32(a + 4u) << 32);
@@ -503,8 +580,10 @@ static uint64_t gr64(uint32_t a) {
 static void gw8(uint32_t a, uint8_t v) { if (gw_valid(a, 1u)) g_tmnf_guest_base[a] = v; }
 static void gw16(uint32_t a, uint16_t v) { gw8(a, (uint8_t)v); gw8(a + 1u, (uint8_t)(v >> 8)); }
 static void gw32(uint32_t a, uint32_t v) {
-    gw8(a, (uint8_t)v); gw8(a + 1u, (uint8_t)(v >> 8));
-    gw8(a + 2u, (uint8_t)(v >> 16)); gw8(a + 3u, (uint8_t)(v >> 24));
+    if (!gw_valid(a, 4u)) return;
+    uint8_t *p = g_tmnf_guest_base + a;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 static void gw64(uint32_t a, uint64_t v) { gw32(a, (uint32_t)v); gw32(a + 4u, (uint32_t)(v >> 32)); }
 static void gzero(uint32_t a, uint32_t n) {
@@ -583,12 +662,45 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
+static uint64_t win_monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static uint32_t win_fast_rd32(uint32_t a) {
+    if (!g_tmnf_guest_base || a >= g_tmnf_guest_size || g_tmnf_guest_size - a < 4u) return 0u;
+    const uint8_t *p = g_tmnf_guest_base + a;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void win_fast_wr32(uint32_t a, uint32_t v) {
+    if (!g_tmnf_guest_base || a >= g_tmnf_guest_size || g_tmnf_guest_size - a < 4u) return;
+    uint8_t *p = g_tmnf_guest_base + a;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static void win_fast_wr64(uint32_t a, uint64_t v) {
+    win_fast_wr32(a, (uint32_t)v);
+    win_fast_wr32(a + 4u, (uint32_t)(v >> 32));
+}
+
 /* ---- 0.16.24: touch/on-screen input state ------------------------------ */
 
-/* The game window client area (GetClientRect) is 800x600 and the menu is
- * drawn in that space; the client cursor stays inside it. */
-#define WIN32_CLIENT_W 800
-#define WIN32_CLIENT_H 600
+/* The game window client area (GetClientRect) follows the selected D3D9
+ * display mode (800x600 by default); the menu is drawn in that space and the
+ * client cursor stays inside it. */
+#define WIN32_CLIENT_W win32_client_w()
+#define WIN32_CLIENT_H win32_client_h()
+
+static int32_t win32_client_w(void) {
+    uint32_t w = tmnf_d3d9_client_width();
+    return (int32_t)(w ? w : 800u);
+}
+
+static int32_t win32_client_h(void) {
+    uint32_t h = tmnf_d3d9_client_height();
+    return (int32_t)(h ? h : 600u);
+}
 
 static uint32_t win32_mouse_lparam(int32_t x, int32_t y) {
     return (((uint32_t)y & 0xFFFFu) << 16) | ((uint32_t)x & 0xFFFFu);
@@ -602,6 +714,29 @@ static uint32_t win32_mouse_buttons_wp(void) {
     return wp;
 }
 
+static void win32_set_cursor_locked(int32_t x, int32_t y) {
+    if (x < 0) x = 0;
+    if (x > WIN32_CLIENT_W - 1) x = WIN32_CLIENT_W - 1;
+    if (y < 0) y = 0;
+    if (y > WIN32_CLIENT_H - 1) y = WIN32_CLIENT_H - 1;
+    g_cursor_x = x;
+    g_cursor_y = y;
+}
+
+void tmnf_win32_set_cursor_client(int32_t x, int32_t y) {
+    pthread_mutex_lock(&g_input_lock);
+    win32_set_cursor_locked(x, y);
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void tmnf_win32_get_cursor_client(int32_t *x, int32_t *y) {
+    pthread_mutex_lock(&g_input_lock);
+    if (x) *x = g_cursor_x;
+    if (y) *y = g_cursor_y;
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+/* Callers hold g_input_lock. */
 static void win32_post_input_msg(uint32_t msg, uint32_t wp, uint32_t lp) {
     if (g_input_msg_count >= WIN32_INPUT_MSGS) {
         g_input_msg_head = (g_input_msg_head + 1) % WIN32_INPUT_MSGS;
@@ -616,28 +751,17 @@ static void win32_post_input_msg(uint32_t msg, uint32_t wp, uint32_t lp) {
     g_input_msg_count++;
 }
 
-void tmnf_win32_set_cursor_client(int32_t x, int32_t y) {
-    if (x < 0) x = 0;
-    if (x > WIN32_CLIENT_W - 1) x = WIN32_CLIENT_W - 1;
-    if (y < 0) y = 0;
-    if (y > WIN32_CLIENT_H - 1) y = WIN32_CLIENT_H - 1;
-    g_cursor_x = x;
-    g_cursor_y = y;
-}
-
-void tmnf_win32_get_cursor_client(int32_t *x, int32_t *y) {
-    if (x) *x = g_cursor_x;
-    if (y) *y = g_cursor_y;
-}
-
 void tmnf_win32_input_mouse_move(int32_t x, int32_t y) {
-    tmnf_win32_set_cursor_client(x, y);
+    pthread_mutex_lock(&g_input_lock);
+    win32_set_cursor_locked(x, y);
     win32_post_input_msg(0x0200u, win32_mouse_buttons_wp(),
                          win32_mouse_lparam(g_cursor_x, g_cursor_y));
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 void tmnf_win32_input_mouse_button(uint32_t button, int down) {
     uint32_t vk = button == 0u ? 0x01u : (button == 1u ? 0x02u : 0x04u);
+    pthread_mutex_lock(&g_input_lock);
     g_key_state[vk] = down ? 0x80u : 0u;
     uint32_t lp = win32_mouse_lparam(g_cursor_x, g_cursor_y);
     uint32_t msg;
@@ -653,27 +777,33 @@ void tmnf_win32_input_mouse_button(uint32_t button, int down) {
         if (down) wp = 0x0010u;
     }
     win32_post_input_msg(msg, wp, lp);
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 void tmnf_win32_input_key(uint32_t vk, uint32_t dik, int extended, int down) {
     vk &= 0xFFu;
     if (vk == 0u) return;
-    g_key_state[vk] = down ? 0x80u : 0u;
     uint32_t scan = dik & 0x7Fu;
     uint32_t ext = (extended || (dik & 0x80u)) ? 1u : 0u;
     /* WM_KEYDOWN/WM_KEYUP lParam: repeat count 1, scan code, extended bit,
      * previous/transition state bits for key up. */
     uint32_t lp = (down ? 1u : 0xC0000001u) | (scan << 16) | (ext ? 0x01000000u : 0u);
+    pthread_mutex_lock(&g_input_lock);
+    g_key_state[vk] = down ? 0x80u : 0u;
     win32_post_input_msg(down ? 0x0100u : 0x0101u, vk, lp);
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 void tmnf_win32_input_char(uint32_t ch) {
+    pthread_mutex_lock(&g_input_lock);
     win32_post_input_msg(0x0102u, ch & 0xFFFFu, 1u);
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 void tmnf_win32_input_release_all(void) {
     static const uint32_t btn_vk[3] = { 0x01u, 0x02u, 0x04u };
     static const uint32_t btn_up[3] = { 0x0202u, 0x0205u, 0x0208u };
+    pthread_mutex_lock(&g_input_lock);
     for (int b = 0; b < 3; b++) {
         if (!(g_key_state[btn_vk[b]] & 0x80u)) continue;
         g_key_state[btn_vk[b]] = 0u;
@@ -685,6 +815,7 @@ void tmnf_win32_input_release_all(void) {
         g_key_state[vk] = 0u;
         win32_post_input_msg(0x0101u, vk, 0xC0000001u);
     }
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 static void win32_input_log_read(const char *fmt, ...) {
@@ -704,17 +835,27 @@ static uint64_t filetime_now(void) {
 }
 
 static void write_system_time(uint32_t p) {
+    /* 0.16.53: the map loader called GetLocalTime and FileTimeToSystemTime
+     * hundreds of times a second; cache the broken-down time for the current
+     * second instead of calling time() and gmtime_r() on every call. */
+    static time_t cached_t = 0;
+    static int cached_ok = 0;
+    static struct tm cached_tm;
     time_t t = time(NULL);
-    struct tm tmv;
-    gmtime_r(&t, &tmv);
+    if (!cached_ok || t != cached_t) {
+        if (gmtime_r(&t, &cached_tm) == NULL) return;
+        cached_t = t;
+        cached_ok = 1;
+    }
+    const struct tm *tmv = &cached_tm;
     if (!gw_valid(p, 16u)) return;
-    gw16(p + 0u, (uint16_t)(tmv.tm_year + 1900));
-    gw16(p + 2u, (uint16_t)(tmv.tm_mon + 1));
-    gw16(p + 4u, (uint16_t)tmv.tm_wday);
-    gw16(p + 6u, (uint16_t)tmv.tm_mday);
-    gw16(p + 8u, (uint16_t)tmv.tm_hour);
-    gw16(p + 10u, (uint16_t)tmv.tm_min);
-    gw16(p + 12u, (uint16_t)tmv.tm_sec);
+    gw16(p + 0u, (uint16_t)(tmv->tm_year + 1900));
+    gw16(p + 2u, (uint16_t)(tmv->tm_mon + 1));
+    gw16(p + 4u, (uint16_t)tmv->tm_wday);
+    gw16(p + 6u, (uint16_t)tmv->tm_mday);
+    gw16(p + 8u, (uint16_t)tmv->tm_hour);
+    gw16(p + 10u, (uint16_t)tmv->tm_min);
+    gw16(p + 12u, (uint16_t)tmv->tm_sec);
     gw16(p + 14u, 0u);
 }
 
@@ -782,7 +923,10 @@ static int win_global_memory_status_ex(CpuState *c) {
 }
 
 static void heap_freelist_reset(void) {
-    for (int c = 0; c < WIN32_HEAP_CLASSES; c++) g_heap_free_cls[c].count = 0;
+    for (int c = 0; c < WIN32_HEAP_CLASSES; c++) {
+        g_heap_free_cls[c].count = 0;
+        g_heap_free_cls[c].max_total = 0u;
+    }
 }
 
 static int heap_free_grow(WinHeapClass *cl) {
@@ -802,6 +946,7 @@ static int heap_free_add(uint32_t addr, uint32_t total) {
     cl->blocks[cl->count].addr = addr;
     cl->blocks[cl->count].total = total;
     cl->count++;
+    if (total > cl->max_total) cl->max_total = total;
     return 1;
 }
 
@@ -878,17 +1023,21 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
     uint32_t block_total = 16u + total;
     if (block_total < total) return 0u;
     int best_cls = -1, best = -1;
-    uint32_t best_total = 0u;
     for (int c = heap_free_class_of(block_total); c < WIN32_HEAP_CLASSES && best < 0; c++) {
         WinHeapClass *cl = &g_heap_free_cls[c];
+        if (cl->count <= 0) { cl->max_total = 0u; continue; }
+        if (cl->max_total < block_total) continue;
+        uint32_t seen_max = 0u;
         for (int i = 0; i < cl->count; i++) {
-            if (cl->blocks[i].total < block_total) continue;
-            if (best < 0 || cl->blocks[i].total < best_total) {
+            uint32_t t = cl->blocks[i].total;
+            if (t > seen_max) seen_max = t;
+            if (t >= block_total) {
                 best = i;
                 best_cls = c;
-                best_total = cl->blocks[i].total;
+                break;
             }
         }
+        if (best < 0) cl->max_total = seen_max;
     }
     uint32_t hdr = 0u;
     if (best >= 0) {
@@ -908,6 +1057,7 @@ static uint32_t heap_alloc_size(uint32_t size, int zero) {
                 rc->blocks[rc->count].addr = rem_hdr;
                 rc->blocks[rc->count].total = rem;
                 rc->count++;
+                if (rem > rc->max_total) rc->max_total = rem;
                 hdr = base;
             }
         } else {
@@ -1393,7 +1543,7 @@ static int win_qpc_freq(CpuState *c) {
 }
 static int win_qpc(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (p) gw64(p, (uint64_t)(now_ms() * 1000.0) + 1ULL);
+    if (p) gw64(p, win_monotonic_us() + 1ULL);
     return win_ret(c, 1u, 1u);
 }
 static int win_system_time_as_filetime(CpuState *c) {
@@ -1912,10 +2062,37 @@ static void fs_normalize_winpath(const char *winpath, char *rel, size_t rel_cap)
     rel[used] = '\0';
 }
 
-static void fs_ci_lookup(const char *dir, const char *want, char *out, size_t out_cap) {
-    if (!out || out_cap == 0u) return;
-    snprintf(out, out_cap, "%s", want ? want : "");
-    if (!dir || !want || !*want) return;
+/* 0.16.53: the 0.16.52 map-load log showed the game making thousands of Win32
+ * file calls per second (CreateFileW, GetFileAttributesW, FindFirstFileW,
+ * GetFileTime) while every lookup walked the path component by component and
+ * opened and read each directory on the phone's filesystem with opendir and
+ * readdir. fs_resolve_host now tries the exact path with one stat() first
+ * (the usual case for files the game enumerated itself) and only falls back
+ * to a cached directory listing when a component's case does not match. The
+ * game folders do not change while a map loads; the cache is cleared whenever
+ * a file or directory is created, deleted or renamed. */
+#define FS_DIRCACHE_MAX 24
+#define FS_DIRCACHE_MAX_NAMES 4096
+#define FS_DIRCACHE_NAME_LEN 72
+typedef struct {
+    uint8_t used;
+    int count;          /* -1: listing was too large to cache (scan live) */
+    int off;
+    uint32_t age;
+    char path[512];
+} FsDirCacheEntry;
+static FsDirCacheEntry g_fs_dir_cache[FS_DIRCACHE_MAX];
+static char g_fs_dir_names[FS_DIRCACHE_MAX_NAMES][FS_DIRCACHE_NAME_LEN];
+static int g_fs_dir_names_used = 0;
+static uint32_t g_fs_dir_cache_age = 0u;
+
+static void fs_dir_cache_clear(void) {
+    for (int i = 0; i < FS_DIRCACHE_MAX; i++) g_fs_dir_cache[i].used = 0;
+    g_fs_dir_names_used = 0;
+    g_fs_dir_cache_age = 0u;
+}
+
+static void fs_ci_lookup_scan(const char *dir, const char *want, char *out, size_t out_cap) {
     DIR *d = opendir(dir);
     if (!d) return;
     char exact[300];
@@ -1936,6 +2113,63 @@ static void fs_ci_lookup(const char *dir, const char *want, char *out, size_t ou
     closedir(d);
     if (exact[0]) snprintf(out, out_cap, "%s", exact);
     else if (fuzzy[0]) snprintf(out, out_cap, "%s", fuzzy);
+}
+
+static int fs_dir_cache_slot(const char *dir) {
+    int free_slot = -1;
+    for (int i = 0; i < FS_DIRCACHE_MAX; i++) {
+        FsDirCacheEntry *e = &g_fs_dir_cache[i];
+        if (e->used) {
+            if (strcmp(e->path, dir) == 0) { e->age = ++g_fs_dir_cache_age; return i; }
+        } else if (free_slot < 0) {
+            free_slot = i;
+        }
+    }
+    if (free_slot < 0) {
+        int oldest = 0;
+        for (int i = 1; i < FS_DIRCACHE_MAX; i++)
+            if (g_fs_dir_cache[i].age < g_fs_dir_cache[oldest].age) oldest = i;
+        free_slot = oldest;
+    }
+    if (g_fs_dir_names_used + 128 > FS_DIRCACHE_MAX_NAMES) fs_dir_cache_clear();
+    FsDirCacheEntry *e = &g_fs_dir_cache[free_slot];
+    e->used = 1;
+    e->count = 0;
+    e->off = g_fs_dir_names_used;
+    e->age = ++g_fs_dir_cache_age;
+    snprintf(e->path, sizeof(e->path), "%s", dir);
+    DIR *d = opendir(dir);
+    if (!d) return free_slot; /* missing directory: empty listing */
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        size_t len = strlen(de->d_name);
+        if (len >= FS_DIRCACHE_NAME_LEN || g_fs_dir_names_used >= FS_DIRCACHE_MAX_NAMES) {
+            e->count = -1; /* partial listing: lookups scan live instead */
+            break;
+        }
+        memcpy(g_fs_dir_names[g_fs_dir_names_used], de->d_name, len + 1u);
+        g_fs_dir_names_used++;
+        e->count++;
+    }
+    closedir(d);
+    return free_slot;
+}
+
+static void fs_ci_lookup(const char *dir, const char *want, char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return;
+    snprintf(out, out_cap, "%s", want ? want : "");
+    if (!dir || !want || !*want) return;
+    int slot = fs_dir_cache_slot(dir);
+    FsDirCacheEntry *e = &g_fs_dir_cache[slot];
+    if (e->count < 0) { fs_ci_lookup_scan(dir, want, out, out_cap); return; }
+    const char *fuzzy = NULL;
+    for (int i = 0; i < e->count; i++) {
+        const char *n = g_fs_dir_names[e->off + i];
+        if (strcmp(n, want) == 0) { snprintf(out, out_cap, "%s", n); return; }
+        if (!fuzzy && strcasecmp(n, want) == 0) fuzzy = n;
+    }
+    if (fuzzy) snprintf(out, out_cap, "%s", fuzzy);
 }
 
 /* Existing unpacked game files (GameData/Packs/Skins/Videos and root files)
@@ -1969,6 +2203,18 @@ static int fs_resolve_host(const char *winpath, char *host, size_t host_cap,
     host[root_len] = '\0';
     size_t used = root_len;
     if (!rel[0]) return 1;
+    /* 0.16.53: exact-case fast path: one stat() resolves the common case
+     * without the per-component directory scans below. */
+    {
+        size_t rel_len = strlen(rel);
+        if (root_len + 1u + rel_len < host_cap) {
+            host[root_len] = '/';
+            memcpy(host + root_len + 1u, rel, rel_len + 1u);
+            struct stat st;
+            if (stat(host, &st) == 0) return 1;
+            host[root_len] = '\0';
+        }
+    }
     const char *p = rel;
     while (*p) {
         const char *slash = strchr(p, '/');
@@ -1987,7 +2233,9 @@ static int fs_resolve_host(const char *winpath, char *host, size_t host_cap,
             snprintf(host + used + 1u, host_cap - used - 1u, "%s", use);
             struct stat st;
             int exists = (stat(host, &st) == 0);
-            if (!exists && !last && create_dirs) mkdir(host, 0755);
+            if (!exists && !last && create_dirs) {
+                if (mkdir(host, 0755) == 0) fs_dir_cache_clear();
+            }
             used = strlen(host);
         }
         if (!slash) break;
@@ -2056,9 +2304,19 @@ static uint32_t file_open_handle(const char *winpath, uint32_t access, uint32_t 
         if (!g_files[i]) {
             g_files[i] = fp;
             g_file_readonly[i] = readonly;
+            /* 0.16.53: a file created or opened for writing can add a name to
+             * its directory, so the cached case-insensitive directories are
+             * no longer complete (the fs self-test created Config\... and
+             * then opened it with different case). */
+            if (writable || creation != 3u) fs_dir_cache_clear();
             if (!writable) win_note_read_image(rel, path);
-            if (rel[0]) log_append("file open: Game/%s (%s%s)\n", rel, mode, readonly ? ", read-only" : "");
-            else log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
+            if (rel[0] && g_file_open_logs < 160) {
+                g_file_open_logs++;
+                log_append("file open: Game/%s (%s%s)\n", rel, mode, readonly ? ", read-only" : "");
+            } else if (!rel[0] && g_file_open_logs < 160) {
+                g_file_open_logs++;
+                log_append("file open: %s (%s%s)\n", path, mode, readonly ? ", read-only" : "");
+            }
             return 0x100u + (uint32_t)i;
         }
     }
@@ -2251,7 +2509,7 @@ static int win_create_directory_w(CpuState *c) {
     if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 1)) { g_last_error = 3u; return win_ret(c, 2u, 0u); }
     struct stat st;
     if (stat(path, &st) == 0) return win_ret(c, 2u, S_ISDIR(st.st_mode) ? 1u : 0u);
-    if (mkdir(path, 0755) == 0) return win_ret(c, 2u, 1u);
+    if (mkdir(path, 0755) == 0) { fs_dir_cache_clear(); return win_ret(c, 2u, 1u); }
     g_last_error = (errno == EEXIST) ? 183u : 5u;
     return win_ret(c, 2u, 0u);
 }
@@ -2263,6 +2521,7 @@ static int win_delete_file_w(CpuState *c) {
     if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
     if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
     if (remove(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    fs_dir_cache_clear();
     return win_ret(c, 1u, 1u);
 }
 static int win_delete_file_a(CpuState *c) {
@@ -2273,6 +2532,7 @@ static int win_delete_file_a(CpuState *c) {
     if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
     if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
     if (remove(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    fs_dir_cache_clear();
     return win_ret(c, 1u, 1u);
 }
 static int win_get_file_time(CpuState *c) {
@@ -2326,12 +2586,12 @@ static int win_create_window(CpuState *c) {
 }
 static int win_get_window_rect(CpuState *c) {
     uint32_t p = arg(c, 1);
-    if (p) { gw32(p, 0u); gw32(p + 4u, 0u); gw32(p + 8u, 800u); gw32(p + 12u, 600u); }
+    if (p) { gw32(p, 0u); gw32(p + 4u, 0u); gw32(p + 8u, (uint32_t)WIN32_CLIENT_W); gw32(p + 12u, (uint32_t)WIN32_CLIENT_H); }
     return win_ret(c, 2u, 1u);
 }
 static int win_get_client_rect(CpuState *c) {
     uint32_t p = arg(c, 1);
-    if (p) { gw32(p, 0u); gw32(p + 4u, 0u); gw32(p + 8u, 800u); gw32(p + 12u, 600u); }
+    if (p) { gw32(p, 0u); gw32(p + 4u, 0u); gw32(p + 8u, (uint32_t)WIN32_CLIENT_W); gw32(p + 12u, (uint32_t)WIN32_CLIENT_H); }
     return win_ret(c, 2u, 1u);
 }
 static int win_peek_message_w(CpuState *c) {
@@ -2375,7 +2635,7 @@ static int win_message_box_a(CpuState *c) {
 }
 static int win_get_system_metrics(CpuState *c) {
     uint32_t idx = arg(c, 0);
-    uint32_t r = idx == 0u ? 800u : (idx == 1u ? 600u : 0u);
+    uint32_t r = idx == 0u ? (uint32_t)WIN32_CLIENT_W : (idx == 1u ? (uint32_t)WIN32_CLIENT_H : 0u);
     return win_ret(c, 1u, r);
 }
 
@@ -2488,14 +2748,28 @@ static int win_d3dx_compile_shader(CpuState *c) {
         uint32_t n = 0u;
         for (; n < cap; n++) src[n] = (char)gr8(src_ptr + n);
         src[n] = '\0';
-        /* 0.16.16: cap the printed source so the exported log stays small
-         * enough to read; the start of the shader holds the constant
-         * declarations and entry point. */
-        if (n > 4096u) {
-            src[4096] = '\0';
-            log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes, first 4096):\n%s\n", src_len, src);
-        } else {
-            log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes):\n%s\n", src_len, src);
+        uint32_t hash = 2166136261u;
+        for (uint32_t i = 0u; i < n; i++) {
+            hash ^= (uint8_t)src[i];
+            hash *= 16777619u;
+        }
+        hash ^= src_len;
+        int seen = 0;
+        for (int i = 0; i < g_d3dx_src_seen_count; i++) {
+            if (g_d3dx_src_seen[i] == hash) { seen = 1; break; }
+        }
+        if (!seen) {
+            if (g_d3dx_src_seen_count < WIN32_D3DX_SRC_SEEN)
+                g_d3dx_src_seen[g_d3dx_src_seen_count++] = hash;
+            /* 0.16.16: cap the printed source so the exported log stays small
+             * enough to read; the start of the shader holds the constant
+             * declarations and entry point. */
+            if (n > 4096u) {
+                src[4096] = '\0';
+                log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes, first 4096):\n%s\n", src_len, src);
+            } else {
+                log_append("d3dx9_30.dll!D3DXCompileShader source (%u bytes):\n%s\n", src_len, src);
+            }
         }
         free(src);
     } else {
@@ -2517,11 +2791,23 @@ static int win_d3dx_generic(CpuState *c, const char *name, uint32_t nargs) {
     uint32_t args[16];
     memset(args, 0, sizeof(args));
     for (uint32_t i = 0u; i < nargs && i < 16u; i++) args[i] = arg(c, (int)i);
+    /* 0.16.44: D3DXMatrixTranslation is called dozens of times per rendered
+     * frame (the 0.16.43 level log was ~90% these lines). Formatting and
+     * appending one line per call both flooded the log and cost CPU in the
+     * frame loop, so only the first few calls of a run are logged. */
+    int quiet = 0;
+    if (strcmp(name, "D3DXMatrixTranslation") == 0) {
+        static int translation_logs = 0;
+        if (translation_logs >= 4) quiet = 1;
+        else translation_logs++;
+    }
     char logbuf[1024];
     logbuf[0] = '\0';
+    char *logp = quiet ? NULL : logbuf;
+    size_t logcap = quiet ? 0u : sizeof(logbuf);
     uint32_t r = tmnf_d3dx_guest_dispatch(name, args, (int)nargs, c->gpr[REG_ESP],
-                                          logbuf, sizeof(logbuf));
-    if (logbuf[0]) log_append("d3dx9_30.dll!%s\n", logbuf);
+                                          logp, logcap);
+    if (!quiet && logbuf[0]) log_append("d3dx9_30.dll!%s\n", logbuf);
     if (tmnf_d3dx_guest_returns_float(name)) {
         float fv;
         memcpy(&fv, &r, 4u);
@@ -3084,6 +3370,7 @@ static int win_remove_directory_common(CpuState *c, int wide) {
     if (stat(path, &st) != 0) { g_last_error = 2u; return win_ret(c, 1u, 0u); }
     if (fs_path_readonly(rel, 1, S_ISDIR(st.st_mode))) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
     if (rmdir(path) != 0) { g_last_error = 5u; return win_ret(c, 1u, 0u); }
+    fs_dir_cache_clear();
     return win_ret(c, 1u, 1u);
 }
 static int win_remove_directory_w(CpuState *c) { return win_remove_directory_common(c, 1); }
@@ -3094,7 +3381,7 @@ static int win_create_directory_a(CpuState *c) {
     if (!fs_resolve_host(name, path, sizeof(path), rel, sizeof(rel), 1)) { g_last_error = 3u; return win_ret(c, 2u, 0u); }
     struct stat st;
     if (stat(path, &st) == 0) return win_ret(c, 2u, S_ISDIR(st.st_mode) ? 1u : 0u);
-    if (mkdir(path, 0755) == 0) return win_ret(c, 2u, 1u);
+    if (mkdir(path, 0755) == 0) { fs_dir_cache_clear(); return win_ret(c, 2u, 1u); }
     g_last_error = (errno == EEXIST) ? 183u : 5u;
     return win_ret(c, 2u, 0u);
 }
@@ -3119,6 +3406,7 @@ static int win_copy_file_w(CpuState *c) {
     char buf[8192]; size_t n;
     while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
     fclose(in); fclose(out);
+    fs_dir_cache_clear();
     return win_ret(c, 3u, 1u);
 }
 static int win_move_file_common(CpuState *c, int ex) {
@@ -3141,6 +3429,7 @@ static int win_move_file_common(CpuState *c, int ex) {
     }
     int ok = (rename(src, dst) == 0);
     if (!ok) g_last_error = 2u;
+    if (ok) fs_dir_cache_clear();
     return win_ret(c, nargs, ok ? 1u : 0u);
 }
 static int win_move_file_w(CpuState *c) { return win_move_file_common(c, 0); }
@@ -3491,8 +3780,8 @@ static uint32_t g_gdi_bits_size = 0u;
 static int win_gdi_get_device_caps(CpuState *c) {
     uint32_t idx = arg(c, 1);
     uint32_t r = 0u;
-    if (idx == 8u) r = 800u;
-    else if (idx == 10u) r = 600u;
+    if (idx == 8u) r = (uint32_t)WIN32_CLIENT_W;
+    else if (idx == 10u) r = (uint32_t)WIN32_CLIENT_H;
     else if (idx == 12u) r = 32u;
     else if (idx == 14u) r = 1u;
     else if (idx == 88u) r = 32u;
@@ -3502,7 +3791,7 @@ static int win_gdi_create_dib_section(CpuState *c) {
     uint32_t bi = arg(c, 1);
     int32_t w = (int32_t)gr32(bi + 4u), h = (int32_t)gr32(bi + 8u);
     uint16_t bpp = gr16(bi + 14u);
-    if (w <= 0) w = 800; if (h <= 0) h = 600;
+    if (w <= 0) w = WIN32_CLIENT_W; if (h <= 0) h = WIN32_CLIENT_H;
     if (w > 4096) w = 4096; if (h > 4096) h = 4096;
     uint32_t bytes = (uint32_t)w * (uint32_t)h * (uint32_t)(bpp >= 24 ? 4 : (bpp / 8 ? bpp / 8 : 1));
     if (bytes > 64u * 1024u * 1024u) bytes = 64u * 1024u * 1024u;
@@ -3674,21 +3963,29 @@ static int win_fill_message(uint32_t msg_ptr, uint32_t hwnd, uint32_t msg, uint3
     gw32(msg_ptr + 8u, wp);
     gw32(msg_ptr + 12u, lp);
     gw32(msg_ptr + 16u, (uint32_t)now_ms());
-    gw32(msg_ptr + 20u, (uint32_t)g_cursor_x);
-    gw32(msg_ptr + 24u, (uint32_t)g_cursor_y);
+    pthread_mutex_lock(&g_input_lock);
+    int32_t cx = g_cursor_x, cy = g_cursor_y;
+    pthread_mutex_unlock(&g_input_lock);
+    gw32(msg_ptr + 20u, (uint32_t)cx);
+    gw32(msg_ptr + 24u, (uint32_t)cy);
     return 1;
 }
 
 static int win_take_input_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32_t min_msg,
                                   uint32_t max_msg, int remove, uint32_t *out_kind) {
+    uint32_t m_hwnd = 0u, m_msg = 0u, m_wp = 0u, m_lp = 0u;
+    int found = 0;
+    pthread_mutex_lock(&g_input_lock);
     for (int i = 0; i < g_input_msg_count; i++) {
         int idx = (g_input_msg_head + i) % WIN32_INPUT_MSGS;
         Win32InputMsg *m = &g_input_msgs[idx];
         if (hwnd_filter != 0u && m->hwnd != hwnd_filter) continue;
         if (min_msg != 0u && m->msg < min_msg) continue;
         if (max_msg != 0u && m->msg > max_msg) continue;
-        uint32_t kind = m->msg;
-        if (!win_fill_message(msg_ptr, m->hwnd, m->msg, m->wp, m->lp)) return 0;
+        m_hwnd = m->hwnd;
+        m_msg = m->msg;
+        m_wp = m->wp;
+        m_lp = m->lp;
         if (remove) {
             for (int j = i; j < g_input_msg_count - 1; j++) {
                 int a = (g_input_msg_head + j) % WIN32_INPUT_MSGS;
@@ -3697,10 +3994,14 @@ static int win_take_input_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32
             }
             g_input_msg_count--;
         }
-        if (out_kind) *out_kind = kind;
-        return 1;
+        found = 1;
+        break;
     }
-    return 0;
+    pthread_mutex_unlock(&g_input_lock);
+    if (!found) return 0;
+    if (!win_fill_message(msg_ptr, m_hwnd, m_msg, m_wp, m_lp)) return 0;
+    if (out_kind) *out_kind = m_msg;
+    return 1;
 }
 
 static int win_take_message(uint32_t msg_ptr, uint32_t hwnd_filter, uint32_t min_msg,
@@ -3865,11 +4166,14 @@ static int win_rect_empty(CpuState *c) {
 }
 static int win_cursor_pos(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (p) { gw32(p, (uint32_t)g_cursor_x); gw32(p + 4u, (uint32_t)g_cursor_y); }
-    if (g_cursor_x != g_cursor_log_x || g_cursor_y != g_cursor_log_y) {
-        g_cursor_log_x = g_cursor_x;
-        g_cursor_log_y = g_cursor_y;
-        win32_input_log_read("GetCursorPos -> %d,%d", (int)g_cursor_x, (int)g_cursor_y);
+    pthread_mutex_lock(&g_input_lock);
+    int32_t cx = g_cursor_x, cy = g_cursor_y;
+    pthread_mutex_unlock(&g_input_lock);
+    if (p) { gw32(p, (uint32_t)cx); gw32(p + 4u, (uint32_t)cy); }
+    if (cx != g_cursor_log_x || cy != g_cursor_log_y) {
+        g_cursor_log_x = cx;
+        g_cursor_log_y = cy;
+        win32_input_log_read("GetCursorPos -> %d,%d", (int)cx, (int)cy);
     }
     return win_ret(c, 1u, 1u);
 }
@@ -3888,22 +4192,29 @@ static int win_show_cursor(CpuState *c) {
 }
 static int win_set_cursor_pos(CpuState *c) {
     int32_t x = (int32_t)arg(c, 0), y = (int32_t)arg(c, 1);
-    tmnf_win32_set_cursor_client(x, y);
+    pthread_mutex_lock(&g_input_lock);
+    win32_set_cursor_locked(x, y);
+    int32_t cx = g_cursor_x, cy = g_cursor_y;
+    pthread_mutex_unlock(&g_input_lock);
     if (g_input_read_logs < 64) {
         g_input_read_logs++;
         log_append("input SetCursorPos(%d,%d) -> %d,%d\n",
-                   (int)x, (int)y, (int)g_cursor_x, (int)g_cursor_y);
+                   (int)x, (int)y, (int)cx, (int)cy);
     }
     return win_ret(c, 2u, 1u);
 }
 static int win_get_keyboard_state(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (gw_valid(p, 256u) && g_tmnf_guest_base) memcpy(g_tmnf_guest_base + p, g_key_state, 256u);
+    uint8_t keys[256];
+    pthread_mutex_lock(&g_input_lock);
+    memcpy(keys, g_key_state, sizeof(keys));
+    pthread_mutex_unlock(&g_input_lock);
+    if (gw_valid(p, 256u) && g_tmnf_guest_base) memcpy(g_tmnf_guest_base + p, keys, 256u);
     else gzero(p, 256u);
     int down = 0;
     uint32_t first = 0u;
     for (uint32_t vk = 0u; vk < 256u; vk++) {
-        if (g_key_state[vk] & 0x80u) {
+        if (keys[vk] & 0x80u) {
             if (!down) first = vk;
             down++;
         }
@@ -3917,12 +4228,21 @@ static int win_get_keyboard_state(CpuState *c) {
 }
 static int win_set_keyboard_state(CpuState *c) {
     uint32_t p = arg(c, 0);
-    if (gw_valid(p, 256u) && g_tmnf_guest_base) memcpy(g_key_state, g_tmnf_guest_base + p, 256u);
+    if (gw_valid(p, 256u) && g_tmnf_guest_base) {
+        uint8_t keys[256];
+        memcpy(keys, g_tmnf_guest_base + p, 256u);
+        pthread_mutex_lock(&g_input_lock);
+        memcpy(g_key_state, keys, 256u);
+        pthread_mutex_unlock(&g_input_lock);
+    }
     return win_ret(c, 1u, 1u);
 }
 static int win_get_key_state(CpuState *c) {
     uint32_t vk = arg(c, 0) & 0xFFu;
-    uint32_t r = (g_key_state[vk] & 0x80u) ? 0x8000u : 0u;
+    pthread_mutex_lock(&g_input_lock);
+    uint8_t ks = g_key_state[vk];
+    pthread_mutex_unlock(&g_input_lock);
+    uint32_t r = (ks & 0x80u) ? 0x8000u : 0u;
     if (r && g_input_read_logs < 48) {
         g_input_read_logs++;
         log_append("input read GetKeyState(0x%02X) -> 0x%04X\n", (unsigned)vk, r);
@@ -3931,7 +4251,10 @@ static int win_get_key_state(CpuState *c) {
 }
 static int win_get_async_key_state(CpuState *c) {
     uint32_t vk = arg(c, 0) & 0xFFu;
-    uint32_t r = (g_key_state[vk] & 0x80u) ? 0x8001u : 0u;
+    pthread_mutex_lock(&g_input_lock);
+    uint8_t ks = g_key_state[vk];
+    pthread_mutex_unlock(&g_input_lock);
+    uint32_t r = (ks & 0x80u) ? 0x8001u : 0u;
     if (r && g_input_read_logs < 48) {
         g_input_read_logs++;
         log_append("input read GetAsyncKeyState(0x%02X) -> 0x%04X\n", (unsigned)vk, r);
@@ -4565,6 +4888,13 @@ static uint32_t oa_guest_string(const char *s) {
 
 static uint32_t win_openal_dispatch(CpuState *c, const char *name) {
     if (!name) return 0u;
+    /* 0.16.45: alGetError is polled tens of thousands of times per second;
+     * answer it before reading six unused arguments and walking the name
+     * comparisons below. */
+    if (name[0] == 'a' && name[1] == 'l' && name[2] == 'G' &&
+        strcasecmp(name, "alGetError") == 0) {
+        return win_ret_cdecl(c, (uint32_t)alGetError());
+    }
     uint32_t a0 = arg(c, 0), a1 = arg(c, 1), a2 = arg(c, 2), a3 = arg(c, 3),
              a4 = arg(c, 4), a5 = arg(c, 5);
 
@@ -4885,19 +5215,61 @@ static int win_direct_input8_create(CpuState *c) {
     return win_ret(c, 5u, 0u);
 }
 
-/* DDRAW: the game queries DirectDraw first. Return a clean HRESULT failure so
- * it falls back to Direct3D 9; always clear *lplpDD. */
+/* DDRAW: a tiny IDirectDraw7 that answers GetAvailableVidMem with a real
+ * 512 MB card. CaptureInfoGpu uses it for the video memory field the auto
+ * quality uses to pick TexturesQuality; a failed DirectDrawCreateEx left the
+ * memory at the framebuffer size and forced the lowest texture tier. */
+#define DDRAW_OBJ_ADDR    0x000B0000u
+#define DDRAW_VTABLE_ADDR 0x000B0100u
+#define DDRAW_STUB_ADDR   0x000B0200u
+#define DDRAW_STUB_STRIDE 32u
+#define DDRAW_VIDMEM_BYTES 0x20000000u
+static void ddraw_put32(uint32_t a, uint32_t v) { gw32(a, v); }
+static void ddraw_put_code(uint32_t a, const uint8_t *code, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) gw8(a + i, code[i]);
+}
+static void ddraw_init_if_needed(void) {
+    /* Rebuild when the guest buffer changed (self-tests swap in a temporary
+     * guest memory window); the object address itself is a cheap check. */
+    if (gr32(DDRAW_OBJ_ADDR) == DDRAW_VTABLE_ADDR &&
+        gr32(DDRAW_VTABLE_ADDR + 23u * 4u) != 0u) return;
+    const uint8_t ret4[] = { 0x31, 0xC0, 0xC2, 0x04, 0x00 };
+    const uint8_t addref[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00 };
+    const uint8_t qi[] = { 0x8B, 0x44, 0x24, 0x0C, 0x85, 0xC0, 0x74, 0x05,
+                           0x8B, 0x4C, 0x24, 0x04, 0x89, 0x08, 0x31, 0xC0, 0xC2, 0x0C, 0x00 };
+    const uint8_t vidmem[] = {
+        0x8B, 0x44, 0x24, 0x0C, 0x85, 0xC0, 0x74, 0x06,
+        0xC7, 0x00, 0x00, 0x00, 0x00, 0x20,
+        0x8B, 0x44, 0x24, 0x10, 0x85, 0xC0, 0x74, 0x06,
+        0xC7, 0x00, 0x00, 0x00, 0x00, 0x20,
+        0x31, 0xC0, 0xC2, 0x10, 0x00
+    };
+    gzero(DDRAW_OBJ_ADDR, 64u);
+    gzero(DDRAW_VTABLE_ADDR, 32u * 4u);
+    gzero(DDRAW_STUB_ADDR, 32u * DDRAW_STUB_STRIDE);
+    for (uint32_t slot = 0u; slot < 32u; slot++) {
+        uint32_t sa = DDRAW_STUB_ADDR + slot * DDRAW_STUB_STRIDE;
+        ddraw_put32(DDRAW_VTABLE_ADDR + slot * 4u, sa);
+        ddraw_put_code(sa, ret4, sizeof(ret4));
+    }
+    ddraw_put_code(DDRAW_STUB_ADDR + 0u * DDRAW_STUB_STRIDE, qi, sizeof(qi));
+    ddraw_put_code(DDRAW_STUB_ADDR + 1u * DDRAW_STUB_STRIDE, addref, sizeof(addref));
+    ddraw_put_code(DDRAW_STUB_ADDR + 23u * DDRAW_STUB_STRIDE, vidmem, sizeof(vidmem));
+    ddraw_put32(DDRAW_OBJ_ADDR, DDRAW_VTABLE_ADDR);
+}
 static int win_direct_draw_create_ex(CpuState *c) {
     uint32_t out = arg(c, 1);
-    if (out) gw32(out, 0u);
-    log_append("DDRAW DirectDrawCreateEx -> HRESULT 0x80004005 (no DirectDraw object; fallback to D3D9)\n");
-    return win_ret(c, 4u, 0x80004005u);
+    ddraw_init_if_needed();
+    if (out) gw32(out, DDRAW_OBJ_ADDR);
+    log_append("DDRAW DirectDrawCreateEx -> S_OK IDirectDraw7 0x%08X (512 MB VRAM)\n", DDRAW_OBJ_ADDR);
+    return win_ret(c, 4u, 0u);
 }
 static int win_direct_draw_create(CpuState *c) {
     uint32_t out = arg(c, 1);
-    if (out) gw32(out, 0u);
-    log_append("DDRAW DirectDrawCreate -> HRESULT 0x80004005 (no DirectDraw object)\n");
-    return win_ret(c, 3u, 0x80004005u);
+    ddraw_init_if_needed();
+    if (out) gw32(out, DDRAW_OBJ_ADDR);
+    log_append("DDRAW DirectDrawCreate -> S_OK IDirectDraw 0x%08X (512 MB VRAM)\n", DDRAW_OBJ_ADDR);
+    return win_ret(c, 3u, 0u);
 }
 
 /* ---- WS2_32: Winsock 2 (the game imports it by ordinal, #115/#116) ---------
@@ -7727,12 +8099,20 @@ static void record_missing(const char *dll, const char *name) {
     }
 }
 
+static void win_format_args(const uint32_t *args, uint32_t nargs, char *buf, size_t cap);
+
 void tmnf_win32_log_summary(void) {
     if (g_last20_count > 0) {
         log_append("last 20 calls:\n");
         int start = g_last20_count < 20 ? 0 : g_last20_next;
         for (int i = 0; i < g_last20_count; i++) {
-            log_append("  %s\n", g_last20[(start + i) % 20]);
+            const WinRecentCall *rc = &g_last20[(start + i) % 20];
+            const Win32Import *imp = rc->thunk_id < (uint32_t)g_import_count
+                                         ? &g_imports[rc->thunk_id] : NULL;
+            char argbuf[160];
+            win_format_args(rc->args, rc->nargs, argbuf, sizeof(argbuf));
+            log_append("  #%d %s!%s args=(%s) ret=0x%08X\n",
+                       rc->call_no, imp ? imp->dll : "?", imp ? imp->name : "?", argbuf, rc->ret);
         }
     }
     if (g_missing_distinct > 0) {
@@ -7767,6 +8147,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_fault_call_count = 0; g_fault_call_next = 0;
     g_last_error = 0;
     g_last_read_image[0] = '\0';
+    fs_dir_cache_clear();
     memset(g_tls_used, 0, sizeof(g_tls_used));
     memset(g_tls, 0, sizeof(g_tls));
     memset(g_fls_used, 0, sizeof(g_fls_used));
@@ -7782,6 +8163,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_alloc_call_api = NULL;
     g_alloc_in_win32_call = 0;
     memset(g_epoch_calls, 0, sizeof(g_epoch_calls));
+    g_slow_openal_logs = 0;
     g_map_view_count = 0;
     g_va_logs = 0;
     g_vf_logs = 0;
@@ -7789,6 +8171,7 @@ void tmnf_win32_reset(const char *game_root) {
     g_unmap_view_logs = 0;
     g_gfattr_diag_logs = 0;
     g_find_long_logs = 0;
+    g_file_open_logs = 0;
     for (int i = 0; i < WIN32_MAX_FILES; i++) {
         if (g_files[i]) { fclose(g_files[i]); g_files[i] = NULL; }
         g_file_readonly[i] = 0;
@@ -7889,6 +8272,8 @@ void tmnf_win32_set_log(char *buf, size_t cap) {
     g_log = buf;
     g_log_cap = cap;
     g_log_len = 0u;
+    g_d3dx_src_seen_count = 0;
+    memset(g_d3dx_src_seen, 0, sizeof(g_d3dx_src_seen));
     if (buf && cap > 0u) {
         buf[cap - 1u] = '\0';
         g_log_len = strlen(buf);
@@ -7911,6 +8296,23 @@ void tmnf_win32_log_resync(char *buf, size_t cap) {
     g_log_len = len;
 }
 
+/* 0.16.44: TMNFCore already knows the length after vsnprintf, so log writes
+ * no longer rescan the whole 2 MB startup log on every line. */
+void tmnf_win32_log_commit(char *buf, size_t cap, size_t used) {
+    if (!buf || cap == 0u) return;
+    g_log = buf;
+    g_log_cap = cap;
+    if (used >= cap) used = cap - 1u;
+    buf[used] = '\0';
+    g_log_len = used;
+}
+
+size_t tmnf_win32_log_length(void) {
+    return g_log_len;
+}
+
+static int stdcall_nargs_from_name(const char *name, uint32_t *out);
+
 uint32_t tmnf_win32_register_import(const char *dll, const char *name) {
     if (!dll || !name) return 0u;
     for (int i = 0; i < g_import_count; i++) {
@@ -7927,10 +8329,49 @@ uint32_t tmnf_win32_register_import(const char *dll, const char *name) {
     imp->def = find_def(dll, name);
     imp->logged = 0u;
     imp->gpa_logged = 0u;
+    /* 0.16.45: resolve the dispatch properties once at registration so the
+     * hot thunk does not repeat name comparisons for every call. */
+    imp->is_cdecl = (uint8_t)(is_cdecl_name(dll, name) ? 1 : 0);
+    imp->is_openal = (uint8_t)(imp->def && strcasecmp(dll, "OpenAL32.dll") == 0 ? 1 : 0);
+    imp->openal_get_error = (uint8_t)(imp->is_openal && strcasecmp(name, "alGetError") == 0 ? 1 : 0);
+    imp->fast_kind = 0u;
+    if (strcasecmp(dll, "kernel32.dll") == 0) {
+        if (strcasecmp(name, "GetLastError") == 0) imp->fast_kind = WIN32_FAST_GET_LAST_ERROR;
+        else if (strcasecmp(name, "SetLastError") == 0) imp->fast_kind = WIN32_FAST_SET_LAST_ERROR;
+        else if (strcasecmp(name, "TlsGetValue") == 0) imp->fast_kind = WIN32_FAST_TLS_GET;
+        else if (strcasecmp(name, "TlsSetValue") == 0) imp->fast_kind = WIN32_FAST_TLS_SET;
+        else if (strcasecmp(name, "FlsGetValue") == 0) imp->fast_kind = WIN32_FAST_FLS_GET;
+        else if (strcasecmp(name, "FlsSetValue") == 0) imp->fast_kind = WIN32_FAST_FLS_SET;
+        else if (strcasecmp(name, "QueryPerformanceCounter") == 0) imp->fast_kind = WIN32_FAST_QPC;
+        else if (strcasecmp(name, "QueryPerformanceFrequency") == 0) imp->fast_kind = WIN32_FAST_QPC_FREQ;
+        else if (strcasecmp(name, "GetTickCount") == 0) imp->fast_kind = WIN32_FAST_GET_TICK_COUNT;
+        else if (strcasecmp(name, "EncodePointer") == 0) imp->fast_kind = WIN32_FAST_ENCODE_POINTER;
+        else if (strcasecmp(name, "DecodePointer") == 0) imp->fast_kind = WIN32_FAST_DECODE_POINTER;
+        else if (strcasecmp(name, "EnterCriticalSection") == 0) imp->fast_kind = WIN32_FAST_ENTER_CS;
+        else if (strcasecmp(name, "LeaveCriticalSection") == 0) imp->fast_kind = WIN32_FAST_LEAVE_CS;
+        else if (strcasecmp(name, "InterlockedIncrement") == 0) imp->fast_kind = WIN32_FAST_INTERLOCKED_INC;
+        else if (strcasecmp(name, "InterlockedDecrement") == 0) imp->fast_kind = WIN32_FAST_INTERLOCKED_DEC;
+        else if (strcasecmp(name, "InterlockedExchange") == 0) imp->fast_kind = WIN32_FAST_INTERLOCKED_XCHG;
+        else if (strcasecmp(name, "InterlockedCompareExchange") == 0) imp->fast_kind = WIN32_FAST_INTERLOCKED_CMPXCHG;
+    }
+    const Win32StubDef *sdef = imp->def ? NULL : find_stub_def(dll, name);
+    imp->has_stub = (uint8_t)(sdef ? 1 : 0);
+    uint32_t nargs = imp->def ? imp->def->nargs : (sdef ? sdef->nargs : 4u);
+    int name_nargs = 0;
+    if (!imp->def && !imp->is_cdecl) {
+        uint32_t decorated = 0u;
+        if (stdcall_nargs_from_name(name, &decorated)) {
+            nargs = decorated;
+            name_nargs = 1;
+        }
+    }
+    imp->nargs = nargs;
+    imp->name_nargs = (uint8_t)name_nargs;
+    imp->args_shown = imp->def ? imp->def->nargs
+                               : (name_nargs ? nargs : (sdef ? sdef->nargs : 8u));
     if (imp->def) g_implemented_imports++;
     if (dll && strncasecmp(dll, "d3dx9", 5u) == 0 && g_d3dx_import_count < WIN32_MAX_D3DX_IMPORTS) {
         /* Remember every d3dx9 import the exe uses and how its args pop. */
-        const Win32StubDef *sdef = imp->def ? NULL : find_stub_def(dll, name);
         snprintf(g_d3dx_imports[g_d3dx_import_count], sizeof(g_d3dx_imports[0]), "%s", name);
         g_d3dx_import_kinds[g_d3dx_import_count] = imp->def ? 'F' : (sdef ? 'S' : 'U');
         g_d3dx_import_count++;
@@ -7947,7 +8388,14 @@ void tmnf_win32_get_stats(TmnfWin32Stats *out) {
 }
 
 void tmnf_win32_log_line(const char *line) {
-    if (line) log_append("%s", line);
+    if (!line || !g_log || g_log_cap == 0u || g_log_len >= g_log_cap - 1u) return;
+    size_t n = strlen(line);
+    size_t room = g_log_cap - 1u - g_log_len;
+    if (n > room) n = room;
+    if (n == 0u) return;
+    memcpy(g_log + g_log_len, line, n);
+    g_log_len += n;
+    g_log[g_log_len] = '\0';
 }
 
 uint32_t tmnf_win32_heap_alloc(uint32_t size, int zero) {
@@ -7958,21 +8406,59 @@ void tmnf_win32_heap_free(uint32_t ptr) {
     heap_free_block(ptr);
 }
 
-static void remember_call(const char *line) {
-    snprintf(g_last20[g_last20_next], sizeof(g_last20[0]), "%s", line);
+static void win_format_args(const uint32_t *args, uint32_t nargs, char *buf, size_t cap) {
+    size_t used = 0u;
+    buf[0] = '\0';
+    uint32_t show = nargs < 8u ? nargs : 8u;
+    for (uint32_t i = 0u; i < show; i++) {
+        int n = snprintf(buf + used, cap - used, "%s0x%08X", i ? "," : "", args[i]);
+        if (n < 0 || (size_t)n >= cap - used) break;
+        used += (size_t)n;
+    }
+}
+
+static void remember_recent_call(int call_no, uint32_t thunk_id, uint32_t ret,
+                                 const uint32_t *args, uint32_t nargs) {
+    WinRecentCall *rc = &g_last20[g_last20_next];
+    rc->call_no = call_no;
+    rc->thunk_id = thunk_id;
+    rc->ret = ret;
+    uint32_t n = nargs > 8u ? 8u : nargs;
+    rc->nargs = (uint8_t)n;
+    for (uint32_t i = 0u; i < n; i++) rc->args[i] = args[i];
     g_last20_next = (g_last20_next + 1) % 20;
     if (g_last20_count < 20) g_last20_count++;
 }
 
-static void remember_fault_call(const char *line) {
-    if (!line || !*line) return;
-    snprintf(g_fault_calls[g_fault_call_next], sizeof(g_fault_calls[0]), "%s", line);
+static WinFaultEntry *fault_entry_push(void) {
+    WinFaultEntry *e = &g_fault_calls[g_fault_call_next];
     g_fault_call_next = (g_fault_call_next + 1) % WIN32_FAULT_CALLS;
     if (g_fault_call_count < WIN32_FAULT_CALLS) g_fault_call_count++;
+    return e;
+}
+
+static void remember_fault_win32(int call_no, uint32_t thunk_id, uint32_t caller_ret) {
+    WinFaultEntry *e = fault_entry_push();
+    e->kind = 1u;
+    e->call_no = call_no;
+    e->a = thunk_id;
+    e->b = 0xFFFFFFFFu;
+    e->ret = caller_ret;
+}
+
+void tmnf_win32_note_d3d9_call(uint32_t obj_type, uint32_t slot, uint32_t ret) {
+    WinFaultEntry *e = fault_entry_push();
+    e->kind = 2u;
+    e->a = slot;
+    e->b = obj_type;
+    e->ret = ret;
 }
 
 void tmnf_win32_note_hle_call(const char *line) {
-    remember_fault_call(line);
+    if (!line || !*line) return;
+    WinFaultEntry *e = fault_entry_push();
+    e->kind = 0u;
+    snprintf(e->text, sizeof(e->text), "%s", line);
 }
 
 /* Copies the last Win32 or D3D9 calls (oldest first, one per line) into out
@@ -7985,23 +8471,25 @@ int tmnf_win32_fault_calls(char *out, size_t cap) {
     int start = g_fault_call_count < WIN32_FAULT_CALLS ? 0 : g_fault_call_next;
     size_t used = 0u;
     for (int i = 0; i < n; i++) {
-        int k = snprintf(out + used, cap - used, "  %s\n",
-                         g_fault_calls[(start + i) % WIN32_FAULT_CALLS]);
+        const WinFaultEntry *e = &g_fault_calls[(start + i) % WIN32_FAULT_CALLS];
+        char line[160];
+        if (e->kind == 1u) {
+            const Win32Import *imp = e->a < (uint32_t)g_import_count ? &g_imports[e->a] : NULL;
+            snprintf(line, sizeof(line), "Win32 #%d %.40s!%.64s ret=0x%08X",
+                     e->call_no, imp ? imp->dll : "?", imp ? imp->name : "?", e->ret);
+        } else if (e->kind == 2u) {
+            const char *iface = e->b == 0u ? "IDirect3D9" :
+                                (e->b == 1u ? "IDirect3DDevice9" : "object");
+            snprintf(line, sizeof(line), "D3D9 %s slot=%u ret=0x%08X",
+                     iface, (unsigned)e->a, e->ret);
+        } else {
+            snprintf(line, sizeof(line), "%s", e->text);
+        }
+        int k = snprintf(out + used, cap - used, "  %s\n", line);
         if (k < 0 || (size_t)k >= cap - used) break;
         used += (size_t)k;
     }
     return n;
-}
-
-static void log_args(CpuState *c, uint32_t nargs, char *buf, size_t cap) {
-    size_t used = 0u;
-    buf[0] = '\0';
-    uint32_t show = nargs < 8u ? nargs : 8u;
-    for (uint32_t i = 0u; i < show; i++) {
-        int n = snprintf(buf + used, cap - used, "%s0x%08X", i ? "," : "", gr32(c->gpr[REG_ESP] + 4u + i * 4u));
-        if (n < 0 || (size_t)n >= cap - used) break;
-        used += (size_t)n;
-    }
 }
 
 static uint32_t win32_missing_result(const char *dll, const char *name) {
@@ -8038,6 +8526,129 @@ static int stdcall_nargs_from_name(const char *name, uint32_t *out) {
     return 1;
 }
 
+static void win_read_args(CpuState *c, uint32_t nargs, uint32_t out[8]) {
+    uint32_t n = nargs > 8u ? 8u : nargs;
+    if (n == 0u) return;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t base = esp + 4u;
+    if (base < esp || !gw_valid(base, n * 4u)) {
+        for (uint32_t i = 0u; i < n; i++) out[i] = 0u;
+        return;
+    }
+    const uint8_t *p = g_tmnf_guest_base + base;
+    for (uint32_t i = 0u; i < n; i++) {
+        out[i] = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        p += 4;
+    }
+}
+
+/* 0.16.59: inline fast path for the most frequent kernel32 calls. The first
+ * call still goes through the generic path so it is logged once. */
+static int win32_fast_dispatch(CpuState *c, uint32_t thunk_id, Win32Import *imp) {
+    if (!imp || !imp->fast_kind || !imp->logged) return 0;
+    g_call_count++;
+    if (thunk_id < WIN32_MAX_IMPORTS) g_epoch_calls[thunk_id]++;
+    uint32_t esp = c->gpr[REG_ESP];
+    uint32_t ret = win_fast_rd32(esp);
+    uint32_t a0 = win_fast_rd32(esp + 4u);
+    uint32_t a1 = win_fast_rd32(esp + 8u);
+    uint32_t a2 = win_fast_rd32(esp + 12u);
+    uint32_t eax = 0u, nargs = 0u;
+    switch (imp->fast_kind) {
+        case WIN32_FAST_GET_LAST_ERROR:
+            eax = g_last_error;
+            break;
+        case WIN32_FAST_SET_LAST_ERROR:
+            nargs = 1u;
+            g_last_error = a0;
+            win_fast_wr32(TEB_DEFAULT_ADDR + 0x34u, a0);
+            break;
+        case WIN32_FAST_TLS_GET:
+            nargs = 1u;
+            eax = a0 < 64u ? g_tls[a0] : 0u;
+            break;
+        case WIN32_FAST_TLS_SET:
+            nargs = 2u;
+            eax = 1u;
+            if (a0 < 64u) {
+                g_tls[a0] = a1;
+                win_fast_wr32(TEB_DEFAULT_ADDR + 0xE10u + a0 * 4u, a1);
+            }
+            break;
+        case WIN32_FAST_FLS_GET:
+            nargs = 1u;
+            eax = (a0 < 1024u && g_fls_used[a0]) ? g_fls[a0] : 0u;
+            break;
+        case WIN32_FAST_FLS_SET:
+            nargs = 2u;
+            if (a0 < 1024u && g_fls_used[a0]) { g_fls[a0] = a1; eax = 1u; }
+            break;
+        case WIN32_FAST_QPC:
+            nargs = 1u;
+            if (a0) win_fast_wr64(a0, win_monotonic_us() + 1ULL);
+            eax = 1u;
+            break;
+        case WIN32_FAST_QPC_FREQ:
+            nargs = 1u;
+            if (a0) win_fast_wr64(a0, 1000000ULL);
+            eax = 1u;
+            break;
+        case WIN32_FAST_GET_TICK_COUNT:
+            eax = (uint32_t)(win_monotonic_us() / 1000ULL);
+            break;
+        case WIN32_FAST_ENCODE_POINTER:
+        case WIN32_FAST_DECODE_POINTER:
+            nargs = 1u;
+            eax = a0 ^ g_pointer_cookie;
+            break;
+        case WIN32_FAST_ENTER_CS:
+        case WIN32_FAST_LEAVE_CS:
+            nargs = 1u;
+            eax = 0u;
+            break;
+        case WIN32_FAST_INTERLOCKED_INC: {
+            nargs = 1u;
+            uint32_t v = win_fast_rd32(a0) + 1u;
+            win_fast_wr32(a0, v);
+            eax = v;
+            break;
+        }
+        case WIN32_FAST_INTERLOCKED_DEC: {
+            nargs = 1u;
+            uint32_t v = win_fast_rd32(a0) - 1u;
+            win_fast_wr32(a0, v);
+            eax = v;
+            break;
+        }
+        case WIN32_FAST_INTERLOCKED_XCHG: {
+            nargs = 2u;
+            uint32_t old = win_fast_rd32(a0);
+            win_fast_wr32(a0, a1);
+            eax = old;
+            break;
+        }
+        case WIN32_FAST_INTERLOCKED_CMPXCHG: {
+            nargs = 3u;
+            uint32_t old = win_fast_rd32(a0);
+            if (old == a2) win_fast_wr32(a0, a1);
+            eax = old;
+            break;
+        }
+        default:
+            return 0;
+    }
+    c->gpr[REG_EAX] = eax;
+    c->gpr[REG_ESP] = esp + 4u + nargs * 4u;
+    c->eip = ret;
+    return 1;
+}
+
+int tmnf_win32_try_fast_thunk(void *cpu, uint32_t thunk_id) {
+    if (!cpu || thunk_id >= (uint32_t)g_import_count) return 0;
+    return win32_fast_dispatch((CpuState *)cpu, thunk_id, &g_imports[thunk_id]);
+}
+
 int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     (void)context;
     CpuState *c = (CpuState *)cpu_ptr;
@@ -8047,30 +8658,12 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         return 0;
     }
     Win32Import *imp = &g_imports[thunk_id];
+    if (win32_fast_dispatch(c, thunk_id, imp)) return 1;
     g_call_count++;
+    int call_no = g_call_count;
     uint32_t caller_ret = gr32(c->gpr[REG_ESP]);
-    const Win32StubDef *stub = imp->def ? NULL : find_stub_def(imp->dll, imp->name);
-    uint32_t nargs = imp->def ? imp->def->nargs : (stub ? stub->nargs : 4u);
-    int is_cdecl = is_cdecl_name(imp->dll, imp->name);
-    int name_nargs = 0;
-    if (!imp->def && !is_cdecl) {
-        uint32_t decorated = 0u;
-        if (stdcall_nargs_from_name(imp->name, &decorated)) {
-            nargs = decorated;
-            name_nargs = 1;
-        }
-    }
-    char argbuf[160];
-    log_args(c, imp->def ? imp->def->nargs : (name_nargs ? nargs : (stub ? nargs : 8u)),
-             argbuf, sizeof(argbuf));
-    char line[320];
-    snprintf(line, sizeof(line), "#%d %s!%s args=(%s)", g_call_count, imp->dll, imp->name, argbuf);
-    {
-        char fault_line[160];
-        snprintf(fault_line, sizeof(fault_line), "Win32 #%d %.40s!%.64s ret=0x%08X",
-                 g_call_count, imp->dll, imp->name, caller_ret);
-        remember_fault_call(fault_line);
-    }
+    uint32_t args[8];
+    win_read_args(c, imp->args_shown, args);
     int should_log = 0;
     if (!imp->logged) {
         imp->logged = 1u;
@@ -8086,27 +8679,49 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     g_alloc_call_api = imp->name;
     g_alloc_in_win32_call++;
     if (thunk_id < WIN32_MAX_IMPORTS) g_epoch_calls[thunk_id]++;
+    remember_fault_win32(call_no, thunk_id, caller_ret);
 
-    if (imp->def && strcasecmp(imp->dll, "OpenAL32.dll") == 0) {
-        handled = (int)win_openal_dispatch(c, imp->name);
+    if (imp->is_openal) {
+        if (imp->openal_get_error) {
+            handled = win_ret_cdecl(c, (uint32_t)alGetError());
+        } else {
+            /* 0.16.49: the phone log had 100 ms+ win32_us spikes with no API
+             * name behind them (AVAudioEngine connect/restart blocking inside
+             * an OpenAL call). Time the calls that can reach the backend and
+             * log the slow ones; alGet* polls stay untimed on the hot path. */
+            int timed = (strncmp(imp->name, "alGet", 5) != 0 &&
+                         strncmp(imp->name, "alcGet", 6) != 0);
+            double started_ms = timed ? now_ms() : 0.0;
+            handled = (int)win_openal_dispatch(c, imp->name);
+            if (timed) {
+                double elapsed_ms = now_ms() - started_ms;
+                if (elapsed_ms >= 5.0 && g_slow_openal_logs < 64) {
+                    g_slow_openal_logs++;
+                    log_append("[win32] slow OpenAL %s %.1f ms ret=0x%08X\n",
+                               imp->name, elapsed_ms, c->gpr[REG_EAX]);
+                }
+            }
+        }
     } else if (!imp->def) {
         g_missing_calls++;
         g_missing_total++;
         record_missing(imp->dll, imp->name);
-        uint32_t fail = is_cdecl ? 0u : win32_missing_result(imp->dll, imp->name);
+        char argbuf[160];
+        win_format_args(args, imp->args_shown, argbuf, sizeof(argbuf));
+        uint32_t fail = imp->is_cdecl ? 0u : win32_missing_result(imp->dll, imp->name);
         log_append("WARNING missing Win32 call: %s!%s args=(%s) -> %s stub nargs=%u%s ret=0x%08X\n",
                    imp->dll, imp->name, argbuf,
-                   is_cdecl ? "cdecl" : (name_nargs ? "stdcall-from-name" : (stub ? "stdcall" : "stdcall-guessed")),
-                   nargs, (stub || is_cdecl || name_nargs) ? "" : " (guessed)", fail);
-        if (name_nargs) {
+                   imp->is_cdecl ? "cdecl" : (imp->name_nargs ? "stdcall-from-name" : (imp->has_stub ? "stdcall" : "stdcall-guessed")),
+                   imp->nargs, (imp->has_stub || imp->is_cdecl || imp->name_nargs) ? "" : " (guessed)", fail);
+        if (imp->name_nargs) {
             log_append("Win32 call %s!%s: @%u in the name -> nargs=%u (corrected, not the guessed 4)\n",
-                       imp->dll, imp->name, nargs * 4u, nargs);
+                       imp->dll, imp->name, imp->nargs * 4u, imp->nargs);
         }
-        if (is_cdecl) handled = win_ret_cdecl(c, fail);
-        else handled = win_ret(c, nargs, fail);
+        if (imp->is_cdecl) handled = win_ret_cdecl(c, fail);
+        else handled = win_ret(c, imp->nargs, fail);
     } else if (imp->def->fn) {
         handled = imp->def->fn(c);
-    } else if (is_cdecl_name(imp->dll, imp->name)) {
+    } else if (imp->is_cdecl) {
         handled = win_ret_cdecl(c, imp->def->ret);
     } else {
         handled = win_ret(c, imp->def->nargs, imp->def->ret);
@@ -8115,11 +8730,12 @@ int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     g_alloc_in_win32_call--;
     g_alloc_call_eip = saved_call_eip;
     g_alloc_call_api = saved_call_api;
-    char last_line[384];
-    snprintf(last_line, sizeof(last_line), "%s ret=0x%08X", line, ret_val);
-    remember_call(last_line);
+    remember_recent_call(call_no, thunk_id, ret_val, args, imp->args_shown);
     if (should_log) {
-        log_append("Win32 call %s ret=0x%08X (in_eax=0x%08X)\n", line, ret_val, in_eax);
+        char argbuf[160];
+        win_format_args(args, imp->args_shown, argbuf, sizeof(argbuf));
+        log_append("Win32 call #%d %s!%s args=(%s) ret=0x%08X (in_eax=0x%08X)\n",
+                   call_no, imp->dll, imp->name, argbuf, ret_val, in_eax);
     }
     return handled;
 }
@@ -9249,6 +9865,11 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
     args[0] = 0u; args[1] = p_out; args[2] = 0u;
     uint32_t dd = win_self_call(&c, th_dd, args, 3);
     uint32_t out_dd = gr32(p_out);
+    /* The object's IDirectDraw7 vtable must resolve GetAvailableVidMem
+     * (slot 23) so the game reads the full 512 MB card. */
+    uint32_t ddraw_vidmem_ok = (out_ex == DDRAW_OBJ_ADDR && out_dd == DDRAW_OBJ_ADDR &&
+                                gr32(out_ex) == DDRAW_VTABLE_ADDR &&
+                                gr32(gr32(out_ex) + 23u * 4u) != 0u) ? 1 : 0;
     /* 0.16.38: ShowCursor returns the display counter it changes; the menu
      * hides the cursor by looping until the result is negative. */
     args[0] = 1u;
@@ -9267,15 +9888,15 @@ int tmnf_win32_compat_self_test(char *log, size_t log_cap) {
                           sc_hide2 == -2 && sc_back1 == -1 && sc_back2 == 0) ? 1 : 0;
     int pass = (caps_ret == 0u && caps_min == 1u && caps_max == 1000000u &&
                 begin_ret == 0u && end_ret == 0u &&
-                ddex == 0x80004005u && out_ex == 0u &&
-                dd == 0x80004005u && out_dd == 0u && show_cursor_ok) ? 1 : 0;
+                ddex == 0u && out_ex == DDRAW_OBJ_ADDR && ddraw_vidmem_ok &&
+                dd == 0u && out_dd == DDRAW_OBJ_ADDR && show_cursor_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 compat self-test %s: timeGetDevCaps=%u/%u/%u timeBeginPeriod=%u "
-                 "timeEndPeriod=%u DirectDrawCreateEx=0x%08X out_ex=%u "
-                 "DirectDrawCreate=0x%08X out_dd=%u show_cursor=%d",
+                 "timeEndPeriod=%u DirectDrawCreateEx=0x%08X out_ex=0x%08X "
+                 "DirectDrawCreate=0x%08X out_dd=0x%08X ddraw_vidmem_ok=%u show_cursor=%d",
                  pass ? "PASS" : "FAIL", caps_ret, caps_min, caps_max, begin_ret,
-                 end_ret, ddex, out_ex, dd, out_dd, show_cursor_ok);
+                 end_ret, ddex, out_ex, dd, out_dd, ddraw_vidmem_ok, show_cursor_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;
@@ -10901,7 +11522,7 @@ int tmnf_win32_d3dx_resource_self_test(char *log, size_t log_cap) {
     a[0] = device; a[1] = 64u; a[2] = 1u; a[3] = 0u; a[4] = 21u; a[5] = 0u; a[6] = pp;
     hr = win_self_call(&c, th_cube, a, 7);
     if (!t_d3dx_esp(&c, 7u)) esp_ok = 0;
-    cube_ok = (hr == 0x80004001u && gr32(pp) == 0u) ? 1 : 0;
+    cube_ok = (hr == 0u && gr32(pp) != 0u) ? 1 : 0;
     memset(a, 0, sizeof(a));
     gw32(pp, 0xDEADBEEFu);
     a[0] = device; a[1] = 4u; a[2] = 4u; a[3] = 4u; a[4] = 1u; a[5] = 0u;
@@ -13090,5 +13711,145 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
     g_tmnf_guest_size = saved_size;
     tmnf_win32_heap_rewind(saved_heap);
     free(mem);
+    return pass;
+}
+
+
+/* 0.16.58: HLSL wrapper functions whose parameter name differs from the
+ * called function's, struct fields with array dimensions (float2 TcSamples[4]
+ * : TEXCOORD0 becoming four consecutive TEXCOORD outputs), constant locals
+ * initialized from a global vector component, and ps_1_4 texld's two
+ * operands. These were the shader failures logged while starting a map. */
+static int t_d3dx_sem_has(const TmnfD3dxSemantic *sem, uint32_t n,
+                          uint32_t usage, uint32_t index) {
+    for (uint32_t i = 0u; i < n; i++) {
+        if (sem[i].usage == usage && sem[i].usage_index == index) return 1;
+    }
+    return 0;
+}
+
+int tmnf_win32_d3dx_hlsl_wrapper_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    static uint32_t tokens[4096];
+    uint32_t count = 0u;
+    char elog[256];
+    int wrapper_ok = 0, vsarray_ok = 0, vsoutputs_ok = 0, ps14_ok = 0, light_ok = 0;
+
+    static const char ps_src[] =
+        "struct PS_INPUT { float2 TcCopy : TEXCOORD0; };\n"
+        "struct PS_OUTPUT { float4 Color : COLOR0; };\n"
+        "sampler2D MapCopy;\n"
+        "float4 HdrExp = float4(1, 0.5, 0.5, 1);\n"
+        "PS_OUTPUT Main(const PS_INPUT v) {\n"
+        "    PS_OUTPUT Output = (PS_OUTPUT)0;\n"
+        "    const float Radius = HdrExp.x;\n"
+        "    const float2 Offset01 = HdrExp.yz;\n"
+        "    float2 tc = v.TcCopy - Offset01;\n"
+        "    Output.Color = tex2D(MapCopy, tc) * Radius;\n"
+        "    return Output;\n"
+        "}\n"
+        "ps_2_0 PS_OUTPUT psMain(const PS_INPUT p) {return Main(p);}\n";
+    elog[0] = '\0';
+    int ok = tmnf_d3dx_compile_hlsl_to_tokens(ps_src, (uint32_t)strlen(ps_src),
+                                              "psMain", "ps_2_0", tokens, 4096u,
+                                              &count, elog, sizeof(elog));
+    if (ok && count > 1u && tokens[0] == 0xFFFF0200u) {
+        TmnfD3dxSemantic sem[16];
+        uint32_t n = 16u;
+        if (tmnf_d3dx_shader_output_semantics(tokens, count, sem, &n) && n >= 1u)
+            wrapper_ok = t_d3dx_sem_has(sem, n, 10u, 0u) ? 1 : 0;
+    }
+
+    static const char vs_src[] =
+        "struct VS_INPUT {\n"
+        "    float4 Position : POSITION0;\n"
+        "    float4 TexCoord0 : TEXCOORD0;\n"
+        "};\n"
+        "struct VS_OUTPUT {\n"
+        "    float4 Position : POSITION0;\n"
+        "    float2 TcSamples[4] : TEXCOORD0;\n"
+        "};\n"
+        "const float4x4 GbxVisualPrCamera;\n"
+        "const float4x2 GbxVTexCoordToTexCoord0;\n"
+        "const float4x2 GbxVTexCoordToTexCoord1;\n"
+        "const float4x2 GbxVTexCoordToTexCoord2;\n"
+        "const float4x2 GbxVTexCoordToTexCoord3;\n"
+        "VS_OUTPUT Main(const VS_INPUT v) {\n"
+        "    VS_OUTPUT Output = (VS_OUTPUT)0;\n"
+        "    Output.Position = mul(v.Position, GbxVisualPrCamera);\n"
+        "    Output.TcSamples[0] = mul(v.TexCoord0, GbxVTexCoordToTexCoord0);\n"
+        "    Output.TcSamples[1] = mul(v.TexCoord0, GbxVTexCoordToTexCoord1);\n"
+        "    Output.TcSamples[2] = mul(v.TexCoord0, GbxVTexCoordToTexCoord2);\n"
+        "    Output.TcSamples[3] = mul(v.TexCoord0, GbxVTexCoordToTexCoord3);\n"
+        "    return Output;\n"
+        "}\n"
+        "vs_1_1 VS_OUTPUT vsMain(const VS_INPUT v) {return Main(v);}\n";
+    count = 0u;
+    elog[0] = '\0';
+    ok = tmnf_d3dx_compile_hlsl_to_tokens(vs_src, (uint32_t)strlen(vs_src),
+                                          "vsMain", "vs_1_1", tokens, 4096u,
+                                          &count, elog, sizeof(elog));
+    if (ok && count > 1u && tokens[0] == 0xFFFE0101u) {
+        vsarray_ok = 1;
+        TmnfD3dxSemantic sem[16];
+        uint32_t n = 16u;
+        if (tmnf_d3dx_shader_output_semantics(tokens, count, sem, &n) &&
+            n == 5u && t_d3dx_sem_has(sem, n, 0u, 0u) &&
+            t_d3dx_sem_has(sem, n, 5u, 0u) && t_d3dx_sem_has(sem, n, 5u, 1u) &&
+            t_d3dx_sem_has(sem, n, 5u, 2u) && t_d3dx_sem_has(sem, n, 5u, 3u)) {
+            vsoutputs_ok = 1;
+        }
+    }
+
+    static const char ps14_src[] =
+        "ps_1_4\n"
+        "texld r0, t0\n"
+        "texcrd r1.xyzw, t1\n"
+        "phase\n"
+        "texld r1, r1_dz\n"
+        "/* block comment\n"
+        "add_x2 r0, c0, c0\n"
+        "*/\n"
+        "mov r0.rgb, r0\n";
+    count = 0u;
+    elog[0] = '\0';
+    ok = tmnf_d3dx_assemble_shader(ps14_src, (uint32_t)strlen(ps14_src),
+                                   tokens, 4096u, &count, elog, sizeof(elog));
+    ps14_ok = (ok && count > 1u && tokens[0] == 0xFFFF0104u) ? 1 : 0;
+
+    static const char light_src[] =
+        "#define TEST_DEFINE\n"
+        "const float4 GbxLightAmbient;\n"
+        "const float4 GbxLightDirRgb0;\n"
+        "const float4 GbxLightDirDir0;\n"
+        "const float4 GbxVisualToFogTnL;\n"
+        "const float4 TestConst : register(c0) = float4(1,1,1,1);\n"
+        "struct VS_INPUT { float4 Position : POSITION; float3 Normal : NORMAL; };\n"
+        "struct VS_OUTPUT { float4 Position : POSITION; float4 Color0 : COLOR0; float Fog : FOG; };\n"
+        "#ifdef TEST_DEFINE\n"
+        "#define PRELIGHT Output.Color0.rgb = LightAD_Dir1(v.Normal);\n"
+        "#endif\n"
+        "vs_1_1 VS_OUTPUT vsMain(const VS_INPUT v) {\n"
+        "    VS_OUTPUT Output = (VS_OUTPUT)0;\n"
+        "    PRELIGHT\n"
+        "    Output.Position = v.Position;\n"
+        "    Output.Fog = mul(v.Position, GbxVisualToFogTnL);\n"
+        "    return Output;\n"
+        "}\n";
+    count = 0u;
+    elog[0] = '\0';
+    ok = tmnf_d3dx_compile_hlsl_to_tokens(light_src, (uint32_t)strlen(light_src),
+                                          "vsMain", "vs_1_1", tokens, 4096u,
+                                          &count, elog, sizeof(elog));
+    light_ok = (ok && count > 1u && tokens[0] == 0xFFFE0101u) ? 1 : 0;
+
+    int pass = (wrapper_ok && vsarray_ok && vsoutputs_ok && ps14_ok && light_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "D3DX hlsl wrapper self-test %s: wrapper_ok=%d vsarray_ok=%d "
+                 "vsoutputs_ok=%d ps14_ok=%d light_ok=%d",
+                 pass ? "PASS" : "FAIL", wrapper_ok, vsarray_ok, vsoutputs_ok, ps14_ok,
+                 light_ok);
+    }
     return pass;
 }

@@ -8,10 +8,26 @@
 /* Shared between TMNFAudioMixer.m (nodes, conversion, scheduling) and
  * TMNFAudioBackend.m (engine, session and the C backend entry points). */
 
+@interface TmnfAudioClipCacheEntry : NSObject
+@property (nonatomic, assign) uint32_t revision;
+@property (nonatomic, strong) AVAudioPCMBuffer *buffer;
+@end
+
+/* 0.16.51: gain/pitch/pan requests are coalesced per source and applied on the
+ * audio work queue, never on the game thread. */
+@interface TmnfAudioPendingParams : NSObject
+@property (nonatomic, assign) float volume;
+@property (nonatomic, assign) float pitch;
+@property (nonatomic, assign) float pan;
+@property (nonatomic, assign) BOOL scheduled;
+@end
+
 @interface TmnfBackendSource : NSObject
 @property (nonatomic, strong) AVAudioPlayerNode *player;
 @property (nonatomic, strong) AVAudioUnitVarispeed *varispeed;
-@property (nonatomic, copy) NSString *formatKey;
+@property (nonatomic, assign) uint32_t sourceId;
+@property (nonatomic, assign) uint32_t formatChannels;
+@property (nonatomic, assign) double formatRate;
 @property (nonatomic, assign) BOOL everAttached;
 @property (nonatomic, assign) BOOL connected;
 @property (nonatomic, assign) BOOL looping;
@@ -22,14 +38,37 @@
 @interface TmnfAudioBackend : NSObject
 @property (nonatomic, strong) AVAudioEngine *engine;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfBackendSource *> *sources;
-@property (nonatomic, strong) NSRecursiveLock *lock;
+/* 0.16.49: stopped source chains stay attached and connected so a new source
+ * reuses one instead of stopping/reconnecting the engine mid-game. */
+@property (nonatomic, strong) NSMutableArray<TmnfBackendSource *> *idleSources;
+/* 0.16.49: converted canonical-format buffers, keyed by OpenAL buffer id and
+ * checked against the buffer data revision. */
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfAudioClipCacheEntry *> *clipCache;
 @property (nonatomic, assign) BOOL running;
+/* 0.16.51: all AVAudioEngine node work (play, stop, pause, schedule, graph
+ * changes) runs on this serial queue. The OpenAL entry points convert the
+ * clip and enqueue, then return at once: starting or stopping an
+ * AVAudioPlayerNode on a running engine blocks for about one render quantum
+ * (21 ms at 48 kHz), which stalled the game thread on every sound start. */
+@property (nonatomic, strong) dispatch_queue_t workQueue;
+@property (nonatomic, strong) NSLock *paramLock;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfAudioPendingParams *> *pendingParams;
+@property (nonatomic, assign) double outputRate;
+@property (nonatomic, assign) unsigned outputChannels;
+
+/* 0.16.50: voices (player -> varispeed -> main mixer chains) are built
+ * before the engine starts, because attaching and connecting a node to a
+ * running AVAudioEngine leaves the new player unplayable until the engine is
+ * restarted. A source takes a voice from the pool when it plays and returns
+ * it when it stops, so the game never edits the graph. */
+#define TMNF_AUDIO_VOICE_PREWARM 48u
+#define TMNF_AUDIO_VOICE_POOL_MAX 64u
 
 + (instancetype)shared;
 - (TmnfBackendSource *)sourceForId:(uint32_t)sid create:(BOOL)create;
 - (AVAudioPCMBuffer *)bufferForClip:(const TmnfAudioClip *)clip;
-- (NSString *)formatKeyFor:(AVAudioFormat *)format;
 - (BOOL)connectSource:(TmnfBackendSource *)src format:(AVAudioFormat *)format;
+- (void)prewarmVoicePool:(NSUInteger)count;
 - (void)scheduleRoundForSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid generation:(uint32_t)gen;
 - (void)scheduleAppendedBuffer:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid generation:(uint32_t)gen;
 @end
