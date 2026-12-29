@@ -114,6 +114,12 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
     private(set) var drawablePixelSize = CGSize.zero
     /// Game frames presented from the latest D3D9/Metal scene (0.16.5).
     private(set) var presentedGameFrames = 0
+    /// Serial of the scene last presented, and whether the idle placeholder
+    /// has been drawn, so unchanged frames are not presented every tick.
+    private var lastPresentedSceneSerial: UInt64 = 0
+    private var hasDrawnPlaceholder = false
+    private var pendingSceneSerial: UInt64 = 0
+    private var needsRedraw = true
 
     init(store: FpsCapStore = FpsCapStore(), displayMaxFramesPerSecond: Int? = nil) {
         self.fpsStore = store
@@ -125,6 +131,12 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
             self,
             selector: #selector(fpsCapDidChange(_:)),
             name: .fpsCapDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidBecomeActive(_:)),
+            name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
     }
@@ -155,6 +167,10 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
         if view.drawableSize.width > 0, view.drawableSize.height > 0 {
             drawablePixelSize = view.drawableSize
         }
+        lastPresentedSceneSerial = 0
+        hasDrawnPlaceholder = false
+        pendingSceneSerial = 0
+        needsRedraw = true
         view.isPaused = true
         view.enableSetNeedsDisplay = false
         if displayLink == nil {
@@ -202,18 +218,39 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
         }
     }
 
+    @objc private func appDidBecomeActive(_ note: Notification) {
+        needsRedraw = true
+    }
+
     /// One frame from the coordinator's display link: draws the view when it
-    /// is on screen.
+    /// is on screen and there is something new to present (a new game scene,
+    /// a custom renderer, a size change or the first idle placeholder).
     func displayLinkTick(_ link: CADisplayLink) {
         guard let view = metalView, view.window != nil else { return }
         perfMeter.record(at: link.timestamp, cap: appliedCap)
-        view.draw()
+        if renderer != nil {
+            view.draw()
+            return
+        }
+        let serial = tmnf_metal_latest_serial()
+        if serial != 0 {
+            if needsRedraw || serial != lastPresentedSceneSerial {
+                pendingSceneSerial = serial
+                needsRedraw = false
+                view.draw()
+            }
+        } else if needsRedraw || !hasDrawnPlaceholder || lastPresentedSceneSerial != 0 {
+            pendingSceneSerial = 0
+            needsRedraw = false
+            view.draw()
+        }
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         if size.width > 0, size.height > 0 {
             drawablePixelSize = size
         }
+        needsRedraw = true
         renderer?.mtkView(view, drawableSizeWillChange: size)
     }
 
@@ -228,14 +265,22 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
             Unmanaged.passUnretained(view).toOpaque(), nil, 0
         ) == 1 {
             presentedGameFrames += 1
+            lastPresentedSceneSerial = pendingSceneSerial
+            hasDrawnPlaceholder = false
             return
         }
-        drawPlaceholder(in: view)
+        if drawPlaceholder(in: view) {
+            lastPresentedSceneSerial = 0
+            hasDrawnPlaceholder = true
+        } else {
+            needsRedraw = true
+        }
     }
 
-    /// Dark clear frame used while no game renderer is wired.
-    private func drawPlaceholder(in view: MTKView) {
-        guard let device = view.device else { return }
+    /// Dark clear frame used while no game renderer is wired. Returns true
+    /// when a frame was committed to the drawable.
+    private func drawPlaceholder(in view: MTKView) -> Bool {
+        guard let device = view.device else { return false }
         if queue == nil {
             queue = device.makeCommandQueue()
         }
@@ -243,10 +288,11 @@ final class GameMetalCoordinator: NSObject, MTKViewDelegate {
               let pass = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable,
               let buffer = queue.makeCommandBuffer(),
-              let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+              let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         encoder.endEncoding()
         buffer.present(drawable)
         buffer.commit()
+        return true
     }
 }
 

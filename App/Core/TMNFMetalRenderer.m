@@ -1024,6 +1024,7 @@ static NSLock *g_scene_latest_lock = nil;
 static id<MTLTexture> g_scene_latest = nil;
 static uint32_t g_scene_latest_width = 0u;
 static uint32_t g_scene_latest_height = 0u;
+static uint64_t g_scene_latest_serial = 0u;
 
 static NSLock *scene_latest_lock(void) {
     static dispatch_once_t once;
@@ -1047,7 +1048,16 @@ void tmnf_metal_clear_latest(void) {
     g_scene_latest = nil;
     g_scene_latest_width = 0u;
     g_scene_latest_height = 0u;
+    g_scene_latest_serial += 1u;
     [lock unlock];
+}
+
+uint64_t tmnf_metal_latest_serial(void) {
+    NSLock *lock = scene_latest_lock();
+    [lock lock];
+    uint64_t serial = g_scene_latest ? g_scene_latest_serial : 0u;
+    [lock unlock];
+    return serial;
 }
 
 static void scene_log(char *log, size_t cap, const char *fmt, ...) {
@@ -2504,6 +2514,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
     g_scene_latest = target;
     g_scene_latest_width = scene->width;
     g_scene_latest_height = scene->height;
+    g_scene_latest_serial += 1u;
     [latest_lock unlock];
     scene_log(log, log_cap, "Metal scene %ux%u: draws=%u triangles=%u%s",
               scene->width, scene->height, scene->draw_count, triangles,
