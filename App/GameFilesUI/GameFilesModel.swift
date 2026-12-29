@@ -26,6 +26,8 @@ final class GameFilesModel: ObservableObject {
     private let logger: GameFilesLogger
     private let pollIntervalNanoseconds: UInt64
     private var scanTask: Task<Void, Never>?
+    private var scanGeneration = 0
+    private var unpackRun = 0
 
     init(
         inspector: GameFilesInspector = LiveGameFilesInspector(),
@@ -49,16 +51,27 @@ final class GameFilesModel: ObservableObject {
 
     func refreshStatusInBackground() {
         scanTask?.cancel()
+        scanGeneration += 1
+        let generation = scanGeneration
         isRefreshing = true
         let inspector = self.inspector
         scanTask = Task { @MainActor [weak self] in
             let scanned = await Task.detached(priority: .utility) {
                 inspector.scan()
             }.value
-            guard !Task.isCancelled, let self else { return }
+            guard let self, !Task.isCancelled, generation == self.scanGeneration else { return }
             self.status = scanned
             self.isRefreshing = false
         }
+    }
+
+    /// Scans the Game folder off the main actor so a large installed tree does
+    /// not stall the game screen.
+    private func scanStatus() async -> GameFilesStatus {
+        let inspector = self.inspector
+        return await Task.detached(priority: .utility) {
+            inspector.scan()
+        }.value
     }
 
     // MARK: Import
@@ -86,9 +99,11 @@ final class GameFilesModel: ObservableObject {
             lowerName.hasSuffix("setup.exe")
 
         if !isDir {
-            let desc = extractor.describe(source)
+            let extractor = self.extractor
+            let (desc, detected) = await Task.detached(priority: .utility) {
+                (extractor.describe(source), extractor.isInstaller(source))
+            }.value
             logger.append("[import] detect \(source.lastPathComponent): \(desc)")
-            let detected = extractor.isInstaller(source)
             logger.append("[import] detection: isInstaller=\(detected) likelySetup=\(likelySetup)")
             if detected || likelySetup {
                 await unpackInstaller(source)
@@ -97,12 +112,15 @@ final class GameFilesModel: ObservableObject {
         }
 
         do {
-            let item = try importer.importItem(from: source)
+            let importer = self.importer
+            let item = try await Task.detached(priority: .userInitiated) {
+                try importer.importItem(from: source)
+            }.value
             let kind = item.isDirectory ? "folder" : "file"
             logger.append("[import] \(kind) \(item.name) (\(item.bytes) bytes) -> \(item.destination)")
             lastResultMessage = "Imported \(item.name) to \(item.destination)"
             lastResultFailed = false
-            refreshStatus()
+            status = await scanStatus()
             logExecutableStatus()
         } catch {
             reportImportFailure(error)
@@ -112,6 +130,8 @@ final class GameFilesModel: ObservableObject {
     // MARK: Unpack
 
     private func unpackInstaller(_ source: URL) async {
+        unpackRun += 1
+        let run = unpackRun
         isUnpacking = true
         unpackProgress = 0.0
         progressDone = 0
@@ -134,12 +154,10 @@ final class GameFilesModel: ObservableObject {
 
         let extractor = self.extractor
         let interval = self.pollIntervalNanoseconds
-        let poller = Task {
+        let poller = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 let p = extractor.progress()
-                await MainActor.run { [weak self] in
-                    self?.applyProgress(p)
-                }
+                self?.applyProgress(p, run: run)
                 if p.total > 0 && p.done >= p.total { break }
                 try? await Task.sleep(nanoseconds: interval)
             }
@@ -151,6 +169,7 @@ final class GameFilesModel: ObservableObject {
 
         poller.cancel()
         isUnpacking = false
+        unpackRun += 1
 
         if result.ok {
             unpackProgress = 1.0
@@ -170,11 +189,12 @@ final class GameFilesModel: ObservableObject {
             logger.append("[inno] \(line)")
         }
 
-        refreshStatus()
+        status = await scanStatus()
         logExecutableStatus()
     }
 
-    private func applyProgress(_ p: InnoProgressInfo) {
+    private func applyProgress(_ p: InnoProgressInfo, run: Int) {
+        guard isUnpacking, run == unpackRun else { return }
         progressDone = Int(p.done)
         progressTotal = Int(p.total)
         progressBytes = p.bytes
