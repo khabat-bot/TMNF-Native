@@ -751,9 +751,12 @@ static SceneSamplerEntry g_sampler_cache[SCENE_SAMPLER_SLOTS];
 /* 0.16.57: occlusion query visibility results. Every draw that belongs to a
  * query gets its own 8-byte visibility slot (the draw index in the scene), and
  * the counts are summed per query when the command buffer completes. */
-#define SCENE_VIS_MAX_DRAWS 2048u
-#define SCENE_OCC_MAX 512u
-#define SCENE_OCC_RESULT_QUEUE 1024u
+/* 0.16.62: raise the per-frame query limits: a track can have more than 256
+ * lens-flare probes in a frame, and queries past the limit never received a
+ * result (GetData then waited forever). */
+#define SCENE_VIS_MAX_DRAWS 4096u
+#define SCENE_OCC_MAX 4096u
+#define SCENE_OCC_RESULT_QUEUE 8192u
 typedef struct {
     uint32_t w, h;
     void *color;
@@ -913,7 +916,7 @@ static int scene_take_slot_occlusion(uint32_t slot, SceneOccResult *out, uint32_
         return 0;
     }
     uint32_t qcount = ts->occ_count > SCENE_OCC_MAX ? SCENE_OCC_MAX : ts->occ_count;
-    uint64_t totals[SCENE_OCC_MAX];
+    static uint64_t totals[SCENE_OCC_MAX];
     for (uint32_t q = 0u; q < qcount; q++) totals[q] = 0u;
     id<MTLBuffer> vis = (__bridge id<MTLBuffer>)ts->visibility;
     if (vis && ts->vis_draws > 0u && qcount > 0u) {
@@ -949,27 +952,62 @@ int tmnf_metal_collect_occlusion_results(uint32_t *queries, uint32_t *serials,
     if (out_count) *out_count = 0u;
     if (!queries || !serials || !counts || max_results == 0u) return 0;
     uint32_t n = 0u;
-    while (g_occ_result_tail != g_occ_result_head && n < max_results) {
-        SceneOccResult *r = &g_occ_results[g_occ_result_tail % SCENE_OCC_RESULT_QUEUE];
-        queries[n] = r->query;
-        serials[n] = r->serial;
-        counts[n] = r->count;
-        n++;
-        g_occ_result_tail++;
-    }
-    for (uint32_t slot = 0u; slot < SCENE_TARGET_SLOTS && n < max_results; slot++) {
-        SceneOccResult tmp[SCENE_OCC_MAX];
-        uint32_t got = 0u;
-        if (!scene_take_slot_occlusion(slot, tmp, SCENE_OCC_MAX, &got)) continue;
-        for (uint32_t i = 0u; i < got && n < max_results; i++) {
-            queries[n] = tmp[i].query;
-            serials[n] = tmp[i].serial;
-            counts[n] = tmp[i].count;
+    for (;;) {
+        while (g_occ_result_tail != g_occ_result_head && n < max_results) {
+            SceneOccResult *r = &g_occ_results[g_occ_result_tail % SCENE_OCC_RESULT_QUEUE];
+            queries[n] = r->query;
+            serials[n] = r->serial;
+            counts[n] = r->count;
             n++;
+            g_occ_result_tail++;
         }
+        if (n >= max_results) break;
+        int drained = 0;
+        for (uint32_t slot = 0u; slot < SCENE_TARGET_SLOTS; slot++) {
+            uint32_t got = 0u;
+            if (scene_take_slot_occlusion(slot, NULL, 0u, &got)) { drained = 1; break; }
+        }
+        if (!drained) break;
     }
     if (out_count) *out_count = n;
     return n > 0u ? 1 : 0;
+}
+
+/* 0.16.62: reports whether an occlusion query issued at or after `serial` is
+ * still held by a frame command buffer that has not finished. With wait
+ * nonzero, waits for that command buffer and drains its results into the
+ * result queue first. Returns 1 only when the result is still in flight. */
+int tmnf_metal_occlusion_query_pending(uint32_t query_obj, uint32_t serial, int wait) {
+    int pending = 0;
+    for (uint32_t slot = 0u; slot < SCENE_TARGET_SLOTS; slot++) {
+        SceneTargetSlot *ts = &g_scene_targets[slot];
+        if (!ts->vis_pending) continue;
+        uint32_t qcount = ts->occ_count > SCENE_OCC_MAX ? SCENE_OCC_MAX : ts->occ_count;
+        int matches = 0;
+        for (uint32_t q = 0u; q < qcount; q++) {
+            if (ts->occ_objs[q] == query_obj && ts->occ_serials[q] >= serial) {
+                matches = 1;
+                break;
+            }
+        }
+        if (!matches) continue;
+        id<MTLCommandBuffer> cmd = g_scene_frame_cmd[slot];
+        int live = cmd && cmd.status != MTLCommandBufferStatusCompleted &&
+                   cmd.status != MTLCommandBufferStatusError;
+        if (!live) {
+            uint32_t got = 0u;
+            (void)scene_take_slot_occlusion(slot, NULL, 0u, &got);
+            continue;
+        }
+        if (wait) {
+            [cmd waitUntilCompleted];
+            uint32_t got = 0u;
+            (void)scene_take_slot_occlusion(slot, NULL, 0u, &got);
+        } else {
+            pending = 1;
+        }
+    }
+    return pending;
 }
 
 void tmnf_metal_wait_idle(void) {
@@ -2085,20 +2123,22 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
             uint64_t wait_ended = scene_now_us();
             if (wait_ended >= wait_started) g_scene_wait_us_total += wait_ended - wait_started;
         }
-        SceneOccResult drained[SCENE_OCC_MAX];
-        uint32_t drained_count = 0u;
-        if (scene_take_slot_occlusion(slot, drained, SCENE_OCC_MAX, &drained_count)) {
-            for (uint32_t k = 0u; k < drained_count; k++) {
-                scene_push_occ_result(drained[k].query, drained[k].serial, drained[k].count);
-            }
-        }
         g_scene_frame_cmd[slot] = nil;
         if (prev_cmd.status == MTLCommandBufferStatusError) {
             scene_log(log, log_cap, "Metal scene FAIL: command buffer: %s",
                       [[prev_cmd.error localizedDescription] UTF8String]);
+            uint32_t drained_count = 0u;
+            (void)scene_take_slot_occlusion(slot, NULL, 0u, &drained_count);
             g_scene_frame_next++;
             return 0;
         }
+    }
+    {
+        /* Also drains a slot whose command buffer was not stored (readback
+         * captures) so its query results are not dropped when the slot is
+         * reused. */
+        uint32_t drained_count = 0u;
+        (void)scene_take_slot_occlusion(slot, NULL, 0u, &drained_count);
     }
     /* 0.16.44: pack every draw's vertices into one shared buffer for the whole
      * scene. The old loop allocated a new MTLBuffer per draw (400+ per race

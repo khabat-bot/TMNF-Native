@@ -36,6 +36,8 @@ final class GraphicsQualityTests: XCTestCase {
         XCTAssertTrue(log.contains("hidden_ok=1"), log)
         XCTAssertTrue(log.contains("point_ok=1"), log)
         XCTAssertTrue(log.contains("pending_ok=1"), log)
+        XCTAssertTrue(log.contains("flush_ok=1"), log)
+        XCTAssertTrue(log.contains("lost_ok=1"), log)
     }
 
     func testDepthBiasDecalAndStencilMask() {

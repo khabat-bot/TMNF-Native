@@ -698,7 +698,7 @@ static D3D9FrameDraw *g_d3d9_frame_draws = NULL;
 static uint32_t g_d3d9_frame_draw_count = 0;
 static uint32_t g_d3d9_frame_draw_cap = 0;
 /* 0.16.57: occlusion queries submitted in the frame being collected. */
-#define D3D9_MAX_FRAME_QUERIES 256u
+#define D3D9_MAX_FRAME_QUERIES 4096u
 static uint32_t g_d3d9_frame_query_objs[D3D9_MAX_FRAME_QUERIES];
 static uint32_t g_d3d9_frame_query_serials[D3D9_MAX_FRAME_QUERIES];
 static uint32_t g_d3d9_frame_query_count = 0u;
@@ -3907,7 +3907,15 @@ static uint32_t d3d9_active_query_frame_slot(void) {
     D3D9DeviceState *d = &g_d3d9_dev;
     if (!d->active_query_obj) return 0u;
     if (d->active_query_slot) return d->active_query_slot;
-    if (g_d3d9_frame_query_count >= D3D9_MAX_FRAME_QUERIES) return 0u;
+    if (g_d3d9_frame_query_count >= D3D9_MAX_FRAME_QUERIES) {
+        static int query_full_logs = 0;
+        if (query_full_logs < 4) {
+            query_full_logs++;
+            log_line("D3D9 frame query list full (%u); extra queries get no result\n",
+                     (unsigned)D3D9_MAX_FRAME_QUERIES);
+        }
+        return 0u;
+    }
     uint32_t slot = g_d3d9_frame_query_count++;
     g_d3d9_frame_query_objs[slot] = d->active_query_obj;
     g_d3d9_frame_query_serials[slot] = d->active_query_serial;
@@ -5419,16 +5427,46 @@ static int d3d9_extra_resource_dispatch(CpuState *c, uint32_t this_ptr, uint32_t
                 /* 0.16.60: report S_FALSE until the result of the latest issue
                  * has arrived, like a real driver. The engine then keeps its
                  * previous visibility decision instead of using a stale count
-                 * (which made lens flares draw over walls). A blocking flush
-                 * poll of a query issued in the current, not yet presented
-                 * frame would spin forever because the scene is submitted at
-                 * Present, so that one case still reports S_OK. */
+                 * (which made lens flares draw over walls).
+                 * 0.16.62: a blocking flush (D3DGETDATA_FLUSH) must never spin
+                 * the game forever: wait for the command buffer holding this
+                 * query when it is still in flight, and report S_OK with the
+                 * last value when no submission will ever produce a result
+                 * (a frame that failed to render, or a query past the frame
+                 * query limit). A blocking flush of a query issued in the
+                 * current, not yet presented frame also reports S_OK because
+                 * the scene is only submitted at Present. */
                 int ready = (q->result_serial != 0u && q->result_serial >= q->serial);
-                if (q->issued && !ready &&
-                    !((flags & 1u) && (uint32_t)g_d3d9_present_count == q->issued_present)) {
-                    if (p && sz >= 4u) gw32(p, q->last_val);
-                    com_ret(c, 3u, 1u); /* S_FALSE */
-                    return 1;
+                if (q->issued && !ready) {
+                    int same_frame = ((uint32_t)g_d3d9_present_count == q->issued_present);
+                    if (same_frame) {
+                        if (!(flags & 1u)) {
+                            if (p && sz >= 4u) gw32(p, q->last_val);
+                            com_ret(c, 3u, 1u); /* S_FALSE */
+                            return 1;
+                        }
+                    } else {
+                        int wait_gpu = (flags & 1u) ? 1 : 0;
+                        int pending = tmnf_metal_occlusion_query_pending(this_ptr, q->serial, wait_gpu);
+                        if (pending) {
+                            if (p && sz >= 4u) gw32(p, q->last_val);
+                            com_ret(c, 3u, 1u); /* S_FALSE */
+                            return 1;
+                        }
+                        d3d9_collect_occlusion_results();
+                        ready = (q->result_serial != 0u && q->result_serial >= q->serial);
+                        if (!ready) {
+                            static int lost_logs = 0;
+                            if (lost_logs < 8) {
+                                lost_logs++;
+                                log_line("D3D9 GetData query 0x%08X serial=%u has no pending result "
+                                         "(present=%u issued=%u flags=%u); resolving with last=%u\n",
+                                         this_ptr, q->serial, (unsigned)g_d3d9_present_count,
+                                         q->issued_present, flags, q->last_val);
+                            }
+                            q->result_serial = q->serial;
+                        }
+                    }
                 }
             }
             uint32_t val = (q->qtype == 9u) ? q->last_val : 1u;
@@ -10198,8 +10236,9 @@ int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap) {
         return 0;
     }
     int setup_ok = 0, visible_ok = 0, hidden_ok = 0, point_ok = 0, pending_ok = 0;
+    int flush_ok = 0, lost_ok = 0;
     uint32_t visible_count = 0u, hidden_count = 0u, point_visible_count = 0u, point_hidden_count = 0u;
-    uint32_t pending_hr = 0xFFFFFFFFu;
+    uint32_t pending_hr = 0xFFFFFFFFu, flush_hr = 0xFFFFFFFFu, lost_hr = 0xFFFFFFFFu;
     uint8_t p_center[4] = {0,0,0,0};
     const char *stage = "init";
     d3d9_init_if_needed();
@@ -10291,6 +10330,10 @@ int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap) {
     memset(a, 0, sizeof(a)); a[0] = qval; a[1] = 4u; a[2] = 0u;
     pending_hr = d3d9_st_call(q1, 7u, a, 3);
     pending_ok = (pending_hr == 1u) ? 1 : 0;
+    stage = "QueryFlushCurrentFrame";
+    memset(a, 0, sizeof(a)); a[0] = qval; a[1] = 4u; a[2] = 1u;
+    flush_hr = d3d9_st_call(q1, 7u, a, 3);
+    flush_ok = (flush_hr == 0u) ? 1 : 0;
 
     stage = "Present";
     if (!d3d9_present_capture_center(dev, p_center)) goto done;
@@ -10312,15 +10355,36 @@ int tmnf_d3d9_occlusion_self_test(char *log, size_t log_cap) {
     hidden_ok = hidden_count == 0u ? 1 : 0;
     point_ok = (point_visible_count > 0u && point_hidden_count == 0u) ? 1 : 0;
 
+    /* 0.16.62: a query whose frame was never submitted (dropped or past the
+     * frame query limit) must resolve a blocking flush with S_OK instead of
+     * spinning forever. */
+    stage = "QueryLost";
+    uint32_t outQ5 = 0x00310024u, qval2 = 0x00310028u;
+    memset(a, 0, sizeof(a)); a[0] = 9u; a[1] = outQ5; (void)d3d9_st_call(dev, 118u, a, 2);
+    uint32_t q5 = gr32(outQ5);
+    if (q5) {
+        memset(a, 0, sizeof(a)); a[0] = 2u; (void)d3d9_st_call(q5, 6u, a, 1);
+        memset(a, 0, sizeof(a)); a[0] = 1u; (void)d3d9_st_call(q5, 6u, a, 1);
+        d3d9_clear_frame();
+        uint32_t saved_present = (uint32_t)g_d3d9_present_count;
+        g_d3d9_present_count++;
+        memset(a, 0, sizeof(a)); a[0] = qval2; a[1] = 4u; a[2] = 1u;
+        lost_hr = d3d9_st_call(q5, 7u, a, 3);
+        g_d3d9_present_count = (int)saved_present;
+        lost_ok = (lost_hr == 0u) ? 1 : 0;
+    }
+
 done:
-    int pass = (setup_ok && visible_ok && hidden_ok && point_ok && pending_ok) ? 1 : 0;
+    int pass = (setup_ok && visible_ok && hidden_ok && point_ok && pending_ok &&
+                flush_ok && lost_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3D9 occlusion self-test %s: setup_ok=%d visible_ok=%d hidden_ok=%d point_ok=%d "
-                 "pending_ok=%d pending_hr=0x%08X visible=%u hidden=%u point_visible=%u "
+                 "pending_ok=%d flush_ok=%d lost_ok=%d pending_hr=0x%08X flush_hr=0x%08X "
+                 "lost_hr=0x%08X visible=%u hidden=%u point_visible=%u "
                  "point_hidden=%u center=(%u,%u,%u,%u) stage=%s",
                  pass ? "PASS" : "FAIL", setup_ok, visible_ok, hidden_ok, point_ok,
-                 pending_ok, pending_hr,
+                 pending_ok, flush_ok, lost_ok, pending_hr, flush_hr, lost_hr,
                  visible_count, hidden_count, point_visible_count, point_hidden_count,
                  p_center[0], p_center[1], p_center[2], p_center[3], stage);
     }

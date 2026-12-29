@@ -237,6 +237,10 @@ void tmnf_metal_clear_latest(void);
 int tmnf_metal_collect_occlusion_results(uint32_t *queries, uint32_t *serials,
                                          uint32_t *counts, uint32_t max_results,
                                          uint32_t *out_count);
+/* 0.16.62: checks whether an occlusion query is still pending in an
+ * unfinished frame command buffer; wait nonzero waits for that command buffer
+ * and drains its results first. Returns 1 if the result is still in flight. */
+int tmnf_metal_occlusion_query_pending(uint32_t query_obj, uint32_t serial, int wait);
 void tmnf_metal_wait_idle(void);
 
 #endif
