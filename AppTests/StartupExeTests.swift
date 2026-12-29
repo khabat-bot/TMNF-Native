@@ -70,7 +70,7 @@ final class StartupExeTests: XCTestCase {
 
         model.selectDefault()
         XCTAssertTrue(model.isAutomatic)
-        XCTAssertNil(model.selected)
+        XCTAssertNil(service.selected)
         XCTAssertEqual(model.selectedDisplayText, "Game/TmForever.exe")
     }
 
