@@ -1,9 +1,23 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.66 (build 96). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.67 (build 97). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.67
+
+Joining a multiplayer race no longer crashes on the game's C++ exceptions. The 0.16.66 phone log
+was 1.2 MB of `RaiseException(code=0xE06D7363 flags=0x00000001)` and then the crash: `RaiseException`
+and `RtlUnwind` were stubs that just returned, so the CRT's `_CxxThrowException` never reached
+`__except_handler4`/`__CxxFrameHandler3` and the game fell through and faulted (host log showed
+`eip=0x00520077` in `CNetConnection::TcpReceive`, which throws on connection errors and is caught by
+`CNetClient::PollConnection`). `App/Core/TMNFWin32.c` now implements the Win32 x86 SEH side: walks
+the `fs:[0]` chain, builds guest `EXCEPTION_RECORD`/`CONTEXT`/`DISPATCHER_CONTEXT`, calls each
+handler cdecl through a return thunk, honors ContinueExecution/ContinueSearch, restores the context,
+and runs `RtlUnwind` inner unwind handlers and the `targetIp` jump. Only the first log lines of each
+event are kept so a repeat cannot flood the log. Host synthetic checks cover handler search,
+ContinueExecution and both RtlUnwind paths; 16.67
 
 ### step 16.66
 

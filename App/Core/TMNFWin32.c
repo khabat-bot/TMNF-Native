@@ -3991,7 +3991,8 @@ static int win_rtl_unwind(CpuState *c) {
             gzero(ex_rec, 80u);
             gw32(ex_rec + 0u, 0xC0000027u); /* STATUS_UNWIND */
         }
-    } else if (gw_valid(ex_rec + 4u, 4u)) {
+    }
+    if (ex_rec && gw_valid(ex_rec + 4u, 4u)) {
         gw32(ex_rec + 4u, gr32(ex_rec + 4u) | 2u); /* EXCEPTION_UNWINDING */
     }
     uint32_t ctx = heap_alloc_size(720u, 1);
