@@ -130,7 +130,7 @@ final class GraphicsQualityTests: XCTestCase {
         let sigB = GameDisplayMode.signature(for: .init(width: 1280, height: 720))
         XCTAssertNotEqual(sigA, sigB)
         XCTAssertTrue(sigA.contains("pc2"))
-        XCTAssertTrue(sigA.contains("pc2:v3"))
+        XCTAssertTrue(sigA.contains("pc2:v4"))
     }
 
     @MainActor

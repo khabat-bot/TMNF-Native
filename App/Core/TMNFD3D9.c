@@ -6937,7 +6937,12 @@ static int d3d9_direct3d_dispatch(CpuState *c, uint32_t slot) {
             else if (fmt == 0x5A544E49u || fmt == 0x36314644u ||
                      fmt == 0x34324644u || fmt == 0x5A574152u) hr = 0x8876086Au;
             else if (usage & 2u) {
-                int depth_ok = (rtype == 3u && (fmt == 70u || fmt == 75u || fmt == 77u || fmt == 80u));
+                /* Depth-stencil formats are supported both for depth surfaces
+                 * (D3DRTYPE_SURFACE, rtype 1) and 2D depth textures (rtype 3).
+                 * The game probes both when it picks its viewport depth buffer
+                 * and its shadow map texture. */
+                int depth_ok = ((rtype == 1u || rtype == 3u) &&
+                                d3d9_format_is_depth(fmt));
                 if (!depth_ok) hr = 0x8876086Au;
             } else if (usage & 1u) {
                 if (rtype == 5u) {
@@ -10059,6 +10064,9 @@ int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
             a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 2u; a[4] = 3u; a[5] = 75u;
             uint32_t hr_ds = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
             memset(a, 0, sizeof(a));
+            a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 2u; a[4] = 1u; a[5] = 75u;
+            uint32_t hr_ds_surface = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
+            memset(a, 0, sizeof(a));
             a[0] = 0u; a[1] = 1u; a[2] = 22u; a[3] = 0u; a[4] = 3u; a[5] = 21u;
             uint32_t hr_tex = d3d9_st_call(D3D9_OBJ, 10u, a, 6);
             memset(a, 0, sizeof(a));
@@ -10074,7 +10082,7 @@ int tmnf_d3d9_graphics_self_test(char *log, size_t log_cap) {
              * depth-only targets and D24S8 depth-texture shadow maps are
              * available; volume textures and vendor depth FourCCs still are
              * not. */
-            format_ok = (hr_ds == 0u && hr_tex == 0u && hr_rt == 0u &&
+            format_ok = (hr_ds == 0u && hr_ds_surface == 0u && hr_tex == 0u && hr_rt == 0u &&
                          hr_cube_rt == 0u && hr_null == 0u) ? 1 : 0;
 
             stage = "SamplerAniso";

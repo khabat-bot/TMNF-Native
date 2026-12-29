@@ -16,9 +16,10 @@ import UIKit
 /// old native mode there and refused to start at other sizes.
 enum GameDisplayMode {
     static let signatureKey = "tmnf.graphics.signature"
-    /* 0.16.60: bump so the game regenerates its display config now that the
-     * device exposes depth-stencil shadow textures and cube render targets. */
-    static let signatureSuffix = "pc2:v3"
+    /* 0.16.60/0.16.61: bump so the game regenerates its display config now
+     * that the device exposes depth-stencil shadow textures and cube render
+     * targets, and again after the broken 0.16.60 depth-surface check. */
+    static let signatureSuffix = "pc2:v4"
 
     struct Size: Equatable, Hashable {
         var width: UInt32
