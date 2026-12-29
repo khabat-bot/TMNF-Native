@@ -14879,7 +14879,7 @@ static uint32_t wi_test_call(uint32_t thunk, const uint32_t *args, int nargs, Cp
     return c->gpr[REG_EAX];
 }
 static int wi_test_stack_ok(const CpuState *c, int nargs) {
-    return (c->gpr[REG_ESP] == 0x00100000u + 4u + (uint32_t)(nargs + 1) * 4u &&
+    return (c->gpr[REG_ESP] == 0x00100000u + 4u + (uint32_t)nargs * 4u &&
             gr32(0x00100000u + 4u + (uint32_t)nargs * 4u) == 0xCAFEBABEu) ? 1 : 0;
 }
 
