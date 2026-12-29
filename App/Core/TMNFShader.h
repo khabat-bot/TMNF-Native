@@ -15,6 +15,7 @@ typedef struct TmnfShaderInfo {
     int version_minor;
     uint32_t used_input_mask;    /* vertex v0..v15 inputs used/declared */
     uint32_t used_sampler_mask;  /* s0..s15 sampled */
+    uint32_t cube_sampler_mask;  /* s0..s15 declared as cube samplers */
     uint8_t dcl_usage[16];
     uint8_t dcl_usage_index[16];
     uint8_t dcl_valid[16];
@@ -24,6 +25,9 @@ typedef struct TmnfShaderInfo {
     uint8_t vs_out_usage[16];
     uint8_t vs_out_usage_index[16];
     uint8_t vs_out_valid[16];
+    /* Highest constant register referenced by the shader, plus one (0 when
+     * none are read). Registers after this are never uploaded per draw. */
+    uint32_t const_count;
 } TmnfShaderInfo;
 
 int tmnf_shader_analyze(const uint32_t *tokens, uint32_t count, int is_pixel,
@@ -33,5 +37,12 @@ int tmnf_shader_analyze(const uint32_t *tokens, uint32_t count, int is_pixel,
 int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pixel,
                               char *out_msl, size_t out_cap,
                               char *log, size_t log_cap);
+
+/* 0.16.60: depth_mask marks bytecode samplers bound to D3D9 depth-stencil
+ * textures (shadow maps); they compile to Metal depth2d<float> and sample with
+ * hardware sample_compare. */
+int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int is_pixel,
+                                    uint32_t depth_mask, char *out_msl, size_t out_cap,
+                                    char *log, size_t log_cap);
 
 #endif

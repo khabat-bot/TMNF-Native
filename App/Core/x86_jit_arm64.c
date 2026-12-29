@@ -2,17 +2,18 @@
  *
  * Implements the interpreter hook contract (x86_set_jit_hook): called at a
  * basic block entry, it looks up or compiles a native block for CpuState.eip
- * and runs it. Blocks cover the common integer instructions and end at a
- * control transfer or before any instruction the JIT does not translate
- * (x87 FPU, SSE, HLE, string ops, DIV/IDIV, rare opcodes). The interpreter
- * runs those instructions and the next branch/call re-enters the JIT.
+ * and runs it. Blocks cover the common integer instructions, call C helpers
+ * for SSE, string and DIV/IDIV instructions, and end at a control transfer or
+ * before any instruction the JIT does not translate (rare opcodes). The
+ * interpreter runs those instructions and the next branch/call re-enters the
+ * JIT.
  *
  * Register use inside generated code:
  *   x19  CpuState *c            x20  guest memory base
  *   x21  JitTables *            x22..x28 = EAX ECX EDX EBX ESP EBP ESI (w regs)
  *   guest EDI lives in CpuState.gpr[7] and is loaded/stored on use
  *   w9..w18 temporaries; w17 is the memory address temp, w18 is scratch
- *   a block makes no native calls
+ *   helper calls spill/reload the cached guest GPRs and preserve x19..x28
  *
  * Every exit stores the guest eip (and cached GPRs), adds the executed guest
  * instruction count to insn_count (and 4 per instruction to tsc), and returns
@@ -63,6 +64,10 @@ static void jit_test_logf(const char *fmt, ...) {
 
 void x86_init(uint32_t mem_limit);
 uint32_t x86_run(uint32_t max_steps);
+extern int js_dispatch_thunk(void);
+#ifndef X86_JIT_HOST_FREESTANDING
+extern int tmnf_win32_try_fast_thunk(void *cpu, uint32_t thunk_id);
+#endif
 
 
 /* ---------------------------------------------------------------- offsets */
@@ -76,6 +81,7 @@ uint32_t x86_run(uint32_t max_steps);
 #define OFF_FAULTADR  ((uint32_t)offsetof(CpuState, fault_addr))
 #define OFF_INSNS     ((uint32_t)offsetof(CpuState, insn_count))
 #define OFF_TSC       ((uint32_t)offsetof(CpuState, tsc))
+#define OFF_XMM(r)    ((uint32_t)(offsetof(CpuState, xmm) + (size_t)(r) * 16u))
 
 /* exit codes returned in w0 */
 #define JEXIT_FALLTHROUGH 1u  /* eip set; dispatcher chains or returns to interpreter */
@@ -118,6 +124,15 @@ typedef struct JitTables {
     uint8_t *page_bitmap;       /* 288: self-modifying code page map */
     uint8_t *parity;            /* 296: PF_MASK per low byte value */
     uint32_t inval_seen;        /* 304: set by a translating store, read at the exit */
+    uint64_t insn_limit;        /* 312: stop_insn for self-loop budget checks */
+    /* 0.16.48: direct block chaining. Compiled blocks tail-jump through this
+     * shared dispatcher to the next block after the prologue, keeping the
+     * frame and the cached guest GPRs alive across blocks. */
+    uint8_t *chain;             /* 320: JitChainEntry[] direct-mapped table */
+    uint8_t *chain_dispatch;    /* 328: shared dispatcher entry code */
+    uint32_t stop_eip;          /* 336: hook stop address */
+    uint32_t pad1;              /* 340 */
+    uint64_t chain_blocks;      /* 344: chained block count (diagnostics) */
 } JitTables;
 
 #define TBL_OFF_SUB      ((uint32_t)offsetof(JitTables, flags_sub))
@@ -129,6 +144,24 @@ typedef struct JitTables {
 #define TBL_OFF_BITMAP   ((uint32_t)offsetof(JitTables, page_bitmap))
 #define TBL_OFF_PARITY   ((uint32_t)offsetof(JitTables, parity))
 #define TBL_OFF_INVAL    ((uint32_t)offsetof(JitTables, inval_seen))
+#define TBL_OFF_INSN_LIMIT ((uint32_t)offsetof(JitTables, insn_limit))
+#define TBL_OFF_CHAIN    ((uint32_t)offsetof(JitTables, chain))
+#define TBL_OFF_CHAIN_DISPATCH ((uint32_t)offsetof(JitTables, chain_dispatch))
+#define TBL_OFF_STOP_EIP ((uint32_t)offsetof(JitTables, stop_eip))
+#define TBL_OFF_CHAIN_BLOCKS ((uint32_t)offsetof(JitTables, chain_blocks))
+
+/* 0.16.48: direct-mapped cache from guest eip to a block's chain entry (the
+ * generated code just after the block prologue). A miss exits to the C hook,
+ * which finds or compiles the block as before. */
+typedef struct JitChainEntry {
+    uint32_t eip;
+    uint32_t insn_count;
+    uint8_t *entry;
+} JitChainEntry;
+
+#define JIT_CHAIN_SLOTS 16384u
+#define JIT_DISPATCH_RESERVE 256u
+static JitChainEntry g_jit_chain[JIT_CHAIN_SLOTS];
 
 static JitTables g_tables;
 static uint8_t g_parity[256];
@@ -155,6 +188,10 @@ static void jit_tables_init(void) {
     for (uint32_t i = 0; i < 256; i++) g_parity[i] = (uint8_t)parity_flag(i);
     g_tables.page_bitmap = NULL;
     g_tables.parity = g_parity;
+    g_tables.chain = (uint8_t *)g_jit_chain;
+    g_tables.chain_dispatch = NULL;
+    g_tables.stop_eip = 0xFFFFFFFFu;
+    g_tables.chain_blocks = 0u;
     g_tables_ready = 1;
 }
 
@@ -369,16 +406,23 @@ typedef struct JitBlock {
 } JitBlock;
 
 #define JIT_CHUNK_SIZE        (64u * 1024u)
-#define JIT_MAX_CHUNKS        128
+#define JIT_MAX_CHUNKS        256
 /* 0.16.43: the block table ran out after 8192 blocks, which the game reaches
  * during startup (menu and loader code), so later code such as the challenge
  * loader's mipmap loops was never translated: no new block compiled, and the
  * 8 MB code cache was never full enough to recycle either. The table is now
  * 4x larger with the hash table scaled with it; the cache still recycles by
- * flushing when the chunks are full. */
+ * flushing when the chunks are full.
+ * 0.16.48: the code chunks filled every ~6 frames during a race, flushing
+ * every compiled block and re-warming the 16-hit hot table each time. The
+ * chunk supply is doubled to 16 MB (the device loop keeps whatever the
+ * debugger manages to prepare) and capacity flushes now keep the hot/dead
+ * tables so blocks recompile on first use instead of falling back to the
+ * interpreter for 16 visits. */
 #define JIT_BLOCK_SLOTS       32768
 #define JIT_TABLE_SIZE        16384u
 #define JIT_HOT_SLOTS         2048u
+#define JIT_DEAD_SLOTS        32768u
 #define JIT_MAX_GUEST_PAGES   131074u  /* 512 MB guest / 4 KB + 2 */
 #define JIT_BLOCK_MAX_CODE    4096u
 #define JIT_BLOCK_MAX_INSNS   64u
@@ -405,10 +449,14 @@ static struct {
     int chunk_rx;
     JitBlock *table[JIT_TABLE_SIZE];
     uint32_t nblocks;
+    uint32_t dispatch_len;               /* reserved bytes at the start of chunk 0 */
     uint32_t hot_eip[JIT_HOT_SLOTS];
     uint16_t hot_count[JIT_HOT_SLOTS];
+    uint32_t dead_eip[JIT_DEAD_SLOTS];
     TmnfJitArm64Stats stats;
 } J;
+
+uint32_t x86_jit_retry_eip = 0u;
 
 static int g_user_enabled = 1; /* persisted user toggle (diagnostics) */
 #ifndef X86_JIT_HOST_FREESTANDING
@@ -511,14 +559,15 @@ static void jit_trace_guest_bytes(uint32_t eip) {
     jit_trace("bad bytes 24", d[6], d[7]);
 }
 
-static void jit_flush_internal(void) {
+static void jit_clear_code_state(void) {
     for (uint32_t i = 0; i < JIT_TABLE_SIZE; i++) J.table[i] = NULL;
-    for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; }
-    for (uint32_t i = 0; i < JIT_MAX_GUEST_PAGES; i++) g_jit_page_bitmap[i] = 0;
+    __builtin_memset(g_jit_chain, 0, sizeof(g_jit_chain));
+    __builtin_memset(g_jit_page_bitmap, 0, sizeof(g_jit_page_bitmap));
     J.nblocks = 0;
+    uint32_t reserve = J.dispatch_len;
     if (J.nchunks > 0) {
         J.cur_chunk = 0;
-        J.chunk_used = 0;
+        J.chunk_used = reserve;
         if (x86_jit_os_rw(J.chunks[0], JIT_CHUNK_SIZE) == 0) {
             J.chunk_rx = 0;
             jit_os_write_begin();
@@ -532,6 +581,19 @@ static void jit_flush_internal(void) {
         J.chunk_rx = 0;
     }
     J.stats.cache_flushes++;
+}
+
+static void jit_flush_internal(void) {
+    for (uint32_t i = 0; i < JIT_HOT_SLOTS; i++) { J.hot_eip[i] = 0; J.hot_count[i] = 0; }
+    for (uint32_t i = 0; i < JIT_DEAD_SLOTS; i++) J.dead_eip[i] = 0u;
+    jit_clear_code_state();
+}
+
+/* 0.16.48: capacity flush for the code cache. Guest code has not changed, so
+ * hot and dead entries stay valid: hot blocks recompile on their first visit
+ * instead of running in the interpreter for HOT_THRESHOLD visits again. */
+static void jit_recycle_cache(void) {
+    jit_clear_code_state();
 }
 
 static int jit_chunk_next(void) {
@@ -548,12 +610,9 @@ static uint8_t *jit_chunk_take(uint32_t need) {
     for (;;) {
         if (J.cur_chunk < 0) return NULL;
         if ((JIT_CHUNK_SIZE - J.chunk_used) < need) {
-            if (J.chunk_used > 0) {
-                x86_jit_os_flush(J.xchunks[J.cur_chunk], J.chunk_used);
-                if (!J.chunk_rx) {
-                    if (x86_jit_os_rx(J.chunks[J.cur_chunk], JIT_CHUNK_SIZE) != 0) return NULL;
-                    J.chunk_rx = 1;
-                }
+            if (!J.chunk_rx) {
+                if (x86_jit_os_rx(J.chunks[J.cur_chunk], JIT_CHUNK_SIZE) != 0) return NULL;
+                J.chunk_rx = 1;
             }
             if (!jit_chunk_next()) return NULL;
             continue;
@@ -569,16 +628,21 @@ static uint8_t *jit_chunk_take(uint32_t need) {
     }
 }
 
-static int jit_chunk_seal(void) {
+/* Flush only the bytes just written: flushing the whole used chunk after
+ * every block compiled made icache invalidation quadratic in compiles. */
+static int jit_chunk_seal(uint32_t flush_off, uint32_t flush_len) {
     if (J.cur_chunk < 0) return 0;
     jit_os_write_end();
-    x86_jit_os_flush(J.xchunks[J.cur_chunk], J.chunk_used);
+    if (flush_len) x86_jit_os_flush(J.xchunks[J.cur_chunk] + flush_off, flush_len);
     if (!J.chunk_rx) {
         if (x86_jit_os_rx(J.chunks[J.cur_chunk], JIT_CHUNK_SIZE) != 0) return -1;
         J.chunk_rx = 1;
     }
     return 0;
 }
+
+static int jit_emit_dispatch_bytes(uint8_t *dst);
+static int jit_install_dispatch(void);
 
 static int jit_init(void) {
     if (J.inited) {
@@ -597,8 +661,10 @@ static int jit_init(void) {
     if (J.force_unavailable) { J.available = 0; jit_trace("init forced off", 0, 0); return 0; }
     jit_tables_init();
     g_tables.page_bitmap = g_jit_page_bitmap;
+    g_tables.chain = (uint8_t *)g_jit_chain;
     J.enabled = g_user_enabled;
     J.cur_chunk = -1;
+    J.dispatch_len = 0;
 #if X86_JIT_IOS_TRUE_DEVICE
     /* iOS 26 TXM/SPTM (AetherPS4/MeloNX flow): the debugger allocates and
      * prepares the RX region (JIT26PrepareRegion(NULL, size) -> _M<size>,rx),
@@ -610,9 +676,12 @@ static int jit_init(void) {
         void *rx = x86_jit26_prepare_region(NULL, JIT_CHUNK_SIZE);
         if (rx == NULL) break;
         if (!x86_jit26_prepared(rx, JIT_CHUNK_SIZE)) {
-            J.available = 0;
-            jit_trace("init not prepared", (uint32_t)i, 0);
-            return 0;
+            if (i == 0) {
+                J.available = 0;
+                jit_trace("init not prepared", (uint32_t)i, 0);
+                return 0;
+            }
+            break;
         }
         J.xchunks[i] = (uint8_t *)rx;
         J.nchunks = i + 1;
@@ -622,9 +691,13 @@ static int jit_init(void) {
     for (int i = 0; i < J.nchunks; i++) {
         void *rw = x86_jit26_rw_alias(J.xchunks[i], JIT_CHUNK_SIZE);
         if (rw == NULL) {
-            J.available = 0;
-            jit_trace("init alias failed", (uint32_t)i, 0);
-            return 0;
+            if (i == 0) {
+                J.available = 0;
+                jit_trace("init alias failed", (uint32_t)i, 0);
+                return 0;
+            }
+            J.nchunks = i;
+            break;
         }
         J.chunks[i] = (uint8_t *)rw;
     }
@@ -635,6 +708,11 @@ static int jit_init(void) {
     J.chunk_used = 0;
     J.chunk_rx = 1;
     J.available = 1;
+    if (!jit_install_dispatch()) {
+        J.available = 0;
+        jit_trace("init dispatch failed", 0, 0);
+        return 0;
+    }
     jit_trace("init available", 1, 0);
     return 1;
 #else
@@ -661,6 +739,11 @@ static int jit_init(void) {
     J.chunk_used = 0;
     J.chunk_rx = 0;
     J.available = 1;
+    if (!jit_install_dispatch()) {
+        J.available = 0;
+        jit_trace("init dispatch failed", 0, 0);
+        return 0;
+    }
     jit_trace("init available", 1, 0);
     return 1;
 #endif
@@ -790,6 +873,15 @@ static uint32_t enc_fp_ldst(int is_load, int is_double, int rt, int rn, uint32_t
                       (is_load ? 0x00400000u : 0u) |
                       (((off >> (is_double ? 3u : 2u)) & 0xFFFu) << 10) |
                       ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+/* 128-bit LDR/STR Qt, [Xn, #imm] (unsigned offset, imm scaled by 16). */
+static uint32_t enc_ldr_q_imm(int rt, int rn, uint32_t off) {
+    return 0x3DC00000u | (((off >> 4) & 0xFFFu) << 10) |
+           ((uint32_t)rn << 5) | (uint32_t)rt;
+}
+static uint32_t enc_str_q_imm(int rt, int rn, uint32_t off) {
+    return 0x3D800000u | (((off >> 4) & 0xFFFu) << 10) |
+           ((uint32_t)rn << 5) | (uint32_t)rt;
 }
 /* FP two-source arithmetic: FADD/FSUB/FMUL/FDIV/FCMP Dd, Dn, Dm */
 #define FP_FADD 0x1E602800u
@@ -967,6 +1059,8 @@ typedef struct Ctx {
     uint32_t insn_len;    /* byte length of the current instruction */
     uint32_t insn_index;  /* completed instructions before the current one */
     int op16, seg;
+    int prefix_simd;      /* 0 none, 1 0x66, 2 F3, 3 F2, like exec_sse */
+    int rep;              /* 0 none, 2 F2/REPNE, 3 F3/REP */
     int bad;              /* current instruction unsupported / decode error */
     int overrun;          /* emitter overflow */
     int fault_label;      /* current instruction fault stub label or -1 */
@@ -977,6 +1071,7 @@ typedef struct Ctx {
     int nlabels;
     int label_pos[JIT_MAX_LABELS];
     int epilogue;         /* per-block epilogue label */
+    int loop_head;        /* label at the block body start for self-loops */
     int terminal;         /* current instruction ends the block */
     JitStub fault_stubs[JIT_MAX_STUBS];
     int nfault_stubs;
@@ -1063,6 +1158,96 @@ static void em_const64(Ctx *x, int rd, uint64_t v) {
     }
 }
 static void em_mov(Ctx *x, int rd, int rm) { EM(x, enc_logical_reg(1, 0, 0, rd, 31, rm, 0, 0)); }
+
+/* 0.16.48: the shared chain dispatcher is written once into the start of
+ * chunk 0 at init and jumped to from compiled block exits (and from every
+ * chained block). It keeps the current block's stack frame and cached guest
+ * GPRs alive, looks the next guest eip up in the direct-mapped chain table,
+ * checks the instruction budget/stop address/invalidation flag, and either
+ * tail-jumps to the next block just after its prologue or restores the frame
+ * and returns JEXIT_* to the C hook. */
+static int jit_emit_dispatch_bytes(uint8_t *dst) {
+    if (!dst) return 0;
+    Ctx x;
+    __builtin_memset(&x, 0, sizeof(x));
+    x.a.buf = dst;
+    x.a.cap = JIT_DISPATCH_RESERVE;
+    x.a.len = 0;
+    int miss = new_label(&x);
+    int inval = new_label(&x);
+    int restore = new_label(&x);
+    EM(&x, enc_ldr32_imm(13, C_TAB, TBL_OFF_INVAL));
+    em_cbz_fix(&x, 0, 1, 13, inval);
+    EM(&x, enc_ldr32_imm(16, C_REGS, OFF_EIP));
+    EM(&x, enc_ldr64_imm(15, C_TAB, TBL_OFF_CHAIN));
+    EM(&x, enc_lsr_imm(13, 16, 4));
+    EM(&x, enc_logical_reg(2, 0, 0, 13, 13, 16, 1, 16));
+    EM(&x, enc_sbfm(0, 2, 13, 13, 0, 13));
+    EM(&x, enc_addsub_reg(0, 0, 1, 15, 15, 13, 0, 4));
+    EM(&x, enc_ldr32_imm(14, 15, 0));
+    EM(&x, enc_addsub_reg(1, 1, 0, 31, 14, 16, 0, 0));
+    em_bc_fix(&x, COND_NE, miss);
+    EM(&x, enc_ldr32_imm(14, 15, 4));
+    EM(&x, enc_ldr64_imm(9, C_REGS, OFF_INSNS));
+    EM(&x, enc_addsub_reg(0, 0, 1, 10, 9, 14, 0, 0));
+    EM(&x, enc_ldr64_imm(11, C_TAB, TBL_OFF_INSN_LIMIT));
+    EM(&x, enc_addsub_reg(1, 1, 1, 31, 10, 11, 0, 0));
+    em_bc_fix(&x, COND_HI, miss);
+    EM(&x, enc_ldr32_imm(13, C_TAB, TBL_OFF_STOP_EIP));
+    EM(&x, enc_addsub_reg(1, 1, 0, 31, 16, 13, 0, 0));
+    em_bc_fix(&x, COND_EQ, miss);
+    EM(&x, enc_addsub_reg(1, 1, 0, 31, 16, 29, 0, 0));
+    em_bc_fix(&x, COND_EQ, miss);
+    EM(&x, enc_ldr64_imm(12, C_TAB, TBL_OFF_CHAIN_BLOCKS));
+    EM(&x, enc_addsub_imm(0, 0, 1, 12, 12, 1, 0));
+    EM(&x, enc_str64_imm(12, C_TAB, TBL_OFF_CHAIN_BLOCKS));
+    EM(&x, enc_ldr64_imm(9, 15, 8));
+    EM(&x, enc_logical_reg(1, 0, 1, 29, 31, 16, 0, 0));
+    EM(&x, 0xD61F0000u | (9u << 5));
+    bind_label(&x, miss);
+    EM(&x, enc_movz(0, 0, JEXIT_FALLTHROUGH, 0));
+    em_b_fix(&x, restore);
+    bind_label(&x, inval);
+    EM(&x, enc_movz(0, 0, JEXIT_INVALIDATE, 0));
+    bind_label(&x, restore);
+    /* Returning to the C hook: store the cached guest GPRs before restoring
+     * the caller's callee-saved frame (chained blocks skipped the epilogue). */
+    for (int r = 0; r < 7; r++) EM(&x, enc_str32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+    EM(&x, enc_ldp(29, 30, 31, 10, STP_SIGNED));
+    EM(&x, enc_ldp(27, 28, 31, 8, STP_SIGNED));
+    EM(&x, enc_ldp(25, 26, 31, 6, STP_SIGNED));
+    EM(&x, enc_ldp(23, 24, 31, 4, STP_SIGNED));
+    EM(&x, enc_ldp(21, 22, 31, 2, STP_SIGNED));
+    EM(&x, enc_ldp(19, 20, 31, 14, STP_POST));
+    EM(&x, enc_ret(30));
+    if (x.a.err || !resolve_fixes(&x)) return 0;
+    return (int)x.a.len;
+}
+
+static int jit_install_dispatch(void) {
+    if (!J.chunks[0] || !J.xchunks[0]) return 0;
+    if (J.chunk_rx) {
+        if (x86_jit_os_rw(J.chunks[0], JIT_CHUNK_SIZE) != 0) return 0;
+        J.chunk_rx = 0;
+    }
+    jit_os_write_begin();
+    int len = jit_emit_dispatch_bytes(J.chunks[0]);
+    if (len <= 0 || len > (int)JIT_DISPATCH_RESERVE) {
+        jit_os_write_end();
+        return 0;
+    }
+    jit_os_write_end();
+    x86_jit_os_flush(J.xchunks[0], (size_t)len);
+    if (!J.chunk_rx) {
+        if (x86_jit_os_rx(J.chunks[0], JIT_CHUNK_SIZE) != 0) return 0;
+        J.chunk_rx = 1;
+    }
+    J.cur_chunk = 0;
+    J.chunk_used = ((uint32_t)len + 15u) & ~15u;
+    J.dispatch_len = J.chunk_used;
+    g_tables.chain_dispatch = J.xchunks[0];
+    return 1;
+}
 
 /* guest GPR helpers: r is 0..7 (7 = EDI, kept in memory) */
 static void ld_gpr(Ctx *x, int r, int rd) {
@@ -1279,6 +1464,11 @@ static void em_store_mem(Ctx *x, uint32_t size, int rs) {
     }
     em_store_tail(x);
 }
+static void em_store_mem64(Ctx *x, int rs) {
+    em_check(x, 8);
+    EM(x, enc_ldst_reg(3, 0, rs, C_BASE, TADDR, OPT_UXTW, 0));
+    em_store_tail(x);
+}
 
 /* ------------------------------------------------ flag materialisation --- */
 #define WA 4
@@ -1305,6 +1495,7 @@ static void em_li32(Ctx *x, int opc, int rd, int rn, uint32_t v) {
 #define OFF_FPU_TOP ((uint32_t)offsetof(CpuState, fpu_top))
 #define OFF_FPU_CW  ((uint32_t)offsetof(CpuState, fpu_cw))
 #define OFF_FPU_SW  ((uint32_t)offsetof(CpuState, fpu_sw))
+#define OFF_FPU_TW  ((uint32_t)offsetof(CpuState, fpu_tw))
 
 /* x14 = &c->fpu_st[(top + i) & 7] (byte address) */
 static void em_fpu_slot(Ctx *x, int i) {
@@ -1409,6 +1600,51 @@ static void em_fpu_set_cc(Ctx *x, int va, int vb) {
     EM(x, enc_str32_imm(12, C_REGS, OFF_FPU_SW));
 }
 
+/* 0.16.44: FCOMI/FUCOMI/FCOMIP/FUCOMIP write the comparison into EFLAGS
+ * (ZF/PF/CF, unordered sets all three; OF/SF/AF cleared) exactly like
+ * fpu_set_eflags_cmp(). The compiler uses these paired with jcc in the race
+ * and physics math, so leaving them to the interpreter split every block. */
+static void em_fpu_eflags_cmp(Ctx *x, int rm) {
+    em_fpu_get(x, 0, 0);   /* d0 = ST(0) */
+    em_fpu_get(x, 1, rm);  /* d1 = ST(rm) */
+    EM(x, enc_fp3(FP_FCMP, 0, 0, 1));
+    EM(x, enc_cset(9, COND_MI, 0));     /* ST0 < ST(rm) */
+    EM(x, enc_cset(10, COND_VS, 0));    /* unordered */
+    EM(x, enc_cset(11, COND_EQ, 0));    /* equal */
+    EM(x, enc_logical_reg(1, 0, 0, 11, 11, 10, 0, 0)); /* ZF: equal or unordered */
+    EM(x, enc_logical_reg(1, 0, 0, 9, 9, 10, 0, 0));   /* CF: less or unordered */
+    EM(x, enc_ldr32_imm(12, C_REGS, OFF_EFLAGS));
+    em_li32(x, 0, 15, 12, ~(ZF_MASK | PF_MASK | CF_MASK | OF_MASK | SF_MASK | AF_MASK));
+    EM(x, enc_logical_reg(0, 0, 0, 12, 12, 15, 0, 0));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 9, 0, 0));
+    EM(x, enc_lsl_imm(11, 11, 6));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 11, 0, 0));
+    EM(x, enc_lsl_imm(10, 10, 2));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 10, 0, 0));
+    EM(x, enc_str32_imm(12, C_REGS, OFF_EFLAGS));
+}
+
+/* FCMOVcc ST(0), ST(rm): copy ST(rm) when (eflags & mask) != 0 for when_set,
+ * or when (eflags & mask) == 0 otherwise. */
+static void em_fpu_fcmov(Ctx *x, int rm, uint32_t mask, int when_set) {
+    int skip = new_label(x);
+    EM(x, enc_ldr32_imm(9, C_REGS, OFF_EFLAGS));
+    em_li32(x, 0, 10, 9, mask);
+    if (when_set) em_cbz_fix(x, 0, 0, 10, skip);
+    else em_cbz_fix(x, 0, 1, 10, skip);
+    em_fpu_get(x, 0, rm);
+    em_fpu_put(x, 0, 0);
+    bind_label(x, skip);
+}
+
+/* 0.16.53: the x87 constants below are emitted as their exact IEEE-754 bit
+ * patterns, matching the double literals in x86_fpu.h. */
+static uint64_t f64_bits(double v) {
+    uint64_t u = 0u;
+    __builtin_memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
 /* Translate one x87 instruction (op 0xD8..0xDF) exactly like exec_fpu() in
  * x86_fpu.h. Returns 1 when emitted, 0 to leave the instruction to the
  * interpreter, which ends the block before it. */
@@ -1491,6 +1727,12 @@ static int translate_x87(Ctx *x, uint8_t op) {
         if (reg == 4) {
             if (rm == 0) { em_fpu_get(x, 0, 0); EM(x, enc_fneg_d(0, 0)); em_fpu_put(x, 0, 0); return 1; }
             if (rm == 1) { em_fpu_get(x, 0, 0); EM(x, enc_fabs_d(0, 0)); em_fpu_put(x, 0, 0); return 1; }
+            if (rm == 4) { /* FTST: compare ST(0) with +0.0 */
+                em_fpu_get(x, 0, 0);
+                EM(x, enc_fmov_d_x(1, 31));
+                em_fpu_set_cc(x, 0, 1);
+                return 1;
+            }
             return 0;
         }
         if (reg == 5) {
@@ -1499,23 +1741,111 @@ static int translate_x87(Ctx *x, uint8_t op) {
                 EM(x, enc_fmov_d_x(0, 9));
             } else if (rm == 6) {
                 EM(x, enc_fmov_d_x(0, 31));             /* FLDZ */
+            } else if (rm == 1) { /* FLDL2T */
+                em_const64(x, 9, f64_bits(3.32192809488736234787));
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 2) { /* FLDL2E */
+                em_const64(x, 9, f64_bits(1.44269504088896340736));
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 3) { /* FLDPI */
+                em_const64(x, 9, f64_bits(3.14159265358979323846));
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 4) { /* FLDLG2 */
+                em_const64(x, 9, f64_bits(0.30102999566398119521));
+                EM(x, enc_fmov_d_x(0, 9));
+            } else if (rm == 5) { /* FLDLN2 */
+                em_const64(x, 9, f64_bits(0.69314718055994530942));
+                EM(x, enc_fmov_d_x(0, 9));
             } else {
                 return 0;
             }
             em_fpu_push(x, 0);
             return 1;
         }
-        if (reg == 7 && rm == 2) { /* FSQRT */
-            em_fpu_get(x, 0, 0);
-            EM(x, enc_fsqrt_d(0, 0));
+        if (reg == 6) {
+            if (rm == 6) { em_fpu_top_add(x, -1); return 1; } /* FDECSTP */
+            if (rm == 7) { em_fpu_top_add(x, 1); return 1; }  /* FINCSTP */
+            return 0;
+        }
+        if (reg == 7) {
+            if (rm == 2) { /* FSQRT */
+                em_fpu_get(x, 0, 0);
+                EM(x, enc_fsqrt_d(0, 0));
+                em_fpu_put(x, 0, 0);
+                return 1;
+            }
+            if (rm == 4) { /* FRNDINT */
+                em_fpu_get(x, 0, 0);
+                em_fpu_round(x, 0);
+                em_fpu_put(x, 0, 0);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (op == 0xDA) {
+        if (!m.is_reg) {
+            /* FIADD/FIMUL/FICOM/FICOMP/FISUB/FISUBR/FIDIV/FIDIVR m32int */
+            em_ea(x, &m, x->seg);
+            em_check(x, 4);
+            EM(x, enc_ldst_reg(2, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            EM(x, enc_fcvt_d_w(0, 9));
+            em_fpu_get(x, 1, 0);
+            switch (reg) {
+                case 0: EM(x, enc_fp3(FP_FADD, 0, 1, 0)); break;
+                case 1: EM(x, enc_fp3(FP_FMUL, 0, 1, 0)); break;
+                case 2: em_fpu_set_cc(x, 1, 0); return 1;
+                case 3: em_fpu_set_cc(x, 1, 0); em_fpu_top_add(x, 1); return 1;
+                case 4: EM(x, enc_fp3(FP_FSUB, 0, 1, 0)); break;
+                case 5: EM(x, enc_fp3(FP_FSUB, 0, 0, 1)); break;
+                case 6: EM(x, enc_fp3(FP_FDIV, 0, 1, 0)); break;
+                case 7: EM(x, enc_fp3(FP_FDIV, 0, 0, 1)); break;
+            }
             em_fpu_put(x, 0, 0);
+            return 1;
+        }
+        if (reg <= 3) { /* FCMOVB / FCMOVE / FCMOVBE / FCMOVU */
+            uint32_t mask = (reg == 0) ? CF_MASK : (reg == 1) ? ZF_MASK :
+                            (reg == 2) ? (CF_MASK | ZF_MASK) : PF_MASK;
+            em_fpu_fcmov(x, rm, mask, 1);
             return 1;
         }
         return 0;
     }
 
     if (op == 0xDB) {
-        if (m.is_reg) return 0;
+        if (m.is_reg) {
+            if (reg <= 3) { /* FCMOVNB / FCMOVNE / FCMOVNBE / FCMOVNU */
+                uint32_t mask = (reg == 0) ? CF_MASK : (reg == 1) ? ZF_MASK :
+                                (reg == 2) ? (CF_MASK | ZF_MASK) : PF_MASK;
+                em_fpu_fcmov(x, rm, mask, 0);
+                return 1;
+            }
+            if (reg == 4) {
+                if (rm == 2) { /* FNCLEX */
+                    EM(x, enc_ldr32_imm(9, C_REGS, OFF_FPU_SW));
+                    em_li32(x, 0, 9, 9, 0x7F00u);
+                    EM(x, enc_str32_imm(9, C_REGS, OFF_FPU_SW));
+                    return 1;
+                }
+                if (rm == 3) { /* FNINIT */
+                    em_const32(x, 9, 0x037Fu);
+                    EM(x, enc_str32_imm(9, C_REGS, OFF_FPU_CW));
+                    EM(x, enc_str32_imm(31, C_REGS, OFF_FPU_SW));
+                    em_const32(x, 9, 0xFFFFu);
+                    EM(x, enc_str32_imm(9, C_REGS, OFF_FPU_TW));
+                    EM(x, enc_str32_imm(31, C_REGS, OFF_FPU_TOP));
+                    return 1;
+                }
+                return 0;
+            }
+            if (reg == 5 || reg == 6) { /* FUCOMI / FCOMI */
+                em_fpu_eflags_cmp(x, rm);
+                return 1;
+            }
+            return 0;
+        }
         if (reg <= 3) {
             em_ea(x, &m, x->seg);
             if (reg == 0) { /* FILD m32 */
@@ -1634,6 +1964,15 @@ static int translate_x87(Ctx *x, uint8_t op) {
                 EM(x, enc_uxth(10, 10));
                 EM(x, enc_logical_reg(1, 0, 0, 9, 9, 10, 0, 0));
                 st_r16(x, 0, 9);
+                return 1;
+            }
+            if (reg == 5 || reg == 6) { /* FUCOMIP / FCOMIP */
+                em_fpu_eflags_cmp(x, rm);
+                em_fpu_top_add(x, 1);
+                return 1;
+            }
+            if (reg == 0) { /* FFREEP ST(i) */
+                em_fpu_top_add(x, 1);
                 return 1;
             }
             return 0;
@@ -1919,6 +2258,9 @@ static void em_prologue(Ctx *x) {
     EM(x, enc_logical_reg(1, 0, 1, C_REGS, 31, 0, 0, 0));
     EM(x, enc_logical_reg(1, 0, 1, C_BASE, 31, 1, 0, 0));
     EM(x, enc_logical_reg(1, 0, 1, C_TAB, 31, 2, 0, 0));
+    /* 0.16.48: x29 holds the current block entry eip for chained jump checks;
+     * the C caller's x29 was saved above and is restored at exit. */
+    em_const32(x, 29, x->entry_eip);
     for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
     /* no self-modifying store seen yet (flag lives in g_tables, not x18:
      * x18 is the reserved platform register on Apple arm64) */
@@ -1949,6 +2291,21 @@ static void em_exit_dyn(Ctx *x, int epilogue, int src, uint32_t count, uint32_t 
     em_update_counts(x, count);
     EM(x, enc_movz(0, 0, code, 0));
     em_b_fix(x, epilogue);
+}
+static void em_chain_jump(Ctx *x) {
+    EM(x, enc_ldr64_imm(16, C_TAB, TBL_OFF_CHAIN_DISPATCH));
+    EM(x, 0xD61F0000u | (16u << 5)); /* br x16 */
+}
+static void em_exit_chain_to(Ctx *x, uint32_t eip_const, uint32_t count) {
+    em_const32(x, 16, eip_const);
+    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+    em_update_counts(x, count);
+    em_chain_jump(x);
+}
+static void em_exit_chain_dyn(Ctx *x, int src, uint32_t count) {
+    EM(x, enc_str32_imm(src, C_REGS, OFF_EIP));
+    em_update_counts(x, count);
+    em_chain_jump(x);
 }
 
 /* Replace CF|OF in eflags with w14 (0/1 -> both bits). Clobbers w13, w14, w15. */
@@ -2197,6 +2554,289 @@ static void em_shift(Ctx *x, int op, int width) {
     bind_label(x, done);
 }
 
+/* 0.16.46: the hottest SSE moves (MOVUPS/MOVAPS/MOVDQU/MOVDQA and the
+ * MOVSS/MOVSD scalar forms) are emitted inline with 128-bit LDR/STR Q or
+ * 32/64-bit loads instead of calling the C helper. A load zeroes the
+ * destination before the fault check to match mem_r128/mem_rf32/64. */
+static int jit_sse_emit_fast(Ctx *x, uint8_t op2, const JitModRM *m) {
+    int p = x->prefix_simd;
+    if (m->is_reg && op2 >= 0x54 && op2 <= 0x57) {
+        if (op2 == 0x57 && m->rm == m->reg) {
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            return 1;
+        }
+        EM(x, enc_ldr64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        EM(x, enc_ldr64_imm(10, C_REGS, OFF_XMM(m->reg) + 8u));
+        EM(x, enc_ldr64_imm(11, C_REGS, OFF_XMM(m->rm)));
+        EM(x, enc_ldr64_imm(12, C_REGS, OFF_XMM(m->rm) + 8u));
+        if (op2 == 0x54) {
+            EM(x, enc_logical_reg(0, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(0, 0, 1, 10, 10, 12, 0, 0));
+        } else if (op2 == 0x55) {
+            EM(x, enc_logical_reg(0, 1, 1, 9, 11, 9, 0, 0));
+            EM(x, enc_logical_reg(0, 1, 1, 10, 12, 10, 0, 0));
+        } else if (op2 == 0x56) {
+            EM(x, enc_logical_reg(1, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(1, 0, 1, 10, 10, 12, 0, 0));
+        } else {
+            EM(x, enc_logical_reg(2, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(2, 0, 1, 10, 10, 12, 0, 0));
+        }
+        EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        EM(x, enc_str64_imm(10, C_REGS, OFF_XMM(m->reg) + 8u));
+        return 1;
+    }
+    int full_load = (op2 == 0x10 && p != 2 && p != 3) || op2 == 0x28 ||
+                    (op2 == 0x6F && (p == 1 || p == 2));
+    int full_store = (op2 == 0x11 && p != 2 && p != 3) || op2 == 0x29 ||
+                     (op2 == 0x7F && (p == 1 || p == 2));
+    if (full_load) {
+        if (m->is_reg) {
+            EM(x, enc_ldr_q_imm(0, C_REGS, OFF_XMM(m->rm)));
+            EM(x, enc_str_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+        } else {
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            em_ea(x, m, x->seg);
+            em_check(x, 16);
+            EM(x, enc_addsub_reg(0, 0, 1, 16, C_BASE, TADDR, 0, 0));
+            EM(x, enc_ldr_q_imm(0, 16, 0));
+            EM(x, enc_str_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (full_store) {
+        if (m->is_reg) {
+            EM(x, enc_ldr_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str_q_imm(0, C_REGS, OFF_XMM(m->rm)));
+        } else {
+            EM(x, enc_ldr_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+            em_ea(x, m, x->seg);
+            em_check(x, 16);
+            EM(x, enc_addsub_reg(0, 0, 1, 16, C_BASE, TADDR, 0, 0));
+            EM(x, enc_str_q_imm(0, 16, 0));
+            em_store_tail(x);
+        }
+        return 1;
+    }
+    if (op2 == 0x10 && p == 2) { /* MOVSS xmm, xmm/m32 */
+        if (m->is_reg) {
+            EM(x, enc_ldr32_imm(9, C_REGS, OFF_XMM(m->rm)));
+            EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->reg)));
+        } else {
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            em_ea(x, m, x->seg);
+            em_check(x, 4);
+            EM(x, enc_ldst_reg(2, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (op2 == 0x11 && p == 2) { /* MOVSS xmm/m32, xmm */
+        EM(x, enc_ldr32_imm(9, C_REGS, OFF_XMM(m->reg)));
+        if (m->is_reg) {
+            EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->rm)));
+        } else {
+            em_ea(x, m, x->seg);
+            em_store_mem(x, 4, 9);
+        }
+        return 1;
+    }
+    if (op2 == 0x10 && p == 3) { /* MOVSD xmm, xmm/m64 */
+        if (m->is_reg) {
+            EM(x, enc_ldr64_imm(9, C_REGS, OFF_XMM(m->rm)));
+            EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        } else {
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str64_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            em_ea(x, m, x->seg);
+            em_check(x, 8);
+            EM(x, enc_ldst_reg(3, 1, 9, C_BASE, TADDR, OPT_UXTW, 0));
+            EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (op2 == 0x11 && p == 3) { /* MOVSD xmm/m64, xmm */
+        EM(x, enc_ldr64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        if (m->is_reg) {
+            EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->rm)));
+        } else {
+            em_ea(x, m, x->seg);
+            em_store_mem64(x, 9);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* 0.16.46: hot SSE instructions are handed to exec_sse from inside the
+ * compiled block through a small C helper. That keeps the block going across
+ * the SSE opcode instead of ending it and bouncing through the interpreter,
+ * while staying bit-exact with the interpreter's SSE implementation. */
+static int jit_sse_supported(uint8_t op2, int p) {
+    switch (op2) {
+        case 0x10: case 0x11: case 0x12: case 0x13:
+        case 0x14: case 0x15: case 0x16: case 0x17:
+        case 0x28: case 0x29: case 0x2A: case 0x2B:
+        case 0x2E: case 0x2F:
+        case 0x50: case 0x51: case 0x52: case 0x53:
+        case 0x54: case 0x55: case 0x56: case 0x57:
+        case 0x58: case 0x59: case 0x5A: case 0x5B:
+        case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+        case 0x62: case 0x6A: case 0x6E: case 0x6F:
+        case 0x70: case 0x77: case 0x7E: case 0x7F:
+        case 0xAE: case 0xC2: case 0xC6:
+        case 0xD4: case 0xD7: case 0xDB: case 0xDF:
+        case 0xE7: case 0xEB: case 0xEF: case 0xF4:
+        case 0xFA: case 0xFB: case 0xFE:
+            return 1;
+        case 0x2C: case 0x2D:
+            return p == 2 || p == 3;
+        case 0xD6:
+            return p == 1;
+        case 0x71: case 0x72: case 0x73:
+            return p == 1;
+        case 0x60: case 0x61: case 0x64: case 0x65: case 0x66:
+        case 0x68: case 0x69: case 0x6C: case 0x6D:
+        case 0x74: case 0x75: case 0x76:
+        case 0xD5: case 0xE5:
+        case 0xF8: case 0xF9: case 0xFC: case 0xFD:
+            return p == 1;
+        default:
+            return 0;
+    }
+}
+
+static int jit_sse_stores_mem(uint8_t op2, int prefix_simd, const JitModRM *m) {
+    if (op2 == 0x13 || op2 == 0x17 || op2 == 0x2B) return 1;
+    if (m->is_reg) return 0;
+    switch (op2) {
+        case 0x11: case 0x29: case 0x7F: case 0xD6: case 0xE7:
+            return 1;
+        case 0x7E:
+            return prefix_simd != 2;
+        case 0xAE:
+            return m->reg == 3;
+        default:
+            return 0;
+    }
+}
+
+static void emit_sse_helper(Ctx *x, uint8_t op2, uint32_t op_after, const JitModRM *m) {
+    int prefix = x->prefix_simd;
+    em_store_cached(x);
+    em_const32(x, 16, op_after);
+    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+    EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+    em_const32(x, 1, (uint32_t)op2);
+    em_const32(x, 2, (uint32_t)prefix);
+    em_const32(x, 3, (uint32_t)x->seg);
+    em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_sse_step);
+    EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+    for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+    int handled = new_label(x);
+    em_cbz_fix(x, 0, 1, 0, handled); /* cbnz w0, handled */
+    em_exit_to(x, x->epilogue, x->insn_start, x->insn_index, JEXIT_FALLTHROUGH);
+    bind_label(x, handled);
+    int ok = new_label(x);
+    EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+    em_cbz_fix(x, 0, 0, 9, ok); /* cbz w9, ok */
+    em_exit_to(x, x->epilogue, x->insn_start, x->insn_index + 1u, JEXIT_FAULT);
+    bind_label(x, ok);
+    if (jit_sse_stores_mem(op2, prefix, m)) {
+        em_ea(x, m, x->seg);
+        em_store_tail(x);
+    }
+}
+
+static void emit_string_helper(Ctx *x, uint8_t op, uint32_t after) {
+    em_store_cached(x);
+    em_const32(x, 16, after);
+    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+    EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+    em_const32(x, 1, (uint32_t)op);
+    em_const32(x, 2, (uint32_t)x->op16);
+    em_const32(x, 3, (uint32_t)x->rep);
+    em_const32(x, 4, (uint32_t)x->seg);
+    em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_string_step);
+    EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+    for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+    int ok = new_label(x);
+    EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+    em_cbz_fix(x, 0, 0, 9, ok); /* cbz w9, ok */
+    em_exit_to(x, x->epilogue, after, x->insn_index + 1u, JEXIT_FAULT);
+    bind_label(x, ok);
+}
+
+/* 0.16.46: a conditional branch back to the block's own entry is a tight
+ * guest loop. Stay inside the generated code: update the instruction/tsc
+ * counts and branch to the block body while the next iteration fits in the
+ * stop_insn budget, so no prologue/epilogue or C dispatch runs per iteration. */
+static void em_jcc_taken(Ctx *x, uint32_t taken, uint32_t count) {
+    if (taken == x->entry_eip && x->loop_head >= 0) {
+        em_update_counts(x, count);
+        EM(x, enc_ldr64_imm(9, C_REGS, OFF_INSNS));
+        EM(x, enc_ldr64_imm(10, C_TAB, TBL_OFF_INSN_LIMIT));
+        EM(x, enc_addsub_imm(0, 0, 1, 11, 9, count, 0)); /* x11 = insn_count + count */
+        EM(x, enc_addsub_reg(1, 1, 1, 31, 11, 10, 0, 0)); /* cmp x11, x10 */
+        em_bc_fix(x, COND_LS, x->loop_head);
+        em_const32(x, 16, taken);
+        EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+        EM(x, enc_movz(0, 0, JEXIT_FALLTHROUGH, 0));
+        em_b_fix(x, x->epilogue);
+    } else {
+        em_exit_chain_to(x, taken, count);
+    }
+}
+
+static void emit_div_helper(Ctx *x, uint8_t op, uint32_t op_after, uint32_t after) {
+    em_store_cached(x);
+    em_const32(x, 16, op_after);
+    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+    EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+    em_const32(x, 1, (uint32_t)op);
+    em_const32(x, 2, (uint32_t)x->op16);
+    em_const32(x, 3, (uint32_t)x->seg);
+    em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_div_step);
+    EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+    for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+    int ok = new_label(x);
+    EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+    em_cbz_fix(x, 0, 0, 9, ok); /* cbz w9, ok */
+    em_exit_to(x, x->epilogue, after, x->insn_index + 1u, JEXIT_FAULT);
+    bind_label(x, ok);
+}
+
+/* 0.16.58: when a CALL rel32 targets a fast-HLE patched function entry (the
+ * patch is `E9 rel32` to a 32-byte aligned trampoline stub `0F 3F <id>`),
+ * return the handler id and the address after the 0F 3F opcode. The caller
+ * emits the handler call inside its own block instead of exiting to the
+ * stub's block and back, which was three block transitions per HLE call.
+ * Id 77 is excluded: its patch replaced a call instruction inside a function
+ * (0x00561D3D) and its handler expects the pushed arguments without a return
+ * address, so a call into it keeps the normal chain path. */
+static int jit_hle_direct_id(Ctx *x, uint32_t target, uint32_t *stub_after) {
+    const uint8_t *gb = x->gbase;
+    if (!gb || target < 0x1000u) return -1;
+    if ((uint64_t)target + 5u > (uint64_t)x->mem_limit) return -1;
+    const uint8_t *p = gb + target;
+    if (p[0] != 0xE9u) return -1;
+    int32_t rel;
+    __builtin_memcpy(&rel, p + 1u, 4u);
+    uint32_t stub = target + 5u + (uint32_t)rel;
+    /* TMNF_HLE_TRAMP_BASE 0x01911000, 32 bytes per stub (TMNFCore.c) */
+    if ((stub & 31u) != 0u) return -1;
+    if ((uint64_t)stub + 3u > (uint64_t)x->mem_limit) return -1;
+    const uint8_t *q = gb + stub;
+    if (q[0] != 0x0Fu || q[1] != 0x3Fu) return -1;
+    uint8_t id = q[2];
+    if (id == 77u) return -1;
+    if (stub_after) *stub_after = stub + 3u;
+    return (int)id;
+}
+
 /* Translate one x86 instruction at x->ip. Returns 1 on success, 0 if the
  * instruction is unsupported/bad (caller stops the block before it). */
 static int translate_one(Ctx *x) {
@@ -2207,13 +2847,16 @@ static int translate_one(Ctx *x) {
     x->terminal = 0;
     x->op16 = 0;
     x->seg = 0;
+    x->prefix_simd = 0;
+    x->rep = 0;
     x->bad = 0;
 
     uint8_t op = 0;
     for (;;) {
         if (!jfetch8(x, &op)) return 0;
-        if (op == 0x66) { x->op16 = 1; continue; }
-        if (op == 0xF3 || op == 0xF2) continue;
+        if (op == 0x66) { x->op16 = 1; if (x->prefix_simd == 0) x->prefix_simd = 1; continue; }
+        if (op == 0xF3) { x->rep = 3; x->prefix_simd = 2; continue; }
+        if (op == 0xF2) { x->rep = 2; x->prefix_simd = 3; continue; }
         if (op == 0x64) { x->seg = 1; continue; }
         if (op == 0x65) { x->seg = 2; continue; }
         if (op == 0xF0 || op == 0x2E || op == 0x3E || op == 0x26 || op == 0x36 || op == 0x67) continue;
@@ -2356,9 +2999,9 @@ static int translate_one(Ctx *x) {
             em_eval_cc(x, op & 15);
             int lbl = new_label(x);
             em_cbz_fix(x, 0, 0, 16, lbl);
-            em_exit_to(x, x->epilogue, taken, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_jcc_taken(x, taken, x->insn_index + 1);
             bind_label(x, lbl);
-            em_exit_to(x, x->epilogue, fall, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_to(x, fall, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -2561,6 +3204,14 @@ static int translate_one(Ctx *x) {
             break;
         }
 
+        /* ---- 0xA4..0xAF: string instructions via the interpreter helper ---- */
+        case 0xA4: case 0xA5: case 0xA6: case 0xA7:
+        case 0xAA: case 0xAB: case 0xAC: case 0xAD:
+        case 0xAE: case 0xAF: {
+            emit_string_helper(x, op, x->ip);
+            break;
+        }
+
         /* ---- 0xA8/0xA9 TEST AL/eAX, imm ---- */
         case 0xA8: {
             uint8_t imm = fetch8v(x);
@@ -2638,13 +3289,13 @@ static int translate_one(Ctx *x) {
             if (x->bad) return 0;
             em_pop32(x, 3);
             EM(x, enc_addsub_imm(0, 0, 0, kGuestReg[REG_ESP], kGuestReg[REG_ESP], n, 0));
-            em_exit_dyn(x, x->epilogue, 3, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_dyn(x, 3, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
         case 0xC3: {
             em_pop32(x, 3);
-            em_exit_dyn(x, x->epilogue, 3, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_dyn(x, 3, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -2679,9 +3330,54 @@ static int translate_one(Ctx *x) {
             int32_t rel = (int32_t)fetch32v(x);
             if (x->bad) return 0;
             uint32_t next = x->ip;
+            uint32_t target = next + (uint32_t)rel;
+            uint32_t stub_after = 0u;
+            int hid = jit_hle_direct_id(x, target, &stub_after);
+            if (hid >= 0) {
+                /* 0.16.58: fast-HLE function entry: push the return address
+                 * and run the handler in C from this block. The sentinel in
+                 * CpuState.eip tells a handled call (eip set to the return
+                 * address by the handler) from a declined one (eip left
+                 * alone), which resumes at the trampoline's displaced
+                 * prologue bytes like the guest's 0F 3F decline. */
+                em_const32(x, 3, next);
+                em_push32(x, 3);
+                em_store_cached(x);
+                em_const32(x, 16, 0xFFFFFFFEu);
+                EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+                EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+                em_const32(x, 1, (uint32_t)hid);
+                em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_hle_step);
+                EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+                for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+                EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+                int hnostop = new_label(x);
+                em_cbz_fix(x, 0, 0, 9, hnostop);
+                EM(x, enc_ldr32_imm(16, C_REGS, OFF_EIP));
+                em_exit_dyn(x, x->epilogue, 16, x->insn_index + 1u, JEXIT_FALLTHROUGH);
+                bind_label(x, hnostop);
+                EM(x, enc_ldr32_imm(9, C_REGS, OFF_EIP));
+                em_const32(x, 10, next);
+                EM(x, enc_addsub_reg(1, 1, 0, 31, 9, 10, 0, 0)); /* cmp w9, w10 */
+                int hcont = new_label(x);
+                em_bc_fix(x, COND_EQ, hcont);
+                em_const32(x, 10, 0xFFFFFFFEu);
+                EM(x, enc_addsub_reg(1, 1, 0, 31, 9, 10, 0, 0));
+                int hdecl = new_label(x);
+                em_bc_fix(x, COND_EQ, hdecl);
+                em_update_counts(x, x->insn_index + 1u);
+                em_chain_jump(x);
+                bind_label(x, hdecl);
+                em_const32(x, 16, stub_after);
+                EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+                em_update_counts(x, x->insn_index + 1u);
+                em_chain_jump(x);
+                bind_label(x, hcont);
+                break;
+            }
             em_const32(x, 3, next);
             em_push32(x, 3);
-            em_exit_to(x, x->epilogue, next + (uint32_t)rel, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_to(x, target, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -2689,7 +3385,7 @@ static int translate_one(Ctx *x) {
         case 0xE9: case 0xEB: {
             int32_t rel = (op == 0xE9) ? (int32_t)fetch32v(x) : (int32_t)(int8_t)fetch8v(x);
             if (x->bad) return 0;
-            em_exit_to(x, x->epilogue, x->ip + (uint32_t)rel, x->insn_index + 1, JEXIT_FALLTHROUGH);
+            em_exit_chain_to(x, x->ip + (uint32_t)rel, x->insn_index + 1);
             x->terminal = 1;
             break;
         }
@@ -2706,11 +3402,12 @@ static int translate_one(Ctx *x) {
             break;
         }
 
-        /* ---- 0xF6/0xF7: group 3 (TEST/NOT/NEG/MUL/IMUL; DIV/IDIV to interpreter) ---- */
+        /* ---- 0xF6/0xF7: group 3 (TEST/NOT/NEG/MUL/IMUL; DIV/IDIV via helper) ---- */
         case 0xF6: {
+            uint32_t op_after = x->ip;
             JitModRM m = decode_modrm_c(x);
             if (x->bad) return 0;
-            if (m.reg >= 6) return 0;
+            if (m.reg >= 6) { emit_div_helper(x, 0xF6, op_after, x->ip); break; }
             if (m.reg <= 1) {
                 em_read_rm(x, &m, 8, WA);
                 uint8_t imm = fetch8v(x);
@@ -2754,9 +3451,10 @@ static int translate_one(Ctx *x) {
             break;
         }
         case 0xF7: {
+            uint32_t op_after = x->ip;
             JitModRM m = decode_modrm_c(x);
             if (x->bad) return 0;
-            if (m.reg >= 6) return 0;
+            if (m.reg >= 6) { emit_div_helper(x, 0xF7, op_after, x->ip); break; }
             if (m.reg <= 1) {
                 em_read_rm(x, &m, width, WA);
                 uint32_t imm = x->op16 ? fetch16v(x) : fetch32v(x);
@@ -2845,13 +3543,13 @@ static int translate_one(Ctx *x) {
                     em_read_rm(x, &m, 32, 4);   /* target in w4: em_push32 uses w3 */
                     em_const32(x, 16, next);
                     em_push32(x, 16);
-                    em_exit_dyn(x, x->epilogue, 4, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_exit_chain_dyn(x, 4, x->insn_index + 1);
                     x->terminal = 1;
                     break;
                 }
                 case 4: /* JMP r/m32 */
                     em_read_rm(x, &m, 32, 3);
-                    em_exit_dyn(x, x->epilogue, 3, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_exit_chain_dyn(x, 3, x->insn_index + 1);
                     x->terminal = 1;
                     break;
                 case 6:
@@ -2869,6 +3567,49 @@ static int translate_one(Ctx *x) {
             uint8_t op2 = fetch8v(x);
             if (x->bad) return 0;
             switch (op2) {
+                /* 0.16.54: 0F 3F <id>, the fast-HLE opcode its trampolines run.
+                 * Call the same handler the interpreter uses from inside the
+                 * block. When the handler handled the whole function it sets
+                 * c->eip to the return address and the block leaves through
+                 * the chain dispatcher; otherwise (declined) the block goes on
+                 * with the displaced prologue bytes that follow the opcode. */
+                case 0x3F: {
+                    uint8_t hid = fetch8v(x);
+                    if (x->bad) return 0;
+                    uint32_t hafter = x->ip;
+                    em_store_cached(x);
+                    em_const32(x, 16, hafter);
+                    EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
+                    EM(x, enc_logical_reg(1, 0, 1, 0, 31, C_REGS, 0, 0)); /* x0 = CpuState* */
+                    em_const32(x, 1, (uint32_t)hid);
+                    em_const64(x, 16, (uint64_t)(uintptr_t)&x86_jit_hle_step);
+                    EM(x, 0xD63F0000u | (16u << 5)); /* blr x16 */
+                    for (int r = 0; r < 7; r++) EM(x, enc_ldr32_imm(kGuestReg[r], C_REGS, OFF_GPR(r)));
+                    /* a handler that stopped the run (Present's STOP_YIELD, an
+                     * unknown id's STOP_UNIMPL) exits with the eip the handler
+                     * left in CpuState, not `hafter`: the interpreter's 0F 3F
+                     * case keeps the handler's eip too, and Present set it to
+                     * its guest return address. 0.16.54 exited at `hafter` here,
+                     * so the yield resumed on the stub's trailing `ret` after
+                     * the handler had already popped the call frame, and the
+                     * ret jumped to the next word on the stack (0.16.54 crash:
+                     * fault at eip=0xD4F12A2A right after Present #1). */
+                    EM(x, enc_ldr32_imm(9, C_REGS, OFF_STOP));
+                    int hrun = new_label(x);
+                    em_cbz_fix(x, 0, 0, 9, hrun);
+                    EM(x, enc_ldr32_imm(16, C_REGS, OFF_EIP));
+                    em_exit_dyn(x, x->epilogue, 16, x->insn_index + 1u, JEXIT_FALLTHROUGH);
+                    bind_label(x, hrun);
+                    EM(x, enc_ldr32_imm(9, C_REGS, OFF_EIP));
+                    em_const32(x, 10, hafter);
+                    EM(x, enc_addsub_reg(1, 1, 0, 31, 9, 10, 0, 0)); /* cmp w9, w10 */
+                    int hcont = new_label(x);
+                    em_bc_fix(x, COND_EQ, hcont);
+                    em_update_counts(x, x->insn_index + 1u);
+                    em_chain_jump(x);
+                    bind_label(x, hcont);
+                    break;
+                }
                 case 0x18: case 0x19: case 0x1A: case 0x1B:
                 case 0x1C: case 0x1D: case 0x1E: case 0x1F: {
                     JitModRM m = decode_modrm_c(x);
@@ -2897,9 +3638,9 @@ static int translate_one(Ctx *x) {
                     em_eval_cc(x, op2 & 15);
                     int ft = new_label(x);
                     em_cbz_fix(x, 0, 0, 16, ft);
-                    em_exit_to(x, x->epilogue, taken, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_jcc_taken(x, taken, x->insn_index + 1);
                     bind_label(x, ft);
-                    em_exit_to(x, x->epilogue, next, x->insn_index + 1, JEXIT_FALLTHROUGH);
+                    em_exit_chain_to(x, next, x->insn_index + 1);
                     x->terminal = 1;
                     break;
                 }
@@ -3168,8 +3909,20 @@ static int translate_one(Ctx *x) {
                     st_gpr(x, r, WA);
                     break;
                 }
-                default:
-                    return 0;
+                default: {
+                    if (!jit_sse_supported(op2, x->prefix_simd)) return 0;
+                    uint32_t op_after = x->ip;
+                    JitModRM m = decode_modrm_c(x);
+                    if (x->bad) return 0;
+                    if (op2 == 0x70 || op2 == 0xC2 || op2 == 0xC6 ||
+                        op2 == 0x71 || op2 == 0x72 || op2 == 0x73) {
+                        (void)fetch8v(x);
+                        if (x->bad) return 0;
+                    }
+                    if (jit_sse_emit_fast(x, op2, &m)) break;
+                    emit_sse_helper(x, op2, op_after, &m);
+                    break;
+                }
             }
             break;
         }
@@ -3196,6 +3949,13 @@ static JitBlock *jit_lookup(uint32_t eip) {
     return NULL;
 }
 
+static void jit_chain_insert(uint32_t eip, uint32_t insn_count, uint8_t *entry) {
+    uint32_t h = ((eip >> 4) ^ (eip >> 16)) & (JIT_CHAIN_SLOTS - 1u);
+    g_jit_chain[h].eip = eip;
+    g_jit_chain[h].insn_count = insn_count;
+    g_jit_chain[h].entry = entry;
+}
+
 static void em_stub_exit(Ctx *x, uint32_t eip_const, uint32_t count, uint32_t code) {
     em_const32(x, 16, eip_const);
     EM(x, enc_str32_imm(16, C_REGS, OFF_EIP));
@@ -3204,10 +3964,102 @@ static void em_stub_exit(Ctx *x, uint32_t eip_const, uint32_t count, uint32_t co
     em_b_fix(x, x->epilogue);
 }
 
+/* 0.16.45: count instructions that ended a compiled block because
+ * translate_one cannot translate them yet, so the frame log can name the
+ * opcodes that keep hot game code in the interpreter (SSE, x87, ...). */
+static uint32_t g_jit_unsup_counts[512];
+
+static void jit_note_unsupported(const Ctx *x) {
+    if (!x || !x->gbase) return;
+    uint32_t a = x->insn_start;
+    if (a < 0x1000u || (uint64_t)a + 16ULL > (uint64_t)x->mem_limit) return;
+    const uint8_t *p = (const uint8_t *)x->gbase + a;
+    uint32_t k = 0u;
+    while (k < 8u) {
+        uint8_t b = p[k];
+        if (b == 0x66 || b == 0x67 || b == 0xF2 || b == 0xF3 || b == 0xF0 ||
+            b == 0x64 || b == 0x65 || b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36) {
+            k++;
+            continue;
+        }
+        break;
+    }
+    uint8_t op = p[k];
+    uint32_t idx = op;
+    if (op == 0x0Fu) {
+        idx = 0x100u + p[k + 1u];
+    } else if (op >= 0xD8u && op <= 0xDFu) {
+        idx = 0x200u + (uint32_t)(op - 0xD8u) * 8u + (uint32_t)((p[k + 1u] >> 3) & 7u);
+    }
+    if (idx < 512u) g_jit_unsup_counts[idx]++;
+}
+
+size_t x86_jit_arm64_unsup_summary(char *out, size_t cap) {
+    if (!out || cap == 0u) return 0u;
+    out[0] = '\0';
+    size_t used = 0u;
+    uint16_t picked[3] = { 0u, 0u, 0u };
+    static const char hx[] = "0123456789ABCDEF";
+    for (int n = 0; n < 3; n++) {
+        int best = -1;
+        for (int i = 0; i < 512; i++) {
+            if (g_jit_unsup_counts[i] == 0u) continue;
+            int skip = 0;
+            for (int j = 0; j < n; j++) if (picked[j] == (uint16_t)i) skip = 1;
+            if (skip) continue;
+            if (best < 0 || g_jit_unsup_counts[i] > g_jit_unsup_counts[best]) best = i;
+        }
+        if (best < 0) break;
+        picked[n] = (uint16_t)best;
+        char tok[32];
+        size_t tn = 0u;
+        if (used > 0u) tok[tn++] = ',';
+        if (best < 0x100) {
+            tok[tn++] = 'o';
+            tok[tn++] = hx[(best >> 4) & 15];
+            tok[tn++] = hx[best & 15];
+        } else if (best < 0x200) {
+            tok[tn++] = '0';
+            tok[tn++] = 'F';
+            tok[tn++] = hx[((best - 0x100) >> 4) & 15];
+            tok[tn++] = hx[(best - 0x100) & 15];
+        } else {
+            int g = best - 0x200;
+            int op = 0xD8 + g / 8;
+            tok[tn++] = 'X';
+            tok[tn++] = hx[(op >> 4) & 15];
+            tok[tn++] = hx[op & 15];
+            tok[tn++] = '/';
+            tok[tn++] = (char)('0' + (g % 8));
+        }
+        tok[tn++] = ':';
+        uint32_t v = g_jit_unsup_counts[best];
+        char dec[12];
+        size_t dn = 0u;
+        do { dec[dn++] = (char)('0' + (v % 10u)); v /= 10u; } while (v != 0u && dn < sizeof(dec));
+        while (dn > 0u) tok[tn++] = dec[--dn];
+        if (used + tn + 1u > cap) break;
+        for (size_t i = 0u; i < tn; i++) out[used + i] = tok[i];
+        used += tn;
+        out[used] = '\0';
+    }
+    return used;
+}
+
+static int g_jit_last_unsupported = 0;
+
 static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     jit_trace("compile start", eip, 0);
+    g_jit_last_unsupported = 0;
     if (!J.available || J.cur_chunk < 0) return NULL;
-    if (J.nblocks >= JIT_BLOCK_SLOTS) return NULL;
+    if (J.nblocks >= JIT_BLOCK_SLOTS) {
+        /* 0.16.46: the block table can fill before the code chunks do (the
+         * extra split blocks around unsupported instructions make that more
+         * likely). Recycle the cache instead of refusing every new block for
+         * the rest of the run. 0.16.48 keeps the hot/dead tables. */
+        jit_recycle_cache();
+        if (J.cur_chunk < 0) return NULL;
+    }
     if (!g_tmnf_guest_base) return NULL;
     if (eip < 0x1000u || eip >= c->mem_limit) return NULL;
     jit_tables_set_limits(c->mem_limit);
@@ -3231,6 +4083,8 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     x.epilogue = new_label(&x);
     em_prologue(&x);
     if (x.a.err) return NULL;
+    x.loop_head = new_label(&x);
+    bind_label(&x, x.loop_head);
 
     int last_terminal = 0;
     int failed = 0;
@@ -3244,6 +4098,10 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
         int ok = translate_one(&x);
         if (!ok || x.a.err || x.overrun) {
             int hard_err = x.a.err;
+            if (!ok) {
+                jit_note_unsupported(&x);
+                if (k == 0) g_jit_last_unsupported = 1;
+            }
             x.a.len = len0;
             x.a.err = 0;
             x.nfix = nfix0;
@@ -3300,7 +4158,7 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     uint32_t next_eip = x.ip;
 
     if (!last_terminal) {
-        em_exit_to(&x, x.epilogue, next_eip, n, JEXIT_FALLTHROUGH);
+        em_exit_chain_to(&x, next_eip, n);
     }
     for (int i = 0; i < x.ninval_stubs; i++) {
         bind_label(&x, x.inval_stubs[i].label);
@@ -3338,16 +4196,17 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     uint8_t *dst = jit_chunk_take(len);
     if (!dst) {
         /* Code cache full: drop the translated blocks and reuse the chunks. */
-        jit_flush_internal();
+        jit_recycle_cache();
         dst = jit_chunk_take(len);
     }
     if (!dst) { jit_trace("compile take failed", len, 0); return NULL; }
+    uint32_t chunk_off = (uint32_t)(dst - J.chunks[J.cur_chunk]);
     jit_trace("compile take", (uint32_t)(uintptr_t)dst, len);
     __builtin_memcpy(dst, tmp, len);
     jit_trace("compile copied", 0, 0);
     g_test_last_code = dst;
     g_test_last_len = len;
-    if (jit_chunk_seal() != 0) { jit_trace("compile seal failed", 0, 0); return NULL; }
+    if (jit_chunk_seal(chunk_off, len) != 0) { jit_trace("compile seal failed", 0, 0); return NULL; }
     jit_trace("compile sealed", 0, 0);
     /* On iOS dst is in the writable alias; execute from the matching RX
      * address in the prepared chunk. */
@@ -3390,6 +4249,10 @@ static JitBlock *compile_block(CpuState *c, uint32_t eip) {
     uint32_t h = (eip * 2654435761u) & (JIT_TABLE_SIZE - 1u);
     b->next = J.table[h];
     J.table[h] = b;
+    if (x.loop_head >= 0 && x.label_pos[x.loop_head] >= 0 &&
+        (uint32_t)x.label_pos[x.loop_head] < len) {
+        jit_chain_insert(eip, n, dst_rx + (uint32_t)x.label_pos[x.loop_head]);
+    }
     J.stats.blocks_compiled++;
     return b;
 }
@@ -3423,6 +4286,61 @@ static int jit_hot_hit(uint32_t eip, uint16_t threshold) {
     return 1;
 }
 
+/* 0.16.45: an entry whose first instruction the JIT cannot translate (HLE
+ * stubs, SSE loop headers) used to retry compile_block on every visit. Once
+ * its entry is dead it is skipped until the cache is flushed. 0.16.46: a
+ * dedicated direct-mapped table replaces the 4-probe hot table slots, which
+ * could not store a dead entry once a probe chain was full, so hot
+ * unsupported entries kept retrying compile_block millions of times. */
+static uint32_t jit_dead_slot(uint32_t eip) {
+    return (eip * 2654435761u) & (JIT_DEAD_SLOTS - 1u);
+}
+
+static int jit_entry_dead(uint32_t eip) {
+    uint32_t idx = jit_dead_slot(eip);
+    for (uint32_t i = 0; i < 16u; i++) {
+        uint32_t v = J.dead_eip[(idx + i) & (JIT_DEAD_SLOTS - 1u)];
+        if (v == eip) return 1;
+        if (v == 0u) return 0;
+    }
+    return 0;
+}
+
+static void jit_entry_mark_dead(uint32_t eip) {
+    uint32_t idx = jit_dead_slot(eip);
+    for (uint32_t i = 0; i < 64u; i++) {
+        uint32_t *p = &J.dead_eip[(idx + i) & (JIT_DEAD_SLOTS - 1u)];
+        if (*p == eip) return;
+        if (*p == 0u) { *p = eip; return; }
+    }
+}
+
+/* 0.16.54: 1 when eip points at a 0F 3F <id> fast-HLE opcode. */
+static int jit_hle_peek(CpuState *c, uint32_t eip) {
+    if (!g_tmnf_guest_base) return 0;
+    if (eip < 0x1000u || (uint64_t)eip + 3ULL > (uint64_t)c->mem_limit) return 0;
+    const uint8_t *p = (const uint8_t *)g_tmnf_guest_base + eip;
+    return p[0] == 0x0Fu && p[1] == 0x3Fu;
+}
+
+/* 0.16.46: string instructions and SSE are executed by C helpers from inside
+ * the compiled block. The helper receives the block's cached guest GPRs in
+ * CpuState and they are reloaded afterwards, so control can stay in the JIT
+ * across the instruction. */
+static int jit_try_hle_inline(CpuState *c, uint32_t eip) {
+    if (eip < 0x1000u || (uint64_t)eip + 3ULL > (uint64_t)c->mem_limit) return 0;
+    const uint8_t *p = (const uint8_t *)g_tmnf_guest_base + eip;
+    if (p[0] != 0x0Fu || p[1] != 0x3Fu) return 0;
+    uint8_t id = p[2];
+    c->last_eip = eip;
+    c->eip = eip + 3u;
+    c->tsc += 4u;
+    c->insn_count++;
+    x86_exec_hle(c, id);
+    J.stats.guest_instructions++;
+    return 1;
+}
+
 /* Upper bound on blocks run in one hook call, so a bad block or a tight
  * guest loop can never hold the game thread indefinitely. */
 #define JIT_MAX_BLOCKS_PER_HOOK 1024
@@ -3445,9 +4363,13 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         J.mem_limit = c->mem_limit;
     }
     jit_tables_set_limits(c->mem_limit);
+    g_tables.stop_eip = stop_eip;
+    g_tables.chain = (uint8_t *)g_jit_chain;
+    g_tables.chain_dispatch = J.xchunks[0];
 
     int ran = 0;
     int blocks = 0;
+    int stopped_no_block = 0;
     for (;;) {
         if (c->stop_reason != STOP_LIMIT) break;
         if (c->insn_count >= stop_insn) break;
@@ -3456,23 +4378,70 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         /* The frame stop (where the interpreter must return to the host):
          * never run a block past it. */
         if (eip == stop_eip) break;
-        if (eip >= THUNK_BASE_ADDR && eip < THUNK_END_ADDR) break;
         if (eip == HOST_RETURN_ADDR) break;
+        if (eip >= THUNK_BASE_ADDR && eip < THUNK_END_ADDR) {
+            c->thunk_id = (eip - THUNK_BASE_ADDR) / THUNK_STRIDE;
+#ifndef X86_JIT_HOST_FREESTANDING
+            /* 0.16.59: hot kernel32 thunks are handled right here without the
+             * generic thunk callbacks and stop-reason checks. */
+            if (tmnf_win32_try_fast_thunk(c, c->thunk_id)) {
+                blocks++;
+                if (blocks >= JIT_MAX_BLOCKS_PER_HOOK) break;
+                continue;
+            }
+#endif
+            if (js_dispatch_thunk()) { c->stop_reason = STOP_YIELD; break; }
+            if (c->stop_reason != STOP_LIMIT) break;
+            blocks++;
+            if (blocks >= JIT_MAX_BLOCKS_PER_HOOK) break;
+            continue;
+        }
         jit_skip_init_once();
         if (eip >= g_jit_skip_lo && eip < g_jit_skip_hi) break;
         if (g_jit_only_set && (eip < g_jit_only_lo || eip >= g_jit_only_hi)) break;
         JitBlock *b = jit_lookup(eip);
         if (!b) {
-            if (!jit_hot_hit(eip, threshold)) break;
-            b = compile_block(c, eip);
-            if (!b) break;
+            /* 0.16.54: a hot fast-HLE stub becomes a compiled block that calls
+             * the handler inline. Before this, every visit to a patched
+             * function bounced to this hook and ran the handler in C, which
+             * made per-call HLE far too slow for a function called from the
+             * map-load inner loops. */
+            int hle_here = jit_hle_peek(c, eip);
+            if (hle_here && !jit_entry_dead(eip) && jit_hot_hit(eip, threshold)) {
+                b = compile_block(c, eip);
+                if (!b) jit_entry_mark_dead(eip);
+            }
+            if (!b) {
+                if (hle_here && jit_try_hle_inline(c, eip)) {
+                    ran = 1;
+                    if (c->stop_reason != STOP_LIMIT) break;
+                    if (c->insn_count >= stop_insn) break;
+                    continue;
+                }
+                if (jit_entry_dead(eip)) {
+                    x86_jit_retry_eip = eip;
+                    stopped_no_block = 1;
+                    break;
+                }
+                if (!jit_hot_hit(eip, threshold)) { stopped_no_block = 1; break; }
+                b = compile_block(c, eip);
+                if (!b) {
+                    if (g_jit_last_unsupported) {
+                        jit_entry_mark_dead(eip);
+                        x86_jit_retry_eip = eip;
+                    }
+                    stopped_no_block = 1;
+                    break;
+                }
+            }
         }
         if (c->insn_count + (uint64_t)b->insn_count > stop_insn) break;
         uint64_t before = c->insn_count;
+        uint64_t chain_before = g_tables.chain_blocks;
+        g_tables.insn_limit = stop_insn;
         if (g_jit_blocks_total < 16u || (g_jit_blocks_total % 512u) == 0u) {
             jit_trace("block call", eip, (uint32_t)b->insn_count);
         }
-        J.stats.blocks_executed++;
         blocks++;
         uint32_t r;
 #ifndef X86_JIT_HOST_FREESTANDING
@@ -3501,6 +4470,7 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         r = (uint32_t)((JitFn)b->code)(c, g_tmnf_guest_base, &g_tables);
 #endif
         J.stats.guest_instructions += c->insn_count - before;
+        J.stats.blocks_executed += 1u + (g_tables.chain_blocks - chain_before);
         g_jit_blocks_total++;
         if (g_jit_blocks_total <= 16u || (g_jit_blocks_total % 512u) == 0u) {
             jit_trace("block run", eip, c->insn_count);
@@ -3525,13 +4495,15 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
         ran = 1;
         if (r == JEXIT_FAULT) {
             c->stop_reason = STOP_FAULT;
-            c->fault_kind = FAULT_DATA;
+            if (c->fault_kind != FAULT_DIV0) c->fault_kind = FAULT_DATA;
             J.stats.exit_fault++;
             break;
         }
         if (r == JEXIT_INVALIDATE) {
             J.stats.exit_invalidate++;
             jit_flush_internal();
+            g_tables.chain = (uint8_t *)g_jit_chain;
+            g_tables.chain_dispatch = J.xchunks[0];
             J.guest_base = g_tmnf_guest_base;
             J.mem_limit = c->mem_limit;
             break;
@@ -3550,7 +4522,11 @@ static int jit_hook_execute(void *context, CpuState *c, uint32_t stop_eip,
     if (ran) {
         if (c->insn_count >= stop_insn && c->stop_reason == STOP_LIMIT) J.stats.exit_budget++;
     }
-    return ran;
+    /* 0.16.46: stopping at an instruction with no block hands control back to
+     * the interpreter now; returning 0 avoids a second hook call at the same
+     * eip from try_recomp. The retry marker makes the interpreter re-enter
+     * the JIT as soon as that instruction has run. */
+    return stopped_no_block ? 0 : ran;
 }
 
 static void jit_hook_clear(void *context) {
@@ -3655,6 +4631,186 @@ int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_i
     if (mode == 1) return c.insn_count == 0;
     if (mode == 0) return c.insn_count > 0 && c.insn_count <= stop_insn;
     return c.eip == 0x10000u; /* self-loop yielded */
+}
+
+/* 0.16.55: a 0F 3F fast-HLE handler that stops the run with its own eip, like
+ * D3D9 Present (STOP_YIELD and the guest return address). */
+static int jit_test_hle_yield_handler(CpuState *c, uint8_t id) {
+    if (id != 0xF0u || !c) return 0;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (!g_tmnf_guest_base || esp < 0x1000u ||
+        (uint64_t)esp + 12u > (uint64_t)g_tmnf_guest_size) return 0;
+    uint32_t ret;
+    __builtin_memcpy(&ret, g_tmnf_guest_base + esp, 4u);
+    c->gpr[REG_EAX] = 0x11u;
+    c->gpr[REG_ESP] = esp + 12u; /* stdcall: return address + 2 args */
+    c->eip = ret;
+    c->stop_reason = STOP_YIELD;
+    return 1;
+}
+
+/* 0.16.55: calls a 0F 3F 0xF0 stub 20 times from a guest loop, so the last
+ * calls run from the compiled stub block, and checks that every STOP_YIELD
+ * reports the call's return address. Before 0.16.55 the compiled block's stop
+ * exit wrote the byte after the opcode (the stub's `ret`) over the handler's
+ * eip, so the resume ran the ret on the stack the handler had already popped.
+ * Returns 1 when every yield kept the handler's eip and the loop finished. */
+int x86_jit_arm64_test_hle_stop(uint32_t *out_yields) {
+    if (!g_tmnf_guest_base) return 0;
+    if (!jit_init() || !x86_jit_arm64_available()) return 0;
+    enum { kBase = 0x10000, kStub = 0x10100, kAfterCall = kBase + 14, kEnd = kBase + 20 };
+    /* mov ecx,20; L: push 0; push 0; call stub; add ebx,eax; dec ecx; jnz L; hlt */
+    static const uint8_t kCode[] = {
+        0xB9, 0x14, 0x00, 0x00, 0x00,
+        0x6A, 0x00, 0x6A, 0x00,
+        0xE8, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0xC3,
+        0x49,
+        0x75, 0xF2,
+        0xF4
+    };
+    static const uint8_t kStubCode[] = { 0x0F, 0x3F, 0xF0, 0xC3 };
+    uint8_t *mem = g_tmnf_guest_base;
+    if ((uint64_t)g_tmnf_guest_size <= (uint64_t)kStub + 8u) return 0;
+    int32_t rel = (int32_t)(kStub - kAfterCall);
+    __builtin_memcpy(mem + kBase, kCode, sizeof(kCode));
+    __builtin_memcpy(mem + kBase + 10u, &rel, 4u);
+    __builtin_memcpy(mem + kStub, kStubCode, sizeof(kStubCode));
+
+    x86_init((uint32_t)g_tmnf_guest_size);
+    CpuState *c = CPU;
+    c->gpr[REG_ESP] = 0x003FF000u;
+    c->gpr[REG_EBX] = 0u;
+    c->eip = (uint32_t)kBase;
+    int saved_enabled = J.enabled;
+    J.enabled = 1;
+    g_x86_test_hle = jit_test_hle_yield_handler;
+    int yields = 0;
+    uint32_t stop = STOP_LIMIT;
+    for (int round = 0; round < 64; round++) {
+        stop = x86_run(100000u);
+        if (stop != STOP_YIELD) break;
+        yields++;
+        if (c->eip != (uint32_t)kAfterCall) break;
+    }
+    g_x86_test_hle = NULL;
+    J.enabled = saved_enabled;
+    if (out_yields) *out_yields = (uint32_t)yields;
+    jit_test_logf("JITTEST hle_stop yields=%d stop=%u eip=0x%08X ebx=0x%08X ecx=0x%08X",
+                  yields, stop, c->eip, c->gpr[REG_EBX], c->gpr[REG_ECX]);
+    return stop == STOP_HLT && c->eip == (uint32_t)kEnd && yields == 20 &&
+           c->gpr[REG_EBX] == 20u * 0x11u && c->gpr[REG_ECX] == 0u &&
+           c->gpr[REG_ESP] == 0x003FF000u;
+}
+
+/* 0.16.58: CALL rel32 into a fast-HLE patched entry runs the handler inline
+ * from the caller's compiled block. Id 0x7E is a handled stdcall(1) function
+ * (eax = arg + 100), id 0x7D declines (returns without touching state) so the
+ * block continues at the trampoline's displaced prologue bytes. */
+static uint32_t g_jit_test_inline_calls;
+static uint32_t g_jit_test_inline_declines;
+static int jit_test_hle_inline_handler(CpuState *c, uint8_t id) {
+    if (!c || !g_tmnf_guest_base) return 0;
+    uint32_t esp = c->gpr[REG_ESP];
+    if (esp < 0x1000u || (uint64_t)esp + 8u > (uint64_t)g_tmnf_guest_size) return 0;
+    if (id == 0x7Eu) {
+        uint32_t ret, a1;
+        __builtin_memcpy(&ret, g_tmnf_guest_base + esp, 4u);
+        __builtin_memcpy(&a1, g_tmnf_guest_base + esp + 4u, 4u);
+        if (c->eip == 0xFFFFFFFEu) g_jit_test_inline_calls++;
+        c->gpr[REG_EAX] = a1 + 100u;
+        c->gpr[REG_ESP] = esp + 8u;
+        c->eip = ret;
+        return 1;
+    }
+    if (id == 0x7Du) {
+        if (c->eip == 0xFFFFFFFEu) g_jit_test_inline_declines++;
+        return 1;
+    }
+    return 0;
+}
+
+static void jit_test_put_patched(uint32_t func, uint8_t id, uint32_t stub) {
+    static const uint8_t body[7] = { 0x8B,0x44,0x24,0x04, 0x83,0xC0,0x01 };
+    uint8_t *gb = g_tmnf_guest_base;
+    __builtin_memcpy(gb + func, (const uint8_t[7]){ 0xE9,0,0,0,0, 0x90,0x90 }, 7);
+    int32_t rel = (int32_t)(stub - (func + 5u));
+    __builtin_memcpy(gb + func + 1u, &rel, 4u);
+    gb[func + 7u] = 0xC3u;
+    uint8_t *s = gb + stub;
+    s[0] = 0x0Fu; s[1] = 0x3Fu; s[2] = id;
+    __builtin_memcpy(s + 3u, body, 7u);
+    int32_t back = (int32_t)((func + 7u) - (stub + 10u + 5u));
+    s[10] = 0xE9u;
+    __builtin_memcpy(s + 11u, &back, 4u);
+}
+
+/* Runs push 7 ; call func ; add eax,3 ; mov [mark],eax ; hlt once from the
+ * compiled block and returns 1 when the handler ran inline and the guest
+ * state shows its result (handled) or the displaced prologue result
+ * (declined). */
+static int jit_test_run_inline(uint32_t base, uint32_t func, uint8_t id,
+                               uint32_t expect, uint32_t expect_esp,
+                               uint32_t *out_inline) {
+    const uint32_t stub = 0x000B0000u, mark = 0x000B3000u;
+    uint8_t *gb = g_tmnf_guest_base;
+    __builtin_memset(gb + 0x000B0000u, 0, 0x4000u);
+    jit_test_put_patched(func, id, stub);
+    uint8_t code[48];
+    int o = 0;
+    code[o++] = 0x6A; code[o++] = 0x07;                                   /* push 7 */
+    uint32_t at_call = base + (uint32_t)o;
+    code[o++] = 0xE8;
+    int32_t rel = (int32_t)(func - (at_call + 5u));
+    __builtin_memcpy(code + o, &rel, 4u); o += 4;
+    code[o++] = 0x83; code[o++] = 0xC0; code[o++] = 0x03;                 /* add eax,3 */
+    code[o++] = 0xA3;
+    uint32_t ma = mark;
+    __builtin_memcpy(code + o, &ma, 4u); o += 4;                           /* mov [mark],eax */
+    code[o++] = 0xF4;                                                      /* hlt */
+    __builtin_memcpy(gb + base, code, (size_t)o);
+
+    x86_init((uint32_t)g_tmnf_guest_size);
+    CpuState *c = CPU;
+    c->gpr[REG_ESP] = 0x003FF000u;
+    c->eip = base;
+    int saved_enabled = J.enabled;
+    J.enabled = 1;
+    g_x86_test_hle = jit_test_hle_inline_handler;
+    g_jit_test_threshold = 1;
+    uint64_t compiled0 = J.stats.blocks_compiled;
+    uint32_t stop = x86_run(10000u);
+    uint64_t compiled = J.stats.blocks_compiled - compiled0;
+    g_jit_test_threshold = 0;
+    g_x86_test_hle = NULL;
+    J.enabled = saved_enabled;
+    uint32_t markv = 0;
+    __builtin_memcpy(&markv, gb + mark, 4u);
+    if (out_inline) *out_inline = (id == 0x7Eu) ? g_jit_test_inline_calls : g_jit_test_inline_declines;
+    jit_test_logf("JITTEST hle_inline id=0x%02X stop=%u eip=0x%08X eax=0x%08X mark=0x%08X inline=%u compiled=%llu",
+                  id, stop, c->eip, c->gpr[REG_EAX], markv,
+                  id == 0x7Eu ? g_jit_test_inline_calls : g_jit_test_inline_declines,
+                  (unsigned long long)compiled);
+    return stop == STOP_HLT && c->eip == base + (uint32_t)o &&
+           c->gpr[REG_EAX] == expect && markv == expect &&
+           c->gpr[REG_ESP] == expect_esp && compiled > 0;
+}
+
+int x86_jit_arm64_test_hle_inline(uint32_t *out_calls, uint32_t *out_declines) {
+    if (!g_tmnf_guest_base || g_tmnf_guest_size < 0x00420000u) return 0;
+    if (!jit_init() || !x86_jit_arm64_available()) return 0;
+    g_jit_test_inline_calls = 0;
+    g_jit_test_inline_declines = 0;
+    /* handled: the handler pops the return address and its argument; declined:
+     * the guest body only does `ret`, leaving the pushed argument on the stack */
+    int ok1 = jit_test_run_inline(0x000B2000u, 0x000B1000u, 0x7Eu, 110u, 0x003FF000u, NULL);
+    int ok2 = jit_test_run_inline(0x000B2000u, 0x000B1000u, 0x7Du, 11u, 0x003FEFFCu, NULL);
+    if (out_calls) *out_calls = g_jit_test_inline_calls;
+    if (out_declines) *out_declines = g_jit_test_inline_declines;
+    int ok = ok1 && ok2 && g_jit_test_inline_calls == 1u && g_jit_test_inline_declines == 1u;
+    jit_test_logf("JITTEST hle_inline handled=%d declined=%d calls=%u declines=%u",
+                  ok1, ok2, g_jit_test_inline_calls, g_jit_test_inline_declines);
+    return ok;
 }
 
 /* -------------------------------------------------------------- logging -- */
@@ -4008,6 +5164,57 @@ static const uint8_t kCodeFpuSse[] = {
 static const JitTestInit kInitFpuSse = {
     { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
 
+/* 0.16.46: SSE and string instructions executed by the JIT's C helpers must
+ * match the interpreter exactly, including GPR/xmm/flag updates and memory. */
+static const uint8_t kCodeSseHelper[] = {
+    0xBF,0x00,0x80,0x40,0x00,       /* mov edi,0x00408000 */
+    0xB8,0x05,0x00,0x00,0x00,       /* mov eax,5 */
+    0xF3,0x0F,0x2A,0xC0,            /* cvtsi2ss xmm0,eax */
+    0x0F,0x11,0x07,                 /* movups [edi],xmm0 */
+    0x0F,0x57,0xC9,                 /* xorps xmm1,xmm1 */
+    0x0F,0x10,0x0F,                 /* movups xmm1,[edi] */
+    0xF3,0x0F,0x2C,0xC9,            /* cvttss2si ecx,xmm1 */
+    0x66,0x0F,0x7E,0xC2,            /* movd edx,xmm0 */
+    0x0F,0x2E,0xC8,                 /* ucomiss xmm1,xmm0 */
+    0x40,                           /* inc eax */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitSseHelper = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
+
+static const uint8_t kCodeStringRep[] = {
+    0xBE,0x00,0x80,0x40,0x00,       /* mov esi,0x00408000 */
+    0xBF,0x20,0x80,0x40,0x00,       /* mov edi,0x00408020 */
+    0xB9,0x04,0x00,0x00,0x00,       /* mov ecx,4 */
+    0xF3,0xA5,                      /* rep movsd */
+    0xB8,0x44,0x33,0x22,0x11,       /* mov eax,0x11223344 */
+    0xBF,0x30,0x80,0x40,0x00,       /* mov edi,0x00408030 */
+    0xB9,0x02,0x00,0x00,0x00,       /* mov ecx,2 */
+    0xF3,0xAB,                      /* rep stosd */
+    0xBF,0x10,0x80,0x40,0x00,       /* mov edi,0x00408010 */
+    0xB9,0x04,0x00,0x00,0x00,       /* mov ecx,4 */
+    0xF3,0xA5,                      /* rep movsd */
+    0xFC,                           /* cld */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitStringRep = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 4,
+    { { 0x00408000u, 0x11111111u }, { 0x00408004u, 0x22222222u },
+      { 0x00408008u, 0x33333333u }, { 0x0040800Cu, 0x44444444u } } };
+
+static const uint8_t kCodeDivHelper[] = {
+    0xB8,0x64,0x00,0x00,0x00,       /* mov eax,100 */
+    0x31,0xD2,                      /* xor edx,edx */
+    0xBB,0x07,0x00,0x00,0x00,       /* mov ebx,7 */
+    0xF7,0xF3,                      /* div ebx */
+    0xB8,0x85,0xFF,0xFF,0xFF,       /* mov eax,-123 */
+    0x99,                           /* cdq */
+    0xF7,0xFB,                      /* idiv ebx */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitDivHelper = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
+
 /* 0.16.43: the loader's mipmap inner loop: per byte fild/fmul/fadd/fstp in a
  * loop, plus the fcomp/fnstsw and fstp st(i) around it. Both runs must leave
  * the same fpu_st/fpu_top/fpu_sw and the same output floats. */
@@ -4050,6 +5257,32 @@ static const JitTestInit kInitFpuMip = {
     { { 0x00408000u, 3u }, { 0x00408004u, 0xFFFFFFFBu },
       { 0x00408008u, 1000u }, { 0x0040800Cu, 7u },
       { 0x00408020u, 0x40600000u }, { 0x00408030u, 0x00000F7Fu } } };
+
+/* 0.16.44: x87 compare-into-EFLAGS and FCMOV: FUCOMIP 3 vs 5 sets CF, pops;
+ * FCMOVB copies ST(1) while FCMOVNB does not when CF=1; FCOMI 5 vs 5 sets ZF.
+ * Results: EAX=3, [0x00408020]=5, [0x00408024]=7. */
+static const uint8_t kCodeFpuCmp[] = {
+    0xB8,0x00,0x00,0x00,0x00,          /* mov eax,0 */
+    0xDB,0x05,0x10,0x80,0x40,0x00,     /* fild dword [0x00408010] (5) */
+    0xDB,0x05,0x14,0x80,0x40,0x00,     /* fild dword [0x00408014] (3) */
+    0xDF,0xE9,                         /* fucomip st(0), st(1) */
+    0x73,0x05,                         /* jnc +5 */
+    0xB8,0x01,0x00,0x00,0x00,          /* mov eax,1 (CF was set) */
+    0xDB,0x05,0x18,0x80,0x40,0x00,     /* fild dword [0x00408018] (7) */
+    0xDA,0xC1,                         /* fcmovb st(0), st(1) -> 5 */
+    0xDB,0x1D,0x20,0x80,0x40,0x00,     /* fistp dword [0x00408020] (5) */
+    0xDB,0x05,0x18,0x80,0x40,0x00,     /* fild dword [0x00408018] (7) */
+    0xDB,0xC1,                         /* fcmovnb st(0), st(1) -> stays 7 */
+    0xDB,0x1D,0x24,0x80,0x40,0x00,     /* fistp dword [0x00408024] (7) */
+    0xDB,0x05,0x10,0x80,0x40,0x00,     /* fild dword [0x00408010] (5) */
+    0xDF,0xF1,                         /* fcomi st(0), st(1): equal */
+    0x75,0x03,                         /* jnz +3 */
+    0x83,0xC8,0x02,                    /* or eax,2 */
+    0xF4                               /* hlt */
+};
+static const JitTestInit kInitFpuCmp = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 3,
+    { { 0x00408010u, 5u }, { 0x00408014u, 3u }, { 0x00408018u, 7u } } };
 
 static const uint8_t kCodeHotLoop[] = {
     0xB8,0x00,0x00,0x00,0x00,       /* mov eax,0 */
@@ -4224,6 +5457,7 @@ static const JitTest kTests[] = {
     { "bitops", kCodeBitops, sizeof(kCodeBitops), &kInitBitops, 128, 1, 0, 0 },
     { "fpu-sse-mix", kCodeFpuSse, sizeof(kCodeFpuSse), &kInitFpuSse, 64, 1, 0, 0 },
     { "x87-mipmap-loop", kCodeFpuMip, sizeof(kCodeFpuMip), &kInitFpuMip, 200, 1, 0, 0 },
+    { "x87-compare-fcmov", kCodeFpuCmp, sizeof(kCodeFpuCmp), &kInitFpuCmp, 128, 1, 0, 0 },
     { "hot-loop-hook", kCodeHotLoop, sizeof(kCodeHotLoop), &kInitHotLoop, 100000, 1, 1, 0 },
     { "unsupported-mid", kCodeUnsupported, sizeof(kCodeUnsupported), &kInitUnsupported, 64, 1, 0, 0 },
     { "unsupported-entry", kCodeUnsupportedEntry, sizeof(kCodeUnsupportedEntry), &kInitUnsupportedEntry, 64, 0, 0, 0 },
@@ -4238,6 +5472,9 @@ static const JitTest kTests[] = {
     { "shift-cl-zero", kCodeShiftCl0, sizeof(kCodeShiftCl0), &kInitShiftCl0, 32, 1, 0, 0 },
     { "adc-bp-16", kCodeAdcBp16, sizeof(kCodeAdcBp16), &kInitAdcBp16, 8, 1, 0, 0 },
     { "movzx-wmem", kCodeMovzxWMem, sizeof(kCodeMovzxWMem), &kInitMovzxWMem, 8, 1, 0, 0 },
+    { "sse-helper", kCodeSseHelper, sizeof(kCodeSseHelper), &kInitSseHelper, 64, 1, 0, 0 },
+    { "string-rep", kCodeStringRep, sizeof(kCodeStringRep), &kInitStringRep, 64, 1, 0, 0 },
+    { "div-helper", kCodeDivHelper, sizeof(kCodeDivHelper), &kInitDivHelper, 32, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
@@ -4731,6 +5968,8 @@ int tmnf_jit_arm64_fuzz_test(char *log, size_t log_cap, int iters, uint32_t seed
 
 #else /* !X86_JIT_ARM64 */
 
+uint32_t x86_jit_retry_eip = 0u;
+
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {
     if (log && log_cap) {
         static const char m[] = "JIT arm64 self-test SKIP: not compiled for this architecture";
@@ -4762,6 +6001,10 @@ void x86_jit_arm64_trace_bad_fetch(uint32_t eip, uint32_t last_eip) {
 }
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out) {
     if (out) *out = (TmnfJitArm64Stats){ 0 };
+}
+size_t x86_jit_arm64_unsup_summary(char *out, size_t cap) {
+    if (out && cap > 0u) out[0] = '\0';
+    return 0u;
 }
 
 #endif /* X86_JIT_ARM64 */

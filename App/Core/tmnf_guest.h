@@ -6,6 +6,9 @@
 
 extern uint8_t *g_tmnf_guest_base;
 extern uint32_t g_tmnf_guest_size;
+/* Preferred load address of the game image (0x00400000 unless rebased). The
+ * fast HLE handlers that touch image data add (g_tmnf_image_base - 0x400000). */
+extern uint32_t g_tmnf_image_base;
 
 static inline uintptr_t tmnf_guest_ptr(uint32_t addr) {
     return (uintptr_t)(g_tmnf_guest_base + (size_t)addr);

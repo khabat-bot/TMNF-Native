@@ -4,6 +4,7 @@
 #include "TMNFDInput8.h"
 #include "TMNFMetalRenderer.h"
 #include "TMNFWin32.h"
+#include "../Audio/TMNFAudio.h"
 #include "tmnf_guest.h"
 #include "x86_core.h"
 #include "x86_jit_arm64.h"
@@ -27,6 +28,7 @@ uint32_t x86_run(uint32_t max_steps);
 
 uint8_t *g_tmnf_guest_base = NULL;
 uint32_t g_tmnf_guest_size = 0u;
+uint32_t g_tmnf_image_base = 0x00400000u;
 
 static TmnfCoreCallbacks g_callbacks;
 static uint8_t *g_test_memory = NULL;
@@ -34,8 +36,9 @@ static uint32_t g_test_memory_size = 0u;
 static char g_pe_log[2048];
 static TmnfPeSelfTestResult g_pe_result;
 /* 0.16.34: 2 MB so a long frame's diagnostics still fit after the startup log
- * and the skin-scan trace (1 MB was close to full on the phone). */
-static char g_startup_log[2u * 1024u * 1024u];
+ * and the skin-scan trace (1 MB was close to full on the phone).
+ * 0.16.47: 4 MB so the per-60-frame diagnostics outlast gameplay audio logs. */
+static char g_startup_log[4u * 1024u * 1024u];
 static TmnfStartupResult g_startup_result;
 static int g_frame_stop_requested = 0;
 
@@ -55,10 +58,267 @@ static uint32_t g_frame_last_stop = 0u;
 static uint32_t g_frame_last_eip = 0u;
 static double g_run_start_seconds = 0.0;
 static int (*g_frame_thunk_fn)(void *, void *, uint32_t) = NULL;
+static double core_now_seconds(void);
+/* 0.16.47: per-frame timing breakdown for the 60-frame diagnostics. `guest_us`
+ * is the time inside tmnf_game_frame_step (guest execution, HLE, Win32 thunks
+ * and D3D9 Present); `outside_us` is the rest of the frame (Swift log drain,
+ * display link scheduling and other app work between frame steps). D3D9 HLE
+ * time includes Present; draw_us is the vertex conversion subset. */
+typedef struct {
+    uint64_t present_us;
+    uint64_t pace_us;
+    uint64_t metal_us;
+    uint64_t hle_us;
+    uint64_t draw_us;
+    uint64_t thunk_us;
+    uint64_t view_us;
+    uint64_t guest_us;
+} FrameLogTotals;
+
+typedef struct {
+    uint64_t frame_us;
+    uint64_t guest_us;
+    uint64_t outside_us;
+    uint64_t present_us;
+    uint64_t pace_us;
+    uint64_t metal_us;
+    uint64_t hle_us;
+    uint64_t draw_us;
+    uint64_t thunk_us;
+    uint64_t view_us;
+    uint64_t insns;
+    uint64_t calls;
+    unsigned jit_pct;
+    uint32_t eip;
+    /* 0.16.48: guest eips sampled once per 100k-instruction batch during the
+     * slowest frame, so the next log names the loop behind long frames. */
+    uint32_t hot_eip[3];
+    uint32_t hot_n[3];
+} FrameLogSlowest;
+
+/* 0.16.48: 2-way set-associative sample table (128 sets) for the current
+ * frame's batch-boundary eips. */
+#define FRAME_SAMPLE_SETS 128u
+typedef struct {
+    uint32_t eip;
+    uint32_t count;
+} FrameSampleSlot;
+static FrameSampleSlot g_frame_samples[FRAME_SAMPLE_SETS * 2u];
+
+static void frame_samples_reset(void) {
+    memset(g_frame_samples, 0, sizeof(g_frame_samples));
+}
+
+static void frame_sample_eip(uint32_t eip) {
+    if (eip == 0u) return;
+    uint32_t set = ((eip >> 2) * 2654435761u) >> 25;
+    FrameSampleSlot *a = &g_frame_samples[(set & (FRAME_SAMPLE_SETS - 1u)) * 2u];
+    FrameSampleSlot *b = a + 1u;
+    if (a->eip == eip) {
+        if (a->count != 0xFFFFFFFFu) a->count++;
+        return;
+    }
+    if (b->eip == eip) {
+        if (b->count != 0xFFFFFFFFu) b->count++;
+        return;
+    }
+    if (a->count == 0u) { a->eip = eip; a->count = 1u; return; }
+    if (b->count == 0u) { b->eip = eip; b->count = 1u; return; }
+    FrameSampleSlot *victim = (a->count <= b->count) ? a : b;
+    victim->eip = eip;
+    victim->count = 1u;
+}
+
+static void frame_samples_top3(FrameLogSlowest *s) {
+    for (int k = 0; k < 3; k++) {
+        int best = -1;
+        for (unsigned i = 0; i < FRAME_SAMPLE_SETS * 2u; i++) {
+            if (g_frame_samples[i].count == 0u) continue;
+            if (best < 0 || g_frame_samples[i].count > g_frame_samples[best].count) best = (int)i;
+        }
+        if (best < 0) break;
+        s->hot_eip[k] = g_frame_samples[best].eip;
+        s->hot_n[k] = g_frame_samples[best].count;
+        g_frame_samples[best].count = 0u;
+    }
+}
+
+/* 0.16.53: eip samples over a whole 60-frame log window (one per 100k
+ * instruction batch), separate from the single slowest frame's table above.
+ * The 0.16.52 log showed map loading burning billions of guest instructions
+ * in frames that were each too short to report "frame running long"; this
+ * table names the eips that dominate any busy window in the 60-frame log. */
+static FrameSampleSlot g_prof_samples[FRAME_SAMPLE_SETS * 2u];
+
+static void prof_samples_reset(void) {
+    memset(g_prof_samples, 0, sizeof(g_prof_samples));
+}
+
+static void prof_sample_eip(uint32_t eip) {
+    if (eip == 0u) return;
+    uint32_t set = ((eip >> 2) * 2654435761u) >> 25;
+    FrameSampleSlot *a = &g_prof_samples[(set & (FRAME_SAMPLE_SETS - 1u)) * 2u];
+    FrameSampleSlot *b = a + 1u;
+    if (a->eip == eip) {
+        if (a->count != 0xFFFFFFFFu) a->count++;
+        return;
+    }
+    if (b->eip == eip) {
+        if (b->count != 0xFFFFFFFFu) b->count++;
+        return;
+    }
+    if (a->count == 0u) { a->eip = eip; a->count = 1u; return; }
+    if (b->count == 0u) { b->eip = eip; b->count = 1u; return; }
+    FrameSampleSlot *victim = (a->count <= b->count) ? a : b;
+    victim->eip = eip;
+    victim->count = 1u;
+}
+
+static void prof_samples_report(char *out, size_t cap, int max_n) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    size_t used = 0u;
+    for (int k = 0; k < max_n; k++) {
+        int best = -1;
+        for (unsigned i = 0; i < FRAME_SAMPLE_SETS * 2u; i++) {
+            if (g_prof_samples[i].count == 0u) continue;
+            if (best < 0 || g_prof_samples[i].count > g_prof_samples[best].count) best = (int)i;
+        }
+        if (best < 0) break;
+        int n = snprintf(out + used, used < cap ? cap - used : 0u, "%s0x%08X:%u",
+                         k ? "," : "", g_prof_samples[best].eip, g_prof_samples[best].count);
+        if (n < 0) break;
+        used += (size_t)n;
+        g_prof_samples[best].count = 0u;
+        if (used + 1u >= cap) break;
+    }
+    if (used == 0u) snprintf(out, cap, "none");
+}
+
+static uint32_t g_frame_log_d9_forms[256];
+/* 0.16.54: last PrecalcLighting_Spot HLE counters reported, for the window
+ * deltas of the frame log. */
+static uint32_t g_frame_log_pls[6];
+/* 0.16.56: leaf fast-HLE and BlowfishCBC_Read counter baselines. */
+static uint32_t g_frame_log_leaf[6];
+static uint32_t g_frame_log_bcbc[5];
+/* 0.16.58: fid/leaf getter and zlib inflate counter baselines. */
+static uint32_t g_frame_log_fid[8];
+static uint32_t g_frame_log_zlib[6];
+
+static void frame_log_d9_forms(char *out, size_t cap, int max_n) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    uint32_t cur[256], delta[256];
+    x86_x87_d9_profile_snapshot(cur);
+    for (int i = 0; i < 256; i++) {
+        delta[i] = cur[i] - g_frame_log_d9_forms[i];
+        g_frame_log_d9_forms[i] = cur[i];
+    }
+    size_t used = 0u;
+    for (int k = 0; k < max_n; k++) {
+        int best = -1;
+        uint32_t bestv = 0u;
+        for (int i = 0; i < 256; i++) {
+            if (delta[i] > bestv) { bestv = delta[i]; best = i; }
+        }
+        if (best < 0) break;
+        int n = snprintf(out + used, used < cap ? cap - used : 0u, "%s0x%02X:%u",
+                         k ? "," : "", (unsigned)best, (unsigned)bestv);
+        if (n < 0) break;
+        used += (size_t)n;
+        delta[best] = 0u;
+        if (used + 1u >= cap) break;
+    }
+    if (used == 0u) snprintf(out, cap, "none");
+}
+
+/* 0.16.45: per-60-frame performance counters for the frame log. */
+static uint64_t g_guest_us_total = 0u;
+static uint64_t g_thunk_us_total = 0u;
+static double g_frame_log_seconds = 0.0;
+static uint64_t g_frame_log_insns = 0u;
+static uint64_t g_frame_log_jit_insns = 0u;
+static uint64_t g_frame_log_win32_calls = 0u;
+static uint64_t g_frame_log_jit_blocks = 0u;
+static uint64_t g_frame_log_jit_compiled = 0u;
+static uint64_t g_frame_log_jit_flushes = 0u;
+static uint64_t g_frame_log_jit_unsup = 0u;
+static uint64_t g_frame_log_jit_inval = 0u;
+static uint64_t g_frame_log_jit_budget = 0u;
+static uint64_t g_frame_log_interp_ops[X86_INTERP_OP_PROFILE_SIZE];
+static FrameLogTotals g_frame_log_totals;
+static FrameLogTotals g_pf_totals;
+static double g_frame_last_present_s = 0.0;
+static uint64_t g_pf_insns = 0u;
+static uint64_t g_pf_jit_insns = 0u;
+static uint64_t g_pf_win32_calls = 0u;
+/* 0.16.49: audio churn counters (source start/stop, backend connects and
+ * engine restarts) per diagnostic window. */
+static uint64_t g_audio_diag_starts = 0u;
+static uint64_t g_audio_diag_stops = 0u;
+static uint32_t g_audio_diag_connects = 0u;
+static uint32_t g_audio_diag_restarts = 0u;
+static FrameLogSlowest g_frame_max_sample;
+
+static uint64_t frame_log_delta(uint64_t now, uint64_t before) {
+    return now >= before ? now - before : 0u;
+}
+
+static void frame_log_read_totals(FrameLogTotals *out) {
+    if (!out) return;
+    out->present_us = tmnf_d3d9_present_us_total();
+    out->pace_us = tmnf_d3d9_pace_us_total();
+    out->metal_us = tmnf_metal_render_us_total();
+    out->hle_us = tmnf_d3d9_hle_us_total();
+    out->draw_us = tmnf_d3d9_draw_us_total();
+    out->thunk_us = g_thunk_us_total;
+    out->view_us = tmnf_metal_view_present_us_total();
+    out->guest_us = g_guest_us_total;
+}
+
+static void frame_log_profile_reset(const CpuState *c) {
+    TmnfJitArm64Stats js;
+    memset(&js, 0, sizeof(js));
+    x86_jit_arm64_get_stats(&js);
+    TmnfWin32Stats ws;
+    memset(&ws, 0, sizeof(ws));
+    tmnf_win32_get_stats(&ws);
+    double now_s = core_now_seconds();
+    g_frame_log_seconds = now_s;
+    g_frame_last_present_s = now_s;
+    g_frame_log_insns = c ? c->insn_count : 0u;
+    g_frame_log_jit_insns = js.guest_instructions;
+    g_frame_log_win32_calls = ws.calls;
+    g_frame_log_jit_blocks = js.blocks_executed;
+    g_frame_log_jit_compiled = js.blocks_compiled;
+    g_frame_log_jit_flushes = js.cache_flushes;
+    g_frame_log_jit_unsup = js.exit_unsupported;
+    g_frame_log_jit_inval = js.exit_invalidate;
+    g_frame_log_jit_budget = js.exit_budget;
+    frame_log_read_totals(&g_frame_log_totals);
+    g_pf_totals = g_frame_log_totals;
+    g_pf_insns = g_frame_log_insns;
+    g_pf_jit_insns = g_frame_log_jit_insns;
+    g_pf_win32_calls = (uint64_t)(uint32_t)ws.calls;
+    tmnf_audio_get_diag(&g_audio_diag_starts, &g_audio_diag_stops,
+                        &g_audio_diag_connects, &g_audio_diag_restarts);
+    memset(&g_frame_max_sample, 0, sizeof(g_frame_max_sample));
+    frame_samples_reset();
+    prof_samples_reset();
+    x86_interp_op_profile_snapshot(g_frame_log_interp_ops);
+    x86_x87_d9_profile_snapshot(g_frame_log_d9_forms);
+    x86_hle_plspot_stats(g_frame_log_pls);
+    x86_hle_leaf_stats(g_frame_log_leaf);
+    x86_hle_bcbc_stats(g_frame_log_bcbc);
+    x86_hle_fid_stats(g_frame_log_fid);
+    x86_hle_zlib_stats(g_frame_log_zlib);
+}
 
 static void frame_runner_reset_state(void);
 static void frame_runner_mark_ready(uint32_t image_base, uint32_t image_size, const CpuState *c);
 static void frame_report_reset(const CpuState *c);
+static void prof_samples_reset(void);
 
 void tmnf_core_request_frame_stop(void) { g_frame_stop_requested = 1; }
 void tmnf_core_clear_frame_stop(void) { g_frame_stop_requested = 0; }
@@ -188,22 +448,18 @@ static int startup_guest_read32(uint32_t addr, uint32_t *out) {
 
 int tmnf_core_dispatch_hle(void *cpu, uint8_t id) {
     CpuState *c = (CpuState *)cpu;
-    uint32_t esp = c ? c->gpr[REG_ESP] : 0u;
-    uint32_t ret_addr = 0u, this_ptr = 0u, obj_type = 0xFFFFFFFFu;
-    int have_ret = c ? startup_guest_read32(esp, &ret_addr) : 0;
-    if (have_ret && startup_guest_read32(esp + 4u, &this_ptr)) {
-        (void)startup_guest_read32(this_ptr + 8u, &obj_type);
-    }
     if (tmnf_d3d9_dispatch_hle(cpu, id)) {
         /* 0.15.8: remember D3D9 calls with their guest ret address so the
-         * fault report shows the last 4 Win32 or D3D9 calls. */
-        if (have_ret && id >= 0x80u) {
-            const char *iface = obj_type == 0u ? "IDirect3D9" :
-                                (obj_type == 1u ? "IDirect3DDevice9" : "object");
-            char line[160];
-            snprintf(line, sizeof(line), "D3D9 %s slot=%u ret=0x%08X",
-                     iface, (unsigned)(id - 0x80u), ret_addr);
-            tmnf_win32_note_hle_call(line);
+         * fault report shows the last 4 Win32 or D3D9 calls. The note stores
+         * raw fields; no string is formatted on this hot path. */
+        if (c && id >= 0x80u) {
+            uint32_t esp = c->gpr[REG_ESP];
+            uint32_t ret_addr = 0u, this_ptr = 0u, obj_type = 0xFFFFFFFFu;
+            int have_ret = startup_guest_read32(esp, &ret_addr);
+            if (have_ret && startup_guest_read32(esp + 4u, &this_ptr)) {
+                (void)startup_guest_read32(this_ptr + 8u, &obj_type);
+            }
+            if (have_ret) tmnf_win32_note_d3d9_call(obj_type, (uint32_t)id - 0x80u, ret_addr);
         }
         return 1;
     }
@@ -215,13 +471,37 @@ int tmnf_core_dispatch_hle(void *cpu, uint8_t id) {
 
 int tmnf_core_dispatch_thunk(void *cpu, uint32_t thunk_id) {
     if (!g_callbacks.thunk) return 0;
-    return g_callbacks.thunk(g_callbacks.context, cpu, thunk_id);
+    /* 0.16.47: time one call in eight and scale the estimate: level loads run
+     * millions of HeapAlloc/HeapFree thunks, and two clocks per call would
+     * cost more than the diagnostic is worth. */
+    static uint32_t thunk_profile_tick = 0u;
+    if ((thunk_profile_tick++ & 7u) != 0u)
+        return g_callbacks.thunk(g_callbacks.context, cpu, thunk_id);
+    double started_s = core_now_seconds();
+    int result = g_callbacks.thunk(g_callbacks.context, cpu, thunk_id);
+    double ended_s = core_now_seconds();
+    if (ended_s > started_s)
+        g_thunk_us_total += (uint64_t)((ended_s - started_s) * 8000000.0);
+    return result;
 }
 
 int js_dispatch_thunk(void) {
     if (!g_tmnf_guest_base) return 0;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
-    return tmnf_core_dispatch_thunk(c, c->thunk_id);
+    /* 0.16.49: tmnf_win32_thunk returns 1 when the import was handled, not
+     * when the host should yield. Treating "handled" as a yield forced every
+     * HeapAlloc/OpenAL/Win32 call out of the JIT and interpreter loop to the
+     * frame runner, then re-entered through try_recomp and the JIT hook. A
+     * yield is requested when the thunk sets STOP_YIELD (D3D9 Present, thread
+     * exit), or when a handled thunk left eip on the thunk itself (test
+     * callbacks that do not emulate a return; continuing would dispatch the
+     * same thunk forever and never advance the instruction count). Other
+     * non-limit reasons (STOP_UNIMPL) are inspected by the caller. */
+    uint32_t eip_before = c->eip;
+    (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+    if (c->stop_reason == STOP_YIELD) return 1;
+    if (c->stop_reason != STOP_LIMIT) return 0;
+    return c->eip == eip_before ? 1 : 0;
 }
 
 /* Re-entrant x86 call from a host callback (WndProc, qsort, timer, ...). */
@@ -480,15 +760,24 @@ static uint32_t startup_resolve_import(void *context, const char *dll, const cha
 }
 
 static void startup_log_append(const char *fmt, ...) {
-    size_t used = strlen(g_startup_log);
+    /* 0.16.44: the log length is tracked on every write below, so this no
+     * longer rescans the whole startup log on each line. */
+    size_t used = g_startup_log[0] ? tmnf_win32_log_length() : 0u;
     if (used >= sizeof(g_startup_log) - 1u) return;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(g_startup_log + used, sizeof(g_startup_log) - used, fmt, ap);
+    int n = vsnprintf(g_startup_log + used, sizeof(g_startup_log) - used, fmt, ap);
     va_end(ap);
     /* 0.15.8: TMNFWin32 keeps its own log length. Keep it at the true end so
-     * the D3D9/Win32 summaries (log_append) do not overwrite these lines. */
-    tmnf_win32_log_resync(g_startup_log, sizeof(g_startup_log));
+     * the D3D9/Win32 summaries (log_append) do not overwrite these lines.
+     * 0.16.44: update it from the append result instead of rescanning the
+     * whole buffer on every line (the quadratic scan cost grew with the log). */
+    size_t end = used;
+    if (n > 0) {
+        end += (size_t)n;
+        if (end >= sizeof(g_startup_log)) end = sizeof(g_startup_log) - 1u;
+    }
+    tmnf_win32_log_commit(g_startup_log, sizeof(g_startup_log), end);
 }
 
 static void startup_log_append_code(uint32_t eip) {
@@ -592,12 +881,21 @@ static void startup_log_stop(const CpuState *c, uint64_t start_insn, uint32_t st
  * decoder spent a large instruction burst every second (the visible stutter)
  * and file/texture loading was slow.
  *
+ * 0.16.50: the 0.16.49 phone log showed the remaining race stutter coming
+ * from the same cause in the 3D engine's leaf functions: GmBoxAligned::
+ * TestInter (0x00537530) and the other Gm box/frustum/matrix and CRT math
+ * helpers the browser port patches as ids 42..74 ran as emulated x86 during
+ * culling (the browser port measured 52% of in-car CPU in them). The table
+ * now carries those sites too, with the signatures and displaced-instruction
+ * lengths from hle_fast.js. Handlers that decline fall through the trampoline
+ * exactly like the browser port's guarded patches.
+ *
  * Each patch replaces the function entry with jmp -> stub in 0x01911000. The
  * stub runs the HLE opcode and, when the handler declines (invalid pointer),
  * executes the displaced prologue bytes and jumps back, so the original x86
  * function still runs. Prologue signatures are checked before patching. The
  * handlers were written for the browser port where guest memory starts at host
- * address 0; the ones used here now go through tmnf_guest_ptr() for the native
+ * address 0; the ones used here go through tmnf_guest_ptr() for the native
  * guest memory base. */
 #define TMNF_HLE_TRAMP_BASE 0x01911000u
 #define TMNF_HLE_TRAMP_END  0x01920000u
@@ -618,6 +916,55 @@ static const TmnfFastHleSite kFastHleSites[] = {
     { 0x0040af70u, 0x0c24548bu, 0x04244c8bu, 4u, 8u },  /* _memset */
     { 0x00913f00u, 0x08244c8bu, 0x0375c985u, 5u, 6u },  /* zlib _crc32 */
     { 0x00913f20u, 0x0084ec81u, 0x03a80000u, 14u, 6u }, /* _md5_process */
+    /* 0.16.50: 3D culling / matrix math leaf functions (hot in the race log) */
+    { 0x00537530u, 0x0424548bu, 0xd80842d9u, 42u, 7u }, /* GmBoxAligned::TestInter */
+    { 0x0052c600u, 0x0424448bu, 0x548b00d9u, 43u, 6u }, /* GmBoxAligned::SetMinMax */
+    { 0x008e2750u, 0x8b24ec83u, 0xd9282454u, 44u, 7u }, /* GmIso4::SetMult */
+    { 0x004574a0u, 0x0824548bu, 0x0424448bu, 45u, 8u }, /* GmVec3::SetMult */
+    { 0x0090f3a0u, 0x00140cb8u, 0x5656e800u, 46u, 5u }, /* CFastRadixSort::Sort (guarded) */
+    { 0x008e5c00u, 0x245c8b53u, 0x8b57560cu, 47u, 5u }, /* GmVec4::SetMult */
+    { 0x0045bc60u, 0x8b0cec83u, 0x04518b01u, 48u, 5u }, /* GmVec3::Mult */
+    { 0x009c1b40u, 0xdd0cec83u, 0xade82414u, 49u, 6u }, /* __CIsqrt (guarded) */
+    { 0x009c9980u, 0x51ec8b55u, 0xbe565351u, 50u, 5u }, /* __floor_default (guarded) */
+    { 0x009c1f1bu, 0xdd0cec83u, 0xd2e82414u, 51u, 6u }, /* __CIcos_default (guarded) */
+    { 0x009c85ccu, 0x53ec8b55u, 0x006a5756u, 52u, 5u }, /* __modf_default (guarded) */
+    { 0x009c204bu, 0xdd0cec83u, 0xa2e82414u, 65u, 6u }, /* __CIsin_default (guarded) */
+    { 0x009778f0u, 0x00d0ec81u, 0x05d90000u, 66u, 6u }, /* CLoadGeomDynaSpriteGen::LoadSprite */
+    { 0x008e2640u, 0x5608ec83u, 0x247c8b57u, 67u, 5u }, /* GmIso4::NUScaleSetInverse */
+    { 0x008dfe20u, 0x8320ec83u, 0x13740039u, 68u, 6u }, /* GmFrustum::TestInter */
+    { 0x008f4650u, 0x5648ec83u, 0x4c8bf18bu, 69u, 6u }, /* GmFrustumLocated::TestInter */
+    { 0x0095ab10u, 0x24748b56u, 0x7e8d5708u, 71u, 5u }, /* CVisionViewportDx9::ComputeDriverWorldMatrix */
+    { 0x008e5230u, 0x0824448bu, 0x0424548bu, 72u, 8u }, /* GmBoxAligned::SetMult */
+    { 0x008e5610u, 0xec83eed9u, 0x0c51d824u, 73u, 5u }, /* GmBoxAligned::Include */
+    { 0x009c26ccu, 0xaff83d83u, 0x740000d7u, 74u, 7u }, /* __CIexp (guarded) */
+    /* 0.16.52: texture mipmap generation (the map-load bottleneck) */
+    { 0x00842a60u, 0x83ec8b55u, 0xec81f8e4u, 75u, 6u }, /* CPlugBitmap::ComputeMipMapLevel */
+    /* 0.16.54: per-vertex spot lighting (the rest of the map-load window) */
+    { 0x005609d0u, 0x530cec83u, 0x18245c8bu, 76u, 8u }, /* CHmsZoneVPacker::PrecalcLighting_Spot */
+    { 0x00561d3du, 0xffec8ee8u, 0x01c683ffu, 77u, 5u }, /* its call inside the octree vertex loop */
+    /* 0.16.56: the leaf functions the map-load windows spent most of their
+     * time in (see the handler comment in x86_hle.h) */
+    { 0x0042dd60u, 0x8b04418bu, 0x8d04244cu, 78u, 7u }, /* CFastBuffer<wchar_t>::operator[] */
+    { 0x0069c730u, 0x8b04418bu, 0x8d04244cu, 79u, 7u }, /* CFastBuffer<4-byte>::operator[] */
+    { 0x004d4780u, 0x0424448bu, 0x0304e0c1u, 80u, 7u }, /* CFastBuffer<GxColor>::operator[] */
+    { 0x004171a0u, 0xc033118bu, 0x7656d285u, 81u, 6u }, /* CFastBuffer<EPlugSurfaceMaterialId>::Find */
+    { 0x008fed50u, 0x0824448bu, 0x3275c085u, 82u, 6u }, /* CFastString::Compare */
+    { 0x00442210u, 0x0424448bu, 0x0d3b088bu, 83u, 6u }, /* CSystemPackDesc::IsChecksumNull */
+    { 0x00910be0u, 0x5314ec83u, 0xf18b5655u, 84u, 5u }, /* CClassicBufferCrypted::BlowfishCBC_Read */
+    /* 0.16.58: remaining load-window leaf getters and the game's zlib inflate */
+    { 0x0081af00u, 0xccc3018bu, 0xccccccccu, 85u, 5u }, /* CFastBuffer<T>::GetCount */
+    { 0x009353f0u, 0x0304418bu, 0xc2042444u, 86u, 10u }, /* CFastBuffer<USSkinIndex>::operator[] */
+    { 0x005cf2e0u, 0x0424448bu, 0x8d04498bu, 87u, 7u }, /* CFastBuffer<VGxVertex>::operator[] */
+    { 0x006f6510u, 0x0424448bu, 0x0305e0c1u, 88u, 7u }, /* CFastBuffer<VGxVertex2>::operator[] */
+    { 0x008c06b0u, 0x0424448bu, 0x00a4c069u, 89u, 10u }, /* CFastBuffer<USVisualLocation>::operator[] */
+    { 0x004171d0u, 0x0824448bu, 0xf18b5056u, 90u, 6u }, /* CFastBufferCat::GetElemInCat */
+    { 0x004287c0u, 0xe90cc183u, 0x00273f68u, 91u, 8u }, /* CFastBufferCat::GetElemInAll */
+    { 0x00428510u, 0x8b04518bu, 0x83042444u, 92u, 7u }, /* SParam_Fids::Compare */
+    { 0x00917610u, 0x0424548bu, 0xd13bc933u, 96u, 6u }, /* _inflateReset */
+    { 0x00917670u, 0x0c24448bu, 0x3bff3357u, 93u, 5u }, /* _inflateInit2_ */
+    { 0x00917740u, 0x0c24448bu, 0x08244c8bu, 94u, 8u }, /* _inflateInit_ */
+    { 0x00917870u, 0x0424448bu, 0x852cec83u, 95u, 7u }, /* _inflate */
+    { 0x00918e60u, 0x24748b56u, 0x74f68508u, 97u, 5u }, /* _inflateEnd */
 };
 
 static int core_fast_hle_patch_site(uint8_t *memory, uint32_t memory_size,
@@ -706,6 +1053,9 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
                          g_startup_log, sizeof(g_startup_log))) {
         g_startup_result.preferred_base = info.preferred_base;
         g_startup_result.image_base = info.image_base;
+        /* The PE loader wrote into g_startup_log with its own cursor, so
+         * refresh the tracked length before appending to it. */
+        tmnf_win32_log_resync(g_startup_log, sizeof(g_startup_log));
         startup_log_append("Startup FAIL: PE load failed\n");
         return &g_startup_result;
     }
@@ -719,6 +1069,7 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     g_startup_result.imports_resolved = info.imports_resolved;
 
     tmnf_win32_set_image_base(info.image_base);
+    g_tmnf_image_base = info.image_base ? info.image_base : 0x00400000u;
     tmnf_win32_set_log(g_startup_log, sizeof(g_startup_log));
 
     int fast_hle_sites = core_install_fast_hle(memory, memory_size, info.image_base);
@@ -765,8 +1116,13 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
 
     tmnf_core_clear_frame_stop();
     uint64_t start_insn = c->insn_count;
-    const uint64_t budget = 150ULL * 1000ULL * 1000ULL;
-    const double deadline = core_now_seconds() + 15.0;
+    /* 0.16.59: menu/resource initialization before the first Present can take
+     * more than the old 150M instructions on a full install; the earlier cap
+     * stopped startup before CreateDevice and left the game screen blank.
+     * Reaching Present stops this loop early, so the higher cap only applies
+     * when startup never reaches a frame. */
+    const uint64_t budget = 400ULL * 1000ULL * 1000ULL;
+    const double deadline = core_now_seconds() + 30.0;
     uint32_t stop = STOP_LIMIT;
     int time_capped = 0;
 
@@ -840,12 +1196,22 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         ) ? 1 : 0;
     }
 
-    if (!synthetic && stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
-        frame_runner_mark_ready(info.image_base, info.image_size, c);
-        startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
+    if (!synthetic && g_startup_result.passed) {
+        if (stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
+            frame_runner_mark_ready(info.image_base, info.image_size, c);
+            startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
+        } else if (stop == STOP_LIMIT) {
+            /* 0.16.59: startup stopped on its instruction/time cap before the
+             * first Present (menu loading can be longer than the budget). The
+             * guest state is valid, so let the frame runner continue startup
+             * from here until the first Present instead of leaving a blank
+             * screen with no frame loop. */
+            frame_runner_mark_ready(info.image_base, info.image_size, c);
+            startup_log_append("Startup stopped before first Present (cap); continuing startup in the frame runner\n");
+        }
     }
     if (time_capped) {
-        startup_log_append("Startup time cap reached (15s); stopping the frame runner for this import\n");
+        startup_log_append("Startup time cap reached (30s); stopping the frame runner for this import\n");
     }
     tmnf_d3d9_log_missing_summary();
     tmnf_win32_log_summary();
@@ -1071,6 +1437,317 @@ static void frame_report_log(const CpuState *c, uint32_t stop) {
                        tmnf_win32_heap_available(), hot[0] ? hot : "none", stk, rep);
 }
 
+static void frame_log_top_interp_ops(char *out, size_t cap, uint64_t *counts) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    size_t used = 0u;
+    for (int k = 0; k < 5; k++) {
+        unsigned best = X86_INTERP_OP_PROFILE_SIZE;
+        for (unsigned i = 0u; i < X86_INTERP_OP_PROFILE_SIZE; i++) {
+            if (counts[i] == 0u) continue;
+            if (best == X86_INTERP_OP_PROFILE_SIZE || counts[i] > counts[best]) best = i;
+        }
+        if (best == X86_INTERP_OP_PROFILE_SIZE) break;
+        char name[12];
+        if (best >= 256u) snprintf(name, sizeof(name), "0F%02X", best - 256u);
+        else snprintf(name, sizeof(name), "%02X", best);
+        int n = snprintf(out + used, cap - used, "%s%s:%llu",
+                         k ? "," : "", name, (unsigned long long)counts[best]);
+        counts[best] = 0u;
+        if (n < 0 || (size_t)n >= cap - used) {
+            if (used < cap) out[used] = '\0';
+            break;
+        }
+        used += (size_t)n;
+    }
+    if (used == 0u) snprintf(out, cap, "none");
+}
+
+static void frame_log_on_present(void) {
+    CpuState *c = g_tmnf_guest_base ? (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR) : NULL;
+    TmnfJitArm64Stats js;
+    memset(&js, 0, sizeof(js));
+    x86_jit_arm64_get_stats(&js);
+    TmnfWin32Stats ws;
+    memset(&ws, 0, sizeof(ws));
+    tmnf_win32_get_stats(&ws);
+    TmnfD3D9FrameStats fs;
+    memset(&fs, 0, sizeof(fs));
+    tmnf_d3d9_get_frame_stats(&fs);
+
+    double now_s = core_now_seconds();
+    uint64_t frame_us = 0u;
+    if (g_frame_last_present_s > 0.0 && now_s > g_frame_last_present_s) {
+        double frame_dt = now_s - g_frame_last_present_s;
+        if (frame_dt < 5.0) frame_us = (uint64_t)(frame_dt * 1000000.0);
+    }
+    g_frame_last_present_s = now_s;
+
+    FrameLogTotals cur;
+    frame_log_read_totals(&cur);
+    uint64_t f_guest = frame_log_delta(cur.guest_us, g_pf_totals.guest_us);
+    uint64_t f_present = frame_log_delta(cur.present_us, g_pf_totals.present_us);
+    uint64_t f_pace = frame_log_delta(cur.pace_us, g_pf_totals.pace_us);
+    uint64_t f_metal = frame_log_delta(cur.metal_us, g_pf_totals.metal_us);
+    uint64_t f_hle = frame_log_delta(cur.hle_us, g_pf_totals.hle_us);
+    uint64_t f_draw = frame_log_delta(cur.draw_us, g_pf_totals.draw_us);
+    uint64_t f_thunk = frame_log_delta(cur.thunk_us, g_pf_totals.thunk_us);
+    uint64_t f_view = frame_log_delta(cur.view_us, g_pf_totals.view_us);
+    uint64_t cur_insns = c ? c->insn_count : 0u;
+    uint64_t f_insns = frame_log_delta(cur_insns, g_pf_insns);
+    uint64_t cur_calls = (uint64_t)(uint32_t)ws.calls;
+    uint64_t f_calls = frame_log_delta(cur_calls, g_pf_win32_calls);
+    uint64_t f_jit_insns = frame_log_delta(js.guest_instructions, g_pf_jit_insns);
+    unsigned f_jit_pct = f_insns > 0u ? (unsigned)((f_jit_insns * 100u) / f_insns) : 0u;
+    if (frame_us > g_frame_max_sample.frame_us) {
+        FrameLogSlowest *s = &g_frame_max_sample;
+        s->frame_us = frame_us;
+        s->guest_us = f_guest;
+        s->outside_us = frame_us > f_guest ? frame_us - f_guest : 0u;
+        s->present_us = f_present;
+        s->pace_us = f_pace;
+        s->metal_us = f_metal;
+        s->hle_us = f_hle;
+        s->draw_us = f_draw;
+        s->thunk_us = f_thunk;
+        s->view_us = f_view;
+        s->insns = f_insns;
+        s->calls = f_calls;
+        s->jit_pct = f_jit_pct;
+        s->eip = c ? c->eip : 0u;
+        frame_samples_top3(s);
+    }
+    frame_samples_reset();
+    g_pf_totals = cur;
+    g_pf_insns = cur_insns;
+    g_pf_jit_insns = js.guest_instructions;
+    g_pf_win32_calls = cur_calls;
+
+    if ((g_frame_frames % 60u) != 0u) return;
+
+    uint64_t nframes = g_frame_frames >= 60u ? 60u : (g_frame_frames ? g_frame_frames : 1u);
+    double dt = now_s > g_frame_log_seconds ? now_s - g_frame_log_seconds : 0.0;
+    uint64_t avg_us = (uint64_t)(dt * 1000000.0 / (double)nframes);
+    uint64_t insns = frame_log_delta(cur_insns, g_frame_log_insns);
+    uint64_t jit_delta = frame_log_delta(js.guest_instructions, g_frame_log_jit_insns);
+    unsigned jit_pct = insns > 0u ? (unsigned)((jit_delta * 100u) / insns) : 0u;
+    uint64_t guest_delta = frame_log_delta(cur.guest_us, g_frame_log_totals.guest_us);
+    uint64_t present_delta = frame_log_delta(cur.present_us, g_frame_log_totals.present_us);
+    uint64_t pace_delta = frame_log_delta(cur.pace_us, g_frame_log_totals.pace_us);
+    uint64_t metal_delta = frame_log_delta(cur.metal_us, g_frame_log_totals.metal_us);
+    uint64_t hle_delta = frame_log_delta(cur.hle_us, g_frame_log_totals.hle_us);
+    uint64_t draw_delta = frame_log_delta(cur.draw_us, g_frame_log_totals.draw_us);
+    uint64_t thunk_delta = frame_log_delta(cur.thunk_us, g_frame_log_totals.thunk_us);
+    uint64_t view_delta = frame_log_delta(cur.view_us, g_frame_log_totals.view_us);
+    uint64_t calls_delta = frame_log_delta(ws.calls, g_frame_log_win32_calls);
+    uint64_t blocks_delta = frame_log_delta(js.blocks_executed, g_frame_log_jit_blocks);
+    uint64_t compiled_delta = frame_log_delta(js.blocks_compiled, g_frame_log_jit_compiled);
+    uint64_t flushes_delta = frame_log_delta(js.cache_flushes, g_frame_log_jit_flushes);
+    uint64_t unsup_delta = frame_log_delta(js.exit_unsupported, g_frame_log_jit_unsup);
+    uint64_t inval_delta = frame_log_delta(js.exit_invalidate, g_frame_log_jit_inval);
+    uint64_t budget_delta = frame_log_delta(js.exit_budget, g_frame_log_jit_budget);
+    uint64_t jit_ipb = blocks_delta > 0u ? jit_delta / blocks_delta : 0u;
+
+    uint64_t guest_pf = guest_delta / nframes;
+    uint64_t outside_pf = avg_us > guest_pf ? avg_us - guest_pf : 0u;
+    char unsup[96];
+    x86_jit_arm64_unsup_summary(unsup, sizeof(unsup));
+    uint64_t interp_ops[X86_INTERP_OP_PROFILE_SIZE];
+    x86_interp_op_profile_snapshot(interp_ops);
+    for (unsigned i = 0u; i < X86_INTERP_OP_PROFILE_SIZE; i++) {
+        uint64_t snap = interp_ops[i];
+        interp_ops[i] = frame_log_delta(snap, g_frame_log_interp_ops[i]);
+        g_frame_log_interp_ops[i] = snap;
+    }
+    char interp[160];
+    frame_log_top_interp_ops(interp, sizeof(interp), interp_ops);
+    uint64_t audio_starts_now = 0u, audio_stops_now = 0u;
+    uint32_t audio_connects_now = 0u, audio_restarts_now = 0u;
+    tmnf_audio_get_diag(&audio_starts_now, &audio_stops_now,
+                        &audio_connects_now, &audio_restarts_now);
+    uint64_t audio_starts_delta = frame_log_delta(audio_starts_now, g_audio_diag_starts);
+    uint64_t audio_stops_delta = frame_log_delta(audio_stops_now, g_audio_diag_stops);
+    uint32_t audio_connects_delta = audio_connects_now >= g_audio_diag_connects
+                                        ? audio_connects_now - g_audio_diag_connects : 0u;
+    uint32_t audio_restarts_delta = audio_restarts_now >= g_audio_diag_restarts
+                                        ? audio_restarts_now - g_audio_diag_restarts : 0u;
+    g_audio_diag_starts = audio_starts_now;
+    g_audio_diag_stops = audio_stops_now;
+    g_audio_diag_connects = audio_connects_now;
+    g_audio_diag_restarts = audio_restarts_now;
+
+    startup_log_append("[game] frame %llu: draws=%u triangles=%u elapsed_ms=%llu "
+                       "avg_us=%llu max_us=%llu guest_us=%llu outside_us=%llu "
+                       "present_us=%llu pace_us=%llu metal_us=%llu d3d9_us=%llu draw_us=%llu "
+                       "win32_us=%llu view_us=%llu insns_per_frame=%llu jit_pct=%u "
+                       "jit_blocks_pf=%llu jit_compiled_pf=%llu jit_ipb=%llu jit_unsup_pf=%llu "
+                       "jit_budget_pf=%llu jit_flushes=%llu jit_inval_exits=%llu "
+                       "win32_per_frame=%llu audio=%llu/%llu/%u/%u unsup=%s interp=%s\n",
+                       (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles,
+                       (unsigned long long)tmnf_core_elapsed_ms(),
+                       (unsigned long long)avg_us,
+                       (unsigned long long)g_frame_max_sample.frame_us,
+                       (unsigned long long)guest_pf,
+                       (unsigned long long)outside_pf,
+                       (unsigned long long)(present_delta / nframes),
+                       (unsigned long long)(pace_delta / nframes),
+                       (unsigned long long)(metal_delta / nframes),
+                       (unsigned long long)(hle_delta / nframes),
+                       (unsigned long long)(draw_delta / nframes),
+                       (unsigned long long)(thunk_delta / nframes),
+                       (unsigned long long)(view_delta / nframes),
+                       (unsigned long long)(insns / nframes),
+                       jit_pct,
+                       (unsigned long long)(blocks_delta / nframes),
+                       (unsigned long long)(compiled_delta / nframes),
+                       (unsigned long long)jit_ipb,
+                       (unsigned long long)(unsup_delta / nframes),
+                       (unsigned long long)(budget_delta / nframes),
+                       (unsigned long long)flushes_delta,
+                       (unsigned long long)inval_delta,
+                       (unsigned long long)(calls_delta / nframes),
+                       (unsigned long long)audio_starts_delta,
+                       (unsigned long long)audio_stops_delta,
+                       (unsigned)audio_connects_delta,
+                       (unsigned)audio_restarts_delta,
+                       unsup[0] ? unsup : "none",
+                       interp);
+
+    char prof[192];
+    prof_samples_report(prof, sizeof(prof), 6);
+    prof_samples_reset();
+    char pcall[160];
+    pcall[0] = '\0';
+    tmnf_win32_calls_report(pcall, sizeof(pcall), 4);
+    char d9forms[96];
+    frame_log_d9_forms(d9forms, sizeof(d9forms), 4);
+    startup_log_append("[game] frame %llu profile: insns=%llu jit_pct=%u top_eips=%s top_calls=%s top_d9=%s\n",
+                       (unsigned long long)g_frame_frames, (unsigned long long)insns, jit_pct,
+                       prof, pcall[0] ? pcall : "none", d9forms);
+    if (g_frame_frames <= 300u) {
+        uint32_t ms[6];
+        x86_hle_mipmap_stats(ms);
+        startup_log_append("[game] hle mipmap: calls=%u ran=%u declined=(weights=%u fmt16=%u bounds=%u other=%u)\n",
+                           ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
+    }
+    {
+        uint32_t ps[6], pd[6];
+        int any = 0;
+        x86_hle_plspot_stats(ps);
+        for (int i = 0; i < 6; i++) {
+            pd[i] = ps[i] - g_frame_log_pls[i];
+            g_frame_log_pls[i] = ps[i];
+            if (pd[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle spot: calls=%u ran=%u loops=%u loop_verts=%u loop_ran=%u declined=%u\n",
+                               pd[0], pd[1], pd[2], pd[3], pd[4], pd[5]);
+        }
+    }
+    {
+        uint32_t ls[6], ld[6];
+        int any = 0;
+        x86_hle_leaf_stats(ls);
+        for (int i = 0; i < 6; i++) {
+            ld[i] = ls[i] - g_frame_log_leaf[i];
+            g_frame_log_leaf[i] = ls[i];
+            if (ld[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle leaf: cmp=%u idxw=%u idx4=%u idx16=%u find=%u isnull=%u\n",
+                               ld[0], ld[1], ld[2], ld[3], ld[4], ld[5]);
+        }
+    }
+    {
+        uint32_t bs[5], bd[5];
+        int any = 0;
+        x86_hle_bcbc_stats(bs);
+        for (int i = 0; i < 5; i++) {
+            bd[i] = bs[i] - g_frame_log_bcbc[i];
+            g_frame_log_bcbc[i] = bs[i];
+            if (bd[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle cbc: calls=%u ran=%u refills=%u bytes=%u declined=%u\n",
+                               bd[0], bd[1], bd[2], bd[3], bd[4]);
+        }
+    }
+    {
+        uint32_t fs[8], fd[8];
+        int any = 0;
+        x86_hle_fid_stats(fs);
+        for (int i = 0; i < 8; i++) {
+            fd[i] = fs[i] - g_frame_log_fid[i];
+            g_frame_log_fid[i] = fs[i];
+            if (fd[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle fid: getcnt=%u idxskin=%u idxvert=%u idxvert2=%u idxvis=%u cat=%u all=%u cmp=%u\n",
+                               fd[0], fd[1], fd[2], fd[3], fd[4], fd[5], fd[6], fd[7]);
+        }
+    }
+    {
+        uint32_t zs[6], zd[6];
+        int any = 0;
+        x86_hle_zlib_stats(zs);
+        for (int i = 0; i < 6; i++) {
+            zd[i] = zs[i] - g_frame_log_zlib[i];
+            g_frame_log_zlib[i] = zs[i];
+            if (zd[i]) any = 1;
+        }
+        if (any) {
+            startup_log_append("[game] hle zlib: calls=%u inits=%u ends=%u in=%u out=%u declined=%u\n",
+                               zd[0], zd[1], zd[2], zd[3], zd[4], zd[5]);
+        }
+    }
+
+    if (g_frame_max_sample.frame_us > 0u &&
+        (g_frame_max_sample.frame_us > avg_us + avg_us / 2u ||
+         g_frame_max_sample.frame_us > 40000u)) {
+        const FrameLogSlowest *s = &g_frame_max_sample;
+        char hot[96];
+        if (s->hot_n[0] || s->hot_n[1] || s->hot_n[2]) {
+            snprintf(hot, sizeof(hot), "0x%08X:%u,0x%08X:%u,0x%08X:%u",
+                     s->hot_eip[0], s->hot_n[0], s->hot_eip[1], s->hot_n[1],
+                     s->hot_eip[2], s->hot_n[2]);
+        } else {
+            snprintf(hot, sizeof(hot), "none");
+        }
+        startup_log_append("[game] frame %llu slowest: frame_us=%llu guest_us=%llu outside_us=%llu "
+                           "present_us=%llu pace_us=%llu metal_us=%llu d3d9_us=%llu draw_us=%llu "
+                           "win32_us=%llu view_us=%llu insns=%llu calls=%llu jit_pct=%u eip=0x%08X hot=%s\n",
+                           (unsigned long long)g_frame_frames,
+                           (unsigned long long)s->frame_us,
+                           (unsigned long long)s->guest_us,
+                           (unsigned long long)s->outside_us,
+                           (unsigned long long)s->present_us,
+                           (unsigned long long)s->pace_us,
+                           (unsigned long long)s->metal_us,
+                           (unsigned long long)s->hle_us,
+                           (unsigned long long)s->draw_us,
+                           (unsigned long long)s->thunk_us,
+                           (unsigned long long)s->view_us,
+                           (unsigned long long)s->insns,
+                           (unsigned long long)s->calls,
+                           s->jit_pct,
+                           s->eip,
+                           hot);
+    }
+
+    g_frame_log_seconds = now_s;
+    g_frame_log_insns = cur_insns;
+    g_frame_log_jit_insns = js.guest_instructions;
+    g_frame_log_win32_calls = ws.calls;
+    g_frame_log_jit_blocks = js.blocks_executed;
+    g_frame_log_jit_compiled = js.blocks_compiled;
+    g_frame_log_jit_flushes = js.cache_flushes;
+    g_frame_log_jit_unsup = js.exit_unsupported;
+    g_frame_log_jit_inval = js.exit_invalidate;
+    g_frame_log_jit_budget = js.exit_budget;
+    g_frame_log_totals = cur;
+    memset(&g_frame_max_sample, 0, sizeof(g_frame_max_sample));
+}
+
 int tmnf_game_frame_start(void) {
     if (!g_frame_ready || g_frame_running || !g_tmnf_guest_base) return 0;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
@@ -1091,12 +1768,13 @@ int tmnf_game_frame_start(void) {
                        c->eip, fs.present_count, fs.frame_draws, fs.frame_triangles,
                        (unsigned long long)tmnf_core_elapsed_ms());
     frame_report_reset(c);
+    frame_log_profile_reset(c);
     return 1;
 }
 
 void tmnf_game_frame_request_stop(void) { g_frame_abort = 1; }
 
-int tmnf_game_frame_step(uint32_t max_instructions) {
+static int game_frame_step_inner(uint32_t max_instructions) {
     if (!g_frame_ready || !g_frame_running || !g_tmnf_guest_base) return TMNF_FRAME_RESULT_STOPPED;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
     if (max_instructions == 0u) max_instructions = TMNF_FRAME_DEFAULT_BUDGET;
@@ -1138,6 +1816,11 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         if (stop == STOP_LIMIT) {
             if (g_frame_abort) { result = TMNF_FRAME_RESULT_STOPPED; break; }
             if (tmnf_core_frame_stop_requested()) { result = TMNF_FRAME_RESULT_PRESENT; break; }
+            /* 0.16.49: only a full 100k-instruction batch boundary is a valid
+             * time sample now that handled thunks no longer yield; sampling
+             * after Present or another stop picked thunk return sites. */
+            frame_sample_eip(c->eip);
+            prof_sample_eip(c->eip);
             c->stop_reason = STOP_LIMIT;
             continue;
         }
@@ -1158,14 +1841,6 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
         g_frame_frames++;
         tmnf_core_clear_frame_stop();
         frame_report_reset(c);
-        TmnfD3D9FrameStats fs;
-        memset(&fs, 0, sizeof(fs));
-        tmnf_d3d9_get_frame_stats(&fs);
-        if ((g_frame_frames % 60u) == 0u) {
-            startup_log_append("[game] frame %llu: draws=%u triangles=%u elapsed_ms=%llu\n",
-                               (unsigned long long)g_frame_frames, fs.frame_draws, fs.frame_triangles,
-                               (unsigned long long)tmnf_core_elapsed_ms());
-        }
         return TMNF_FRAME_RESULT_PRESENT;
     }
     if (result == TMNF_FRAME_RESULT_FAULT) {
@@ -1205,6 +1880,16 @@ int tmnf_game_frame_step(uint32_t max_instructions) {
     return TMNF_FRAME_RESULT_BUDGET;
 }
 
+int tmnf_game_frame_step(uint32_t max_instructions) {
+    double started_s = core_now_seconds();
+    int result = game_frame_step_inner(max_instructions);
+    double ended_s = core_now_seconds();
+    if (ended_s > started_s)
+        g_guest_us_total += (uint64_t)((ended_s - started_s) * 1000000.0);
+    if (result == TMNF_FRAME_RESULT_PRESENT) frame_log_on_present();
+    return result;
+}
+
 void tmnf_game_frame_get_info(TmnfFrameInfo *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -1228,15 +1913,17 @@ void tmnf_game_frame_get_info(TmnfFrameInfo *out) {
 }
 
 size_t tmnf_game_log_length(void) {
-    return strlen(g_startup_log);
+    /* 0.16.44: g_log_len is kept current by every write; no per-step strlen. */
+    if (!g_startup_log[0]) return 0u;
+    return tmnf_win32_log_length();
 }
 
 int tmnf_game_log_next_line(size_t offset, char *out, size_t cap, size_t *next_offset) {
     if (next_offset) *next_offset = offset;
-    size_t len = strlen(g_startup_log);
+    size_t len = g_startup_log[0] ? tmnf_win32_log_length() : 0u;
     if (offset >= len) return 0;
     const char *start = g_startup_log + offset;
-    const char *nl = strchr(start, '\n');
+    const char *nl = (const char *)memchr(start, '\n', len - offset);
     if (!nl) return 0;
     size_t n = (size_t)(nl - start);
     if (out && cap > 0u) {
@@ -1263,6 +1950,9 @@ static int frame_test_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
         if (--g_frame_test_countdown <= 0) {
             g_frame_test_countdown = g_frame_test_present_every;
             tmnf_core_request_frame_stop();
+            /* Match D3D9 Present: ask for a frame stop and yield so the frame
+             * runner presents right here instead of running the full batch. */
+            c->stop_reason = STOP_YIELD;
         }
     }
     return 1;

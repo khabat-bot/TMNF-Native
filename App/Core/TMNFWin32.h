@@ -18,13 +18,22 @@ void tmnf_win32_reset(const char *game_root);
 const char *tmnf_win32_last_read_image(void);
 void tmnf_win32_set_image_base(uint32_t image_base);
 void tmnf_win32_set_log(char *buf, size_t cap);
+/* 0.16.44: O(1) log cursor updates for TMNFCore and the game log reader. */
+void tmnf_win32_log_commit(char *buf, size_t cap, size_t used);
+size_t tmnf_win32_log_length(void);
 /* Recomputed log length after TMNFCore writes the startup log directly. */
 void tmnf_win32_log_resync(char *buf, size_t cap);
 /* Last 4 Win32/D3D9 calls with their guest ret addresses (fault report). */
 void tmnf_win32_note_hle_call(const char *line);
+/* 0.16.45: compact D3D9 call note (no formatting on the hot path). */
+void tmnf_win32_note_d3d9_call(uint32_t obj_type, uint32_t slot, uint32_t ret);
 int tmnf_win32_fault_calls(char *out, size_t cap);
 uint32_t tmnf_win32_register_import(const char *dll, const char *name);
 int tmnf_win32_thunk(void *context, void *cpu, uint32_t thunk_id);
+/* 0.16.59: inline handler for the hot kernel32 imports (GetLastError,
+ * SetLastError, Tls/Fls get/set, QPC, Enter/LeaveCriticalSection, ...).
+ * Returns 1 when handled without the generic thunk bookkeeping. */
+int tmnf_win32_try_fast_thunk(void *cpu, uint32_t thunk_id);
 void tmnf_win32_get_stats(TmnfWin32Stats *out);
 void tmnf_win32_log_line(const char *line);
 void tmnf_win32_log_summary(void);
@@ -50,6 +59,9 @@ uint32_t tmnf_win32_heap_available(void);
  * a phone log shows what a long frame runs and what holds the heap. Clears the
  * window. Returns the length written to out. */
 int tmnf_win32_heap_report(char *out, size_t cap);
+/* 0.16.53: top Win32 imports called since the last report (counts per import),
+ * for the 60-frame frame-log profile line. Clears the per-import counters. */
+int tmnf_win32_calls_report(char *out, size_t cap, int max_calls);
 /* Guest heap cursor, for self-tests that swap in their own guest memory.
  * rewind(0) starts at WIN32_HEAP_START; a saved mark restores the cursor. */
 uint32_t tmnf_win32_heap_mark(void);
@@ -85,5 +97,6 @@ int tmnf_win32_locale_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_vs_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_extra_self_test(char *log, size_t log_cap);
 int tmnf_win32_d3dx_hlsl_matrix_self_test(char *log, size_t log_cap);
+int tmnf_win32_d3dx_hlsl_wrapper_self_test(char *log, size_t log_cap);
 
 #endif

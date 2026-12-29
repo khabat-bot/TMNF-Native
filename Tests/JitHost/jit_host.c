@@ -71,6 +71,7 @@ static void out_fixed(double v) {
 /* ---- host seam required by x86_mem.h / tmnf_guest.h ---- */
 uint8_t *g_tmnf_guest_base = NULL;
 uint32_t g_tmnf_guest_size = 0u;
+uint32_t g_tmnf_image_base = 0x00400000u;
 int js_dispatch_thunk(void) { return 0; }
 int tmnf_core_dispatch_hle(void *cpu, uint8_t id) { (void)cpu; (void)id; return 0; }
 int tmnf_core_dispatch_thunk(void *cpu, uint32_t thunk_id) { (void)cpu; (void)thunk_id; return 0; }

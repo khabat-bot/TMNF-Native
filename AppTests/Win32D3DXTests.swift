@@ -444,4 +444,23 @@ final class Win32D3DXTests: XCTestCase {
         XCTAssertTrue(log.contains("esp_ok=1"), log)
         XCTAssertTrue(log.contains("version=0xFFFE0200"), log)
     }
+
+    func testD3DXCompileShaderWrapperStructArrayAndPS14Texld() {
+        // 0.16.58: a wrapper whose parameter is named differently from Main
+        // compiles (psMain(const PS_INPUT p)), a struct array field gives
+        // consecutive TEXCOORD outputs (float2 TcSamples[4] : TEXCOORD0), and
+        // ps_1_4 texld takes two operands.
+        var buf = [CChar](repeating: 0, count: 2048)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_win32_d3dx_hlsl_wrapper_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("D3DX hlsl wrapper self-test PASS"), log)
+        XCTAssertTrue(log.contains("wrapper_ok=1"), log)
+        XCTAssertTrue(log.contains("vsarray_ok=1"), log)
+        XCTAssertTrue(log.contains("vsoutputs_ok=1"), log)
+        XCTAssertTrue(log.contains("ps14_ok=1"), log)
+        XCTAssertTrue(log.contains("light_ok=1"), log)
+    }
 }

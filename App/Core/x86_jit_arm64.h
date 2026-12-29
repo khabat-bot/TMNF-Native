@@ -16,7 +16,8 @@
  *
  * Everything the JIT does is exact against the interpreter in x86_core.c:
  * registers, flags (CF/PF/AF/ZF/SF/OF), memory, faults, calls and returns.
- * x87 FPU, SSE, HLE and string instructions are left to the interpreter.
+ * SSE, string and DIV/IDIV instructions and HLE stubs run through helpers
+ * called from the compiled blocks; the rest is left to the interpreter.
  *
  * When executable memory cannot be mapped (for example an iOS build without
  * a JIT entitlement) the JIT stays off and the interpreter runs unchanged.
@@ -60,6 +61,14 @@ void x86_jit_arm64_set_enabled(int enabled);
 int x86_jit_arm64_enabled(void);
 void x86_jit_arm64_flush(void);
 void x86_jit_arm64_get_stats(TmnfJitArm64Stats *out);
+/* 0.16.45: top unsupported opcodes that ended JIT blocks, for diagnostics. */
+size_t x86_jit_arm64_unsup_summary(char *out, size_t cap);
+
+/* 0.16.46: eip of an instruction the JIT gave back to the interpreter because
+ * it could not translate it at that address. Once the interpreter has run
+ * that instruction, it re-enters the JIT at the next eip instead of staying
+ * in the interpreter until the next branch. 0 means none. */
+extern uint32_t x86_jit_retry_eip;
 
 /* Interpreter fetch fault at eip: dumps the JIT trace ring (diagnostics). */
 void x86_jit_arm64_trace_bad_fetch(uint32_t eip, uint32_t last_eip);
@@ -72,6 +81,14 @@ void x86_jit_arm64_set_log(TmnfJitLogFn fn);
 /* Test helpers (unit tests only). */
 void x86_jit_arm64_test_force_unavailable(int on);
 int x86_jit_arm64_test_hook_limits(int mode, uint64_t stop_insn, uint64_t *out_insns);
+/* 0.16.55: the 0F 3F stop exit (a handler that yields with its own eip, as
+ * D3D9 Present does) on a stub called from a guest loop so it also runs from
+ * a compiled stub block. Returns 1 when every yield kept the handler's eip. */
+int x86_jit_arm64_test_hle_stop(uint32_t *out_yields);
+/* 0.16.58: a CALL into a fast-HLE patched entry runs the handler inline from
+ * the caller's compiled block (handled and declined cases). Returns 1 when
+ * both matched the guest result and ran inline. */
+int x86_jit_arm64_test_hle_inline(uint32_t *out_calls, uint32_t *out_declines);
 void x86_jit_arm64_test_trace_start(void);
 int x86_jit_arm64_test_trace_contains(const char *needle);
 int x86_jit_arm64_test_last_code(const uint8_t **out, uint32_t *len);

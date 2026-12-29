@@ -9,13 +9,66 @@ struct GameImportResult {
 }
 
 enum GameFileStore {
-    static var gameDirectory: URL {
+    static var gameDirectory: URL { resolvedGameDirectory }
+
+    /// Resolves the game folder in Documents, so the Files app shows it at
+    /// On My iPhone > TMNF-Native > TMNFNative > Game (UIFileSharingEnabled
+    /// and LSSupportsOpeningDocumentsInPlace are set in project.yml).
+    /// The old app-private Application Support/TMNFNative/Game folder is
+    /// moved here once, with a rename and no copy.
+    private static let resolvedGameDirectory: URL = {
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
-        let dir = base.appendingPathComponent("TMNFNative/Game", isDirectory: true)
+        let dir = docs.appendingPathComponent("TMNFNative/Game", isDirectory: true)
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("TMNFNative/Game", isDirectory: true)
+        migrateIfNeeded(from: support, to: dir, fm: fm)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }()
+
+    /// Moves the old game folder into Documents once. Safe to call on every
+    /// launch: when the old folder is gone it does nothing. If the move fails,
+    /// the old folder stays in place and the move is tried again next launch.
+    static func migrateIfNeeded(from old: URL?, to new: URL, fm: FileManager = .default) {
+        guard let old else { return }
+        let oldPath = old.standardizedFileURL.path
+        let newPath = new.standardizedFileURL.path
+        guard oldPath != newPath, fm.fileExists(atPath: oldPath) else { return }
+        do {
+            if fm.fileExists(atPath: newPath) {
+                try mergeMove(from: old, to: new, fm: fm)
+            } else {
+                try fm.createDirectory(at: new.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: old, to: new)
+            }
+        } catch {
+            // Keep the old folder so the next launch can retry the move.
+        }
+    }
+
+    /// Merges a leftover old folder into the new one using moves only, so no
+    /// file is duplicated. Files are moved when the target is missing; old
+    /// copies with an existing target are removed to leave one copy.
+    private static func mergeMove(from source: URL, to destination: URL, fm: FileManager) throws {
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        let items = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey], options: [])
+        for item in items {
+            let target = destination.appendingPathComponent(item.lastPathComponent)
+            let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if fm.fileExists(atPath: target.path) {
+                let targetIsDir = (try? target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir && targetIsDir {
+                    try mergeMove(from: item, to: target, fm: fm)
+                } else {
+                    try fm.removeItem(at: item)
+                }
+            } else {
+                try fm.moveItem(at: item, to: target)
+            }
+        }
+        try fm.removeItem(at: source)
     }
 
     static func importItem(from source: URL) throws -> GameImportResult {
@@ -33,7 +86,7 @@ enum GameFileStore {
             return GameImportResult(
                 name: name,
                 bytes: sourceSize,
-                destination: "Game/ (folder contents copied privately)",
+                destination: "Game/ (folder contents copied to Documents)",
                 isDirectory: true
             )
         } else {

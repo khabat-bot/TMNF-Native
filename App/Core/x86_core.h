@@ -107,4 +107,43 @@ void x86_get_jit_hook(void **context, TmnfJitExecuteFn *execute, TmnfJitClearFn 
 int x86_jit_execute_hook(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth, uint16_t threshold);
 void x86_jit_clear_hook(void);
 
+/* 0.16.46: helpers the arm64 JIT calls from generated blocks for instructions
+ * it does not translate inline (SSE via exec_sse, and the 0F 3F HLE stubs). */
+void x86_exec_hle(CpuState *c, uint8_t id);
+int x86_jit_sse_step(CpuState *c, uint32_t op2, int prefix_simd, uint32_t seg);
+int x86_jit_string_step(CpuState *c, uint8_t op, int op16, int rep, uint32_t seg);
+int x86_jit_div_step(CpuState *c, uint8_t op, int op16, uint32_t seg);
+
+/* 0.16.47: runtime interpreter opcode histogram (frame log diagnostics).
+ * Index 0..255 is a one-byte opcode, 256+op2 is a 0x0F two-byte opcode. */
+#define X86_INTERP_OP_PROFILE_SIZE 512u
+void x86_interp_op_profile_snapshot(uint64_t *out);
+
+/* 0.16.53: ComputeMipMapLevel fast HLE counters (calls, ran, declined by
+ * weights, 16-bit format, bounds, other), for the frame log. */
+void x86_hle_mipmap_stats(uint32_t out[6]);
+/* 0.16.53: 0xD9 x87 forms the interpreter ran, indexed by ModRM byte. */
+void x86_x87_d9_profile_snapshot(uint32_t *out);
+
+/* 0.16.54: PrecalcLighting_Spot fast HLE counters (calls, ran, loop calls,
+ * loop vertices, loop ran, declined), for the frame log. */
+void x86_hle_plspot_stats(uint32_t out[6]);
+/* 0.16.56: leaf fast-HLE counters (compare, idx_wchar, idx_dword, idx_gxcolor,
+ * find, ischecksumnull) and BlowfishCBC_Read counters (calls, ran, refills,
+ * bytes, declined), for the frame log. */
+void x86_hle_leaf_stats(uint32_t out[6]);
+void x86_hle_bcbc_stats(uint32_t out[5]);
+/* 0.16.58: fid/leaf getter counters (getcount, idxskin, idxvertex, idxvertex2,
+ * idxvisloc, getelemcat, getelemall, sparam_fids_compare) and zlib inflate
+ * counters (calls, inits, stream ends, bytes in, bytes out, declined). */
+void x86_hle_fid_stats(uint32_t out[8]);
+void x86_hle_zlib_stats(uint32_t out[6]);
+/* 0.16.54: the 0F 3F HLE opcode called from compiled blocks (x86_hle.h). */
+int x86_jit_hle_step(CpuState *c, uint32_t id);
+
+/* 0.16.55: test-only HLE handler for ids exec_hle_op does not know. The JIT
+ * self-test sets it to check that a 0F 3F handler which stops the run with its
+ * own eip (as D3D9 Present does) resumes at that eip. NULL when unused. */
+extern int (*g_x86_test_hle)(CpuState *c, uint8_t id);
+
 #endif

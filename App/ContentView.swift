@@ -173,7 +173,7 @@ struct ContentView: View {
                 .buttonStyle(.tmnfSecondary)
             }
 
-            Text("Pick \"tmnationsforever_setup.exe\" or a game folder. Files stay in app-private storage.")
+            Text("Pick \"tmnationsforever_setup.exe\" or a game folder. Game files go to Documents/TMNFNative/Game, visible in Files.")
                 .font(.footnote)
                 .foregroundStyle(TMNFTheme.textTertiary)
         }
@@ -192,7 +192,7 @@ struct ContentView: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text("Emulator core by rstreefland (tmnf-wasm)")
-            Text("App-private storage. No Files-app folder exposure.")
+            Text("Game folder is in Documents, visible in Files under On My iPhone > TMNF-Native.")
         }
         .font(.footnote)
         .foregroundStyle(TMNFTheme.textTertiary)
@@ -252,7 +252,8 @@ struct ContentView: View {
         let isDir = (try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         let lowerName = source.lastPathComponent.lowercased()
         let likelySetup = lowerName.contains("tmnationsforever_setup") ||
-                          lowerName.contains("inno") || lowerName.hasSuffix("setup.exe")
+                          lowerName.contains("inno") ||
+                          lowerName.hasSuffix("setup.exe")
         if !isDir {
             let desc = InnoExtractor.describe(source)
             appendLog("[import] detect \(source.lastPathComponent): \(desc)")
@@ -325,8 +326,10 @@ struct ContentView: View {
     @MainActor
     private func runStartupAfterImport() {
         if let exe = GameFileStore.findExecutable() {
+            let root = GameFileStore.gameDirectory
+            GameDisplayMode.prepare(gameRoot: root)
             appendLog("[import] found TmForever.exe at Game/\(GameFileStore.relativePath(for: exe))")
-            let result = StartupRunner.runImported(exeURL: exe, gameRoot: GameFileStore.gameDirectory)
+            let result = StartupRunner.runImported(exeURL: exe, gameRoot: root)
             appendStartup(result)
         } else {
             appendLog("[import] TmForever.exe not found; running synthetic import PE instead")

@@ -82,7 +82,7 @@ Notes for the bridge:
 
 * Every delegate call happens on the main thread.
 * `inputKeyDown` / `inputKeyUp` are balanced. Press and hold is one down and
-  one up; a tap is a down and an up about 0.09 s later (set
+  one up; a tap is a down and an up about 0.18 s later (set
   `inputRouter.tapHoldTime` to change this). A game loop that polls key state
   sees the key down for at least one frame.
 * `GameInputRouter` keeps `heldKeys`, `pointerPosition` and `isDown(_:)` for

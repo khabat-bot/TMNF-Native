@@ -134,13 +134,19 @@ void alSourcei(ALuint source, ALenum param, ALint value) {
         case AL_BUFFER:
             tmnf_audio_set_source_buffer(s, (ALuint)value);
             break;
-        case AL_LOOPING:
-            s->looping = value != 0 ? 1 : 0;
+        case AL_LOOPING: {
+            int looping = value != 0 ? 1 : 0;
+            if (s->looping != looping) s->looping = looping;
             break;
-        case AL_SOURCE_RELATIVE:
-            s->sourceRelative = value != 0 ? 1 : 0;
-            tmnf_audio_push_source(s);
+        }
+        case AL_SOURCE_RELATIVE: {
+            int relative = value != 0 ? 1 : 0;
+            if (s->sourceRelative != relative) {
+                s->sourceRelative = relative;
+                tmnf_audio_push_source(s);
+            }
             break;
+        }
         case AL_CONE_INNER_ANGLE:
             s->coneInner = (float)value;
             break;
@@ -164,50 +170,45 @@ void alSourcef(ALuint source, ALenum param, ALfloat value) {
         tmnf_audio_unlock();
         return;
     }
-    int push = 1;
+    int push = 0;
     switch (param) {
         case AL_GAIN:
             if (value < 0.0f) { tmnf_audio_set_al_error(AL_INVALID_VALUE); break; }
-            s->gain = value;
+            if (s->gain != value) { s->gain = value; push = 1; }
             break;
         case AL_PITCH:
             if (value <= 0.0f) { tmnf_audio_set_al_error(AL_INVALID_VALUE); break; }
-            s->pitch = value;
+            if (s->pitch != value) { s->pitch = value; push = 1; }
             break;
         case AL_MIN_GAIN:
-            s->minGain = value;
+            if (s->minGain != value) { s->minGain = value; push = 1; }
             break;
         case AL_MAX_GAIN:
-            s->maxGain = value;
+            if (s->maxGain != value) { s->maxGain = value; push = 1; }
             break;
         case AL_REFERENCE_DISTANCE:
             if (value < 0.0f) { tmnf_audio_set_al_error(AL_INVALID_VALUE); break; }
-            s->refDist = value;
+            if (s->refDist != value) { s->refDist = value; push = 1; }
             break;
         case AL_ROLLOFF_FACTOR:
             if (value < 0.0f) { tmnf_audio_set_al_error(AL_INVALID_VALUE); break; }
-            s->rolloff = value;
+            if (s->rolloff != value) { s->rolloff = value; push = 1; }
             break;
         case AL_MAX_DISTANCE:
-            s->maxDist = value;
+            if (s->maxDist != value) { s->maxDist = value; push = 1; }
             break;
         case AL_CONE_INNER_ANGLE:
             s->coneInner = value;
-            push = 0;
             break;
         case AL_CONE_OUTER_ANGLE:
             s->coneOuter = value;
-            push = 0;
             break;
         case AL_CONE_OUTER_GAIN:
             s->coneOuterGain = value;
-            push = 0;
             break;
         case AL_SEC_OFFSET:
-            push = 0;
             break;
         default:
-            push = 0;
             tmnf_audio_set_al_error(AL_INVALID_ENUM);
             break;
     }
@@ -225,8 +226,10 @@ void alSource3f(ALuint source, ALenum param, ALfloat value1, ALfloat value2, ALf
     }
     switch (param) {
         case AL_POSITION:
-            s->pos[0] = value1; s->pos[1] = value2; s->pos[2] = value3;
-            tmnf_audio_push_source(s);
+            if (s->pos[0] != value1 || s->pos[1] != value2 || s->pos[2] != value3) {
+                s->pos[0] = value1; s->pos[1] = value2; s->pos[2] = value3;
+                tmnf_audio_push_source(s);
+            }
             break;
         case AL_VELOCITY:
             s->vel[0] = value1; s->vel[1] = value2; s->vel[2] = value3;
@@ -461,7 +464,7 @@ void alListenerf(ALenum param, ALfloat value) {
         case AL_GAIN:
             if (value < 0.0f) {
                 tmnf_audio_set_al_error(AL_INVALID_VALUE);
-            } else {
+            } else if (g_audio.listener.gain != value) {
                 g_audio.listener.gain = value;
                 refresh = 1;
             }
@@ -479,10 +482,14 @@ void alListener3f(ALenum param, ALfloat value1, ALfloat value2, ALfloat value3) 
     tmnf_audio_lock();
     switch (param) {
         case AL_POSITION:
-            g_audio.listener.pos[0] = value1;
-            g_audio.listener.pos[1] = value2;
-            g_audio.listener.pos[2] = value3;
-            refresh = 1;
+            if (g_audio.listener.pos[0] != value1 ||
+                g_audio.listener.pos[1] != value2 ||
+                g_audio.listener.pos[2] != value3) {
+                g_audio.listener.pos[0] = value1;
+                g_audio.listener.pos[1] = value2;
+                g_audio.listener.pos[2] = value3;
+                refresh = 1;
+            }
             break;
         case AL_VELOCITY:
             g_audio.listener.vel[0] = value1;

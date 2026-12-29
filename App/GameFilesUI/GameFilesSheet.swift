@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Sheet showing whether the TrackMania Nations Forever game files are
-/// installed in app-private storage, and letting the user pick
+/// installed in the Documents Game folder, and letting the user pick
 /// `tmnationsforever_setup.exe` (or another game file) to import.
 struct GameFilesSheet: View {
     @ObservedObject var model: GameFilesModel
@@ -61,7 +61,7 @@ struct GameFilesSheet: View {
                 .disabled(model.isUnpacking || model.isRefreshing)
                 .accessibilityIdentifier("files.refreshButton")
 
-                Text("Pick tmnationsforever_setup.exe to unpack it into the private Game folder, or any other game file to copy it. App-private storage only.")
+                Text("Pick tmnationsforever_setup.exe to unpack it into the Documents Game folder, or any other game file to copy it. The Game folder is also visible in Files under On My iPhone > TMNF-Native.")
                     .font(.footnote)
                     .foregroundStyle(TMNFTheme.textTertiary)
             }

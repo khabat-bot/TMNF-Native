@@ -11,6 +11,19 @@ static void *g_jit_hook_context = NULL;
 static TmnfJitExecuteFn g_jit_hook_execute = NULL;
 static TmnfJitClearFn g_jit_hook_clear = NULL;
 
+/* 0.16.55: test-only HLE handler for ids exec_hle_op does not know (see
+ * x86_core.h); set by the JIT self-test. */
+int (*g_x86_test_hle)(CpuState *c, uint8_t id) = NULL;
+
+/* 0.16.47: runtime interpreter opcode histogram for the frame log. Index
+ * 0..255 is a one-byte opcode, 256+op2 is a 0x0F two-byte opcode. */
+static uint64_t g_interp_op_counts[X86_INTERP_OP_PROFILE_SIZE];
+
+void x86_interp_op_profile_snapshot(uint64_t *out) {
+    if (!out) return;
+    for (unsigned i = 0u; i < X86_INTERP_OP_PROFILE_SIZE; i++) out[i] = g_interp_op_counts[i];
+}
+
 void x86_set_jit_hook(void *context, TmnfJitExecuteFn execute, TmnfJitClearFn clear) {
     g_jit_hook_context = context;
     g_jit_hook_execute = execute;
@@ -56,6 +69,20 @@ static inline void try_recomp(CpuState *c, uint32_t stop_eip, uint64_t stop_insn
 
 static inline void try_recomp_osr(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth) {
     try_recomp_t(c, stop_eip, stop_insn, depth, OSR_THRESHOLD);
+}
+
+/* 0.16.52: the interpreter re-enters the JIT from inside a branch, call or
+ * ret instruction. When the JIT then raises a data fault, its eip already
+ * names the faulting guest instruction (the call/ret target's code); remember
+ * that so the post-instruction fixup in x86_interp_loop does not overwrite it
+ * with this instruction's start_eip. The 0.16.51 crash log reported the
+ * interpreter's GetCount `ret` at 0x81AF02 instead of the JIT's faulting
+ * 0x984AB2 because of this. */
+static inline void try_recomp_tail(CpuState *c, uint32_t stop_eip, uint64_t stop_insn,
+                                   int depth, uint16_t thresh, int *from_tail) {
+    if (c->stop_reason != STOP_LIMIT) return;
+    try_recomp_t(c, stop_eip, stop_insn, depth, thresh);
+    if (c->stop_reason == STOP_FAULT) *from_tail = 1;
 }
 
 /* Optional fast-path ALU dispatch for 8/16/32 bit (op 0..7 = ADD,OR,ADC,SBB,AND,SUB,XOR,CMP) */
@@ -386,15 +413,304 @@ void x86_exec_hle(CpuState *c, uint8_t id) {
     exec_hle_op(c, id);
 }
 
+void x86_hle_mipmap_stats(uint32_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_hle_mm_stats[i];
+}
+
+void x86_hle_plspot_stats(uint32_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_hle_pls_stats[i];
+}
+
+/* 0.16.56: counters for the leaf fast-HLE handlers and BlowfishCBC_Read. */
+void x86_hle_leaf_stats(uint32_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_hle_leaf_stats[i];
+}
+
+void x86_hle_bcbc_stats(uint32_t out[5]) {
+    if (!out) return;
+    for (int i = 0; i < 5; i++) out[i] = g_hle_bcbc_stats[i];
+}
+
+/* 0.16.58: counters for the fid/leaf getters and the zlib inflate handler. */
+void x86_hle_fid_stats(uint32_t out[8]) {
+    if (!out) return;
+    for (int i = 0; i < 8; i++) out[i] = g_hle_fid_stats[i];
+}
+
+void x86_hle_zlib_stats(uint32_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_hle_zlib_stats[i];
+}
+
+/* 0.16.54: 0F 3F <id> executed from inside a compiled block (inline call of
+ * the same exec_hle_op() the interpreter uses). */
+int x86_jit_hle_step(CpuState *c, uint32_t id) {
+    if (!c || id > 0xFFu) return 0;
+    exec_hle_op(c, (uint8_t)id);
+    return 1;
+}
+
+/* 0.16.53: which 0xD9 (x87) forms the interpreter still runs because the JIT
+ * does not translate them, indexed by the ModRM byte. The frame log reports
+ * the top ones so the next log shows which x87 form to add to the JIT. */
+static uint32_t g_x87_d9_forms[256];
+void x86_x87_d9_profile_snapshot(uint32_t *out) {
+    if (!out) return;
+    __builtin_memcpy(out, g_x87_d9_forms, sizeof(g_x87_d9_forms));
+}
+
+int x86_jit_sse_step(CpuState *c, uint32_t op2, int prefix_simd, uint32_t seg) {
+    if (!c || op2 > 0xFFu) return 0;
+    uint32_t seg_base = seg == 1u ? c->fs_base : (seg == 2u ? c->gs_base : 0u);
+    return exec_sse(c, (uint8_t)op2, prefix_simd, seg_base);
+}
+
+/* 0.16.46: string instructions for compiled blocks. Same code as the
+ * interpreter's switch cases, so results and partial fault state match. */
+int x86_jit_string_step(CpuState *c, uint8_t op, int op16, int rep, uint32_t seg) {
+    if (!c) return 0;
+    uint32_t seg_base = seg == 1u ? c->fs_base : (seg == 2u ? c->gs_base : 0u);
+    switch (op) {
+        case 0xA4: { /* MOVSB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            if (rep && dir == 1 && seg_base == 0 && cnt > 0 &&
+                check_addr(c, c->gpr[REG_ESI], cnt) && check_addr(c, c->gpr[REG_EDI], cnt)) {
+                __builtin_memmove((void *)tmnf_guest_ptr(c->gpr[REG_EDI]), (const void *)tmnf_guest_ptr(c->gpr[REG_ESI]), cnt);
+                c->gpr[REG_ESI] += cnt; c->gpr[REG_EDI] += cnt; c->gpr[REG_ECX] = 0;
+            } else {
+                while (cnt--) {
+                    mem_w8(c, c->gpr[REG_EDI], mem_r8(c, c->gpr[REG_ESI] + seg_base));
+                    if (c->stop_reason != STOP_LIMIT) return 1;
+                    c->gpr[REG_ESI] += (uint32_t)dir; c->gpr[REG_EDI] += (uint32_t)dir;
+                }
+                if (rep) c->gpr[REG_ECX] = 0;
+            }
+            return 1;
+        }
+        case 0xA5: { /* MOVSW / MOVSD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            if (rep && dir > 0 && seg_base == 0 && cnt > 0 && cnt < 0x10000000u &&
+                check_addr(c, c->gpr[REG_ESI], cnt * sz) && check_addr(c, c->gpr[REG_EDI], cnt * sz)) {
+                uint32_t bytes = cnt * sz;
+                __builtin_memmove((void *)tmnf_guest_ptr(c->gpr[REG_EDI]), (const void *)tmnf_guest_ptr(c->gpr[REG_ESI]), bytes);
+                c->gpr[REG_ESI] += bytes; c->gpr[REG_EDI] += bytes; c->gpr[REG_ECX] = 0;
+            } else {
+                while (cnt--) {
+                    if (op16) mem_w16(c, c->gpr[REG_EDI], mem_r16(c, c->gpr[REG_ESI] + seg_base));
+                    else      mem_w32(c, c->gpr[REG_EDI], mem_r32(c, c->gpr[REG_ESI] + seg_base));
+                    if (c->stop_reason != STOP_LIMIT) return 1;
+                    c->gpr[REG_ESI] += (uint32_t)dir; c->gpr[REG_EDI] += (uint32_t)dir;
+                }
+                if (rep) c->gpr[REG_ECX] = 0;
+            }
+            return 1;
+        }
+        case 0xA6: { /* CMPSB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt) {
+                uint8_t a = mem_r8(c, c->gpr[REG_ESI] + seg_base);
+                uint8_t b = mem_r8(c, c->gpr[REG_EDI]);
+                if (c->stop_reason != STOP_LIMIT) return 1;
+                alu_sub8(c, a, b, 0);
+                c->gpr[REG_ESI] += (uint32_t)dir; c->gpr[REG_EDI] += (uint32_t)dir;
+                cnt--;
+                if (rep == 3 && !(c->eflags & ZF_MASK)) break;
+                if (rep == 2 &&  (c->eflags & ZF_MASK)) break;
+            }
+            if (rep) c->gpr[REG_ECX] = cnt;
+            return 1;
+        }
+        case 0xA7: { /* CMPSW / CMPSD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt) {
+                if (op16) alu_sub16(c, mem_r16(c, c->gpr[REG_ESI] + seg_base), mem_r16(c, c->gpr[REG_EDI]), 0);
+                else      alu_sub32(c, mem_r32(c, c->gpr[REG_ESI] + seg_base), mem_r32(c, c->gpr[REG_EDI]), 0);
+                if (c->stop_reason != STOP_LIMIT) return 1;
+                c->gpr[REG_ESI] += (uint32_t)dir; c->gpr[REG_EDI] += (uint32_t)dir;
+                cnt--;
+                if (rep == 3 && !(c->eflags & ZF_MASK)) break;
+                if (rep == 2 &&  (c->eflags & ZF_MASK)) break;
+            }
+            if (rep) c->gpr[REG_ECX] = cnt;
+            return 1;
+        }
+        case 0xAA: { /* STOSB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint8_t al = get_r8(c, 0);
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            if (rep && dir == 1 && cnt > 0 && check_addr(c, c->gpr[REG_EDI], cnt)) {
+                __builtin_memset((void *)tmnf_guest_ptr(c->gpr[REG_EDI]), al, cnt);
+                c->gpr[REG_EDI] += cnt; c->gpr[REG_ECX] = 0;
+            } else {
+                while (cnt--) {
+                    mem_w8(c, c->gpr[REG_EDI], al);
+                    if (c->stop_reason != STOP_LIMIT) return 1;
+                    c->gpr[REG_EDI] += (uint32_t)dir;
+                }
+                if (rep) c->gpr[REG_ECX] = 0;
+            }
+            return 1;
+        }
+        case 0xAB: { /* STOSW / STOSD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            if (rep && !op16 && dir > 0 && cnt > 0 && cnt < 0x10000000u && check_addr(c, c->gpr[REG_EDI], cnt * 4)) {
+                uint32_t *dst = (uint32_t *)tmnf_guest_ptr(c->gpr[REG_EDI]);
+                uint32_t eax = c->gpr[0];
+                for (uint32_t i = 0; i < cnt; i++) dst[i] = eax;
+                c->gpr[REG_EDI] += cnt * 4; c->gpr[REG_ECX] = 0;
+            } else {
+                while (cnt--) {
+                    if (op16) mem_w16(c, c->gpr[REG_EDI], get_r16(c, 0));
+                    else      mem_w32(c, c->gpr[REG_EDI], c->gpr[0]);
+                    if (c->stop_reason != STOP_LIMIT) return 1;
+                    c->gpr[REG_EDI] += (uint32_t)dir;
+                }
+                if (rep) c->gpr[REG_ECX] = 0;
+            }
+            return 1;
+        }
+        case 0xAC: { /* LODSB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt--) {
+                set_r8(c, 0, mem_r8(c, c->gpr[REG_ESI] + seg_base));
+                c->gpr[REG_ESI] += (uint32_t)dir;
+            }
+            if (rep) c->gpr[REG_ECX] = 0;
+            return 1;
+        }
+        case 0xAD: { /* LODSW / LODSD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt--) {
+                if (op16) set_r16(c, 0, mem_r16(c, c->gpr[REG_ESI] + seg_base));
+                else      c->gpr[0] = mem_r32(c, c->gpr[REG_ESI] + seg_base);
+                c->gpr[REG_ESI] += (uint32_t)dir;
+            }
+            if (rep) c->gpr[REG_ECX] = 0;
+            return 1;
+        }
+        case 0xAE: { /* SCASB */
+            int32_t dir = (c->eflags & DF_MASK) ? -1 : 1;
+            uint8_t al = get_r8(c, 0);
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt) {
+                uint8_t b = mem_r8(c, c->gpr[REG_EDI]);
+                if (c->stop_reason != STOP_LIMIT) return 1;
+                alu_sub8(c, al, b, 0);
+                c->gpr[REG_EDI] += (uint32_t)dir;
+                cnt--;
+                if (rep == 3 && !(c->eflags & ZF_MASK)) break;
+                if (rep == 2 &&  (c->eflags & ZF_MASK)) break;
+            }
+            if (rep) c->gpr[REG_ECX] = cnt;
+            return 1;
+        }
+        case 0xAF: { /* SCASW / SCASD */
+            uint32_t sz = op16 ? 2u : 4u;
+            int32_t dir = (c->eflags & DF_MASK) ? -(int32_t)sz : (int32_t)sz;
+            uint32_t cnt = rep ? c->gpr[REG_ECX] : 1u;
+            while (cnt) {
+                if (op16) alu_sub16(c, get_r16(c, 0), mem_r16(c, c->gpr[REG_EDI]), 0);
+                else      alu_sub32(c, c->gpr[0], mem_r32(c, c->gpr[REG_EDI]), 0);
+                if (c->stop_reason != STOP_LIMIT) return 1;
+                c->gpr[REG_EDI] += (uint32_t)dir;
+                cnt--;
+                if (rep == 3 && !(c->eflags & ZF_MASK)) break;
+                if (rep == 2 &&  (c->eflags & ZF_MASK)) break;
+            }
+            if (rep) c->gpr[REG_ECX] = cnt;
+            return 1;
+        }
+        default:
+            return 0;
+    }
+}
+
+/* 0.16.46: DIV/IDIV (F6/F7 /6,/7) for compiled blocks, same results and
+ * DIV0 fault state as the interpreter cases. */
+int x86_jit_div_step(CpuState *c, uint8_t op, int op16, uint32_t seg) {
+    if (!c) return 0;
+    uint32_t seg_base = seg == 1u ? c->fs_base : (seg == 2u ? c->gs_base : 0u);
+    ModRM m = decode_modrm(c, seg_base);
+    if (op == 0xF6) {
+        uint8_t v = read_rm8(c, &m);
+        if (m.reg == 6) {
+            if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            uint16_t ax = get_r16(c, 0);
+            set_r8(c, 0, (uint8_t)(ax / v));
+            set_r8(c, 4, (uint8_t)(ax % v));
+            return 1;
+        }
+        if (m.reg == 7) {
+            int8_t d = (int8_t)v;
+            if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            int16_t ax = (int16_t)get_r16(c, 0);
+            set_r8(c, 0, (uint8_t)(int8_t)(ax / d));
+            set_r8(c, 4, (uint8_t)(int8_t)(ax % d));
+            return 1;
+        }
+        return 0;
+    }
+    if (op != 0xF7) return 0;
+    if (op16) {
+        uint16_t v = read_rm16(c, &m);
+        if (m.reg == 6) {
+            if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            uint32_t n = ((uint32_t)get_r16(c, REG_EDX) << 16) | get_r16(c, 0);
+            set_r16(c, 0, (uint16_t)(n / v)); set_r16(c, REG_EDX, (uint16_t)(n % v));
+            return 1;
+        }
+        if (m.reg == 7) {
+            int16_t d = (int16_t)v;
+            if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            int32_t n = (int32_t)(((uint32_t)get_r16(c, REG_EDX) << 16) | get_r16(c, 0));
+            set_r16(c, 0, (uint16_t)(int16_t)(n / d)); set_r16(c, REG_EDX, (uint16_t)(int16_t)(n % d));
+            return 1;
+        }
+        return 0;
+    } else {
+        uint32_t v = read_rm32(c, &m);
+        if (m.reg == 6) {
+            if (v == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            uint64_t n = ((uint64_t)c->gpr[REG_EDX] << 32) | c->gpr[0];
+            c->gpr[0] = (uint32_t)(n / v); c->gpr[REG_EDX] = (uint32_t)(n % v);
+            return 1;
+        }
+        if (m.reg == 7) {
+            int32_t d = (int32_t)v;
+            if (d == 0) { c->stop_reason = STOP_FAULT; c->fault_kind = FAULT_DIV0; c->fault_addr = 0; return 1; }
+            int64_t n = (int64_t)(((uint64_t)c->gpr[REG_EDX] << 32) | c->gpr[0]);
+            c->gpr[0] = (uint32_t)(int32_t)(n / d); c->gpr[REG_EDX] = (uint32_t)(int32_t)(n % d);
+            return 1;
+        }
+        return 0;
+    }
+}
+
 uint32_t x86_get_state_ptr(void) {
     return CPU_STATE_ADDR;
 }
 
 static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_insn, int depth) {
     if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth);
+    if (c->stop_reason != STOP_LIMIT) return c->stop_reason;
 
     while (c->insn_count < stop_insn && c->stop_reason == STOP_LIMIT) {
         uint32_t start_eip = c->eip;
+        int tail_recomp = 0;
         if (start_eip == stop_eip) return STOP_LIMIT;
         c->last_eip = start_eip;
 
@@ -444,6 +760,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             if (op == 0xF0 || op == 0x2E || op == 0x3E || op == 0x26 || op == 0x36 || op == 0x67) continue;
             break;
         }
+
+        if (op != 0x0F) g_interp_op_counts[op] += 1u;
 
         switch (op) {
         /* ===== 0x00..0x3F: Standard ALU ops ===== */
@@ -569,7 +887,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             int8_t rel = fetchs8(c);
             if (eval_cc(c, op & 0xF)) {
                 c->eip += (uint32_t)(int32_t)rel;
-                if (rel < 0 && c->eip != stop_eip) try_recomp_osr(c, stop_eip, stop_insn, depth);
+                if (rel < 0 && c->eip != stop_eip)
+                    try_recomp_tail(c, stop_eip, stop_insn, depth, OSR_THRESHOLD, &tail_recomp);
             }
             break;
         }
@@ -897,8 +1216,10 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             else      write_rm32(c, &m, exec_shift32(c, m.reg, read_rm32(c, &m), imm));
             break;
         }
-        case 0xC2: { uint16_t n = fetch16(c); c->eip = pop32(c); c->gpr[REG_ESP] += n; break; }
-        case 0xC3: c->eip = pop32(c); break;
+        case 0xC2: { uint16_t n = fetch16(c); c->eip = pop32(c); c->gpr[REG_ESP] += n;
+            if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
+        case 0xC3: c->eip = pop32(c);
+            if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break;
         case 0xC6: { ModRM m = decode_modrm(c, seg_base); write_rm8(c, &m, fetch8(c)); break; }
         case 0xC7: {
             ModRM m = decode_modrm(c, seg_base);
@@ -940,6 +1261,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
 
         /* x87 FPU */
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+            if (op == 0xD9 && g_tmnf_guest_base && c->eip < c->mem_limit)
+                g_x87_d9_forms[g_tmnf_guest_base[c->eip]]++;
             if (!exec_fpu(c, op, seg_base)) {
                 c->eip = start_eip; c->unimpl_eip = start_eip; c->unimpl_opcode = op;
                 c->stop_reason = STOP_UNIMPL; return STOP_UNIMPL;
@@ -951,9 +1274,12 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
         case 0xE1: { int8_t rel = fetchs8(c); if (--c->gpr[REG_ECX] != 0 &&  (c->eflags & ZF_MASK)) c->eip += (uint32_t)(int32_t)rel; break; }
         case 0xE2: { int8_t rel = fetchs8(c); if (--c->gpr[REG_ECX] != 0) c->eip += (uint32_t)(int32_t)rel; break; }
         case 0xE3: { int8_t rel = fetchs8(c); if (c->gpr[REG_ECX] == 0) c->eip += (uint32_t)(int32_t)rel; break; }
-        case 0xE8: { int32_t rel = (int32_t)fetch32(c); push32(c, c->eip); c->eip += (uint32_t)rel; if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
-        case 0xE9: { int32_t rel = (int32_t)fetch32(c); c->eip += (uint32_t)rel; if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
-        case 0xEB: { int8_t  rel = fetchs8(c); c->eip += (uint32_t)(int32_t)rel; if (rel < 0 && c->eip != stop_eip) try_recomp_osr(c, stop_eip, stop_insn, depth); break; }
+        case 0xE8: { int32_t rel = (int32_t)fetch32(c); push32(c, c->eip); c->eip += (uint32_t)rel;
+            if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
+        case 0xE9: { int32_t rel = (int32_t)fetch32(c); c->eip += (uint32_t)rel;
+            if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
+        case 0xEB: { int8_t  rel = fetchs8(c); c->eip += (uint32_t)(int32_t)rel;
+            if (rel < 0 && c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, OSR_THRESHOLD, &tail_recomp); break; }
         case 0xF4: c->stop_reason = STOP_HLT; return STOP_HLT;
         case 0xF5: c->eflags ^= CF_MASK; break;
         case 0xF8: c->eflags &= ~CF_MASK; break;
@@ -1088,8 +1414,10 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                     if (op16) write_rm16(c, &m, dec_preserve_cf16(c, read_rm16(c, &m)));
                     else      write_rm32(c, &m, dec_preserve_cf32(c, read_rm32(c, &m)));
                     break;
-                case 2: { uint32_t target = read_rm32(c, &m); push32(c, c->eip); c->eip = target; if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
-                case 4: { c->eip = read_rm32(c, &m); if (c->eip != stop_eip) try_recomp(c, stop_eip, stop_insn, depth); break; }
+                case 2: { uint32_t target = read_rm32(c, &m); push32(c, c->eip); c->eip = target;
+                    if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
+                case 4: { c->eip = read_rm32(c, &m);
+                    if (c->eip != stop_eip) try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp); break; }
                 case 6:
                     if (op16) push16(c, read_rm16(c, &m));
                     else      push32(c, read_rm32(c, &m));
@@ -1103,6 +1431,7 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
         case 0x0F: {
             uint8_t op2 = fetch8(c);
             if (c->stop_reason != STOP_LIMIT) return c->stop_reason;
+            g_interp_op_counts[0x100u + op2] += 1u;
 
             /* Fast check for SSE / SSE2 / MMX opcodes */
             if ((op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2F) ||
@@ -1140,7 +1469,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
                 int32_t rel = (int32_t)fetch32(c);
                 if (eval_cc(c, op2 & 0xF)) {
                     c->eip += (uint32_t)rel;
-                    if (rel < 0 && c->eip != stop_eip) try_recomp_osr(c, stop_eip, stop_insn, depth);
+                    if (rel < 0 && c->eip != stop_eip)
+                        try_recomp_tail(c, stop_eip, stop_insn, depth, OSR_THRESHOLD, &tail_recomp);
                 }
                 break;
             }
@@ -1339,6 +1669,8 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             case 0x3F: { /* Native in-WASM C HLE accelerator: 0F 3F <u8 id> */
                 uint8_t hle_id = fetch8(c);
                 exec_hle_op(c, hle_id);
+                if (c->stop_reason == STOP_LIMIT && c->eip != stop_eip)
+                    try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp);
                 break;
             }
 
@@ -1359,11 +1691,25 @@ static uint32_t x86_interp_loop(CpuState *c, uint32_t stop_eip, uint64_t stop_in
             return STOP_UNIMPL;
         }
 
+        /* 0.16.46: the JIT stopped at this eip because it cannot translate it.
+         * The instruction just ran in the interpreter; go back to the JIT at
+         * the next eip instead of interpreting on until the next branch. */
+        if (__builtin_expect(x86_jit_retry_eip == start_eip && x86_jit_retry_eip != 0u, 0)) {
+            x86_jit_retry_eip = 0u;
+            if (c->stop_reason == STOP_LIMIT && c->eip != stop_eip)
+                try_recomp_tail(c, stop_eip, stop_insn, depth, HOT_THRESHOLD, &tail_recomp);
+        }
+
         if (c->stop_reason != STOP_LIMIT) {
             /* 0.15.8: a data fault leaves eip after the decoded instruction.
              * Report the faulting instruction, as x86 does on a page fault,
-             * so the 16 bytes at eip are the instruction that faulted. */
-            if (c->stop_reason == STOP_FAULT && c->fault_kind == FAULT_DATA) c->eip = start_eip;
+             * so the 16 bytes at eip are the instruction that faulted.
+             * 0.16.52: not when the fault came from re-entering the JIT above:
+             * the JIT already set eip to its faulting instruction. */
+            if (c->stop_reason == STOP_FAULT && c->fault_kind == FAULT_DATA &&
+                !tail_recomp) {
+                c->eip = start_eip;
+            }
             return c->stop_reason;
         }
     }
