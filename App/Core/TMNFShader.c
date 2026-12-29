@@ -522,8 +522,9 @@ static void build_cmp01(char *out, size_t cap, const char *s0, const char *s1,
     snprintf(out, cap, "float4(%s, %s, %s, %s)", p[0], p[1], p[2], p[3]);
 }
 
-int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int is_pixel,
-                                    uint32_t depth_mask, char *out_msl, size_t out_cap,
+int tmnf_translate_dx9_shader_masks(const uint32_t *tokens, uint32_t count, int is_pixel,
+                                    uint32_t depth_mask, uint32_t cube_mask,
+                                    char *out_msl, size_t out_cap,
                                     char *log, size_t log_cap) {
     if (!tokens || count < 2u || !out_msl || out_cap == 0u) return 0;
     if (log && log_cap) log[0] = '\0';
@@ -542,6 +543,7 @@ int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int 
     ctx.minor = info.version_minor;
     if (!is_pixel) depth_mask &= 0xFu;
     ctx.depth_mask = depth_mask;
+    uint32_t cube_override = is_pixel ? cube_mask : (cube_mask & 0xFu);
     for (int i = 0; i < 16; i++) {
         if (info.ps_dcl_valid[i]) {
             ctx.ps_valid[i] = 1;
@@ -555,7 +557,9 @@ int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int 
         }
     }
     uint32_t sampler_mask = is_pixel ? info.used_sampler_mask : (info.used_sampler_mask & 0xFu);
-    ctx.cube_mask = is_pixel ? info.cube_sampler_mask : (info.cube_sampler_mask & 0xFu);
+    ctx.cube_mask = (is_pixel ? info.cube_sampler_mask : (info.cube_sampler_mask & 0xFu)) |
+                    cube_override;
+    if (!is_pixel) ctx.cube_mask &= 0xFu;
 
     /* Prescan instructions for DEF/DEFB/DEFI constants and sampler indices. */
     uint32_t p = 1u;
@@ -1096,9 +1100,16 @@ int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int 
     return 1;
 }
 
+int tmnf_translate_dx9_shader_depth(const uint32_t *tokens, uint32_t count, int is_pixel,
+                                    uint32_t depth_mask, char *out_msl, size_t out_cap,
+                                    char *log, size_t log_cap) {
+    return tmnf_translate_dx9_shader_masks(tokens, count, is_pixel, depth_mask, 0u,
+                                           out_msl, out_cap, log, log_cap);
+}
+
 int tmnf_translate_dx9_shader(const uint32_t *tokens, uint32_t count, int is_pixel,
                               char *out_msl, size_t out_cap,
                               char *log, size_t log_cap) {
-    return tmnf_translate_dx9_shader_depth(tokens, count, is_pixel, 0u,
+    return tmnf_translate_dx9_shader_masks(tokens, count, is_pixel, 0u, 0u,
                                            out_msl, out_cap, log, log_cap);
 }

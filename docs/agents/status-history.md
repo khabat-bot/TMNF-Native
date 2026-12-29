@@ -1,9 +1,23 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.63 (build 93). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.66 (build 96). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.66
+
+Fixes the car still turning white on parts of the map when its SM1 pixel shaders ran with fixed-function
+vertex processing (`D3DVS_NULL`): D3D9 allows a pixel shader with no vertex shader, but `d3d9_prepare_draw`
+only enabled the Metal shader pipeline when a vertex shader was present, so car draws fell back to the
+fixed-function pixel stage and ignored the car material shaders. Draws with a pixel shader and no vertex
+shader now keep the fixed-function vertex transform and texture-coordinate generation (including
+camera-space reflection vectors for cube stages) and pair them with the translated pixel shader in the
+Metal scene pipeline; a self-test covers the fixed-vertex pixel-shader draw; 16.66
+
+### step 16.64
+
+Cars no longer turn white on parts of the map: SM1 pixel shaders (`ps_1_1`/`ps_1_4`) have no `dcl_cube` token, so the shader translator declared every stage sampler as `texture2d` and sampled `xy` even when the stage was bound to a cube map (the car's environment reflection). The bound stage texture now selects a cube-sampler shader variant, which declares `texturecube`, samples `xyz` and tells the Metal renderer to bind the cube map; the shader translation self-test covers the SM1 cube variant; 16.64
 
 ### step 16.63
 
