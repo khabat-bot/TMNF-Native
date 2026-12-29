@@ -1459,7 +1459,7 @@ final class SteamPresenceTests: XCTestCase {
         SteamPresenceStatusBox.shared.set(state: SteamPresenceState.online.rawValue, line: firstLine)
 
         let thread = Thread {
-            let pointer = steam_presence_status()
+            let pointer = steam_presence_status()!
             first = String(cString: pointer)
             ready.signal()
             release.wait()
