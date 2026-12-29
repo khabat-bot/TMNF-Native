@@ -866,7 +866,7 @@ static int parse_http_response(const uint8_t *raw, size_t raw_len, int *is_final
     if (hdr_end < 12u || strncasecmp((const char *)raw, "HTTP/", 5u) != 0) return 0;
     const char *text = (const char *)raw;
     const char *line_end = NULL;
-    for (size_t i = 0u; i < hdr_end; i++) {
+    for (size_t i = 0u; i + 1u < raw_len; i++) {
         if (raw[i] == '\r' && raw[i + 1u] == '\n') { line_end = text + i; break; }
     }
     if (!line_end) return 0;
