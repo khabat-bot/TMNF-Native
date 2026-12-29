@@ -3841,12 +3841,189 @@ static uint32_t random_u32(void) {
     return g_rand_seed;
 }
 
+/* 0.16.67: Win32 x86 SEH dispatch for MSVC C++ exceptions. The game's CRT
+ * throws with RaiseException(0xE06D7363), and __except_handler4 in the exe
+ * expects the OS side: walk the fs:[0] chain, call each handler with
+ * (ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext),
+ * honor ExceptionContinueExecution/ContinueSearch, and run inner unwind
+ * handlers from RtlUnwind. Before this, RaiseException returned straight
+ * back to _CxxThrowException and the game faulted instead of catching. */
+#define WIN32_SEH_RETURN_THUNK 0x018FFFF0u
+#define WIN32_SEH_RETURN_THUNK_ID \
+    ((WIN32_SEH_RETURN_THUNK - THUNK_BASE_ADDR) / THUNK_STRIDE)
+typedef struct {
+    int active;
+    uint32_t rec;
+    uint32_t ex_rec;
+    uint32_t ctx;
+    uint32_t disp_ctx;
+    uint32_t stack_esp;
+    uint32_t saved_esp;
+    uint32_t saved_eip;
+} Win32SehState;
+static Win32SehState g_seh;
+static uint32_t g_seh_raise_logs = 0u;
+static uint32_t g_seh_return_logs = 0u;
+static uint32_t g_seh_unwind_logs = 0u;
+
+static void seh_build_context(CpuState *c, uint32_t ctx, uint32_t eip, uint32_t esp) {
+    if (!ctx || !gw_valid(ctx, 716u)) return;
+    gzero(ctx, 716u);
+    gw32(ctx + 0x00u, 0x00010007u); /* CONTEXT_FULL */
+    gw32(ctx + 0x9Cu, c->gpr[REG_EDI]);
+    gw32(ctx + 0xA0u, c->gpr[REG_ESI]);
+    gw32(ctx + 0xA4u, c->gpr[REG_EBX]);
+    gw32(ctx + 0xA8u, c->gpr[REG_EDX]);
+    gw32(ctx + 0xACu, c->gpr[REG_ECX]);
+    gw32(ctx + 0xB0u, c->gpr[REG_EAX]);
+    gw32(ctx + 0xB4u, c->gpr[REG_EBP]);
+    gw32(ctx + 0xB8u, eip);
+    gw32(ctx + 0xC0u, c->eflags);
+    gw32(ctx + 0xC4u, esp);
+}
+
+static int seh_invoke_next(CpuState *c) {
+    while (g_seh.rec != 0xFFFFFFFFu && g_seh.rec >= 0x1000u &&
+           g_seh.rec + 8u <= g_tmnf_guest_size) {
+        uint32_t frame = g_seh.rec;
+        uint32_t next = gr32(frame);
+        uint32_t handler = gr32(frame + 4u);
+        g_seh.rec = next;
+        if (handler >= 0x1000u && handler < g_tmnf_guest_size) {
+            uint32_t esp = g_seh.stack_esp - 20u;
+            if (!gw_valid(esp, 20u)) break;
+            gw32(esp + 0u, WIN32_SEH_RETURN_THUNK);
+            gw32(esp + 4u, g_seh.ex_rec);
+            gw32(esp + 8u, frame);
+            gw32(esp + 12u, g_seh.ctx);
+            gw32(esp + 16u, g_seh.disp_ctx);
+            c->gpr[REG_ESP] = esp;
+            c->eip = handler;
+            return 1;
+        }
+    }
+    g_seh.active = 0;
+    c->gpr[REG_ESP] = g_seh.saved_esp;
+    c->eip = g_seh.saved_eip;
+    c->gpr[REG_EAX] = 0u;
+    return 1;
+}
+
+static int win_seh_return(CpuState *c) {
+    uint32_t disposition = c->gpr[REG_EAX];
+    if (g_seh_return_logs < 8u) {
+        g_seh_return_logs++;
+        log_append("SEH handler returned %u\n", disposition);
+    }
+    if (disposition == 0u && gw_valid(g_seh.ctx, 716u)) {
+        uint32_t p = g_seh.ctx;
+        c->gpr[REG_EDI] = gr32(p + 0x9Cu);
+        c->gpr[REG_ESI] = gr32(p + 0xA0u);
+        c->gpr[REG_EBX] = gr32(p + 0xA4u);
+        c->gpr[REG_EDX] = gr32(p + 0xA8u);
+        c->gpr[REG_ECX] = gr32(p + 0xACu);
+        c->gpr[REG_EAX] = gr32(p + 0xB0u);
+        c->gpr[REG_EBP] = gr32(p + 0xB4u);
+        c->eip = gr32(p + 0xB8u);
+        c->eflags = gr32(p + 0xC0u);
+        c->gpr[REG_ESP] = gr32(p + 0xC4u);
+        g_seh.active = 0;
+        return 1;
+    }
+    return seh_invoke_next(c);
+}
+
 static int win_raise_exception(CpuState *c) {
     uint32_t code = arg(c, 0);
-    log_append("RaiseException(code=0x%08X flags=0x%08X)\n", code, arg(c, 1));
-    return win_ret(c, 4u, 0u);
+    uint32_t flags = arg(c, 1);
+    uint32_t nargs = arg(c, 2);
+    uint32_t pargs = arg(c, 3);
+    uint32_t entry_esp = c->gpr[REG_ESP];
+    uint32_t ret_addr = gr32(entry_esp);
+    if (nargs > 15u) nargs = 15u;
+    if (g_seh_raise_logs < 16u) {
+        g_seh_raise_logs++;
+        log_append("RaiseException(code=0x%08X flags=0x%08X) ret=0x%08X head=0x%08X\n",
+                   code, flags, ret_addr, gr32(TEB_DEFAULT_ADDR));
+    }
+    uint32_t ex_rec = heap_alloc_size(80u, 1);
+    uint32_t ctx = heap_alloc_size(720u, 1);
+    uint32_t disp = heap_alloc_size(16u, 1);
+    if (!ex_rec || !ctx || !disp || !gw_valid(entry_esp, 20u)) {
+        return win_ret(c, 4u, 0u);
+    }
+    gw32(ex_rec + 0u, code);
+    gw32(ex_rec + 4u, flags);
+    gw32(ex_rec + 8u, 0u);
+    gw32(ex_rec + 12u, ret_addr);
+    gw32(ex_rec + 16u, nargs);
+    if (pargs && nargs > 0u && gw_valid(pargs, nargs * 4u)) {
+        for (uint32_t i = 0u; i < nargs; i++)
+            gw32(ex_rec + 20u + i * 4u, gr32(pargs + i * 4u));
+    }
+    seh_build_context(c, ctx, ret_addr, entry_esp + 20u);
+    gzero(disp, 16u);
+    g_seh.active = 1;
+    g_seh.rec = gr32(TEB_DEFAULT_ADDR);
+    g_seh.ex_rec = ex_rec;
+    g_seh.ctx = ctx;
+    g_seh.disp_ctx = disp;
+    g_seh.stack_esp = entry_esp;
+    g_seh.saved_esp = entry_esp + 20u;
+    g_seh.saved_eip = ret_addr;
+    return seh_invoke_next(c);
 }
-static int win_rtl_unwind(CpuState *c) { return win_ret(c, 4u, 0u); }
+
+static int win_rtl_unwind(CpuState *c) {
+    uint32_t entry_esp = c->gpr[REG_ESP];
+    uint32_t target_frame = arg(c, 0);
+    uint32_t target_ip = arg(c, 1);
+    uint32_t ex_rec = arg(c, 2);
+    uint32_t ret_val = arg(c, 3);
+    if (g_seh_unwind_logs < 8u) {
+        g_seh_unwind_logs++;
+        log_append("RtlUnwind(frame=0x%08X ip=0x%08X rec=0x%08X ret=0x%08X)\n",
+                   target_frame, target_ip, ex_rec, ret_val);
+    }
+    if (!ex_rec) {
+        ex_rec = heap_alloc_size(80u, 1);
+        if (ex_rec) {
+            gzero(ex_rec, 80u);
+            gw32(ex_rec + 0u, 0xC0000027u); /* STATUS_UNWIND */
+        }
+    } else if (gw_valid(ex_rec + 4u, 4u)) {
+        gw32(ex_rec + 4u, gr32(ex_rec + 4u) | 2u); /* EXCEPTION_UNWINDING */
+    }
+    uint32_t ctx = heap_alloc_size(720u, 1);
+    uint32_t disp = heap_alloc_size(16u, 1);
+    if (ctx) seh_build_context(c, ctx, gr32(entry_esp), entry_esp + 20u);
+    if (disp) gzero(disp, 16u);
+    uint32_t cur = gr32(TEB_DEFAULT_ADDR);
+    uint32_t hargs[4];
+    for (int guard = 0; guard < 256; guard++) {
+        if (cur == 0xFFFFFFFFu || cur == target_frame) break;
+        if (cur < 0x1000u || cur + 8u > g_tmnf_guest_size) break;
+        uint32_t next = gr32(cur);
+        uint32_t handler = gr32(cur + 4u);
+        gw32(TEB_DEFAULT_ADDR, next);
+        if (handler >= 0x1000u && handler < g_tmnf_guest_size &&
+            ex_rec && ctx && disp) {
+            hargs[0] = ex_rec;
+            hargs[1] = cur;
+            hargs[2] = ctx;
+            hargs[3] = disp;
+            (void)tmnf_core_call_guest(handler, hargs, 4);
+        }
+        cur = next;
+    }
+    if (target_ip) {
+        c->gpr[REG_EAX] = ret_val;
+        c->gpr[REG_ESP] = entry_esp + 20u;
+        c->eip = target_ip;
+        return 1;
+    }
+    return win_ret(c, 4u, ret_val);
+}
 static int win_simple_ret_one(CpuState *c) { return win_ret(c, 0u, 1u); }
 
 /* GDI32 minimal drawing surface (loading screens use GetDIBits/dib sections) */
@@ -9953,6 +10130,10 @@ void tmnf_win32_reset(const char *game_root) {
     g_wsa_last_error = 0u;
     g_wsa_ntoa_ptr = 0u;
     ws2_shutdown_all();
+    memset(&g_seh, 0, sizeof(g_seh));
+    g_seh_raise_logs = 0u;
+    g_seh_return_logs = 0u;
+    g_seh_unwind_logs = 0u;
     g_ws2_hostent_ptr = 0u;
     g_ws2_accept_log_ms = -1.0e9;
     g_ws2_select_log_ms = -1.0e9;
@@ -10385,6 +10566,7 @@ int tmnf_win32_try_fast_thunk(void *cpu, uint32_t thunk_id) {
 int tmnf_win32_thunk(void *context, void *cpu_ptr, uint32_t thunk_id) {
     (void)context;
     CpuState *c = (CpuState *)cpu_ptr;
+    if (thunk_id == WIN32_SEH_RETURN_THUNK_ID) return win_seh_return(c);
     if (thunk_id >= (uint32_t)g_import_count) {
         log_append("missing Win32 thunk #%u (not registered)\n", thunk_id);
         c->stop_reason = STOP_UNIMPL;
