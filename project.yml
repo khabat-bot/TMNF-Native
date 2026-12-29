@@ -34,6 +34,8 @@ targets:
         CADisableMinimumFrameDurationOnPhone: true
         UIRequiresFullScreen: true
         UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UIApplicationSupportsIndirectInputEvents: true
