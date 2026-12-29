@@ -84,6 +84,7 @@ void tmnf_audio_backend_log(NSString *text) {
         _sources = [NSMutableDictionary dictionary];
         _idleSources = [NSMutableArray array];
         _clipCache = [NSMutableDictionary dictionary];
+        _clipCacheLock = [[NSLock alloc] init];
         _pendingParams = [NSMutableDictionary dictionary];
         _paramLock = [[NSLock alloc] init];
         _workQueue = dispatch_queue_create("com.khabat.tmnf.native.audio", DISPATCH_QUEUE_SERIAL);
@@ -125,8 +126,12 @@ void tmnf_audio_backend_log(NSString *text) {
 - (AVAudioPCMBuffer *)bufferForClip:(const TmnfAudioClip *)clip {
     if (!clip || !clip->pcm || clip->bytes == 0) return nil;
     if (clip->buffer_id != 0u) {
+        AVAudioPCMBuffer *cached = nil;
+        [self.clipCacheLock lock];
         TmnfAudioClipCacheEntry *entry = self.clipCache[@(clip->buffer_id)];
-        if (entry && entry.revision == clip->revision && entry.buffer) return entry.buffer;
+        if (entry && entry.revision == clip->revision && entry.buffer) cached = entry.buffer;
+        [self.clipCacheLock unlock];
+        if (cached) return cached;
     }
     int channels;
     switch (clip->format) {
@@ -272,11 +277,13 @@ void tmnf_audio_backend_log(NSString *text) {
         }
     }
     if (clip->buffer_id != 0u) {
-        if (self.clipCache.count >= TMNF_CLIP_CACHE_MAX) [self.clipCache removeAllObjects];
         TmnfAudioClipCacheEntry *entry = [[TmnfAudioClipCacheEntry alloc] init];
         entry.revision = clip->revision;
         entry.buffer = buffer;
+        [self.clipCacheLock lock];
+        if (self.clipCache.count >= TMNF_CLIP_CACHE_MAX) [self.clipCache removeAllObjects];
         self.clipCache[@(clip->buffer_id)] = entry;
+        [self.clipCacheLock unlock];
     }
     return buffer;
 }

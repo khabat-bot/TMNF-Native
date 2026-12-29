@@ -185,7 +185,9 @@ static void backend_shutdown_on_worker(TmnfAudioBackend *b) {
         }
         [b.sources removeAllObjects];
         [b.idleSources removeAllObjects];
+        [b.clipCacheLock lock];
         [b.clipCache removeAllObjects];
+        [b.clipCacheLock unlock];
         [b.paramLock lock];
         [b.pendingParams removeAllObjects];
         [b.paramLock unlock];
