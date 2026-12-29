@@ -1,9 +1,20 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.65 (build 95). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.66 (build 96). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.66
+
+Signing in with a Nadeo account no longer faults in the game's RSA math: the 0.16.65
+phone log stopped right after the login screen at eip=0x00A350DA with eax=0xFFFFFFFF
+inside OpenSSL's `_bn_mul_mont` (0x00A34ED0), where the bytes there are the upper half
+of `jmp 0x00A35450` at 0x00A350D7. The arm64 JIT decoded a ModRM operand for every
+SSE-supported 0F opcode, including EMMS (0F 77) which has none, so it consumed the
+0xE9 of the following jump as ModRM and then decoded the rel32 bytes as instructions.
+The JIT now emits EMMS through the SSE helper without decoding ModRM, and the JIT
+self-test has an `emms` case that follows 0F 77 with a jump; 16.66
 
 ### step 16.65
 
