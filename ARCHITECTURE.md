@@ -9,6 +9,7 @@ TMNF-Native is a native iPhone **emulator app**. It runs the original Windows ga
 - **Windows layer.** The app has its own C code for the Windows functions the game calls (files, memory, time, input, and more). Game files live in `Documents/TMNFNative/Game`, visible in the Files app.
 - **Graphics.** The app has its own C code for Direct3D 9. It translates the game's Direct3D 9 calls to Metal and the game's shaders to Metal shaders.
 - **Audio.** The app has its own C code for the game's OpenAL calls, built on AVAudioEngine.
+- **Networking.** The app has its own C code for the game's Winsock 2 and WinINet calls. It uses the phone's internet connection for TCP and UDP sockets, DNS and HTTP/HTTPS, with legacy TLS 1.0 for the Nadeo master servers.
 - **Controls and UI.** A SwiftUI game screen shows the game, touch buttons, a cursor mode, an on-screen keyboard, and a Menu for settings, game files, logs and diagnostics.
 
 ## What you need to run it
@@ -17,7 +18,7 @@ TMNF-Native is a native iPhone **emulator app**. It runs the original Windows ga
 - Your own TrackMania Nations Forever game files. None are included in this repo.
 - A free Apple ID to sign the unsigned IPA. Free signing lasts 7 days, then you must sign again.
 
-The game runs offline today: online play and Steam playing status are not finished.
+The game can be played offline and online. Online play connects to the Nadeo master and game servers over the internet.
 
 ## More technical detail
 

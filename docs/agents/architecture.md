@@ -24,6 +24,7 @@ DirectX 9 and audio calls.
 | arm64 JIT | `App/Core/x86_jit_arm64.c` | Translates hot x86 basic blocks to arm64 behind the interpreter's block hook. |
 | PE loader and startup | `App/Core/TMNFPeLoader.c`, `TMNFCore.c` | Loads `TmForever.exe` and its modules, starts the game and runs the frame loop. |
 | Windows layer | `App/Core/TMNFWin32.c` | C code for the Windows calls the game makes: files, memory, time, threads, messages and more. Game files are mapped from `Documents/TMNFNative/Game`. |
+| Networking | `App/Core/TMNFNet.c/.h`, `App/Core/TMNFWin32.c` | Winsock 2 and WinINet handlers, real TCP/UDP sockets, DNS, local IPv4, HTTP/HTTPS with mbedTLS 2.28.9 legacy TLS 1.0. |
 | DirectX 9 | `App/Core/TMNFD3D9.c`, `TMNFD3DX.c`, `TMNFShader.c`, `TMNFMetalRenderer.m` | Direct3D 9 calls, shader translation and rendering on Metal. |
 | Input | `App/Core/TMNFDInput8.c`, `App/Input/`, `App/Game/GameInputBridge.swift` | DirectInput and Win32 input state, fed by the SwiftUI controls. |
 | Audio | `App/Audio/` | OpenAL 1.1 on AVAudioEngine. |
@@ -39,6 +40,7 @@ the base for `App/Core/`; its JavaScript runtime is the behaviour reference for
 the native layers:
 
 - `win32.js`, `hle_fast.js` — Windows calls
+- `net_win32.js`, `net_bridge.js` — Winsock 2, WinINet, DNS and HTTP/HTTPS reference
 - `d3d9.js`, `dx9_shader.js`, `dxt.js`, `webgl2_renderer.js` — Direct3D 9,
   shaders and rendering
 - `dinput8.js` — input

@@ -1,9 +1,23 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.66 (build 96). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.67 (build 97). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.67
+
+Joining a multiplayer race no longer crashes on the game's C++ exceptions. The 0.16.66 phone log
+was 1.2 MB of `RaiseException(code=0xE06D7363 flags=0x00000001)` and then the crash: `RaiseException`
+and `RtlUnwind` were stubs that just returned, so the CRT's `_CxxThrowException` never reached
+`__except_handler4`/`__CxxFrameHandler3` and the game fell through and faulted (host log showed
+`eip=0x00520077` in `CNetConnection::TcpReceive`, which throws on connection errors and is caught by
+`CNetClient::PollConnection`). `App/Core/TMNFWin32.c` now implements the Win32 x86 SEH side: walks
+the `fs:[0]` chain, builds guest `EXCEPTION_RECORD`/`CONTEXT`/`DISPATCHER_CONTEXT`, calls each
+handler cdecl through a return thunk, honors ContinueExecution/ContinueSearch, restores the context,
+and runs `RtlUnwind` inner unwind handlers and the `targetIp` jump. Only the first log lines of each
+event are kept so a repeat cannot flood the log. Host synthetic checks cover handler search,
+ContinueExecution and both RtlUnwind paths; 16.67
 
 ### step 16.66
 
@@ -14,6 +28,26 @@ fixed-function pixel stage and ignored the car material shaders. Draws with a pi
 shader now keep the fixed-function vertex transform and texture-coordinate generation (including
 camera-space reflection vectors for cube stages) and pair them with the translated pixel shader in the
 Metal scene pipeline; a self-test covers the fixed-vertex pixel-shader draw; 16.66
+
+Signing in with a Nadeo account no longer faults in the game's RSA math: the 0.16.65
+phone log stopped right after the login screen at eip=0x00A350DA with eax=0xFFFFFFFF
+inside OpenSSL's `_bn_mul_mont` (0x00A34ED0), where the bytes there are the upper half
+of `jmp 0x00A35450` at 0x00A350D7. The arm64 JIT decoded a ModRM operand for every
+SSE-supported 0F opcode, including EMMS (0F 77) which has none, so it consumed the
+0xE9 of the following jump as ModRM and then decoded the rel32 bytes as instructions.
+The JIT now emits EMMS through the SSE helper without decoding ModRM, and the JIT
+self-test has an `emms` case that follows 0F 77 with a jump; 16.66
+
+### step 16.65
+
+Online play works over the internet: real Winsock 2 sockets (non-blocking TCP/UDP,
+select/poll, DNS and the phone's LAN IPv4 through IP Helper), real WinINet HTTP/HTTPS
+with the Win32 handle and status-callback model pumped from the game frame loop, and
+mbedTLS 2.28.9 legacy TLS 1.0 for the Nadeo master servers (built by
+`scripts/build_mbedtls.sh` into `NetBuild/`, cached in CI). The Winsock self-test runs
+loopback TCP/UDP and DNS, and the WinINet self-test runs a loopback HTTP server with
+async callbacks, header/body reads and a synchronous POST; the human docs now cover
+online play and `docs/agents/network.md` holds the technical detail; 16.65
 
 ### step 16.64
 

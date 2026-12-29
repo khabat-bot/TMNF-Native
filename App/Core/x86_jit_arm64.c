@@ -3912,6 +3912,17 @@ static int translate_one(Ctx *x) {
                 default: {
                     if (!jit_sse_supported(op2, x->prefix_simd)) return 0;
                     uint32_t op_after = x->ip;
+                    if (op2 == 0x77) {
+                        /* EMMS (0F 77) is the one SSE/MMX opcode here with
+                         * no ModRM byte. Decoding one ate the next byte and
+                         * mis-decoded the instructions after it; the game
+                         * crashed in bn_mul_mont when login first ran it. */
+                        JitModRM none;
+                        __builtin_memset(&none, 0, sizeof(none));
+                        none.is_reg = 1;
+                        emit_sse_helper(x, op2, op_after, &none);
+                        break;
+                    }
                     JitModRM m = decode_modrm_c(x);
                     if (x->bad) return 0;
                     if (op2 == 0x70 || op2 == 0xC2 || op2 == 0xC6 ||
@@ -5445,6 +5456,18 @@ static const uint8_t kCodeMovzxWMem[] = { 0x0F,0xB7,0x06, 0xF4 };
 static const JitTestInit kInitMovzxWMem = {
     { 0,0,0,0,0,0, 0x00408000u, 0 }, 0, 0, 0, 1, {{ 0x00408000u, 0x12345678u }} };
 
+/* EMMS (0F 77) has no ModRM; the following jmp must decode from the byte
+ * right after 0F 77, not one byte later. */
+static const uint8_t kCodeEmms[] = {
+    0x0F,0x77,                         /* emms */
+    0xE9,0x05,0x00,0x00,0x00,          /* jmp +5 */
+    0x90,0x90,0x90,0x90,0x90,          /* skipped nops */
+    0x40,                              /* inc eax */
+    0xF4                               /* hlt */
+};
+static const JitTestInit kInitEmms = {
+    { 7, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
+
 static const JitTest kTests[] = {
     { "cmpx-mini", kCodeCmpx, sizeof(kCodeCmpx), &kInitCmpx, 32, 1, 0, 0 },
     { "xadd-mini", kCodeXadd, sizeof(kCodeXadd), &kInitXadd, 16, 1, 0, 0 },
@@ -5472,6 +5495,7 @@ static const JitTest kTests[] = {
     { "shift-cl-zero", kCodeShiftCl0, sizeof(kCodeShiftCl0), &kInitShiftCl0, 32, 1, 0, 0 },
     { "adc-bp-16", kCodeAdcBp16, sizeof(kCodeAdcBp16), &kInitAdcBp16, 8, 1, 0, 0 },
     { "movzx-wmem", kCodeMovzxWMem, sizeof(kCodeMovzxWMem), &kInitMovzxWMem, 8, 1, 0, 0 },
+    { "emms", kCodeEmms, sizeof(kCodeEmms), &kInitEmms, 16, 1, 0, 0 },
     { "sse-helper", kCodeSseHelper, sizeof(kCodeSseHelper), &kInitSseHelper, 64, 1, 0, 0 },
     { "string-rep", kCodeStringRep, sizeof(kCodeStringRep), &kInitStringRep, 64, 1, 0, 0 },
     { "div-helper", kCodeDivHelper, sizeof(kCodeDivHelper), &kInitDivHelper, 32, 1, 0, 0 },
