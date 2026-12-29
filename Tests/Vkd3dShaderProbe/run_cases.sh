@@ -13,8 +13,8 @@ touch "$BUILD/include/zlib.h"
 # Host copy of the hand-written HLSL compiler (TMNFD3DX.c) and the shader
 # introspection helpers, without the Win32/D3D9-dependent rest of the file.
 {
-    sed -n '1,4010p' "$REPO/App/Core/TMNFD3DX.c"
-    sed -n '4187,4334p' "$REPO/App/Core/TMNFD3DX.c"
+    sed -n '1,4280p' "$REPO/App/Core/TMNFD3DX.c"
+    sed -n '4546,4610p' "$REPO/App/Core/TMNFD3DX.c"
 } > "$BUILD/tmnfd3dx_host.c"
 
 gcc -O2 -I"$REPO/App/Core" -I"$BUILD/include" -c "$BUILD/tmnfd3dx_host.c" -o "$BUILD/tmnfd3dx_host.o"

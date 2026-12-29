@@ -9,8 +9,8 @@ DirectX 9 and audio calls.
 
 - iOS 16.4 or newer, iPhone, sideloaded with a free Apple ID.
 - The user supplies their own installer or `TmForever.exe` and game files at
-  runtime. Game files stay in app-private storage. No game files or Steam
-  content are committed.
+  runtime. Game files live in `Documents/TMNFNative/Game` (visible in the Files
+  app). No game files or Steam content are committed.
 - Credit for the x86 core, the x86 translator and the Windows side goes to
   **rstreefland** ([tmnf-wasm](https://github.com/rstreefland/tmnf-wasm)).
 - StikDebug grants executable memory when it launches the app. The arm64 JIT
@@ -23,7 +23,7 @@ DirectX 9 and audio calls.
 | x86 core | `App/Core/x86_core.c`, `x86_mem.h`, `x86_fpu.h`, `x86_sse.h`, `x86_hle.h` | 32-bit x86 interpreter, x87/SSE state and HLE hooks. |
 | arm64 JIT | `App/Core/x86_jit_arm64.c` | Translates hot x86 basic blocks to arm64 behind the interpreter's block hook. |
 | PE loader and startup | `App/Core/TMNFPeLoader.c`, `TMNFCore.c` | Loads `TmForever.exe` and its modules, starts the game and runs the frame loop. |
-| Windows layer | `App/Core/TMNFWin32.c` | C code for the Windows calls the game makes: files, memory, time, threads, messages and more. Game files are mapped into the app container. |
+| Windows layer | `App/Core/TMNFWin32.c` | C code for the Windows calls the game makes: files, memory, time, threads, messages and more. Game files are mapped from `Documents/TMNFNative/Game`. |
 | DirectX 9 | `App/Core/TMNFD3D9.c`, `TMNFD3DX.c`, `TMNFShader.c`, `TMNFMetalRenderer.m` | Direct3D 9 calls, shader translation and rendering on Metal. |
 | Input | `App/Core/TMNFDInput8.c`, `App/Input/`, `App/Game/GameInputBridge.swift` | DirectInput and Win32 input state, fed by the SwiftUI controls. |
 | Audio | `App/Audio/` | OpenAL 1.1 on AVAudioEngine. |

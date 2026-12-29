@@ -1,9 +1,19 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.43 (build 73). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.63 (build 93). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.63
+
+Merged performance, graphics, storage and docs work through 0.16.63 (build 93): frame-rate log batching,
+vertex caching, Metal vertex-buffer reuse and x86 JIT SSE/FCOMI support; native device-resolution rendering
+with PC2 High GPU caps, anisotropic filtering, depth-stencil shadow maps and cube-map reflections,
+occlusion-query lens-flare visibility with large per-frame query support, and display config reset; faster map
+loading with zlib inflate HLE and inline JIT HLE calls; the Game folder moved to `Documents/TMNFNative/Game`
+(visible in Files) with an automatic move from Application Support; human docs split into README/ARCHITECTURE
+and `docs/agents/`; off-device vkd3d-shader HLSL probe harness in `Tests/Vkd3dShaderProbe`.
 
 ### step 16.43
 

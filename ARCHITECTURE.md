@@ -6,7 +6,7 @@ TMNF-Native is a native iPhone **emulator app**. It runs the original Windows ga
 
 - **x86 emulator.** The game is a 32-bit Windows program. The app runs it through an x86 emulator. The x86 core, the x86 translator and the Windows side come from [tmnf-wasm](https://github.com/rstreefland/tmnf-wasm) by **rstreefland** (Rhys Streefland). All credit for that work goes to him.
 - **Interpreter and JIT.** The app starts with a C interpreter. Hot blocks can run as native ARM64 code through a JIT. The JIT only works when StikDebug starts the app (StikDebug attaches a debugger that allows executable memory). Without StikDebug, the interpreter runs instead.
-- **Windows layer.** The app has its own C code for the Windows functions the game calls (files, memory, time, input, and more). Game files live in the app's private storage.
+- **Windows layer.** The app has its own C code for the Windows functions the game calls (files, memory, time, input, and more). Game files live in `Documents/TMNFNative/Game`, visible in the Files app.
 - **Graphics.** The app has its own C code for Direct3D 9. It translates the game's Direct3D 9 calls to Metal and the game's shaders to Metal shaders.
 - **Audio.** The app has its own C code for the game's OpenAL calls, built on AVAudioEngine.
 - **Controls and UI.** A SwiftUI game screen shows the game, touch buttons, a cursor mode, an on-screen keyboard, and a Menu for settings, game files, logs and diagnostics.

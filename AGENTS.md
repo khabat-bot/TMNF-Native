@@ -18,8 +18,8 @@ notes live in [docs/agents/](docs/agents/).
   app. Keep the credit to rstreefland in the human docs.
 - Never commit game files, `TmForever.exe`, installers, Steam content,
   passwords or tokens. The user imports their own game files at runtime; they
-  stay in the app's private storage.
-- Current version: **0.16.43** (build 73). It is set in `project.yml`
+  live in `Documents/TMNFNative/Game` (visible in the Files app).
+- Current version: **0.16.63** (build 93). It is set in `project.yml`
   (`MARKETING_VERSION`, `CURRENT_PROJECT_VERSION`, and the Info.plist
   properties `CFBundleShortVersionString` / `CFBundleVersion`) and checked in
   `.github/workflows/build-unsigned-ipa.yml`.
@@ -29,7 +29,7 @@ notes live in [docs/agents/](docs/agents/).
 | Page | Content |
 | --- | --- |
 | [docs/agents/architecture.md](docs/agents/architecture.md) | Current design: x86 interpreter and arm64 JIT, Windows/DirectX 9/audio layers, components, reference mapping. |
-| [docs/agents/status-history.md](docs/agents/status-history.md) | Round-by-round fix and feature history (steps 15.0 to 16.43). |
+| [docs/agents/status-history.md](docs/agents/status-history.md) | Round-by-round fix and feature history (steps 15.0 to 16.63). |
 | [docs/agents/core.md](docs/agents/core.md) | x86 core, arm64 JIT, hook contract, stop-code/exit-code details, executable memory, JIT tests, debugging, host env vars, logs. |
 | [docs/agents/audio.md](docs/agents/audio.md) | OpenAL 1.1 on AVAudioEngine, limits, stubs, self test. |
 | [docs/agents/input.md](docs/agents/input.md) | On-screen controls, cursor mode, keyboard, `GameInputRouter` bridge. |
@@ -75,5 +75,5 @@ Read the matching page before you change that subsystem.
 - Keep secrets and game content out of the repo and logs. Passwords, tokens and
   Steam Guard codes are never logged. The Steam password goes to the Keychain
   only when the user enables remember-password; otherwise memory only.
-- Work on a branch and open a pull request to `main`. Do not merge it. Do not
-  commit game files or Steam files.
+- Work on a branch and open a pull request to `main`. Do not merge it unless
+  the user asks. Do not commit game files or Steam files.
