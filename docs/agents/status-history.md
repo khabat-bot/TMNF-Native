@@ -1,9 +1,20 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.63 (build 93). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.65 (build 95). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.65
+
+Online play works over the internet: real Winsock 2 sockets (non-blocking TCP/UDP,
+select/poll, DNS and the phone's LAN IPv4 through IP Helper), real WinINet HTTP/HTTPS
+with the Win32 handle and status-callback model pumped from the game frame loop, and
+mbedTLS 2.28.9 legacy TLS 1.0 for the Nadeo master servers (built by
+`scripts/build_mbedtls.sh` into `NetBuild/`, cached in CI). The Winsock self-test runs
+loopback TCP/UDP and DNS, and the WinINet self-test runs a loopback HTTP server with
+async callbacks, header/body reads and a synchronous POST; the human docs now cover
+online play and `docs/agents/network.md` holds the technical detail; 16.65
 
 ### step 16.63
 

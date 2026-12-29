@@ -7646,6 +7646,10 @@ static int wininet_read_file(CpuState *c) {
         return win_ret(c, 4u, 0u);
     }
     uint32_t got = 0u;
+    if (!o->have_response) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 4u, 0u);
+    }
     if (o->have_response && o->read_pos < o->response.body_len && want > 0u) {
         size_t avail = o->response.body_len - o->read_pos;
         size_t n = want < avail ? (size_t)want : avail;
@@ -7665,8 +7669,8 @@ static int wininet_read_file_ex_common(CpuState *c, int wide) {
         uint32_t dst = gr32(buffers + 20u);
         uint32_t want = gr32(buffers + 24u);
         uint32_t got = 0u;
-        if (o && o->kind == WININET_KIND_REQUEST && o->have_response &&
-            o->read_pos < o->response.body_len && want > 0u) {
+        int have = o && o->kind == WININET_KIND_REQUEST && o->have_response;
+        if (have && o->read_pos < o->response.body_len && want > 0u) {
             size_t avail = o->response.body_len - o->read_pos;
             size_t n = want < avail ? (size_t)want : avail;
             if (n > 0u && dst) guest_copy_out(dst, o->response.body + o->read_pos, (uint32_t)n);
@@ -7675,8 +7679,16 @@ static int wininet_read_file_ex_common(CpuState *c, int wide) {
         }
         gw32(buffers + 12u, 0u);
         gw32(buffers + 24u, got);
+        if (!have) {
+            wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+            return win_ret(c, 4u, 0u);
+        }
     }
     if (!o || o->kind != WININET_KIND_REQUEST) {
+        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+        return win_ret(c, 4u, 0u);
+    }
+    if (!o->have_response) {
         wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
         return win_ret(c, 4u, 0u);
     }
@@ -14779,6 +14791,14 @@ int tmnf_win32_d3dx_semantics_self_test(char *log, size_t log_cap) {
 /* Local HTTP server used by the WININET self-test (loopback only). */
 static volatile int g_wi_test_srv_stop = 0;
 static int g_wi_test_srv_fd = -1;
+static int win_text_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        if (strncasecmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
 static void wi_test_srv_send(int fd, const char *s) {
     size_t len = strlen(s);
     size_t off = 0u;
@@ -14815,11 +14835,16 @@ static void *wi_test_server_main(void *arg) {
         char *hdr_end = strstr(buf, "\r\n\r\n");
         size_t hlen = hdr_end ? (size_t)(hdr_end - buf) + 4u : len;
         size_t want = 0u;
-        char *clp = strcasestr(buf, "Content-Length:");
-        if (clp && clp < buf + hlen) {
-            clp += 15;
-            while (*clp == ' ' || *clp == '\t') clp++;
-            want = (size_t)atoi(clp);
+        /* Locate the Content-Length header value case-insensitively. */
+        char *scan = buf;
+        while ((scan = strchr(scan, '\n')) != NULL) {
+            scan++;
+            if (strncasecmp(scan, "Content-Length:", 15u) == 0) {
+                char *clp = scan + 15;
+                while (*clp == ' ' || *clp == '\t') clp++;
+                want = (size_t)atoi(clp);
+                break;
+            }
         }
         while (len < hlen + want && len + 1u < sizeof(buf)) {
             ssize_t n = recv(cfd, buf + len, sizeof(buf) - 1u - len, 0);
@@ -15022,7 +15047,7 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     rawhdr[0] = '\0';
     guest_cstr(buf_ptr, rawhdr, sizeof(rawhdr));
     int raw_ok = (r == 1u && wi_test_stack_ok(&c, 5) &&
-                  strcasestr(rawhdr, "x-reply: yes") != NULL) ? 1 : 0;
+                  win_text_contains_ci(rawhdr, "x-reply: yes")) ? 1 : 0;
     stack_all_ok &= wi_test_stack_ok(&c, 5);
     args[0] = req; args[1] = flags_ptr; args[2] = 0u; args[3] = 0u;
     r = wi_test_call(th_query, args, 4, &c);

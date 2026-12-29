@@ -6,7 +6,7 @@ The x86 core, the x86 translator and the Windows side come from [tmnf-wasm](http
 
 The game itself is **not** in this repo. You must own TrackMania Nations Forever on Steam and import your own `TmForever.exe` or game files. The repo does not include game files or Steam content.
 
-Version: **0.16.63** (build 93)
+Version: **0.16.65** (build 95)
 
 ## Get the unsigned IPA
 
@@ -35,6 +35,7 @@ You need an iPhone with iOS 16.4 or newer, a free Apple ID, and your own game fi
 - The app builds and installs on iPhone. The emulated game reaches its main menu.
 - Creating a player profile.
 - The Nations campaign (White levels) menu opens, and track A01 loads.
+- Online play over the internet: sign in with a Nadeo account, see the server list, join multiplayer servers and race with other players.
 - Game menus and frames render through Metal, including translated D3D9 shaders.
 - On-screen touch controls, cursor mode (like a laptop touchpad), and an on-screen keyboard. The control layout, size, fade and position can be edited and are saved.
 - The game screen: Start/Stop, and a Menu with Edit controls, Frame rate, Game files, Steam, Log, Diagnostics and Sound. Frame rate cap and an optional FPS overlay are available.
@@ -44,7 +45,6 @@ You need an iPhone with iOS 16.4 or newer, a free Apple ID, and your own game fi
 
 ## What is not done yet
 
-- **Online play is not supported.** The game runs offline.
 - **Steam "playing" status is not connected yet.** A Steam sign-in sheet exists, but the game does not send playing status when it starts.
 - Only boot to the main menu, profile creation, and loading a challenge are reported in the docs. Full gameplay is not confirmed yet.
 - The app is not on the App Store. Only the unsigned IPA build is provided.
@@ -53,7 +53,7 @@ You need an iPhone with iOS 16.4 or newer, a free Apple ID, and your own game fi
 
 Open an issue: https://github.com/khabat-bot/TMNF-Native/issues
 
-Please include the app version (0.16.63), your iPhone model and iOS version, and the log from the app (**Menu → Log → Export**). Do **not** attach game files, `TmForever.exe`, installers, or Steam account details.
+Please include the app version (0.16.65), your iPhone model and iOS version, and the log from the app (**Menu → Log → Export**). Do **not** attach game files, `TmForever.exe`, installers, or Steam account details.
 
 ## How it works
 
