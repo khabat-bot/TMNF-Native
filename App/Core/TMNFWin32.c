@@ -5435,7 +5435,10 @@ static uint32_t ws2_errno_to_wsa(int e) {
         case EFAULT: return WS2_WSAEFAULT;
         case EINVAL: return WS2_WSAEINVAL;
         case EMFILE: return WS2_WSAEMFILE;
-        case EWOULDBLOCK: case EAGAIN: return WS2_WSAEWOULDBLOCK;
+#if EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+        case EAGAIN: return WS2_WSAEWOULDBLOCK;
         case EINPROGRESS: return WS2_WSAEINPROGRESS;
         case EALREADY: return WS2_WSAEALREADY;
         case ENOTSOCK: return WS2_WSAENOTSOCK;
