@@ -49,7 +49,7 @@ private struct TMNFContentHeightKey: PreferenceKey {
     }
 }
 
-/// Shared design system for the app shell (`docs/UI_DESIGN_RULES.md`).
+/// Shared design system for the app shell (`docs/agents/ui-design-rules.md`).
 /// One dark game look: blue-black backdrop, translucent cards, one blue
 /// accent, 8 pt spacing grid and 44 pt touch targets.
 enum TMNFTheme {
