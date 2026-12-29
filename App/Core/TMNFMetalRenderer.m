@@ -664,6 +664,7 @@ typedef struct {
     uint32_t state_key;
     uint32_t input_count;
     uint32_t input_regs[16];
+    uint32_t fixed_vertex;
     uint64_t vs_hash;
     uint64_t fs_hash;
     uint32_t last_use;
@@ -1779,11 +1780,18 @@ static void scene_apply_encoder_state(id<MTLRenderCommandEncoder> enc,
 static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMetalDrawCall *dc,
                                  id<MTLRenderPipelineState> *out_pipe, int *out_fixed,
                                  char *log, size_t cap) {
-    if (!sp || !sp->vertex_msl || sp->input_count == 0u || sp->input_count > 16u) return 0;
+    if (!sp) return 0;
+    if (sp->fixed_vertex) {
+        if (!sp->fixed_vertices || sp->vertex_count < 3u) return 0;
+    } else if (!sp->vertex_msl || sp->input_count == 0u || sp->input_count > 16u) {
+        return 0;
+    }
     const char *fsKey = (sp->fragment_msl && sp->fragment_msl[0]) ? sp->fragment_msl : NULL;
     uint32_t state_key = scene_draw_state_key(dc);
     uint64_t vs_hash = sp->vs_hash, fs_hash = sp->fs_hash;
-    if (vs_hash == 0u) {
+    if (sp->fixed_vertex) {
+        if (vs_hash == 0u) vs_hash = 0x9E3779B97F4A7C15ULL;
+    } else if (vs_hash == 0u) {
         for (const unsigned char *p = (const unsigned char *)sp->vertex_msl; *p; p++)
             vs_hash = (vs_hash ^ *p) * 1099511628211ULL;
     }
@@ -1793,7 +1801,8 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     }
     uint64_t mix = vs_hash ^ (fs_hash * 0x9E3779B97F4A7C15ULL) ^
                    ((uint64_t)state_key * 0xBF58476D1CE4E5B9ULL) ^
-                   ((uint64_t)sp->input_count << 17);
+                   ((uint64_t)sp->input_count << 17) ^
+                   ((uint64_t)sp->fixed_vertex << 13);
     uint32_t set = (uint32_t)((mix ^ (mix >> 32)) & (SCENE_SHADER_PIPE_SETS - 1u));
     uint32_t use_clock = ++g_shader_pipe_cache_clock;
     SceneShaderPipeCacheEntry *entry = NULL;
@@ -1805,6 +1814,7 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
             continue;
         }
         if (e->state_key == state_key && e->input_count == sp->input_count &&
+            e->fixed_vertex == sp->fixed_vertex &&
             e->vs_hash == vs_hash && e->fs_hash == fs_hash) {
             int same = 1;
             for (uint32_t k = 0u; k < sp->input_count; k++) {
@@ -1821,21 +1831,36 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     }
     if (!entry) entry = oldest ? oldest : &g_shader_pipe_cache[set][0];
     uint64_t pipe_started = scene_now_us();
-    NSString *vsSrc = [NSString stringWithUTF8String:sp->vertex_msl];
-    NSString *fsSrc = fsKey ? [NSString stringWithUTF8String:fsKey] : @"";
-    if (!vsSrc) return 0;
+    id<MTLFunction> vfn = g_scene_vs;
+    MTLVertexDescriptor *vd = g_scene_vd;
+    if (!sp->fixed_vertex) {
+        NSString *vsSrc = [NSString stringWithUTF8String:sp->vertex_msl];
+        if (!vsSrc) return 0;
+        NSError *error = nil;
+        id<MTLLibrary> vlib = [g_scene_device newLibraryWithSource:vsSrc options:nil error:&error];
+        if (!vlib) {
+            scene_log(log, cap, "Metal shader FAIL (VS compile): %s",
+                      error ? [[error localizedDescription] UTF8String] : "unknown");
+            return 0;
+        }
+        vfn = [vlib newFunctionWithName:@"tmnf_vertex"];
+        if (!vfn) {
+            scene_log(log, cap, "Metal shader FAIL: vertex function missing");
+            return 0;
+        }
+        vd = [MTLVertexDescriptor vertexDescriptor];
+        for (uint32_t i = 0u; i < sp->input_count; i++) {
+            uint32_t reg = sp->input_regs[i];
+            if (reg >= 31u) continue;
+            vd.attributes[reg].format = MTLVertexFormatFloat4;
+            vd.attributes[reg].offset = (NSUInteger)i * 16u;
+            vd.attributes[reg].bufferIndex = 0;
+        }
+        vd.layouts[0].stride = (NSUInteger)sp->input_count * 16u;
+        vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    }
     NSError *error = nil;
-    id<MTLLibrary> vlib = [g_scene_device newLibraryWithSource:vsSrc options:nil error:&error];
-    if (!vlib) {
-        scene_log(log, cap, "Metal shader FAIL (VS compile): %s",
-                  error ? [[error localizedDescription] UTF8String] : "unknown");
-        return 0;
-    }
-    id<MTLFunction> vfn = [vlib newFunctionWithName:@"tmnf_vertex"];
-    if (!vfn) {
-        scene_log(log, cap, "Metal shader FAIL: vertex function missing");
-        return 0;
-    }
+    NSString *fsSrc = fsKey ? [NSString stringWithUTF8String:fsKey] : @"";
     int fixed_fragment = 1;
     id<MTLFunction> ffn = g_shader_fixed_ps;
     if (fsSrc.length > 0u) {
@@ -1853,16 +1878,6 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
                       error ? [[error localizedDescription] UTF8String] : "function missing");
         }
     }
-    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-    for (uint32_t i = 0u; i < sp->input_count; i++) {
-        uint32_t reg = sp->input_regs[i];
-        if (reg >= 31u) continue;
-        vd.attributes[reg].format = MTLVertexFormatFloat4;
-        vd.attributes[reg].offset = (NSUInteger)i * 16u;
-        vd.attributes[reg].bufferIndex = 0;
-    }
-    vd.layouts[0].stride = (NSUInteger)sp->input_count * 16u;
-    vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
     pd.vertexFunction = vfn;
     pd.fragmentFunction = ffn;
@@ -1891,6 +1906,7 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     entry->valid = 1u;
     entry->state_key = state_key;
     entry->input_count = sp->input_count;
+    entry->fixed_vertex = sp->fixed_vertex;
     for (uint32_t i = 0u; i < sp->input_count; i++) entry->input_regs[i] = sp->input_regs[i];
     entry->vs_hash = vs_hash;
     entry->fs_hash = fs_hash;
@@ -1937,11 +1953,18 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
                                     uint32_t scene_w, uint32_t scene_h,
                                     char *log, size_t cap) {
     const TmnfMetalShaderPipeline *sp = dc->shader;
-    if (!sp || !sp->vertex_msl || !sp->vertices || sp->vertex_count < 3u) return 0;
+    if (!sp || sp->vertex_count < 3u) return 0;
+    if (sp->fixed_vertex) {
+        if (!sp->fixed_vertices) return 0;
+    } else if (!sp->vertex_msl || !sp->vertices) {
+        return 0;
+    }
     id<MTLRenderPipelineState> pipe = nil;
     int fixed_fragment = 1;
     if (!scene_shader_pipeline(sp, dc, &pipe, &fixed_fragment, log, cap)) return 0;
-    size_t vbytes = (size_t)sp->vertex_count * (size_t)sp->input_count * 16u;
+    size_t vbytes = sp->fixed_vertex
+                        ? (size_t)sp->vertex_count * sizeof(TmnfMetalVertex)
+                        : (size_t)sp->vertex_count * (size_t)sp->input_count * 16u;
     if (vbytes == 0u || !scene_vb) {
         scene_log(log, cap, "Metal shader FAIL: vertex buffer");
         return 0;
@@ -2344,7 +2367,9 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         }
         int skip_draw = 0;
         if (dc->shader) {
-            if (dc->shader->vertex_count < 3u || !dc->shader->vertices) skip_draw = 1;
+            if (dc->shader->vertex_count < 3u ||
+                (dc->shader->fixed_vertex ? !dc->shader->fixed_vertices : !dc->shader->vertices))
+                skip_draw = 1;
         } else if (!dc->vertices || dc->vertex_count < 3u) {
             skip_draw = 1;
         }
@@ -2391,13 +2416,18 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
             }
         }
         if (dc->shader) {
-            size_t vbytes = (size_t)dc->shader->vertex_count * (size_t)dc->shader->input_count * 16u;
+            size_t vbytes = dc->shader->fixed_vertex
+                                ? (size_t)dc->shader->vertex_count * sizeof(TmnfMetalVertex)
+                                : (size_t)dc->shader->vertex_count * (size_t)dc->shader->input_count * 16u;
             if (!vb_host || vbytes > total_vb_bytes - vb_cursor) {
                 scene_log(log, log_cap, "Metal shader FAIL: vertex buffer");
                 [enc endEncoding];
                 return 0;
             }
-            memcpy(vb_host + vb_cursor, dc->shader->vertices, vbytes);
+            memcpy(vb_host + vb_cursor,
+                   dc->shader->fixed_vertex ? (const void *)dc->shader->fixed_vertices
+                                            : (const void *)dc->shader->vertices,
+                   vbytes);
             if (!scene_render_shader_draw(enc, dc, frame_vb, (NSUInteger)vb_cursor,
                                           pass_w, pass_h, log, log_cap)) {
                 [enc endEncoding];

@@ -541,6 +541,9 @@ typedef struct {
     float viewport[4];
     /* 0.16.7: shader-pipeline draw fields. */
     uint32_t use_shader;
+    /* 0.16.66: 1 = fixed-function vertex data (TmnfMetalVertex) with a
+     * translated pixel shader (D3DVS_NULL + pixel shader draws). */
+    uint32_t shader_fixed_vs;
     const char *shader_vs_msl;
     const char *shader_ps_msl;
     uint32_t shader_input_regs[16];
@@ -3000,6 +3003,10 @@ typedef struct {
     float viewport[4];
     /* 0.16.7: compiled vertex shader pipeline state (shadowed per draw). */
     int use_shader;
+    /* 0.16.66: fixed-function vertex transform paired with a translated
+     * pixel shader (D3D9 D3DVS_NULL + pixel shader draws, e.g. the car's
+     * SM1 materials); vertex data stays in TmnfMetalVertex form. */
+    int fixed_vs;
     D3D9Shader *vs_shader;
     D3D9Shader *ps_shader;
     const char *vs_msl;
@@ -3408,16 +3415,25 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
                      ctx->fixed_pixel.stage_count, ps_ok ? "shader" : "fixed-function");
         }
     }
-    if (vs_ok) {
+    /* 0.16.66: D3D9 also allows a pixel shader with fixed-function vertex
+     * processing (D3DVS_NULL). In that case the fixed-function vertex path
+     * still computes positions, colors and the per-stage texture coordinates
+     * (including camera-space reflection vectors for cube stages), and the
+     * translated pixel shader consumes them from the scene vertex shader. */
+    int fixed_vs_ok = (!vs_ok && !d->vs_obj && ps_ok && ps->msl) ? 1 : 0;
+    if (vs_ok || fixed_vs_ok) {
         ctx->use_shader = 1;
-        /* Programmable vertex shaders ignore D3DTTFF and output their own
-         * texture coordinates; fixed-function draws use the per-stage final
-         * coordinates computed in d3d9_fetch_vertex. */
-        for (uint32_t st = 0u; st < TMNF_FIXED_MAX_STAGES; st++)
-            ctx->fixed_pixel.stages[st].projected = 0u;
-        ctx->vs_shader = vs;
+        ctx->fixed_vs = fixed_vs_ok;
+        if (vs_ok) {
+            /* Programmable vertex shaders ignore D3DTTFF and output their own
+             * texture coordinates; fixed-function draws use the per-stage
+             * final coordinates computed in d3d9_fetch_vertex. */
+            for (uint32_t st = 0u; st < TMNF_FIXED_MAX_STAGES; st++)
+                ctx->fixed_pixel.stages[st].projected = 0u;
+        }
+        ctx->vs_shader = vs_ok ? vs : NULL;
         ctx->ps_shader = ps_ok ? ps : NULL;
-        ctx->vs_msl = vs->msl;
+        ctx->vs_msl = vs_ok ? vs->msl : NULL;
         ctx->ps_msl = (ps_ok && ps->msl) ? ps->msl : NULL;
         ctx->ps_msl_hash = (ps_ok && ps->msl) ? ps->msl_hash : 0u;
         if (ps_ok && ps->msl) {
@@ -3440,31 +3456,55 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
                 }
             }
         }
-        uint32_t vsmask = 0u;
-        for (int k = 0; k < 16; k++) {
-            if (vs->info.used_sampler_mask & (1u << k)) vsmask |= 1u << (k & 3);
+        uint32_t vsmask = 0u, vscube = 0u;
+        if (vs_ok) {
+            for (int k = 0; k < 16; k++) {
+                if (vs->info.used_sampler_mask & (1u << k)) vsmask |= 1u << (k & 3);
+            }
+            for (int k = 0; k < 16; k++) {
+                if (vs->info.cube_sampler_mask & (1u << k)) vscube |= 1u << (k & 3);
+            }
+            uint32_t mask = vs->info.used_input_mask;
+            if (mask == 0u) mask = 1u;
+            for (int reg = 0; reg < 16; reg++) {
+                if (!(mask & (1u << reg))) continue;
+                D3D9ShaderInput *in = &ctx->shader_inputs[ctx->shader_input_count];
+                (void)d3d9_shader_find_input(d, ctx, reg, &vs->info, in);
+                in->reg = (uint32_t)reg;
+                ctx->shader_input_count++;
+            }
+        } else if (fixed_vs_ok) {
+            /* The fixed-function vertex path computes texture coordinates for
+             * each stage in ctx->fixed_pixel.stage_count. Make sure every
+             * stage the pixel shader samples has coordinates, even when its
+             * D3D9 stage color op is disabled or unset. */
+            uint32_t need = ctx->fixed_pixel.stage_count;
+            for (int k = 0; k < TMNF_FIXED_MAX_STAGES; k++) {
+                if ((ps->info.used_sampler_mask & (1u << k)) && (uint32_t)k + 1u > need)
+                    need = (uint32_t)k + 1u;
+            }
+            if (need > TMNF_FIXED_MAX_STAGES) need = TMNF_FIXED_MAX_STAGES;
+            ctx->fixed_pixel.stage_count = need;
+            static uint32_t last_fixed_vs_ps = 0u;
+            static int fixed_vs_logs = 0;
+            if (last_fixed_vs_ps != d->ps_obj && fixed_vs_logs < 4) {
+                last_fixed_vs_ps = d->ps_obj;
+                fixed_vs_logs++;
+                log_line("D3D9 fixed vertex + pixel shader 0x%08X: stages=%u cube=0x%X depth=0x%X\n",
+                         d->ps_obj, ctx->fixed_pixel.stage_count, ps_cube_mask, ps_depth_mask);
+            }
         }
         ctx->vs_sampler_mask = vsmask;
         ctx->ps_sampler_mask = ps_ok ? ps->info.used_sampler_mask : 0u;
-        uint32_t vscube = 0u;
-        for (int k = 0; k < 16; k++) {
-            if (vs->info.cube_sampler_mask & (1u << k)) vscube |= 1u << (k & 3);
-        }
         ctx->vs_cube_mask = vscube;
         ctx->ps_cube_mask = ps_ok ? ps_cube_mask : 0u;
-        uint32_t mask = vs->info.used_input_mask;
-        if (mask == 0u) mask = 1u;
-        for (int reg = 0; reg < 16; reg++) {
-            if (!(mask & (1u << reg))) continue;
-            D3D9ShaderInput *in = &ctx->shader_inputs[ctx->shader_input_count];
-            (void)d3d9_shader_find_input(d, ctx, reg, &vs->info, in);
-            in->reg = (uint32_t)reg;
-            ctx->shader_input_count++;
-        }
         if (g_d3d9_shader_draw_logs < 4) {
             g_d3d9_shader_draw_logs++;
-            log_line("D3D9 shader draw (vs=0x%08X ps=0x%08X): Metal vertex shader pipeline inputs=%u pixel=%s\n",
-                     d->vs_obj, d->ps_obj, ctx->shader_input_count,
+            log_line("D3D9 shader draw (vs=0x%08X ps=0x%08X): %s inputs=%u pixel=%s\n",
+                     d->vs_obj, d->ps_obj,
+                     fixed_vs_ok ? "Metal fixed-function vertex + pixel shader pipeline"
+                                 : "Metal vertex shader pipeline",
+                     ctx->shader_input_count,
                      ctx->ps_msl ? "shader" : "fixed-function");
             D3D9Texture *t0 = d3d9_tex_from_obj(ctx->stage_tex_obj[0]);
             log_line("D3D9 draw state: stage0_tex=0x%08X%s%ux%u fmt=%u tss0=(cop=%u ca1=0x%X ca2=0x%X aop=%u) "
@@ -4001,6 +4041,7 @@ static void d3d9_append_frame_draw(const D3D9DrawCtx *ctx, const D3D9DeviceState
     }
     if (ctx->use_shader) {
         fd->use_shader = 1u;
+        fd->shader_fixed_vs = ctx->fixed_vs ? 1u : 0u;
         fd->shader_vs_msl = ctx->vs_msl;
         fd->shader_ps_msl = ctx->ps_msl;
         fd->shader_vs_hash = ctx->vs_shader ? ctx->vs_shader->msl_hash : 0u;
@@ -4699,7 +4740,7 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
         if (point_size > 64.0f) point_size = 64.0f;
         float dw = (float)(d->width ? d->width : 1u);
         float dh = (float)(d->height ? d->height : 1u);
-        if (ctx.use_shader) {
+        if (ctx.use_shader && !ctx.fixed_vs) {
             uint32_t fv = ctx.shader_input_count * 4u;
             float tmpin[64];
             int pos_idx = -1;
@@ -4837,7 +4878,7 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
     D3D9VCacheEntry cache_key;
     uint64_t cache_hash = 0u;
     memset(&cache_key, 0, sizeof(cache_key));
-    if (ctx.use_shader && !use_up_vertices && !want_bounds && !detail &&
+    if (ctx.use_shader && !ctx.fixed_vs && !use_up_vertices && !want_bounds && !detail &&
         (prim_type == 4u || prim_type == 5u || prim_type == 6u) && prim_count >= 3u) {
         int ok = 1;
         cache_key.prim_type = prim_type;
@@ -4958,7 +4999,7 @@ static void d3d9_emit_primitive_impl(const D3D9DeviceState *d, uint32_t prim_typ
             }
         }
         if (!ok) break;
-        if (ctx.use_shader) {
+        if (ctx.use_shader && !ctx.fixed_vs) {
             uint32_t fv = ctx.shader_input_count * 4u;
             if (!d3d9_frame_reserve_shader_floats(3u * fv)) break;
             float *dst = &g_d3d9_frame_shader_verts[g_d3d9_frame_shader_float_count];
@@ -5693,27 +5734,41 @@ static int d3d9_present_device(void) {
             continue;
         }
         if (fd->use_shader) {
-            if (!fd->shader_vs_msl || fd->shader_input_count == 0u || fd->shader_vertex_count < 3u) continue;
-            uint32_t fv = fd->shader_input_count * 4u;
-            if (!fd->shader_vertices_direct) {
-                if (fd->shader_first_float > g_d3d9_frame_shader_float_count) continue;
-                uint64_t need = (uint64_t)fd->shader_vertex_count * fv;
-                if (need > (uint64_t)(g_d3d9_frame_shader_float_count - fd->shader_first_float)) continue;
-            }
             TmnfMetalShaderPipeline *sp = &g_d3d9_metal_shaders[i];
             memset(sp, 0, sizeof(*sp));
-            sp->vertex_msl = fd->shader_vs_msl;
             sp->fragment_msl = fd->shader_ps_msl;
-            sp->vs_hash = fd->shader_vs_hash;
             sp->fs_hash = fd->shader_ps_hash;
-            sp->input_count = fd->shader_input_count;
-            for (uint32_t k = 0u; k < fd->shader_input_count && k < 16u; k++) {
-                sp->input_regs[k] = fd->shader_input_regs[k];
-            }
-            sp->vertices = fd->shader_vertices_direct
-                               ? fd->shader_vertices_direct
-                               : &g_d3d9_frame_shader_verts[fd->shader_first_float];
             sp->vertex_count = fd->shader_vertex_count;
+            if (fd->shader_fixed_vs) {
+                /* 0.16.66: fixed-function vertex data with a translated pixel
+                 * shader; the scene vertex shader feeds the PS from
+                 * TmnfMetalVertex attributes. */
+                if (!fd->shader_ps_msl || fd->shader_vertex_count < 3u) continue;
+                if (fd->first_vertex > g_d3d9_frame_vert_count) continue;
+                uint32_t avail = g_d3d9_frame_vert_count - fd->first_vertex;
+                uint32_t vc = fd->shader_vertex_count < avail ? fd->shader_vertex_count : avail;
+                if (vc < 3u) continue;
+                sp->fixed_vertex = 1u;
+                sp->fixed_vertices = &g_d3d9_frame_verts[fd->first_vertex];
+                sp->vertex_count = vc - (vc % 3u);
+            } else {
+                if (!fd->shader_vs_msl || fd->shader_input_count == 0u || fd->shader_vertex_count < 3u) continue;
+                uint32_t fv = fd->shader_input_count * 4u;
+                if (!fd->shader_vertices_direct) {
+                    if (fd->shader_first_float > g_d3d9_frame_shader_float_count) continue;
+                    uint64_t need = (uint64_t)fd->shader_vertex_count * fv;
+                    if (need > (uint64_t)(g_d3d9_frame_shader_float_count - fd->shader_first_float)) continue;
+                }
+                sp->vertex_msl = fd->shader_vs_msl;
+                sp->vs_hash = fd->shader_vs_hash;
+                sp->input_count = fd->shader_input_count;
+                for (uint32_t k = 0u; k < fd->shader_input_count && k < 16u; k++) {
+                    sp->input_regs[k] = fd->shader_input_regs[k];
+                }
+                sp->vertices = fd->shader_vertices_direct
+                                   ? fd->shader_vertices_direct
+                                   : &g_d3d9_frame_shader_verts[fd->shader_first_float];
+            }
             if (fd->shader_has_vs_consts &&
                 (uint64_t)fd->shader_vs_const_offset + (uint64_t)fd->shader_vs_const_count * 4u <=
                     (uint64_t)g_d3d9_frame_const_float_count) {
@@ -9071,7 +9126,9 @@ int tmnf_d3d9_pixel_shader_self_test(char *log, size_t log_cap) {
     }
     int pass = 0;
     int setup_ok = 0, uv1_ok = 0, fog_ok = 0, discard_ok = 0, alpha_pass_ok = 0;
+    int hybrid_ok = 0, hybrid_path_ok = 0;
     uint8_t p_uv1[4] = {0,0,0,0}, p_fog[4] = {0,0,0,0}, p_discard[4] = {0,0,0,0}, p_pass[4] = {0,0,0,0};
+    uint8_t p_hybrid[4] = {0,0,0,0};
     const char *stage = "init";
     d3d9_init_if_needed();
     (void)tmnf_d3d9_direct3d_create9(0x20u);
@@ -9257,18 +9314,56 @@ int tmnf_d3d9_pixel_shader_self_test(char *log, size_t log_cap) {
     alpha_pass_ok = (p_pass[0] >= 240u && p_pass[1] <= 16u && p_pass[2] <= 16u &&
                      p_pass[3] >= 56u && p_pass[3] <= 72u) ? 1 : 0;
 
-    pass = (setup_ok && uv1_ok && fog_ok && discard_ok && alpha_pass_ok) ? 1 : 0;
+    /* 0.16.66: D3D9 pixel shader with fixed-function vertex processing
+     * (D3DVS_NULL). The SM1 shader swaps red and blue so the draw proves the
+     * translated pixel shader ran over the fixed-function vertex data (the
+     * fixed-function pixel stage would leave the texture red). */
+    stage = "DrawFixedVertexPS";
+    static const char ps_hybrid_asm[] =
+        "ps_1_1\n"
+        "tex t0\n"
+        "mov r0, t0.bgra\n";
+    ntok = 0u;
+    elog[0] = '\0';
+    uint32_t outHybrid = psBase + 8u;
+    gw32(outHybrid, 0u);
+    if (!tmnf_d3dx_assemble_shader(ps_hybrid_asm, (uint32_t)strlen(ps_hybrid_asm),
+                                   host_tokens, 8192u, &ntok, elog, sizeof(elog))) goto done;
+    if (ntok == 0u) goto done;
+    for (uint32_t i = 0u; i < ntok; i++) gw32(tok_ptr + i * 4u, host_tokens[i]);
+    memset(a, 0, sizeof(a)); a[0] = tok_ptr; a[1] = outHybrid;
+    (void)d3d9_st_call(dev, 106u, a, 2);
+    uint32_t ps_hybrid = gr32(outHybrid);
+    if (!ps_hybrid) goto done;
+    memset(a, 0, sizeof(a)); a[0] = 0u; (void)d3d9_st_call(dev, 92u, a, 1); /* SetVertexShader(NULL) */
+    memset(a, 0, sizeof(a)); a[0] = ps_hybrid; (void)d3d9_st_call(dev, 107u, a, 1);
+    memset(a, 0, sizeof(a)); a[0] = 0u; a[1] = tex; (void)d3d9_st_call(dev, 65u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 15u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);
+    memset(a, 0, sizeof(a)); a[0] = 28u; a[1] = 0u; (void)d3d9_st_call(dev, 57u, a, 2);
+    d3d9_draw_up_colour(dev, vbuf, 24u, 0xFF000000u);
+    for (uint32_t i = 0u; i < g_d3d9_frame_draw_count; i++) {
+        D3D9FrameDraw *fd = &g_d3d9_frame_draws[i];
+        if (fd->is_clear) continue;
+        if (fd->use_shader && fd->shader_fixed_vs && fd->shader_ps_msl) hybrid_path_ok = 1;
+    }
+    if (!d3d9_present_capture_center(dev, p_hybrid)) goto done;
+    hybrid_ok = d3d9_pixel_close(g_d3d9_capture, g_d3d9_capture_w, 32u, 32u, 0, 0, 255, 255) ? 1 : 0;
+
+    pass = (setup_ok && uv1_ok && fog_ok && discard_ok && alpha_pass_ok &&
+            hybrid_ok && hybrid_path_ok) ? 1 : 0;
 done:
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "D3D9 pixel shader self-test %s: setup_ok=%d uv1_ok=%d fog_ok=%d discard_ok=%d "
-                 "alpha_pass_ok=%d uv1=(%u,%u,%u,%u) fog=(%u,%u,%u,%u) discard=(%u,%u,%u,%u) "
-                 "pass=(%u,%u,%u,%u) stage=%s",
+                 "alpha_pass_ok=%d hybrid_ok=%d hybrid_path_ok=%d uv1=(%u,%u,%u,%u) fog=(%u,%u,%u,%u) "
+                 "discard=(%u,%u,%u,%u) pass=(%u,%u,%u,%u) hybrid=(%u,%u,%u,%u) stage=%s",
                  pass ? "PASS" : "FAIL", setup_ok, uv1_ok, fog_ok, discard_ok, alpha_pass_ok,
+                 hybrid_ok, hybrid_path_ok,
                  p_uv1[0], p_uv1[1], p_uv1[2], p_uv1[3],
                  p_fog[0], p_fog[1], p_fog[2], p_fog[3],
                  p_discard[0], p_discard[1], p_discard[2], p_discard[3],
-                 p_pass[0], p_pass[1], p_pass[2], p_pass[3], stage);
+                 p_pass[0], p_pass[1], p_pass[2], p_pass[3],
+                 p_hybrid[0], p_hybrid[1], p_hybrid[2], p_hybrid[3], stage);
     }
     d3d9_reset_state();
     if (temp) {
