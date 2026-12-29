@@ -46,6 +46,14 @@ static const uint32_t kPsTokens[] = {
     0x02000001u, 0x00000800u, 0x00E40000u,
     0x0000FFFFu
 };
+/* Same pixel shader with texldp (projective shadow-map lookup). */
+static const uint32_t kPsProjTokens[] = {
+    0xFFFF0200u,
+    0x0200001Fu, 0x00000005u, 0x30000000u,
+    0x03010042u, 0x00000000u, 0x30E40000u, 0x20E40800u,
+    0x02000001u, 0x00000800u, 0x00E40000u,
+    0x0000FFFFu
+};
 
 typedef struct {
     float pos[4];
@@ -386,8 +394,8 @@ const TmnfRenderTestResult *tmnf_metal_self_test_run(void) {
      * compile to a valid Metal pipeline too. */
     char depth_msl[16384];
     char depth_log[512];
-    if (!tmnf_translate_dx9_shader_depth(kPsTokens,
-                                         (uint32_t)(sizeof(kPsTokens) / sizeof(kPsTokens[0])),
+    if (!tmnf_translate_dx9_shader_depth(kPsProjTokens,
+                                         (uint32_t)(sizeof(kPsProjTokens) / sizeof(kPsProjTokens[0])),
                                          1, 1u, depth_msl, sizeof(depth_msl),
                                          depth_log, sizeof(depth_log))) {
         metal_log("Metal depth shader FAIL: %s\n", depth_log);
