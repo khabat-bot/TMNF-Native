@@ -382,6 +382,44 @@ const TmnfRenderTestResult *tmnf_metal_self_test_run(void) {
     }
     g_result.pipeline_ok = 1;
 
+    /* 0.16.60: the shadow-map depth-sampler variant of the pixel shader must
+     * compile to a valid Metal pipeline too. */
+    char depth_msl[16384];
+    char depth_log[512];
+    if (!tmnf_translate_dx9_shader_depth(kPsTokens,
+                                         (uint32_t)(sizeof(kPsTokens) / sizeof(kPsTokens[0])),
+                                         1, 1u, depth_msl, sizeof(depth_msl),
+                                         depth_log, sizeof(depth_log))) {
+        metal_log("Metal depth shader FAIL: %s\n", depth_log);
+        return &g_result;
+    }
+    NSError *depthError = nil;
+    NSString *depthSource = [NSString stringWithUTF8String:depth_msl];
+    id<MTLLibrary> depthLib = depthSource
+        ? [device newLibraryWithSource:depthSource options:nil error:&depthError]
+        : nil;
+    id<MTLFunction> depthFn = depthLib ? [depthLib newFunctionWithName:@"tmnf_fragment"] : nil;
+    if (!depthFn) {
+        metal_log("Metal depth shader FAIL: %s\n",
+                  depthError ? [[depthError localizedDescription] UTF8String] : "missing function");
+        return &g_result;
+    }
+    MTLRenderPipelineDescriptor *depthPd = [[MTLRenderPipelineDescriptor alloc] init];
+    depthPd.vertexFunction = vsFn;
+    depthPd.fragmentFunction = depthFn;
+    depthPd.vertexDescriptor = vd;
+    depthPd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    depthPd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    depthError = nil;
+    id<MTLRenderPipelineState> depthPipe = [device newRenderPipelineStateWithDescriptor:depthPd
+                                                                                  error:&depthError];
+    if (!depthPipe) {
+        metal_log("Metal depth shader pipeline FAIL: %s\n",
+                  depthError ? [[depthError localizedDescription] UTF8String] : "unknown");
+        return &g_result;
+    }
+    metal_log("Metal depth shader variant PASS: depth2d sample_compare pipeline compiled\n");
+
     MTLTextureDescriptor *srcDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                        width:2 height:2 mipmapped:NO];
     srcDesc.usage = MTLTextureUsageShaderRead;
