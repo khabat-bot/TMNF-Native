@@ -57,6 +57,9 @@ uint32_t tmnf_net_local_ipv4(void);
 /* Fills the local host name ("tmnf") and dotted IPv4 address. */
 void tmnf_net_local_info(char *host, size_t host_cap, char *ip, size_t ip_cap);
 void tmnf_net_global_init(void);
+/* Parses the HTTP URL forms the request path builder relies on and returns 1
+ * on pass (query-only URLs, ports, fragments and query-only redirects). */
+int tmnf_net_url_parse_self_test(char *log, size_t log_cap);
 
 #ifdef __cplusplus
 }

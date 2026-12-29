@@ -7564,29 +7564,34 @@ static int wininet_http_send_request_common(CpuState *c, int wide) {
     if (opt_ptr && opt_len > 0u) {
         if (opt_len > 16u * 1024u * 1024u) opt_len = 16u * 1024u * 1024u;
         body = (uint8_t *)malloc(opt_len);
-        if (body) {
-            ws2_guest_copy_in(opt_ptr, body, opt_len);
-            body_len = opt_len;
+        if (!body) {
+            wininet_set_last_error(8u);
+            return win_ret(c, 5u, 0u);
         }
+        ws2_guest_copy_in(opt_ptr, body, opt_len);
+        body_len = opt_len;
     }
     size_t e_len = req->extra_headers ? strlen(req->extra_headers) : 0u;
     size_t h_len = strlen(hdr);
     char *all_headers = NULL;
     if (e_len + h_len > 0u) {
         all_headers = (char *)malloc(e_len + h_len + 4u);
-        if (all_headers) {
-            size_t off = 0u;
-            if (e_len) { memcpy(all_headers, req->extra_headers, e_len); off = e_len; }
-            if (h_len) {
-                if (off > 0u && (off < 2u || all_headers[off - 1u] != '\n')) {
-                    all_headers[off++] = '\r';
-                    all_headers[off++] = '\n';
-                }
-                memcpy(all_headers + off, hdr, h_len);
-                off += h_len;
-            }
-            all_headers[off] = '\0';
+        if (!all_headers) {
+            free(body);
+            wininet_set_last_error(8u);
+            return win_ret(c, 5u, 0u);
         }
+        size_t off = 0u;
+        if (e_len) { memcpy(all_headers, req->extra_headers, e_len); off = e_len; }
+        if (h_len) {
+            if (off > 0u && (off < 2u || all_headers[off - 1u] != '\n')) {
+                all_headers[off++] = '\r';
+                all_headers[off++] = '\n';
+            }
+            memcpy(all_headers + off, hdr, h_len);
+            off += h_len;
+        }
+        all_headers[off] = '\0';
     }
     if (req->job) {
         tmnf_net_http_job_release(req->job);
@@ -7672,9 +7677,7 @@ static int wininet_parse_url_simple(const char *url, int *is_https, char *host, 
         if (p <= 0) return 0;
     }
     const char *pp = host_end;
-    if (*pp == '\0') snprintf(path, path_cap, "/");
-    else if (*pp == '#') snprintf(path, path_cap, "/");
-    else if (*pp == '?') snprintf(path, path_cap, "/%s", pp + 1);
+    if (*pp == '\0' || *pp == '#') snprintf(path, path_cap, "/");
     else snprintf(path, path_cap, "%s", pp);
     char *hash = strchr(path, '#');
     if (hash) *hash = '\0';
@@ -7736,17 +7739,18 @@ static int wininet_open_url_common(CpuState *c, int wide) {
     o->req_flags = flags;
     o->context = context;
     if (flags & WININET_FLAG_SECURE) o->req_flags |= WININET_FLAG_SECURE;
-    uint32_t cb = wininet_callback_for(o);
-    if (cb && o->context) {
-        wininet_queue_cb(cb, o->handle, o->context, WININET_STATUS_HANDLE_CREATED, o->handle, 0u);
-    }
     TmnfHttpJob *job = tmnf_net_http_start("GET", clean_url, hdr[0] ? hdr : NULL, NULL, 0u,
                                            (flags & WININET_FLAG_NO_AUTO_REDIRECT) != 0u);
     if (!job) {
+        wininet_clear_obj(o);
         wininet_set_last_error(WININET_ERROR_CANNOT_CONNECT);
         return win_ret(c, 6u, 0u);
     }
     o->job = job;
+    uint32_t cb = wininet_callback_for(o);
+    if (cb && o->context) {
+        wininet_queue_cb(cb, o->handle, o->context, WININET_STATUS_HANDLE_CREATED, o->handle, 0u);
+    }
     int is_async = ((flags & WININET_FLAG_ASYNC) != 0u) || ((session->flags & WININET_FLAG_ASYNC) != 0u);
     if (is_async) {
         wininet_set_last_error(0u);
