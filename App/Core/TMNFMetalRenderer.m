@@ -2173,7 +2173,9 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         size_t add = 0u;
         if (dc->shader) {
             if (dc->shader->vertex_count < 3u) continue;
-            add = (size_t)dc->shader->vertex_count * (size_t)dc->shader->input_count * 16u;
+            add = dc->shader->fixed_vertex
+                      ? (size_t)dc->shader->vertex_count * sizeof(TmnfMetalVertex)
+                      : (size_t)dc->shader->vertex_count * (size_t)dc->shader->input_count * 16u;
         } else {
             if (!dc->vertices || dc->vertex_count < 3u) continue;
             add = (size_t)dc->vertex_count * sizeof(TmnfMetalVertex);
