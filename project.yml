@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.16.71"
-    CURRENT_PROJECT_VERSION: "101"
+    MARKETING_VERSION: "0.16.72"
+    CURRENT_PROJECT_VERSION: "102"
     DEVELOPMENT_TEAM: ""
 targets:
   TMNF-Native:
@@ -23,8 +23,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: TMNF-Native
-        CFBundleShortVersionString: "0.16.71"
-        CFBundleVersion: "101"
+        CFBundleShortVersionString: "0.16.72"
+        CFBundleVersion: "102"
         CADisableMinimumFrameDurationOnPhone: true
         UIRequiresFullScreen: true
         UILaunchScreen: {}

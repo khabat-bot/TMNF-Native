@@ -1,12 +1,14 @@
 import SwiftUI
 import UIKit
 
-// 0.16.71: native launcher panel.
+// 0.16.72: the TMNF launcher's real window.
 //
-// Shows the TMNF launcher's Win32 dialog as a SwiftUI form. Buttons, check
-// boxes, combos, edits, sliders and tab pages all send their values back to
-// the launcher's own dialog code through GameScreenModel; the snapshot the
-// launcher exports after each change drives this view.
+// The C Win32 layer keeps running the launcher's own MFC dialogs and exports
+// the active dialog's layout. This view renders that dialog as the classic
+// Windows window it is (title bar, dialog face, the launcher's own bitmap
+// image, buttons, check boxes, combo boxes, edits, tabs and property pages)
+// and sends taps and typed text back to the matching Win32 controls. The
+// launcher's own code validates, saves and hands off to TmForever.exe.
 
 struct LauncherDialogView: View {
     let snapshot: LauncherSnapshot
@@ -14,474 +16,406 @@ struct LauncherDialogView: View {
     let onSelect: (LauncherControl, Int) -> Void
     let onText: (LauncherControl, String) -> Void
     let onTrack: (LauncherControl, Int) -> Void
+    let onImage: (LauncherControl) -> UIImage?
+
+    @State private var editTarget: LauncherControl?
+    @State private var editText = ""
+    @State private var openComboHWND: UInt32?
+    @State private var dragActive = false
+    @State private var dragStartedOnCombo = false
+    @State private var trackDrag: TrackDrag?
+
+    private struct TrackDrag {
+        let hwnd: UInt32
+        var value: Int
+    }
 
     var body: some View {
-        if let dialog = snapshot.activeDialog {
-            let form = LauncherForm.build(from: snapshot, dialog: dialog)
-            ZStack {
-                TMNFTheme.background.ignoresSafeArea()
+        ZStack {
+            Color.black
+            if let dialog = snapshot.activeDialog {
+                let layout = LauncherWindowLayout(snapshot: snapshot, dialog: dialog)
                 VStack(spacing: 0) {
-                    header(form)
-                    ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: TMNFTheme.spacing) {
-                            ForEach(form.tabs) { tab in
-                                LauncherTabBar(tab: tab) { index in
-                                    onSelect(tab.control, index)
-                                }
-                            }
-                            ForEach(form.sections) { section in
-                                LauncherSectionView(
-                                    section: section,
-                                    onButton: onButton,
-                                    onSelect: onSelect,
-                                    onText: onText,
-                                    onTrack: onTrack
-                                )
-                            }
-                        }
-                        .frame(maxWidth: 720)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, TMNFTheme.pagePadding)
-                        .padding(.vertical, 12)
+                    if let target = editTarget {
+                        LauncherTextEntryBar(
+                            title: entryTitle(for: target, in: layout),
+                            text: Binding(get: { editText }, set: { newValue in
+                                editText = newValue
+                                onText(target, newValue)
+                            }),
+                            isPassword: target.isPassword,
+                            keyboardType: keyboardType(for: target, in: layout),
+                            onDone: endEditing
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
                     }
-                    footer(form)
-                }
-            }
-            .accessibilityIdentifier("launcher.panel")
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private func header(_ form: LauncherForm) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(form.title)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(TMNFTheme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                Text("TrackMania Launcher")
-                    .font(.caption)
-                    .foregroundStyle(TMNFTheme.textTertiary)
-            }
-            Spacer(minLength: 8)
-        }
-        .padding(.horizontal, TMNFTheme.pagePadding)
-        .padding(.top, 12)
-        .padding(.bottom, 6)
-    }
-
-    private func footer(_ form: LauncherForm) -> some View {
-        let ordered = orderedButtons(form.buttons)
-        return LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 118), spacing: 8)],
-            spacing: 8
-        ) {
-            ForEach(ordered, id: \.hwnd) { button in
-                LauncherFooterButton(button: button) {
-                    onButton(button)
-                }
-            }
-        }
-        .frame(maxWidth: 720)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, TMNFTheme.pagePadding)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
-        .background(TMNFTheme.surfaceStrong.ignoresSafeArea(edges: .bottom))
-    }
-
-    private func orderedButtons(_ buttons: [LauncherControl]) -> [LauncherControl] {
-        let primary = buttons.filter(isPrimaryButton)
-        let secondary = buttons.filter { !isPrimaryButton($0) }
-        return primary + secondary
-    }
-
-    private func isPrimaryButton(_ control: LauncherControl) -> Bool {
-        let title = control.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["play", "save", "ok", "start", "yes", "apply", "continue", "done"].contains(title)
-    }
-}
-
-private struct LauncherFooterButton: View {
-    let button: LauncherControl
-    let action: () -> Void
-
-    var body: some View {
-        if isPrimary {
-            styledButton.buttonStyle(.tmnfPrimaryFull)
-                .disabled(!button.isEnabled)
-                .opacity(button.isEnabled ? 1 : 0.5)
-        } else {
-            styledButton.buttonStyle(.tmnfSecondaryFull)
-                .disabled(!button.isEnabled)
-                .opacity(button.isEnabled ? 1 : 0.5)
-        }
-    }
-
-    private var styledButton: some View {
-        Button(action: action) {
-            Text(button.text.isEmpty ? "#\(button.id)" : button.text)
-                .lineLimit(2)
-                .minimumScaleFactor(0.75)
-                .multilineTextAlignment(.center)
-        }
-    }
-
-    private var isPrimary: Bool {
-        let title = button.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["play", "save", "ok", "start", "yes", "apply", "continue", "done"].contains(title)
-    }
-}
-
-private struct LauncherTabBar: View {
-    let tab: LauncherForm.Tab
-    let onSelect: (Int) -> Void
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Array(tab.titles.enumerated()), id: \.offset) { index, title in
-                    let selected = index == tab.selectedIndex
-                    Button {
-                        onSelect(index)
-                    } label: {
-                        Text(title.isEmpty ? "Tab \(index + 1)" : title)
-                            .font(.subheadline.weight(selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? Color.white : TMNFTheme.textSecondary)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: TMNFTheme.minTap)
-                            .background(
-                                RoundedRectangle(cornerRadius: TMNFTheme.controlCorner,
-                                                 style: .continuous)
-                                    .fill(selected ? TMNFTheme.accent : TMNFTheme.surface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: TMNFTheme.controlCorner,
-                                                 style: .continuous)
-                                    .stroke(selected ? TMNFTheme.accent : TMNFTheme.stroke,
-                                            lineWidth: 1)
-                            )
+                    GeometryReader { geo in
+                        let transform = LauncherCanvasTransform(available: geo.size,
+                                                                windowSize: layout.windowSize)
+                        canvas(layout: layout, transform: transform, available: geo.size)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!tab.control.isEnabled)
                 }
             }
         }
-    }
-}
-
-private struct LauncherSectionView: View {
-    let section: LauncherForm.Section
-    let onButton: (LauncherControl) -> Void
-    let onSelect: (LauncherControl, Int) -> Void
-    let onText: (LauncherControl, String) -> Void
-    let onTrack: (LauncherControl, Int) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let title = section.title, !title.isEmpty {
-                TMNFSectionHeader(title: title)
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(section.items) { item in
-                    itemView(item)
-                }
-            }
-            .tmnfCard(padding: 12)
+        .background(Color.black)
+        .onChange(of: snapshot.activeDialog?.hwnd) { _ in
+            resetInteraction()
+        }
+        .onDisappear {
+            endEditing()
         }
     }
+
+    // MARK: Canvas
 
     @ViewBuilder
-    private func itemView(_ item: LauncherForm.Item) -> some View {
-        switch item {
-        case .toggle(let toggle):
-            LauncherToggleRow(toggle: toggle) {
-                onButton(toggle.control)
-            }
-        case .field(let field):
-            switch field.control.kind {
-            case "combo", "list":
-                LauncherComboRow(field: field) { index in
-                    onSelect(field.control, index)
+    private func canvas(layout: LauncherWindowLayout, transform: LauncherCanvasTransform,
+                        available: CGSize) -> some View {
+        let image = LauncherWindowRenderer.render(
+            layout: layout,
+            onImage: onImage,
+            focusedEdit: editTarget.map { (hwnd: $0.hwnd, text: editText) },
+            trackOverride: trackDrag.map { (hwnd: $0.hwnd, value: $0.value) }
+        )
+        let shown = layout.windowSize
+        ZStack {
+            Color.black
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: shown.width * transform.scale,
+                       height: shown.height * transform.scale)
+                .position(x: transform.origin.x + shown.width * transform.scale / 2,
+                          y: transform.origin.y + shown.height * transform.scale / 2)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    handleDragChanged(value.location, layout: layout, transform: transform)
                 }
-            case "edit":
-                LauncherEditRow(field: field) { text in
-                    onText(field.control, text)
+                .onEnded { value in
+                    handleDragEnded(value.location, layout: layout, transform: transform)
                 }
-            default:
-                LauncherValueRow(field: field)
-            }
-        case .slider(let slider):
-            LauncherSliderRow(slider: slider) { value in
-                onTrack(slider.control, value)
-            }
-        case .progress(let field):
-            LauncherProgressRow(field: field)
-        case .note(let note):
-            Text(note.text)
-                .font(.footnote)
-                .foregroundStyle(TMNFTheme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
-private struct LauncherToggleRow: View {
-    let toggle: LauncherForm.Toggle
-    let onTap: () -> Void
-
-    var body: some View {
-        Button(action: onTap) {
-            HStack(alignment: .center, spacing: 10) {
-                Text(toggle.label.isEmpty ? "Option" : toggle.label)
-                    .font(.subheadline)
-                    .foregroundStyle(TMNFTheme.textPrimary)
-                    .multilineTextAlignment(.leading)
-                Spacer(minLength: 8)
-                Image(systemName: symbol)
-                    .font(.title3)
-                    .foregroundStyle(toggle.control.isChecked ? TMNFTheme.accent : TMNFTheme.textSecondary)
-            }
-            .frame(minHeight: TMNFTheme.minTap)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!toggle.control.isEnabled)
-        .opacity(toggle.control.isEnabled ? 1 : 0.5)
-    }
-
-    private var symbol: String {
-        if toggle.control.kind == "radio" {
-            return toggle.control.isChecked ? "largecircle.fill.circle" : "circle"
-        }
-        return toggle.control.isChecked ? "checkmark.square.fill" : "square"
-    }
-}
-
-private struct LauncherComboRow: View {
-    let field: LauncherForm.Field
-    let onSelect: (Int) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if !field.label.isEmpty {
-                Text(field.label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(TMNFTheme.textSecondary)
-            }
-            Menu {
-                ForEach(Array(field.control.items.enumerated()), id: \.offset) { index, item in
-                    Button {
-                        onSelect(index)
-                    } label: {
-                        if index == field.control.sel {
-                            Label(item, systemImage: "checkmark")
-                        } else {
-                            Text(item)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Text(currentTitle)
-                        .font(.subheadline)
-                        .foregroundStyle(TMNFTheme.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(TMNFTheme.textSecondary)
-                }
-                .padding(.horizontal, 12)
-                .frame(minHeight: TMNFTheme.minTap)
-                .background(
-                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                        .fill(TMNFTheme.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                        .stroke(TMNFTheme.stroke, lineWidth: 1)
-                )
-            }
-            .disabled(!field.control.isEnabled || field.control.items.isEmpty)
-            .opacity(field.control.isEnabled ? 1 : 0.5)
-        }
-    }
-
-    private var currentTitle: String {
-        let items = field.control.items
-        if field.control.sel >= 0, field.control.sel < items.count {
-            return items[field.control.sel]
-        }
-        if items.isEmpty {
-            let text = field.control.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty ? "—" : text
-        }
-        return "Select…"
-    }
-}
-
-private struct LauncherEditRow: View {
-    let field: LauncherForm.Field
-    let onCommit: (String) -> Void
-    @State private var text: String
-    @FocusState private var focused: Bool
-
-    init(field: LauncherForm.Field, onCommit: @escaping (String) -> Void) {
-        self.field = field
-        self.onCommit = onCommit
-        _text = State(initialValue: field.control.text)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if !field.label.isEmpty {
-                Text(field.label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(TMNFTheme.textSecondary)
-            }
-            HStack(spacing: 8) {
-                fieldBody
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    .keyboardType(keyboardType)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: TMNFTheme.minTap)
-                    .background(
-                        RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                            .fill(TMNFTheme.surface)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
-                            .stroke(TMNFTheme.stroke, lineWidth: 1)
-                    )
-                    .focused($focused)
-                    .disabled(!field.control.isEnabled)
-                if let suffix = field.suffix, !suffix.isEmpty {
-                    Text(suffix)
-                        .font(.footnote)
-                        .foregroundStyle(TMNFTheme.textSecondary)
-                }
-            }
-        }
-        .onChange(of: text) { newValue in
-            if newValue != field.control.text {
-                onCommit(newValue)
-            }
-        }
-        .onChange(of: field.control.text) { newValue in
-            if !focused && newValue != text {
-                text = newValue
+        )
+        .overlay {
+            if let combo = openComboPlaced(layout: layout) {
+                comboPopup(combo, layout: layout, transform: transform, available: available)
             }
         }
     }
+
+    // MARK: Touch handling
+
+    private func handleDragChanged(_ location: CGPoint, layout: LauncherWindowLayout,
+                                   transform: LauncherCanvasTransform) {
+        let point = transform.logicalPoint(for: location)
+        if !dragActive {
+            dragActive = true
+            dragStartedOnCombo = openComboHWND != nil
+            guard point.x >= 0, point.y >= 0,
+                  point.x <= layout.windowSize.width, point.y <= layout.windowSize.height else { return }
+            if dragStartedOnCombo { return }
+            if let hit = layout.interactiveControl(at: point),
+               hit.control.kind == "trackbar", hit.control.isEnabled {
+                updateTrack(hit, point: point, layout: layout)
+            }
+            return
+        }
+        if let drag = trackDrag,
+           let placed = layout.placedControl(hwnd: drag.hwnd) {
+            updateTrack(placed, point: point, layout: layout)
+        }
+    }
+
+    private func handleDragEnded(_ location: CGPoint, layout: LauncherWindowLayout,
+                                 transform: LauncherCanvasTransform) {
+        dragActive = false
+        if dragStartedOnCombo {
+            dragStartedOnCombo = false
+            return
+        }
+        if let drag = trackDrag {
+            if let placed = layout.placedControl(hwnd: drag.hwnd) {
+                updateTrack(placed, point: transform.logicalPoint(for: location), layout: layout)
+            }
+            trackDrag = nil
+            return
+        }
+        let point = transform.logicalPoint(for: location)
+        guard point.x >= 0, point.y >= 0,
+              point.x <= layout.windowSize.width, point.y <= layout.windowSize.height else {
+            endEditingIfNeeded()
+            openComboHWND = nil
+            return
+        }
+        if layout.closeRect.contains(point) {
+            endEditingIfNeeded()
+            openComboHWND = nil
+            if let close = layout.closeButton, close.isEnabled { onButton(close) }
+            return
+        }
+        if let (tab, index) = layout.tabIndex(at: point) {
+            endEditingIfNeeded()
+            openComboHWND = nil
+            if tab.control.isEnabled && index != tab.selectedIndex {
+                onSelect(tab.control, index)
+            }
+            return
+        }
+        guard let hit = layout.interactiveControl(at: point) else {
+            endEditingIfNeeded()
+            openComboHWND = nil
+            return
+        }
+        let control = hit.control
+        switch control.kind {
+        case "edit":
+            openComboHWND = nil
+            if editTarget?.hwnd == control.hwnd {
+                // Tapping the active edit again keeps the keyboard open.
+            } else if control.isEnabled {
+                beginEditing(control)
+            }
+        case "combo":
+            endEditingIfNeeded()
+            if control.isEnabled && !control.items.isEmpty {
+                openComboHWND = (openComboHWND == control.hwnd) ? nil : control.hwnd
+            }
+        case "button", "checkbox", "radio":
+            endEditingIfNeeded()
+            openComboHWND = nil
+            if control.isEnabled { onButton(control) }
+        case "trackbar":
+            endEditingIfNeeded()
+            // Handled by the drag state; a plain tap also updates the value.
+            if control.isEnabled && trackDrag == nil {
+                updateTrack(hit, point: point, layout: layout)
+                trackDrag = nil
+            }
+        default:
+            endEditingIfNeeded()
+        }
+    }
+
+    private func updateTrack(_ placed: LauncherPlacedControl, point: CGPoint,
+                             layout: LauncherWindowLayout) {
+        let control = placed.control
+        let minValue = min(control.min, control.max)
+        let maxValue = max(control.min, control.max)
+        guard maxValue > minValue else { return }
+        let inset = LauncherMetrics.sliderThumbWidth / 2
+        let trackWidth = max(placed.rect.width - LauncherMetrics.sliderThumbWidth, 1)
+        let x = min(max(point.x - (placed.rect.minX + inset), 0), trackWidth)
+        let fraction = x / trackWidth
+        let value = minValue + Int((CGFloat(maxValue - minValue) * fraction).rounded())
+        if trackDrag?.hwnd != control.hwnd {
+            trackDrag = TrackDrag(hwnd: control.hwnd, value: value)
+            onTrack(control, value)
+        } else if trackDrag?.value != value {
+            if var drag = trackDrag {
+                drag.value = value
+                trackDrag = drag
+            }
+            onTrack(control, value)
+        }
+        _ = layout
+    }
+
+    private func openComboPlaced(layout: LauncherWindowLayout) -> LauncherPlacedControl? {
+        guard let hwnd = openComboHWND else { return nil }
+        return layout.placedControl(hwnd: hwnd)
+    }
+
+    // MARK: Combo popup
 
     @ViewBuilder
-    private var fieldBody: some View {
-        if field.control.isPassword {
-            SecureField("", text: $text)
-        } else {
-            TextField("", text: $text)
+    private func comboPopup(_ placed: LauncherPlacedControl,
+                            layout: LauncherWindowLayout,
+                            transform: LauncherCanvasTransform,
+                            available: CGSize) -> some View {
+        let control = placed.control
+        let fieldRect = transform.viewRect(for: layout.comboFieldRect(placed.rect))
+        let scaledFontSize = max(11, min(15, 11 * transform.scale))
+        let font = UIFont.systemFont(ofSize: scaledFontSize)
+        let rowHeight = max(22, LauncherMetrics.listRowHeight * transform.scale)
+        let textWidth = control.items.reduce(CGFloat(0)) { partial, item in
+            max(partial, (item as NSString).size(withAttributes: [.font: font]).width)
         }
+        let maxWidth = max(available.width - 8, 120)
+        let width = min(max(fieldRect.width, textWidth + 22), maxWidth)
+        let maxHeight = max(available.height - 12, rowHeight * 2)
+        let height = min(CGFloat(control.items.count) * rowHeight + 2, maxHeight)
+        let x = min(max(fieldRect.minX, 4), max(available.width - width - 4, 4))
+        var y = fieldRect.maxY + 1
+        if y + height > available.height - 4 {
+            y = max(4, fieldRect.minY - height - 1)
+        }
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { openComboHWND = nil }
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(control.items.enumerated()), id: \.offset) { index, item in
+                        Button {
+                            openComboHWND = nil
+                            onSelect(control, index)
+                        } label: {
+                            Text(item.isEmpty ? " " : item)
+                                .font(.system(size: scaledFontSize))
+                                .foregroundStyle(index == control.sel ? Color.white : Color.black)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 6)
+                                .frame(height: rowHeight)
+                                .background(index == control.sel ? Color(red: 0.19, green: 0.42, blue: 0.78)
+                                                                 : Color.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(width: width, height: height)
+            .background(Color.white)
+            .overlay(Rectangle().stroke(Color(white: 0.35), lineWidth: 1))
+            .position(x: x + width / 2, y: y + height / 2)
+        }
+        .frame(width: available.width, height: available.height)
     }
 
-    private var keyboardType: UIKeyboardType {
-        let lower = (field.label + " " + (field.suffix ?? "")).lowercased()
-        if field.control.isPassword || lower.contains("network") || lower.contains("kbps")
-            || lower.contains("parental") {
+    // MARK: Text entry
+
+    private func beginEditing(_ control: LauncherControl) {
+        openComboHWND = nil
+        editText = control.text
+        editTarget = control
+    }
+
+    private func endEditingIfNeeded() {
+        if editTarget != nil { endEditing() }
+    }
+
+    private func endEditing() {
+        editTarget = nil
+        editText = ""
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                        to: nil, from: nil, for: nil)
+    }
+
+    private func resetInteraction() {
+        dragActive = false
+        dragStartedOnCombo = false
+        trackDrag = nil
+        openComboHWND = nil
+        endEditing()
+    }
+
+    private func entryTitle(for control: LauncherControl, in layout: LauncherWindowLayout) -> String {
+        if let label = layout.label(for: control)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty {
+            return label
+        }
+        return control.isPassword ? "Password" : "Edit"
+    }
+
+    private func keyboardType(for control: LauncherControl,
+                              in layout: LauncherWindowLayout) -> UIKeyboardType {
+        let label = entryTitle(for: control, in: layout).lowercased()
+        if label.contains("parental") || label.contains("kbps") || label.contains("port")
+            || (label.contains("network") && !label.contains("url") && !label.contains("password")) {
             return .numberPad
         }
         return .default
     }
 }
 
-private struct LauncherSliderRow: View {
-    let slider: LauncherForm.Slider
-    let onCommit: (Int) -> Void
-    @State private var value: Double
+/// Input bar shown above the launcher window while editing a Win32 edit
+/// control. It stays at the top above the iPhone keyboard; Done, Return and a
+/// tap anywhere outside the edit dismiss the keyboard.
+private struct LauncherTextEntryBar: View {
+    let title: String
+    @Binding var text: String
+    let isPassword: Bool
+    let keyboardType: UIKeyboardType
+    let onDone: () -> Void
 
-    init(slider: LauncherForm.Slider, onCommit: @escaping (Int) -> Void) {
-        self.slider = slider
-        self.onCommit = onCommit
-        _value = State(initialValue: Double(slider.control.track))
-    }
+    @FocusState private var focused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                if !slider.label.isEmpty {
-                    Text(slider.label)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(TMNFTheme.textSecondary)
-                }
-                Spacer()
-                Text("\(Int(value.rounded()))")
-                    .font(.caption.monospacedDigit())
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(TMNFTheme.textSecondary)
+                    .lineLimit(1)
+                field
+                    .font(.subheadline.monospaced())
                     .foregroundStyle(TMNFTheme.textPrimary)
-            }
-            Slider(value: $value, in: low...high, step: step)
-                .tint(TMNFTheme.accent)
-                .disabled(!slider.control.isEnabled)
-        }
-        .frame(minHeight: TMNFTheme.minTap)
-        .onChange(of: value) { newValue in
-            let rounded = Int(newValue.rounded())
-            if rounded != slider.control.track {
-                onCommit(rounded)
-            }
-        }
-        .onChange(of: slider.control.track) { newValue in
-            if newValue != Int(value.rounded()) {
-                value = Double(newValue)
-            }
-        }
-    }
-
-    private var low: Double { Double(slider.control.min) }
-    private var high: Double { Double(max(slider.control.max, slider.control.min + 1)) }
-    private var step: Double {
-        slider.control.max > slider.control.min ? 1 : max(1, (high - low) / 100)
-    }
-}
-
-private struct LauncherProgressRow: View {
-    let field: LauncherForm.Field
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if !field.label.isEmpty {
-                Text(field.label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(TMNFTheme.textSecondary)
-            }
-            if field.control.max > field.control.min {
-                ProgressView(value: Double(field.control.track),
-                             total: Double(field.control.max - field.control.min))
                     .tint(TMNFTheme.accent)
-            } else {
-                ProgressView()
-                    .tint(TMNFTheme.accent)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .keyboardType(keyboardType)
+                    .submitLabel(.done)
+                    .focused($focused)
+                    .onSubmit { onDone() }
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 34)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(TMNFTheme.surface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(TMNFTheme.strokeStrong, lineWidth: 1)
+                    )
             }
+            Button {
+                onDone()
+            } label: {
+                Label("Done", systemImage: "checkmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: TMNFTheme.minTap)
+                    .background(
+                        RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                            .fill(TMNFTheme.success.opacity(0.85))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                            .stroke(TMNFTheme.success, lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("launcher.keyboard.done")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                .fill(TMNFTheme.surfaceStrong)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: TMNFTheme.controlCorner, style: .continuous)
+                .stroke(TMNFTheme.strokeStrong, lineWidth: 1)
+        )
+        .onAppear {
+            DispatchQueue.main.async { focused = true }
+        }
+        .onDisappear {
+            focused = false
         }
     }
-}
 
-private struct LauncherValueRow: View {
-    let field: LauncherForm.Field
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            if !field.label.isEmpty {
-                Text(field.label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(TMNFTheme.textSecondary)
-            }
-            Spacer(minLength: 8)
-            Text(field.control.text)
-                .font(.subheadline)
-                .foregroundStyle(TMNFTheme.textPrimary)
+    @ViewBuilder
+    private var field: some View {
+        if isPassword {
+            SecureField("", text: $text)
+        } else {
+            TextField("", text: $text)
         }
-        .frame(minHeight: 28)
     }
 }

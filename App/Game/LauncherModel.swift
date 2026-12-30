@@ -23,11 +23,14 @@ struct LauncherDialog: Decodable, Equatable {
     let parent: UInt32
     let title: String
     let child: Int
+    let style: UInt32?
     let x: Int
     let y: Int
     let w: Int
     let h: Int
     let controls: [LauncherControl]
+
+    var styleValue: UInt32 { style ?? 0 }
 }
 
 struct LauncherControl: Decodable, Equatable {
@@ -35,6 +38,7 @@ struct LauncherControl: Decodable, Equatable {
     let id: Int
     let kind: String
     let cls: String
+    let style: UInt32?
     let text: String
     let x: Int
     let y: Int
@@ -52,6 +56,13 @@ struct LauncherControl: Decodable, Equatable {
     var isEnabled: Bool { enabled != 0 }
     var isChecked: Bool { checked != 0 }
     var isPassword: Bool { password != 0 }
+    var styleValue: UInt32 { style ?? 0 }
+    /// BS_DEFPUSHBUTTON marks the dialog's default action button.
+    var isDefaultButton: Bool { kind == "button" && (styleValue & 0x0F) == 1 }
+    /// Static text alignment (SS_LEFT = 0, SS_CENTER = 1, SS_RIGHT = 2).
+    var staticAlignment: Int { Int(styleValue & 0x03) }
+    /// Edit text alignment (ES_LEFT = 0, ES_CENTER = 1, ES_RIGHT = 2).
+    var editAlignment: Int { Int(styleValue & 0x03) }
 }
 
 struct LauncherForm: Equatable {

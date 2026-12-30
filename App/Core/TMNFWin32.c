@@ -413,6 +413,15 @@ typedef struct {
     char items[WIN32_MAX_ITEMS][WIN32_ITEM_LEN];
 } Win32Items;
 static Win32Items g_items_pool[WIN32_MAX_ITEMS_LISTS];
+#define WIN32_MAX_BITMAPS 16
+typedef struct {
+    uint8_t used;
+    uint32_t handle;
+    uint32_t data_va;
+    uint32_t data_size;
+} Win32Bitmap;
+static Win32Bitmap g_bitmaps[WIN32_MAX_BITMAPS];
+static uint32_t g_next_bitmap_handle = 0x00310000u;
 typedef struct {
     uint8_t used;
     uint32_t hwnd;
@@ -431,6 +440,7 @@ typedef struct {
     int32_t track_min;
     int32_t track_max;
     uint32_t notify_ptr;
+    uint32_t image_bmp;
     char cls[64];
     char text[512];
 } Win32Window;
@@ -8432,6 +8442,7 @@ static Win32Window *win_window_alloc(uint32_t hwnd, uint32_t parent, uint32_t pr
     w->visible = 1;
     w->enabled = 1;
     w->items_idx = -1;
+    w->image_bmp = 0u;
     w->w = (int32_t)WIN32_CLIENT_W;
     w->h = (int32_t)WIN32_CLIENT_H;
     snprintf(w->cls, sizeof(w->cls), "%s", cls ? cls : "");
@@ -8443,6 +8454,8 @@ static Win32Window *win_window_alloc(uint32_t hwnd, uint32_t parent, uint32_t pr
 static void win32_reset_ui_state(void) {
     memset(g_windows, 0, sizeof(g_windows));
     memset(g_items_pool, 0, sizeof(g_items_pool));
+    memset(g_bitmaps, 0, sizeof(g_bitmaps));
+    g_next_bitmap_handle = 0x00310000u;
     memset(g_classes, 0, sizeof(g_classes));
     memset(g_hooks, 0, sizeof(g_hooks));
     g_next_hook_handle = 0x00300010u;
@@ -8806,9 +8819,14 @@ static uint32_t win_control_message(Win32Window *w, uint32_t msg, uint32_t wp, u
             w->track_max = (int32_t)lp;
             win_ui_touch();
             return 0u;
-        case 0x0172u: /* STM_SETIMAGE */
+        case 0x0172u: { /* STM_SETIMAGE */
+            uint32_t old = w->image_bmp;
+            if (wp == 0u) w->image_bmp = lp;
+            win_ui_touch();
+            return old;
+        }
         case 0x0173u: /* STM_GETIMAGE */
-            return 0u;
+            return w->image_bmp;
         default:
             if ((msg & 0xFFFFu) >= 0x0400u && (msg & 0xFFFFu) < 0x0500u) return 0u;
             return 0u;
@@ -8993,6 +9011,126 @@ static int win_sizeof_resource(CpuState *c) {
 }
 static int win_free_resource(CpuState *c) { return win_ret(c, 1u, 0u); }
 
+/* 0.16.72: GDI bitmap handles for the launcher's resource bitmaps (the main
+ * dialog logo loaded with LoadBitmapW and shown with STM_SETIMAGE). */
+static Win32Bitmap *win_bitmap_find(uint32_t handle) {
+    if (!handle) return NULL;
+    for (int i = 0; i < WIN32_MAX_BITMAPS; i++) {
+        if (g_bitmaps[i].used && g_bitmaps[i].handle == handle) return &g_bitmaps[i];
+    }
+    return NULL;
+}
+static uint32_t win_bitmap_load_resource(uint32_t name, int wide) {
+    uint32_t entry = win_find_resource_common(2u, name, wide, 0u, 0);
+    if (!entry) return 0u;
+    uint32_t base = g_image_base ? g_image_base : 0x00400000u;
+    uint32_t va = base + gr32(entry);
+    uint32_t size = gr32(entry + 4u);
+    if (size < 40u || !gw_valid(va, size)) return 0u;
+    if (gr32(va) < 40u) return 0u;
+    uint32_t width = gr32(va + 4u);
+    int32_t height = (int32_t)gr32(va + 8u);
+    uint16_t bpp = gr16(va + 14u);
+    if (width == 0u || width > 4096u || height == 0 || height > 4096 || height < -4096) return 0u;
+    if (bpp != 1u && bpp != 4u && bpp != 8u && bpp != 24u && bpp != 32u) return 0u;
+    for (int i = 0; i < WIN32_MAX_BITMAPS; i++) {
+        if (g_bitmaps[i].used && g_bitmaps[i].data_va == va) return g_bitmaps[i].handle;
+    }
+    for (int i = 0; i < WIN32_MAX_BITMAPS; i++) {
+        if (g_bitmaps[i].used) continue;
+        g_bitmaps[i].used = 1;
+        g_bitmaps[i].handle = g_next_bitmap_handle;
+        g_bitmaps[i].data_va = va;
+        g_bitmaps[i].data_size = size;
+        g_next_bitmap_handle += 4u;
+        log_append("GDI LoadBitmap(%u) -> 0x%08X (%ux%d bpp=%u)\n",
+                   (unsigned)name, g_bitmaps[i].handle, width, height, (unsigned)bpp);
+        return g_bitmaps[i].handle;
+    }
+    return 0u;
+}
+static int win_load_bitmap_w(CpuState *c) {
+    uint32_t name = arg(c, 1);
+    uint32_t h = win_bitmap_load_resource(name, 1);
+    if (!h) h = win_bitmap_load_resource(name, 0);
+    return win_ret(c, 2u, h);
+}
+static int win_load_bitmap_a(CpuState *c) {
+    uint32_t name = arg(c, 1);
+    uint32_t h = win_bitmap_load_resource(name, 0);
+    if (!h) h = win_bitmap_load_resource(name, 1);
+    return win_ret(c, 2u, h);
+}
+static int win_load_image_w(CpuState *c) {
+    uint32_t hinst = arg(c, 0), name = arg(c, 1), type = arg(c, 2);
+    (void)hinst;
+    if (type == 0u) return win_ret(c, 6u, win_bitmap_load_resource(name, 1));
+    return win_ret(c, 6u, 0x00300003u);
+}
+
+/* 0.16.72: convert the installed BITMAPINFO resource into RGBA8888. */
+static size_t win_bitmap_rgba(Win32Bitmap *b, uint8_t *out, size_t cap,
+                              uint32_t *out_w, uint32_t *out_h) {
+    if (!b || !g_tmnf_guest_base) return 0;
+    uint32_t va = b->data_va, size = b->data_size;
+    if (size < 40u || !gw_valid(va, size)) return 0;
+    uint32_t hdr = gr32(va);
+    if (hdr < 40u || hdr > size) return 0;
+    uint32_t width = gr32(va + 4u);
+    int32_t height = (int32_t)gr32(va + 8u);
+    uint16_t bpp = gr16(va + 14u);
+    uint32_t comp = gr32(va + 16u);
+    uint32_t colors = gr32(va + 32u);
+    if (width == 0u || width > 4096u || height == 0 || height > 4096 || height < -4096) return 0;
+    int top_down = height < 0;
+    uint32_t h = (uint32_t)(top_down ? -height : height);
+    if (comp != 0u && comp != 3u) return 0;
+    if (bpp != 1u && bpp != 4u && bpp != 8u && bpp != 24u && bpp != 32u) return 0;
+    uint32_t pal_off = hdr;
+    uint32_t pal_count = 0u;
+    if (comp == 3u) pal_off += (bpp == 16u) ? 12u : 16u;
+    if (bpp <= 8u) {
+        pal_count = colors ? colors : (1u << bpp);
+        if (pal_count > 256u) pal_count = 256u;
+    }
+    uint64_t pix_off = (uint64_t)pal_off + (uint64_t)pal_count * 4u;
+    uint64_t stride = (((uint64_t)width * bpp + 31u) / 32u) * 4u;
+    if (pix_off + stride * h > size) return 0;
+    uint64_t needed = (uint64_t)width * h * 4u;
+    if (needed > (uint64_t)((size_t)-1)) return 0;
+    if (out_w) *out_w = width;
+    if (out_h) *out_h = h;
+    if (!out || cap < (size_t)needed) return (size_t)needed;
+    const uint8_t *mem = g_tmnf_guest_base + va;
+    for (uint32_t y = 0u; y < h; y++) {
+        uint32_t src_row = top_down ? y : (h - 1u - y);
+        const uint8_t *src = mem + pix_off + (uint64_t)src_row * stride;
+        uint8_t *dst = out + (size_t)y * width * 4u;
+        for (uint32_t x = 0u; x < width; x++) {
+            uint8_t r = 0u, g = 0u, bl = 0u, a = 255u;
+            if (bpp <= 8u) {
+                uint32_t idx = 0u;
+                if (bpp == 8u) idx = src[x];
+                else if (bpp == 4u) idx = (uint32_t)((src[x >> 1] >> ((x & 1u) ? 0 : 4)) & 0x0Fu);
+                else idx = (uint32_t)((src[x >> 3] >> (7u - (x & 7u))) & 1u);
+                if (idx < pal_count) {
+                    const uint8_t *pe = mem + pal_off + idx * 4u;
+                    bl = pe[0]; g = pe[1]; r = pe[2];
+                }
+            } else if (bpp == 24u) {
+                bl = src[x * 3u]; g = src[x * 3u + 1u]; r = src[x * 3u + 2u];
+            } else {
+                bl = src[x * 4u]; g = src[x * 4u + 1u]; r = src[x * 4u + 2u];
+                a = src[x * 4u + 3u];
+                if (a == 0u) a = 255u;
+            }
+            uint8_t *d = dst + (size_t)x * 4u;
+            d[0] = r; d[1] = g; d[2] = bl; d[3] = a;
+        }
+    }
+    return (size_t)needed;
+}
+
 static int win_load_string_w(CpuState *c) {
     uint32_t id = arg(c, 1), buf = arg(c, 2), cap = arg(c, 3);
     if (!buf || cap == 0u) return win_ret(c, 4u, 0u);
@@ -9085,6 +9223,17 @@ static void win_dialog_read_string(uint32_t *pos, int wide, char *out, size_t ca
     if (out && cap) out[n < cap ? n : cap - 1u] = '\0';
 }
 
+/* 0.16.72: dialog template units to 96-dpi pixels for the 8pt MS Shell Dlg
+ * dialog font (base units 6 x 13), matching Windows' MapDialogRect. */
+static int32_t win_dlg_scale_x(int32_t v) {
+    int64_t n = (int64_t)v * 6;
+    return (int32_t)(n >= 0 ? (n + 2) / 4 : (n - 2) / 4);
+}
+static int32_t win_dlg_scale_y(int32_t v) {
+    int64_t n = (int64_t)v * 13;
+    return (int32_t)(n >= 0 ? (n + 4) / 8 : (n - 4) / 8);
+}
+
 static uint32_t win_create_dialog_from_template(uint32_t tmpl, uint32_t parent, uint32_t proc,
                                                 uint32_t lparam, int wide) {
     if (!tmpl || !gw_valid(tmpl, 26u)) return 0u;
@@ -9131,9 +9280,9 @@ static uint32_t win_create_dialog_from_template(uint32_t tmpl, uint32_t parent, 
     if (!dlg) return 0u;
     dlg->visible = (style & 0x10000000u) ? 1 : 0;
     if (dlg->visible && (style & 0x40000000u) == 0u) g_active_hwnd = dlg->hwnd;
-    if (cx > 0) dlg->w = cx * 2;
-    if (cy > 0) dlg->h = cy * 2;
-    dlg->x = x * 2; dlg->y = y * 2;
+    if (cx > 0) dlg->w = win_dlg_scale_x(cx);
+    if (cy > 0) dlg->h = win_dlg_scale_y(cy);
+    dlg->x = win_dlg_scale_x(x); dlg->y = win_dlg_scale_y(y);
     win_cbt_hook_window_created(dlg->hwnd, parent, "#32770", title, style, exstyle,
                                 dlg->x, dlg->y, dlg->w, dlg->h);
     uint32_t play_hwnd = 0u;
@@ -9166,7 +9315,9 @@ static uint32_t win_create_dialog_from_template(uint32_t tmpl, uint32_t parent, 
         uint16_t extra = gr16(pos);
         pos += 2u + extra;
         uint32_t child = win_create_window_common(dlg->hwnd, icls, itext, item_style,
-                                                  ix * 2, iy * 2, icx * 2, icy * 2, id, wide);
+                                                  win_dlg_scale_x(ix), win_dlg_scale_y(iy),
+                                                  win_dlg_scale_x(icx), win_dlg_scale_y(icy),
+                                                  id, wide);
         Win32Window *cw = win_window_find(child);
         if (cw) cw->visible = (item_style & 0x10000000u) ? 1 : 0;
         if (id == 1u && strcasecmp(itext, "Play") == 0) play_hwnd = child;
@@ -9301,6 +9452,7 @@ int tmnf_win32_ui_snapshot(char *buf, size_t cap) {
         win_json_key_int(buf, cap, &len, "parent", dlg->parent);
         win_json_key_str(buf, cap, &len, "title", dlg->text);
         win_json_key_int(buf, cap, &len, "child", (dlg->style & 0x40000000u) != 0u ? 1 : 0);
+        win_json_key_int(buf, cap, &len, "style", (long long)dlg->style);
         win_json_key_int(buf, cap, &len, "x", dlg->x);
         win_json_key_int(buf, cap, &len, "y", dlg->y);
         win_json_key_int(buf, cap, &len, "w", dlg->w);
@@ -9320,6 +9472,7 @@ int tmnf_win32_ui_snapshot(char *buf, size_t cap) {
             win_json_key_int(buf, cap, &len, "id", w->dlg_id);
             win_json_key_str(buf, cap, &len, "kind", win_ui_kind(w));
             win_json_key_str(buf, cap, &len, "cls", w->cls);
+            win_json_key_int(buf, cap, &len, "style", (long long)w->style);
             win_json_key_str(buf, cap, &len, "text", w->text);
             win_json_key_int(buf, cap, &len, "x", w->x);
             win_json_key_int(buf, cap, &len, "y", w->y);
@@ -9419,6 +9572,15 @@ int tmnf_win32_ui_set_track(uint32_t hwnd, int value) {
     w->track_pos = value;
     win_ui_touch();
     return 1;
+}
+
+size_t tmnf_win32_ui_image(uint32_t hwnd, uint8_t *out, size_t cap,
+                           uint32_t *out_w, uint32_t *out_h) {
+    Win32Window *w = win_window_find(hwnd);
+    if (!w || !w->used) return 0;
+    Win32Bitmap *b = win_bitmap_find(w->image_bmp);
+    if (!b) return 0;
+    return win_bitmap_rgba(b, out, cap, out_w, out_h);
 }
 
 static int win_create_dialog_indirect_w(CpuState *c) {
@@ -11054,9 +11216,10 @@ static const Win32Def g_defs[] = {
     U_FN("SetCursorPos", 2, win_set_cursor_pos),
     U_SIMPLE("GetCursor", 0, 0x00300001u),
     U_SIMPLE("LoadCursorW", 2, 0x00300001u),
+    U_FN("LoadBitmapW", 2, win_load_bitmap_w),
+    U_FN("LoadBitmapA", 2, win_load_bitmap_a),
+    U_FN("LoadImageW", 6, win_load_image_w),
     U_SIMPLE("LoadIconW", 2, 0x00300002u),
-    U_SIMPLE("LoadBitmapW", 2, 0x00300004u),
-    U_SIMPLE("LoadImageW", 6, 0x00300003u),
     U_SIMPLE("LoadAcceleratorsW", 2, 0u),
     U_SIMPLE("GetIconInfo", 2, 0u),
     U_FN("SetTimer", 4, win_set_timer),

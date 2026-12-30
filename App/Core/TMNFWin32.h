@@ -33,6 +33,12 @@ int tmnf_win32_ui_click(uint32_t hwnd);
 int tmnf_win32_ui_select(uint32_t hwnd, int index);
 int tmnf_win32_ui_set_text(uint32_t hwnd, const char *text);
 int tmnf_win32_ui_set_track(uint32_t hwnd, int value);
+/* 0.16.72: pixels of a launcher image control's bitmap (e.g. the main
+ * dialog logo) as RGBA8888, top-down. Returns the byte count needed
+ * (width * height * 4) or 0 when the control has no bitmap. The app draws
+ * the launcher window natively from the snapshot and this image. */
+size_t tmnf_win32_ui_image(uint32_t hwnd, uint8_t *out, size_t cap,
+                           uint32_t *out_w, uint32_t *out_h);
 /* 0.16.12: basename of the last image file (.tga/.dds/.bmp/.png/.jpg) the
  * game opened for reading, used to name textures created through D3DX from
  * memory so draw logs show the file each texture came from. */

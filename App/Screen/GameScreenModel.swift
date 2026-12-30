@@ -199,6 +199,9 @@ final class GameScreenModel: ObservableObject {
 
     /// Game layer hooks, called on the game queue (not the main thread).
     var handlers = GameScreenHandlers()
+    /// Decoded launcher image bitmaps, keyed by control handle; cleared when
+    /// the launcher panel closes or a run starts/stops.
+    private var launcherImageCache: [UInt32: UIImage] = [:]
 
     /// Input sink: set to replace the built-in `GameInputBridge`. The bridge
     /// is the default delegate, so the on-screen controls reach the game.
@@ -427,6 +430,7 @@ final class GameScreenModel: ObservableObject {
               let snapshot = try? JSONDecoder().decode(LauncherSnapshot.self, from: data),
               snapshot.activeDialog != nil else {
             launcher = nil
+            launcherImageCache.removeAll()
             return
         }
         launcher = snapshot
@@ -452,6 +456,17 @@ final class GameScreenModel: ObservableObject {
         session.performLauncherAction(.setTrack(control.hwnd, value))
     }
 
+    /// Decoded image for a launcher image control (the launcher's own bitmap
+    /// resource), cached per control handle.
+    func launcherImage(_ control: LauncherControl) -> UIImage? {
+        guard launcher != nil else { return nil }
+        if let cached = launcherImageCache[control.hwnd] { return cached }
+        guard let cg = session.launcherImage(control.hwnd) else { return nil }
+        let image = UIImage(cgImage: cg)
+        launcherImageCache[control.hwnd] = image
+        return image
+    }
+
     /// Applies a `GameSession` state on the main actor: updates the phase,
     /// the running flag and the log panel.
     private func apply(state: GameSessionState) {
@@ -463,11 +478,13 @@ final class GameScreenModel: ObservableObject {
             stateBox.setRunning(false)
             inputBridge.releaseAll()
             launcher = nil
+            launcherImageCache.removeAll()
         case .starting:
             phase = .starting
             stateBox.setRunning(false)
             appendLog("[game] starting")
             launcher = nil
+            launcherImageCache.removeAll()
         case .running:
             phase = .running
             stateBox.setRunning(true)
@@ -477,6 +494,7 @@ final class GameScreenModel: ObservableObject {
             stateBox.setRunning(false)
             inputBridge.releaseAll()
             launcher = nil
+            launcherImageCache.removeAll()
             appendLog("[game] game stopped (\(reason))")
         }
     }

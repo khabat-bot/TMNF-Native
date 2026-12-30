@@ -1,9 +1,35 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.71 (build 101). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.72 (build 102). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.72
+
+The launcher now shows the real Windows launcher window instead of a native iOS form. `App/Screen/LauncherWindowLayout.swift`
+lays out the active Win32 dialog from its real 96-dpi dialog pixels (title bar, border, client area, tab headers and
+clipped child property pages, child pages placed at the tab pane origin) and hit-tests taps against the rendered
+controls. `App/Screen/LauncherWindowRenderer.swift` draws the classic window with CoreGraphics: blue gradient title bar
+with close button, `#F0F0F0` dialog face, the launcher's own bitmap image, static labels with their real alignments,
+raised/sunken buttons (default button frame), check boxes, edits (password bullets, focus caret), combo boxes, trackbars,
+progress bars, tabs and property pages. `App/Screen/LauncherDialogView.swift` shows that rendered window, scales it to
+fit, opens a classic Windows combo popup for combo boxes, drags trackbars, and forwards taps/values to the existing
+`tmnf_win32_ui_click/select/set_text/set_track` calls. Editing an edit control shows a compact input bar above the
+window with a Done button; Return and tapping anywhere outside the edit also dismiss the keyboard, and the launcher
+view now respects the keyboard safe area so the window stays visible above it.
+
+`App/Core/TMNFWin32.c` converts dialog template units with the real 8pt MS Shell Dlg base units (6x13 per 4x8 dialog
+units, matching Windows' MapDialogRect) instead of `x2`, exports each dialog's and control's `style`, and adds GDI
+bitmap handles for the launcher's resource bitmaps: `LoadBitmapW/A` and `LoadImageW` look up the BITMAP resource and
+`STM_SETIMAGE`/`STM_GETIMAGE` store it on the static control. A new `tmnf_win32_ui_image(hwnd, out, cap, &w, &h)`
+returns the control's bitmap as RGBA8888, top-down (8bpp palette, 24/32bpp, 1/4bpp supported); `GameSession` decodes it
+to a `CGImage` under `driverLock` and `GameScreenModel` caches the `UIImage` per control while the launcher is open.
+Host harness with all 17 translations: the main dialog's image control returns the launcher's 492x203 bitmap, Configure
+shows the 372x299 Configuration dialog, Save/Cancel/Play and Advanced Settings tab switching and option persistence
+still work with the real coordinates, and the image test harness logs no faults.
+`AppTests/LauncherWindowLayoutTests.swift` covers window sizing, title-bar close mapping, hit testing, tab page
+placement/clipping, label lookup, canvas transform fit and rendering both a main and an Advanced Settings window.
 
 ### step 16.71
 

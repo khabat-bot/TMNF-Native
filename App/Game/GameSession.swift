@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // Game start glue for the game screen.
@@ -96,6 +97,7 @@ struct GameFrameDriver: @unchecked Sendable {
     var launcherGeneration: () -> UInt32 = { 0 }
     var launcherSnapshot: () -> String? = { nil }
     var launcherAction: (GameLauncherAction) -> Void = { _ in }
+    var launcherImage: (UInt32) -> CGImage? = { _ in nil }
 
     init(
         isReady: @escaping () -> Bool,
@@ -109,7 +111,8 @@ struct GameFrameDriver: @unchecked Sendable {
         launcherAvailable: @escaping () -> Bool = { false },
         launcherGeneration: @escaping () -> UInt32 = { 0 },
         launcherSnapshot: @escaping () -> String? = { nil },
-        launcherAction: @escaping (GameLauncherAction) -> Void = { _ in }
+        launcherAction: @escaping (GameLauncherAction) -> Void = { _ in },
+        launcherImage: @escaping (UInt32) -> CGImage? = { _ in nil }
     ) {
         self.isReady = isReady
         self.start = start
@@ -123,6 +126,7 @@ struct GameFrameDriver: @unchecked Sendable {
         self.launcherGeneration = launcherGeneration
         self.launcherSnapshot = launcherSnapshot
         self.launcherAction = launcherAction
+        self.launcherImage = launcherImage
     }
 
     static let native = GameFrameDriver(
@@ -201,6 +205,34 @@ struct GameFrameDriver: @unchecked Sendable {
             case .setTrack(let hwnd, let value):
                 _ = tmnf_win32_ui_set_track(hwnd, Int32(value))
             }
+        },
+        launcherImage: { hwnd in
+            var width: UInt32 = 0
+            var height: UInt32 = 0
+            let needed = Int(tmnf_win32_ui_image(hwnd, nil, 0, &width, &height))
+            guard needed > 0, width > 0, height > 0,
+                  needed == Int(width) * Int(height) * 4,
+                  needed <= 32 * 1024 * 1024 else { return nil }
+            var pixels = [UInt8](repeating: 0, count: needed)
+            let got = pixels.withUnsafeMutableBufferPointer { ptr -> Int in
+                Int(tmnf_win32_ui_image(hwnd, ptr.baseAddress, ptr.count, &width, &height))
+            }
+            guard got == needed, width > 0, height > 0 else { return nil }
+            let data = Data(pixels)
+            guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+            return CGImage(
+                width: Int(width),
+                height: Int(height),
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: Int(width) * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )
         }
     )
 }
@@ -371,6 +403,20 @@ final class GameSession: @unchecked Sendable {
             driver.launcherAction(action)
         }
         driverLock.unlock()
+    }
+
+    /// Returns the RGBA bitmap behind a launcher image control, decoded for
+    /// display. Safe to call from the main thread; the C Win32 UI layer is
+    /// synchronized with the frame loop by `driverLock`.
+    func launcherImage(_ hwnd: UInt32) -> CGImage? {
+        let driver = frameDriver
+        driverLock.lock()
+        lock.lock()
+        let active = storedState == .running && launcherInputOpen
+        lock.unlock()
+        let image = active ? driver.launcherImage(hwnd) : nil
+        driverLock.unlock()
+        return image
     }
 
     /// Drives the C frame runner until Stop, a fault, or the game exiting.
