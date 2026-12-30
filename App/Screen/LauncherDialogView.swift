@@ -249,10 +249,10 @@ struct LauncherDialogView: View {
         let maxHeight = max(available.height - 12, rowHeight * 2)
         let height = min(CGFloat(control.items.count) * rowHeight + 2, maxHeight)
         let x = min(max(fieldRect.minX, 4), max(available.width - width - 4, 4))
-        var y = fieldRect.maxY + 1
-        if y + height > available.height - 4 {
-            y = max(4, fieldRect.minY - height - 1)
-        }
+        let below = fieldRect.maxY + 1
+        let y = below + height > available.height - 4
+            ? max(4, fieldRect.minY - height - 1)
+            : below
         ZStack(alignment: .topLeading) {
             Color.clear
                 .contentShape(Rectangle())
