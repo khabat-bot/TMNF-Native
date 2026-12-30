@@ -21,6 +21,18 @@ struct GameScreenView: View {
                 showPerfOverlay: perfSettings.isEnabled,
                 perfPosition: perfSettings.position
             )
+            if let launcher = model.launcher, launcher.activeDialog != nil {
+                LauncherDialogView(
+                    snapshot: launcher,
+                    onButton: { model.launcherClick($0) },
+                    onSelect: { model.launcherSelect($0, index: $1) },
+                    onText: { model.launcherSetText($0, text: $1) },
+                    onTrack: { model.launcherSetTrack($0, value: $1) }
+                )
+                .ignoresSafeArea()
+                .transition(.opacity)
+                .zIndex(10)
+            }
         }
         .background(Color.black)
         .preferredColorScheme(.dark)

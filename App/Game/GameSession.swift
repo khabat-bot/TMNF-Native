@@ -44,6 +44,21 @@ struct GameLaunchRequest: Equatable {
     let arguments: String
 }
 
+/// A tap or value change on the TMNF launcher's dialog, forwarded to the
+/// launcher's Win32 controls as the matching message.
+enum GameLauncherAction: Equatable {
+    case click(UInt32)
+    case select(UInt32, Int)
+    case setText(UInt32, String)
+    case setTrack(UInt32, Int)
+}
+
+private enum LauncherSnapshotChange {
+    case none
+    case hidden
+    case shown(String)
+}
+
 /// Result of one startup run. `passed` is false when the startup check failed;
 /// `frameReady` is true when the imported game reached its first Present and
 /// the frame runner can continue it.
@@ -77,6 +92,10 @@ struct GameFrameDriver: @unchecked Sendable {
     var logLength: () -> Int
     var drainLog: (_ offset: Int, _ emit: (String) -> Void) -> Int
     var takeLaunch: () -> GameLaunchRequest? = { nil }
+    var launcherAvailable: () -> Bool = { false }
+    var launcherGeneration: () -> UInt32 = { 0 }
+    var launcherSnapshot: () -> String? = { nil }
+    var launcherAction: (GameLauncherAction) -> Void = { _ in }
 
     init(
         isReady: @escaping () -> Bool,
@@ -86,7 +105,11 @@ struct GameFrameDriver: @unchecked Sendable {
         info: @escaping () -> GameFrameInfoSnapshot,
         logLength: @escaping () -> Int,
         drainLog: @escaping (_ offset: Int, _ emit: (String) -> Void) -> Int,
-        takeLaunch: @escaping () -> GameLaunchRequest? = { nil }
+        takeLaunch: @escaping () -> GameLaunchRequest? = { nil },
+        launcherAvailable: @escaping () -> Bool = { false },
+        launcherGeneration: @escaping () -> UInt32 = { 0 },
+        launcherSnapshot: @escaping () -> String? = { nil },
+        launcherAction: @escaping (GameLauncherAction) -> Void = { _ in }
     ) {
         self.isReady = isReady
         self.start = start
@@ -96,6 +119,10 @@ struct GameFrameDriver: @unchecked Sendable {
         self.logLength = logLength
         self.drainLog = drainLog
         self.takeLaunch = takeLaunch
+        self.launcherAvailable = launcherAvailable
+        self.launcherGeneration = launcherGeneration
+        self.launcherSnapshot = launcherSnapshot
+        self.launcherAction = launcherAction
     }
 
     static let native = GameFrameDriver(
@@ -150,6 +177,30 @@ struct GameFrameDriver: @unchecked Sendable {
             guard !path.isEmpty else { return nil }
             return GameLaunchRequest(exeURL: URL(fileURLWithPath: path),
                                      arguments: String(cString: args))
+        },
+        launcherAvailable: { tmnf_win32_ui_available() != 0 },
+        launcherGeneration: { tmnf_win32_ui_generation() },
+        launcherSnapshot: {
+            let capacity = 131072
+            var buf = [CChar](repeating: 0, count: capacity)
+            let count = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return Int(tmnf_win32_ui_snapshot(base, capacity))
+            }
+            guard count > 0 else { return nil }
+            return String(cString: buf)
+        },
+        launcherAction: { action in
+            switch action {
+            case .click(let hwnd):
+                _ = tmnf_win32_ui_click(hwnd)
+            case .select(let hwnd, let index):
+                _ = tmnf_win32_ui_select(hwnd, Int32(index))
+            case .setText(let hwnd, let text):
+                _ = text.withCString { tmnf_win32_ui_set_text(hwnd, $0) }
+            case .setTrack(let hwnd, let value):
+                _ = tmnf_win32_ui_set_track(hwnd, Int32(value))
+            }
         }
     )
 }
@@ -163,18 +214,31 @@ final class GameSession: @unchecked Sendable {
     private let launchRunner: GameLaunchRun
     private let frameDriver: GameFrameDriver
     private let lock = NSLock()
+    private let driverLock = NSLock()
     private var storedState: GameSessionState = .idle
     private var generation = 0
     private var frameStopRequest: (() -> Void)?
+    private var launcherGenerationSeen: UInt32 = .max
+    private var launcherPublished = false
+    private var launcherInputOpen = false
 
     /// Called when the state changes.
     var onStateChange: ((GameSessionState) -> Void)?
     /// Called for each log line, on the session queue.
     var onLogLine: ((String) -> Void)?
+    /// Called with a launcher UI snapshot (JSON) when the launcher's dialog
+    /// changes, or nil when the launcher panel should close.
+    var onLauncherSnapshot: ((String?) -> Void)?
 
     /// Per-step instruction budget while the frame loop runs. It only yields
     /// back to the app; there is no total or wall-clock cap during play.
     static let frameBudget: UInt32 = 2_000_000
+    /// Smaller step budget while the launcher dialog owns the guest: the
+    /// dialog only needs message pumping and the app must stay responsive.
+    static let launcherBudget: UInt32 = 200_000
+    /// Pause between launcher steps so a modal Win32 message loop does not
+    /// spin a CPU core while it waits for taps.
+    static let launcherStepPause: TimeInterval = 0.008
 
     init(
         queue: DispatchQueue = DispatchQueue(
@@ -294,6 +358,21 @@ final class GameSession: @unchecked Sendable {
         onStateChange?(.stopped(reason: reason))
     }
 
+    /// Sends a tap or value change from the launcher panel to the running
+    /// launcher. Safe to call from the main thread; the C Win32 UI layer is
+    /// synchronized with the frame loop by `driverLock`.
+    func performLauncherAction(_ action: GameLauncherAction) {
+        let driver = frameDriver
+        driverLock.lock()
+        lock.lock()
+        let active = storedState == .running && launcherInputOpen
+        lock.unlock()
+        if active {
+            driver.launcherAction(action)
+        }
+        driverLock.unlock()
+    }
+
     /// Drives the C frame runner until Stop, a fault, or the game exiting.
     /// Log lines appended by the runner are forwarded through `emit`.
     private func runFrameLoop(token: Int, emit: @escaping (String) -> Void,
@@ -306,33 +385,62 @@ final class GameSession: @unchecked Sendable {
         }
         frameStopRequest = { driver.requestStop() }
         lock.unlock()
+        driverLock.lock()
+        launcherGenerationSeen = .max
+        launcherPublished = false
+        launcherInputOpen = false
+        driverLock.unlock()
         defer {
             lock.lock()
             frameStopRequest = nil
             lock.unlock()
+            hideLauncher()
         }
         var logOffset = driver.logLength()
-        if let request = pendingLaunch ?? driver.takeLaunch() {
+        var initialLaunch: GameLaunchRequest?
+        driverLock.lock()
+        initialLaunch = pendingLaunch ?? driver.takeLaunch()
+        driverLock.unlock()
+        if let request = initialLaunch {
             guard launchAndStart(request, token: token, emit: emit) else { return }
             logOffset = driver.logLength()
         } else {
-            guard driver.isReady(), driver.start() else {
+            driverLock.lock()
+            let ready = driver.isReady() && driver.start()
+            driverLock.unlock()
+            guard ready else {
                 finishFrameLoop(reason: "frame loop failed", token: token)
                 return
             }
         }
         while true {
-            let step = driver.step(GameSession.frameBudget)
+            guard isCurrent(token) else { return }
+            var change: LauncherSnapshotChange?
+            driverLock.lock()
+            let launcherActive = driver.launcherAvailable()
+            if let polled = pollLauncherLocked(driver: driver) { change = polled }
+            let step = driver.step(launcherActive ? GameSession.launcherBudget : GameSession.frameBudget)
+            if let polled = pollLauncherLocked(driver: driver) { change = polled }
+            let request = driver.takeLaunch()
+            if request != nil {
+                markLauncherHiddenLocked()
+                change = .hidden
+            }
+            driverLock.unlock()
+            if let change { deliver(change) }
             if driver.logLength() > logOffset {
                 logOffset = driver.drainLog(logOffset, emit)
             }
-            if let request = driver.takeLaunch() {
+            if let request {
                 guard launchAndStart(request, token: token, emit: emit) else { return }
                 logOffset = driver.logLength()
                 continue
             }
             switch step {
             case .budget, .presented:
+                if launcherActive && step == .budget {
+                    Thread.sleep(forTimeInterval: GameSession.launcherStepPause)
+                }
                 continue
             case .fault:
                 finishFrameLoop(reason: "fault", token: token)
@@ -343,6 +451,49 @@ final class GameSession: @unchecked Sendable {
                 return
             }
         }
+    }
+
+    /// Polls the launcher UI while `driverLock` is held. Returns a change only
+    /// when the visible dialog set changed.
+    private func pollLauncherLocked(driver: GameFrameDriver) -> LauncherSnapshotChange? {
+        if !driver.launcherAvailable() {
+            return markLauncherHiddenLocked()
+        }
+        let generation = driver.launcherGeneration()
+        if launcherPublished && generation == launcherGenerationSeen { return nil }
+        launcherGenerationSeen = generation
+        if let json = driver.launcherSnapshot(), !json.isEmpty {
+            launcherPublished = true
+            launcherInputOpen = true
+            return .shown(json)
+        }
+        return markLauncherHiddenLocked()
+    }
+
+    @discardableResult
+    private func markLauncherHiddenLocked() -> LauncherSnapshotChange? {
+        guard launcherPublished || launcherInputOpen else { return nil }
+        launcherPublished = false
+        launcherInputOpen = false
+        return .hidden
+    }
+
+    private func deliver(_ change: LauncherSnapshotChange) {
+        switch change {
+        case .none:
+            break
+        case .hidden:
+            onLauncherSnapshot?(nil)
+        case .shown(let json):
+            onLauncherSnapshot?(json)
+        }
+    }
+
+    private func hideLauncher() {
+        driverLock.lock()
+        let hidden = markLauncherHiddenLocked()
+        driverLock.unlock()
+        if let hidden { deliver(hidden) }
     }
 
     /// Stops feeding the current guest image, starts the executable the guest
@@ -357,7 +508,10 @@ final class GameSession: @unchecked Sendable {
             return false
         }
         guard result.frameReady else { return false }
-        guard frameDriver.isReady(), frameDriver.start() else {
+        driverLock.lock()
+        let ready = frameDriver.isReady() && frameDriver.start()
+        driverLock.unlock()
+        guard ready else {
             finishFrameLoop(reason: "frame loop failed", token: token)
             return false
         }

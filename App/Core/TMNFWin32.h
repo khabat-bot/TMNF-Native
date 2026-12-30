@@ -21,6 +21,18 @@ void tmnf_win32_reset_launch(const char *game_root, const char *exe_path, const 
 int tmnf_win32_take_launch_request(char *exe_path, size_t exe_cap,
                                    char *arguments, size_t args_cap);
 int tmnf_win32_launch_pending(void);
+/* 0.16.71: TMNF launcher window for the app's launcher panel. While the
+ * launcher's dialog is open for input, ui_available() is 1 and a JSON snapshot
+ * lists the visible dialogs, their controls, combo/tab items and state. The
+ * app sends taps and values back with the ui_* calls. All of these run on the
+ * game queue between guest steps. */
+int tmnf_win32_ui_available(void);
+uint32_t tmnf_win32_ui_generation(void);
+int tmnf_win32_ui_snapshot(char *buf, size_t cap);
+int tmnf_win32_ui_click(uint32_t hwnd);
+int tmnf_win32_ui_select(uint32_t hwnd, int index);
+int tmnf_win32_ui_set_text(uint32_t hwnd, const char *text);
+int tmnf_win32_ui_set_track(uint32_t hwnd, int value);
 /* 0.16.12: basename of the last image file (.tga/.dds/.bmp/.png/.jpg) the
  * game opened for reading, used to name textures created through D3DX from
  * memory so draw logs show the file each texture came from. */

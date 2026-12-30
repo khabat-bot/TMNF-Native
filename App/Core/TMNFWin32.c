@@ -398,9 +398,21 @@ static char g_launch_args[1024];
 
 /* 0.16.68: a small window/dialog table for MFC launchers. The game only needs
  * its main window, but the TMNF launcher creates a dialog, child controls and
- * message loops, so messages and window state need real per-handle records. */
-#define WIN32_MAX_WINDOWS 96
+ * message loops, so messages and window state need real per-handle records.
+ * 0.16.71: the launcher's dialogs stay open for the user; combo boxes and tab
+ * controls keep their item lists for the app's launcher panel. */
+#define WIN32_MAX_WINDOWS 256
 #define WIN32_MAX_CLASSES 16
+#define WIN32_MAX_ITEMS_LISTS 24
+#define WIN32_MAX_ITEMS 48
+#define WIN32_ITEM_LEN 96
+typedef struct {
+    uint8_t used;
+    int count;
+    int sel;
+    char items[WIN32_MAX_ITEMS][WIN32_ITEM_LEN];
+} Win32Items;
+static Win32Items g_items_pool[WIN32_MAX_ITEMS_LISTS];
 typedef struct {
     uint8_t used;
     uint32_t hwnd;
@@ -414,6 +426,11 @@ typedef struct {
     uint8_t enabled;
     uint8_t checked;
     uint8_t is_dialog;
+    int16_t items_idx;
+    int32_t track_pos;
+    int32_t track_min;
+    int32_t track_max;
+    uint32_t notify_ptr;
     char cls[64];
     char text[512];
 } Win32Window;
@@ -421,6 +438,8 @@ static Win32Window g_windows[WIN32_MAX_WINDOWS];
 static uint32_t g_next_hwnd = 0x00110000u;
 static uint32_t g_active_hwnd = WIN32_MAIN_HWND;
 static uint32_t g_focus_hwnd = WIN32_MAIN_HWND;
+static uint32_t g_ui_generation = 0u;
+static void win_ui_touch(void) { g_ui_generation++; }
 typedef struct {
     char name[64];
     uint32_t proc;
@@ -467,6 +486,7 @@ static void win_window_set_text(uint32_t hwnd, const char *text);
 static uint32_t win_send_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 static uint32_t win_dispatch_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 static void win32_reset_ui_state(void);
+static void win_update_active_after_hide(uint32_t hidden);
 static void win_cbt_hook_window_created(uint32_t hwnd, uint32_t parent, const char *cls,
                                         const char *title, uint32_t style, uint32_t exstyle,
                                         int x, int y, int w, int h);
@@ -4459,6 +4479,9 @@ static int win_get_message(CpuState *c) {
     /* Blocking GetMessage would freeze the interpreter.  Report a harmless
      * WM_NULL and return 1 so a message loop keeps spinning its frame. */
     (void)win_fill_message(msg, 0u, WIN32_WM_NULL, 0u, 0u);
+    /* 0.16.71: a dialog handler waiting in its own modal loop parks here so
+     * the app can handle the launcher panel between frame steps. */
+    tmnf_core_request_callback_yield();
     return win_ret(c, 4u, 1u);
 }
 
@@ -8349,6 +8372,33 @@ static Win32Window *win_window_find(uint32_t hwnd) {
     return NULL;
 }
 
+static Win32Items *win_items_alloc(Win32Window *w) {
+    if (!w) return NULL;
+    if (w->items_idx >= 0 && w->items_idx < WIN32_MAX_ITEMS_LISTS)
+        return &g_items_pool[w->items_idx];
+    for (int i = 0; i < WIN32_MAX_ITEMS_LISTS; i++) {
+        if (!g_items_pool[i].used) {
+            memset(&g_items_pool[i], 0, sizeof(g_items_pool[i]));
+            g_items_pool[i].used = 1;
+            g_items_pool[i].sel = -1;
+            w->items_idx = (int16_t)i;
+            return &g_items_pool[i];
+        }
+    }
+    return NULL;
+}
+static Win32Items *win_items_get(Win32Window *w) {
+    if (!w || w->items_idx < 0 || w->items_idx >= WIN32_MAX_ITEMS_LISTS) return NULL;
+    Win32Items *it = &g_items_pool[w->items_idx];
+    return it->used ? it : NULL;
+}
+static void win_items_release(Win32Window *w) {
+    if (!w) return;
+    if (w->items_idx >= 0 && w->items_idx < WIN32_MAX_ITEMS_LISTS)
+        memset(&g_items_pool[w->items_idx], 0, sizeof(g_items_pool[w->items_idx]));
+    w->items_idx = -1;
+}
+
 static Win32Window *win_window_alloc(uint32_t hwnd, uint32_t parent, uint32_t proc,
                                      uint32_t style, uint32_t dlg_id, int is_dialog,
                                      const char *cls, const char *title) {
@@ -8361,6 +8411,7 @@ static Win32Window *win_window_alloc(uint32_t hwnd, uint32_t parent, uint32_t pr
             }
             if (!w) return NULL;
         }
+        win_items_release(w);
     } else {
         for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
             if (!g_windows[i].used) { w = &g_windows[i]; break; }
@@ -8380,21 +8431,25 @@ static Win32Window *win_window_alloc(uint32_t hwnd, uint32_t parent, uint32_t pr
     w->is_dialog = (uint8_t)(is_dialog ? 1 : 0);
     w->visible = 1;
     w->enabled = 1;
+    w->items_idx = -1;
     w->w = (int32_t)WIN32_CLIENT_W;
     w->h = (int32_t)WIN32_CLIENT_H;
     snprintf(w->cls, sizeof(w->cls), "%s", cls ? cls : "");
     snprintf(w->text, sizeof(w->text), "%s", title ? title : "");
+    win_ui_touch();
     return w;
 }
 
 static void win32_reset_ui_state(void) {
     memset(g_windows, 0, sizeof(g_windows));
+    memset(g_items_pool, 0, sizeof(g_items_pool));
     memset(g_classes, 0, sizeof(g_classes));
     memset(g_hooks, 0, sizeof(g_hooks));
     g_next_hook_handle = 0x00300010u;
     g_next_hwnd = 0x00110000u;
     g_active_hwnd = g_main_hwnd;
     g_focus_hwnd = g_main_hwnd;
+    win_ui_touch();
 }
 
 static void win_register_class_common(const char *name, uint32_t proc) {
@@ -8505,6 +8560,26 @@ static void win_window_set_text(uint32_t hwnd, const char *text) {
     Win32Window *w = win_window_find(hwnd);
     if (w) snprintf(w->text, sizeof(w->text), "%s", text ? text : "");
     if (hwnd == g_main_hwnd) snprintf(g_main_title, sizeof(g_main_title), "%s", text ? text : "");
+    win_ui_touch();
+}
+
+static void win_queue_command_notify(Win32Window *w, uint32_t code) {
+    if (!w || !w->parent) return;
+    uint32_t wp = (w->dlg_id & 0xFFFFu) | ((code & 0xFFFFu) << 16);
+    win_queue_message_to(w->parent, 0x0111u, wp, w->hwnd);
+}
+
+static uint32_t win_items_add(Win32Window *w, const char *s, int index) {
+    Win32Items *it = win_items_alloc(w);
+    if (!it || it->count >= WIN32_MAX_ITEMS) return 0xFFFFFFFFu;
+    if (index < 0 || index > it->count) index = it->count;
+    for (int i = it->count; i > index; i--)
+        memcpy(it->items[i], it->items[i - 1], WIN32_ITEM_LEN);
+    snprintf(it->items[index], WIN32_ITEM_LEN, "%s", s ? s : "");
+    it->count++;
+    if (it->sel >= index) it->sel++;
+    win_ui_touch();
+    return (uint32_t)index;
 }
 
 static uint32_t win_control_message(Win32Window *w, uint32_t msg, uint32_t wp, uint32_t lp) {
@@ -8514,10 +8589,12 @@ static uint32_t win_control_message(Win32Window *w, uint32_t msg, uint32_t wp, u
             return 0u;
         case 0x000Au: /* WM_ENABLE */
             w->enabled = wp ? 1 : 0;
+            win_ui_touch();
             return 0u;
         case 0x000Cu: { /* WM_SETTEXT */
             char t[512];
             if (lp) { guest_wstr(lp, t, sizeof(t)); snprintf(w->text, sizeof(w->text), "%s", t); }
+            win_ui_touch();
             return 1u;
         }
         case 0x000Du: { /* WM_GETTEXT */
@@ -8538,24 +8615,196 @@ static uint32_t win_control_message(Win32Window *w, uint32_t msg, uint32_t wp, u
             return w->checked ? 1u : 0u;
         case 0x00F1u: /* BM_SETCHECK */
             w->checked = (uint8_t)(wp & 3u);
+            win_ui_touch();
             return 0u;
         case 0x00F2u: /* BM_GETSTATE */
             return (wp & 4u) ? 0x0004u : 0u;
         case 0x00F3u: /* BM_SETSTATE */
             return 0u;
         case 0x00F5u: /* BM_CLICK */
-            if (w->parent) win_queue_message_to(w->parent, 0x0111u, w->dlg_id, w->hwnd);
+            win_queue_command_notify(w, 0u);
             return 0u;
         case 0x0111u: /* WM_COMMAND */
             return 0u;
+        /* Combo boxes: item list and selection kept for the launcher panel. */
         case 0x0143u: /* CB_ADDSTRING */
+        case 0x0144u: { /* CB_INSERTSTRING */
+            char s[WIN32_ITEM_LEN];
+            if (!lp) return 0xFFFFFFFFu;
+            guest_wstr(lp, s, sizeof(s));
+            int idx = (msg == 0x0144u && (int32_t)wp >= 0) ? (int)(int32_t)wp : -1;
+            return win_items_add(w, s, idx);
+        }
+        case 0x0145u: { /* CB_DELETESTRING */
+            Win32Items *it = win_items_get(w);
+            int idx = (int)(int32_t)wp;
+            if (!it || idx < 0 || idx >= it->count) return 0xFFFFFFFFu;
+            for (int i = idx; i + 1 < it->count; i++)
+                memcpy(it->items[i], it->items[i + 1], WIN32_ITEM_LEN);
+            it->count--;
+            if (it->sel == idx) it->sel = -1;
+            else if (it->sel > idx) it->sel--;
+            win_ui_touch();
+            return (uint32_t)it->count;
+        }
+        case 0x0146u: { /* CB_GETCOUNT */
+            Win32Items *it = win_items_get(w);
+            return it ? (uint32_t)it->count : 0u;
+        }
+        case 0x0147u: { /* CB_GETCURSEL */
+            Win32Items *it = win_items_get(w);
+            int sel = it ? it->sel : -1;
+            return (uint32_t)(int32_t)sel;
+        }
+        case 0x0148u: { /* CB_GETLBTEXT */
+            Win32Items *it = win_items_get(w);
+            int idx = (int)(int32_t)wp;
+            if (!it || idx < 0 || idx >= it->count || !lp) return 0xFFFFFFFFu;
+            guest_write_wstr(lp, it->items[idx], WIN32_ITEM_LEN);
+            return (uint32_t)strlen(it->items[idx]);
+        }
+        case 0x0149u: { /* CB_GETLBTEXTLEN */
+            Win32Items *it = win_items_get(w);
+            int idx = (int)(int32_t)wp;
+            if (!it || idx < 0 || idx >= it->count) return 0xFFFFFFFFu;
+            return (uint32_t)strlen(it->items[idx]);
+        }
+        case 0x014Bu: { /* CB_RESETCONTENT */
+            Win32Items *it = win_items_get(w);
+            if (it) { it->count = 0; it->sel = -1; win_ui_touch(); }
+            return 0u;
+        }
+        case 0x014Cu: /* CB_FINDSTRING */
+        case 0x0158u: { /* CB_FINDSTRINGEXACT */
+            Win32Items *it = win_items_get(w);
+            char s[WIN32_ITEM_LEN];
+            if (!it || !lp) return 0xFFFFFFFFu;
+            guest_wstr(lp, s, sizeof(s));
+            int start = (int)(int32_t)wp;
+            if (start < 0 || start >= it->count) start = 0;
+            for (int i = start; i < it->count; i++) {
+                if (msg == 0x0158u) {
+                    if (strcasecmp(it->items[i], s) == 0) return (uint32_t)i;
+                } else if (find_case(it->items[i], s)) {
+                    return (uint32_t)i;
+                }
+            }
+            return 0xFFFFFFFFu;
+        }
+        case 0x014Eu: { /* CB_SETCURSEL */
+            Win32Items *it = win_items_get(w);
+            int idx = (int)(int32_t)wp;
+            if (!it || idx < -1 || idx >= it->count) return 0xFFFFFFFFu;
+            it->sel = idx;
+            win_ui_touch();
+            return (uint32_t)(int32_t)idx;
+        }
         case 0x0180u: /* LB_ADDSTRING */
             return 0u;
-        case 0x014Eu: /* CB_GETCURSEL */
+        case 0x0186u: /* LB_SETCURSEL */
         case 0x0188u: /* LB_GETCURSEL */
             return 0u;
-        case 0x014Fu: /* CB_SETCURSEL */
-        case 0x0186u: /* LB_SETCURSEL */
+        /* Tab controls: tab labels and selected page. */
+        case 0x1304u: { /* TCM_GETITEMCOUNT */
+            Win32Items *it = win_items_get(w);
+            return it ? (uint32_t)it->count : 0u;
+        }
+        case 0x1307u:   /* TCM_INSERTITEMA */
+        case 0x133Eu: { /* TCM_INSERTITEMW */
+            char s[WIN32_ITEM_LEN] = "";
+            if (lp && gw_valid(lp, 16u) && (gr32(lp) & 1u)) {
+                uint32_t p = gr32(lp + 12u);
+                if (p) guest_wstr(p, s, sizeof(s));
+            }
+            int idx = (int)(int32_t)wp;
+            return win_items_add(w, s, idx < 0 ? -1 : idx);
+        }
+        case 0x1308u: { /* TCM_DELETEITEM */
+            Win32Items *it = win_items_get(w);
+            int idx = (int)(int32_t)wp;
+            if (!it || idx < 0 || idx >= it->count) return 0u;
+            for (int i = idx; i + 1 < it->count; i++)
+                memcpy(it->items[i], it->items[i + 1], WIN32_ITEM_LEN);
+            it->count--;
+            if (it->sel >= it->count) it->sel = it->count - 1;
+            win_ui_touch();
+            return 1u;
+        }
+        case 0x1309u: { /* TCM_DELETEALLITEMS */
+            Win32Items *it = win_items_get(w);
+            if (it) { it->count = 0; it->sel = -1; win_ui_touch(); }
+            return 1u;
+        }
+        case 0x130Au: /* TCM_GETITEMRECT */
+            if (lp && gw_valid(lp, 16u)) {
+                gw32(lp, 0u); gw32(lp + 4u, 0u);
+                gw32(lp + 8u, 80u); gw32(lp + 12u, 24u);
+                return 1u;
+            }
+            return 0u;
+        case 0x130Bu: { /* TCM_GETCURSEL */
+            Win32Items *it = win_items_get(w);
+            return (uint32_t)(int32_t)(it ? it->sel : -1);
+        }
+        case 0x130Cu: { /* TCM_SETCURSEL */
+            Win32Items *it = win_items_get(w);
+            int idx = (int)(int32_t)wp;
+            if (!it || idx < -1 || idx >= it->count) return 0xFFFFFFFFu;
+            it->sel = idx;
+            win_ui_touch();
+            return (uint32_t)(int32_t)idx;
+        }
+        case 0x1328u: /* TCM_ADJUSTRECT */
+            return 1u;
+        case 0x133Cu:   /* TCM_GETITEMW */
+        case 0x1305u: { /* TCM_GETITEMA */
+            Win32Items *it = win_items_get(w);
+            int idx = (int)(int32_t)wp;
+            if (!it || idx < 0 || idx >= it->count || !lp || !gw_valid(lp, 16u)) return 0u;
+            uint32_t p = gr32(lp + 12u);
+            int cch = (int)gr32(lp + 16u);
+            if (p && cch > 1) guest_write_wstr(p, it->items[idx], (uint32_t)cch);
+            return 1u;
+        }
+        case 0x133Du: /* TCM_SETITEMW */
+        case 0x1306u: { /* TCM_SETITEMA */
+            Win32Items *it = win_items_get(w);
+            int idx = (int)(int32_t)wp;
+            if (!it || idx < 0 || idx >= it->count || !lp || !gw_valid(lp, 16u)) return 0u;
+            if (gr32(lp) & 1u) {
+                char s[WIN32_ITEM_LEN];
+                uint32_t p = gr32(lp + 12u);
+                if (p) {
+                    guest_wstr(p, s, sizeof(s));
+                    snprintf(it->items[idx], WIN32_ITEM_LEN, "%s", s);
+                    win_ui_touch();
+                }
+            }
+            return 1u;
+        }
+        /* Trackbars: volume sliders in the launcher's audio page. */
+        case 0x0400u: /* TBM_GETPOS */
+            return (uint32_t)w->track_pos;
+        case 0x0401u: /* TBM_GETRANGEMIN */
+            return (uint32_t)w->track_min;
+        case 0x0402u: /* TBM_GETRANGEMAX */
+            return (uint32_t)w->track_max;
+        case 0x0405u: /* TBM_SETPOS */
+            w->track_pos = (int32_t)lp;
+            win_ui_touch();
+            return 0u;
+        case 0x0406u: /* TBM_SETRANGE */
+            w->track_min = (int16_t)(lp & 0xFFFFu);
+            w->track_max = (int16_t)((lp >> 16) & 0xFFFFu);
+            win_ui_touch();
+            return 0u;
+        case 0x0407u: /* TBM_SETRANGEMIN */
+            w->track_min = (int32_t)lp;
+            win_ui_touch();
+            return 0u;
+        case 0x0408u: /* TBM_SETRANGEMAX */
+            w->track_max = (int32_t)lp;
+            win_ui_touch();
             return 0u;
         case 0x0172u: /* STM_SETIMAGE */
         case 0x0173u: /* STM_GETIMAGE */
@@ -8585,7 +8834,7 @@ static uint32_t win_send_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uin
     if (msg == WIN32_WM_TIMER && lp != 0u) proc = lp;
     if (!proc) return 0u;
     uint32_t args[4] = { hwnd, msg, wp, lp };
-    return tmnf_core_call_guest(proc, args, 4);
+    return tmnf_core_call_guest_yieldable(proc, args, 4);
 }
 
 static uint32_t win_dispatch_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
@@ -8594,7 +8843,7 @@ static uint32_t win_dispatch_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp,
     if (msg == WIN32_WM_TIMER && lp != 0u) proc = lp;
     if (!proc) return 0u;
     uint32_t args[4] = { hwnd, msg, wp, lp };
-    return tmnf_core_call_guest(proc, args, 4);
+    return tmnf_core_call_guest_yieldable(proc, args, 4);
 }
 
 /* ---- PE resource directory (launcher dialogs, strings, bitmaps) ---- */
@@ -8809,7 +9058,11 @@ static void win_dialog_read_string(uint32_t *pos, int wide, char *out, size_t ca
     if (first == 0u) { *pos = p + 2u; return; }
     if (first == 0xFFFFu) {
         uint16_t ord = gr16(p + 2u);
-        if (out && cap) snprintf(out, cap, "#%u", (unsigned)ord);
+        static const char *kSysCls[6] = { "Button", "Edit", "Static", "ListBox", "ScrollBar", "ComboBox" };
+        if (out && cap) {
+            if (ord >= 0x80u && ord <= 0x85u) snprintf(out, cap, "%s", kSysCls[ord - 0x80u]);
+            else snprintf(out, cap, "#%u", (unsigned)ord);
+        }
         *pos = p + 4u;
         return;
     }
@@ -8866,8 +9119,18 @@ static uint32_t win_create_dialog_from_template(uint32_t tmpl, uint32_t parent, 
         char face[128];
         win_dialog_read_string(&pos, wide, face, sizeof(face));
     }
-    Win32Window *dlg = win_window_alloc(0u, parent, proc, style, 0u, 1, "#32770", title);
+    uint32_t owner = parent;
+    if (owner == 0u && (style & 0x40000000u) == 0u) {
+        Win32Window *active = win_window_find(g_active_hwnd);
+        if (active && active->used && active->visible &&
+            (active->style & 0x40000000u) == 0u) {
+            owner = active->hwnd;
+        }
+    }
+    Win32Window *dlg = win_window_alloc(0u, owner, proc, style, 0u, 1, "#32770", title);
     if (!dlg) return 0u;
+    dlg->visible = (style & 0x10000000u) ? 1 : 0;
+    if (dlg->visible && (style & 0x40000000u) == 0u) g_active_hwnd = dlg->hwnd;
     if (cx > 0) dlg->w = cx * 2;
     if (cy > 0) dlg->h = cy * 2;
     dlg->x = x * 2; dlg->y = y * 2;
@@ -8904,6 +9167,8 @@ static uint32_t win_create_dialog_from_template(uint32_t tmpl, uint32_t parent, 
         pos += 2u + extra;
         uint32_t child = win_create_window_common(dlg->hwnd, icls, itext, item_style,
                                                   ix * 2, iy * 2, icx * 2, icy * 2, id, wide);
+        Win32Window *cw = win_window_find(child);
+        if (cw) cw->visible = (item_style & 0x10000000u) ? 1 : 0;
         if (id == 1u && strcasecmp(itext, "Play") == 0) play_hwnd = child;
     }
     if (proc) {
@@ -8913,10 +9178,247 @@ static uint32_t win_create_dialog_from_template(uint32_t tmpl, uint32_t parent, 
     log_append("USER32 dialog created: \"%s\" hwnd=0x%08X controls=%u\n",
                title, dlg->hwnd, (unsigned)(nitems > 256u ? 256u : nitems));
     if (play_hwnd && strcasecmp(g_exe_name, "TmForeverLauncher.exe") == 0) {
-        win_queue_message_to(dlg->hwnd, 0x0111u, 1u, play_hwnd);
-        log_append("launcher: queued Play button command\n");
+        log_append("launcher: dialog ready for input\n");
     }
+    win_ui_touch();
     return dlg->hwnd;
+}
+
+/* ---- 0.16.71: launcher panel API ----
+ * The app shows the launcher's dialog controls natively and sends user
+ * actions back as Win32 messages, so the launcher's own MFC code validates
+ * and saves the settings before its Play button hands off to TmForever.exe. */
+
+int tmnf_win32_ui_available(void) {
+    if (strcasecmp(g_exe_name, "TmForeverLauncher.exe") != 0) return 0;
+    if (g_launch_pending) return 0;
+    for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+        Win32Window *w = &g_windows[i];
+        if (!w->used || !w->is_dialog) continue;
+        if ((w->style & 0x40000000u) != 0u) continue;
+        if (w->visible) return 1;
+    }
+    return 0;
+}
+
+uint32_t tmnf_win32_ui_generation(void) { return g_ui_generation; }
+
+static int win_window_effectively_visible(uint32_t hwnd) {
+    uint32_t cur = hwnd;
+    for (int depth = 0; depth < 8 && cur; depth++) {
+        Win32Window *w = win_window_find(cur);
+        if (!w) break;
+        if (!w->visible) return 0;
+        cur = w->parent;
+    }
+    return 1;
+}
+
+static void win_json_raw(char *buf, size_t cap, size_t *len, const char *s) {
+    if (!buf || cap == 0u || !s) return;
+    size_t n = strlen(s);
+    if (*len + 1u >= cap) return;
+    size_t room = cap - 1u - *len;
+    if (n > room) n = room;
+    memcpy(buf + *len, s, n);
+    *len += n;
+    buf[*len] = '\0';
+}
+static void win_json_escaped(char *buf, size_t cap, size_t *len, const char *s) {
+    win_json_raw(buf, cap, len, "\"");
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        char tmp[8];
+        if (*p == '"' || *p == '\\') { tmp[0] = '\\'; tmp[1] = (char)*p; tmp[2] = '\0'; }
+        else if (*p == '\n') snprintf(tmp, sizeof(tmp), "\\n");
+        else if (*p == '\r') snprintf(tmp, sizeof(tmp), "\\r");
+        else if (*p == '\t') snprintf(tmp, sizeof(tmp), "\\t");
+        else if (*p < 0x20u || *p >= 0x7Fu) snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)*p);
+        else { tmp[0] = (char)*p; tmp[1] = '\0'; }
+        win_json_raw(buf, cap, len, tmp);
+    }
+    win_json_raw(buf, cap, len, "\"");
+}
+static void win_json_key(char *buf, size_t cap, size_t *len, const char *key) {
+    win_json_raw(buf, cap, len, ",\"");
+    win_json_raw(buf, cap, len, key);
+    win_json_raw(buf, cap, len, "\":");
+}
+static void win_json_key_int(char *buf, size_t cap, size_t *len, const char *key, long long val) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%lld", val);
+    win_json_key(buf, cap, len, key);
+    win_json_raw(buf, cap, len, tmp);
+}
+static void win_json_key_str(char *buf, size_t cap, size_t *len, const char *key, const char *val) {
+    win_json_key(buf, cap, len, key);
+    win_json_escaped(buf, cap, len, val);
+}
+
+static const char *win_ui_kind(const Win32Window *w) {
+    if (strcasecmp(w->cls, "Button") == 0) {
+        uint32_t bs = w->style & 0x0Fu;
+        if (bs == 4u || bs == 9u) return "radio";
+        if (bs == 2u || bs == 3u || bs == 5u || bs == 6u) return "checkbox";
+        if (bs == 7u) return "group";
+        return "button";
+    }
+    if (strcasecmp(w->cls, "ComboBox") == 0) return "combo";
+    if (strcasecmp(w->cls, "Edit") == 0) return "edit";
+    if (strcasecmp(w->cls, "Static") == 0) {
+        uint32_t ss = w->style & 0x1Fu;
+        if (ss == 3u || ss == 0x0Eu || ss == 0x0Du) return "image";
+        if (ss >= 0x10u && ss <= 0x12u) return "separator";
+        return "label";
+    }
+    if (strcasecmp(w->cls, "SysTabControl32") == 0) return "tab";
+    if (strcasecmp(w->cls, "msctls_trackbar32") == 0) return "trackbar";
+    if (strcasecmp(w->cls, "msctls_progress32") == 0) return "progress";
+    if (strcasecmp(w->cls, "SysIPAddress32") == 0) return "edit";
+    if (strcasecmp(w->cls, "ListBox") == 0) return "list";
+    return "other";
+}
+
+int tmnf_win32_ui_snapshot(char *buf, size_t cap) {
+    if (!buf || cap < 2u) return 0;
+    buf[0] = '\0';
+    size_t len = 0;
+    if (!tmnf_win32_ui_available()) {
+        win_json_raw(buf, cap, &len, "{\"dialogs\":[]}");
+        return (int)len;
+    }
+    win_json_raw(buf, cap, &len, "{\"dialogs\":[");
+    int first_dlg = 1;
+    for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+        Win32Window *dlg = &g_windows[i];
+        if (!dlg->used || !dlg->is_dialog) continue;
+        if (!win_window_effectively_visible(dlg->hwnd)) continue;
+        if (!first_dlg) win_json_raw(buf, cap, &len, ",");
+        first_dlg = 0;
+        win_json_raw(buf, cap, &len, "{\"hwnd\":");
+        char tmp[32];
+        snprintf(tmp, sizeof(tmp), "%u", dlg->hwnd);
+        win_json_raw(buf, cap, &len, tmp);
+        win_json_key_int(buf, cap, &len, "parent", dlg->parent);
+        win_json_key_str(buf, cap, &len, "title", dlg->text);
+        win_json_key_int(buf, cap, &len, "child", (dlg->style & 0x40000000u) != 0u ? 1 : 0);
+        win_json_key_int(buf, cap, &len, "x", dlg->x);
+        win_json_key_int(buf, cap, &len, "y", dlg->y);
+        win_json_key_int(buf, cap, &len, "w", dlg->w);
+        win_json_key_int(buf, cap, &len, "h", dlg->h);
+        win_json_raw(buf, cap, &len, ",\"controls\":[");
+        int first_ctl = 1;
+        for (int j = 0; j < WIN32_MAX_WINDOWS; j++) {
+            Win32Window *w = &g_windows[j];
+            if (!w->used || w->is_dialog) continue;
+            if (w->parent != dlg->hwnd) continue;
+            if (!win_window_effectively_visible(w->hwnd)) continue;
+            if (!first_ctl) win_json_raw(buf, cap, &len, ",");
+            first_ctl = 0;
+            win_json_raw(buf, cap, &len, "{\"hwnd\":");
+            snprintf(tmp, sizeof(tmp), "%u", w->hwnd);
+            win_json_raw(buf, cap, &len, tmp);
+            win_json_key_int(buf, cap, &len, "id", w->dlg_id);
+            win_json_key_str(buf, cap, &len, "kind", win_ui_kind(w));
+            win_json_key_str(buf, cap, &len, "cls", w->cls);
+            win_json_key_str(buf, cap, &len, "text", w->text);
+            win_json_key_int(buf, cap, &len, "x", w->x);
+            win_json_key_int(buf, cap, &len, "y", w->y);
+            win_json_key_int(buf, cap, &len, "w", w->w);
+            win_json_key_int(buf, cap, &len, "h", w->h);
+            win_json_key_int(buf, cap, &len, "enabled", w->enabled ? 1 : 0);
+            win_json_key_int(buf, cap, &len, "checked", w->checked ? 1 : 0);
+            win_json_key_int(buf, cap, &len, "password",
+                             (strcasecmp(w->cls, "Edit") == 0 && (w->style & 0x20u)) ? 1 : 0);
+            Win32Items *it = win_items_get(w);
+            int sel = it ? it->sel : -1;
+            win_json_key_int(buf, cap, &len, "sel", sel);
+            win_json_key_int(buf, cap, &len, "track", w->track_pos);
+            win_json_key_int(buf, cap, &len, "min", w->track_min);
+            win_json_key_int(buf, cap, &len, "max", w->track_max);
+            win_json_raw(buf, cap, &len, ",\"items\":[");
+            if (it) {
+                for (int k = 0; k < it->count; k++) {
+                    if (k) win_json_raw(buf, cap, &len, ",");
+                    win_json_escaped(buf, cap, &len, it->items[k]);
+                }
+            }
+            win_json_raw(buf, cap, &len, "]}");
+        }
+        win_json_raw(buf, cap, &len, "]}");
+    }
+    win_json_raw(buf, cap, &len, "]}");
+    return (int)len;
+}
+
+static void win_ui_notify_tab_change(Win32Window *w) {
+    if (!w || !w->parent) return;
+    if (!w->notify_ptr) w->notify_ptr = heap_alloc_size(16u, 1);
+    if (!w->notify_ptr) return;
+    gw32(w->notify_ptr, w->hwnd);
+    gw32(w->notify_ptr + 4u, w->dlg_id);
+    gw32(w->notify_ptr + 8u, (uint32_t)(int32_t)(-551)); /* TCN_SELCHANGE */
+    win_queue_message_to(w->parent, 0x004Eu, w->dlg_id, w->notify_ptr);
+}
+
+int tmnf_win32_ui_click(uint32_t hwnd) {
+    Win32Window *w = win_window_find(hwnd);
+    if (!w || !w->used || !w->enabled) return 0;
+    if (strcasecmp(w->cls, "Button") == 0) {
+        uint32_t bs = w->style & 0x0Fu;
+        if (bs == 2u || bs == 3u || bs == 5u || bs == 6u) {
+            w->checked = w->checked ? 0 : 1;
+            win_ui_touch();
+            win_queue_command_notify(w, 0u);
+            return 1;
+        }
+        if (bs == 4u || bs == 9u) {
+            w->checked = 1;
+            for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+                Win32Window *o = &g_windows[i];
+                if (!o->used || o == w || o->parent != w->parent) continue;
+                if (strcasecmp(o->cls, "Button") != 0) continue;
+                uint32_t obs = o->style & 0x0Fu;
+                if (obs == 4u || obs == 9u) o->checked = 0;
+            }
+            win_ui_touch();
+            win_queue_command_notify(w, 0u);
+            return 1;
+        }
+        if (bs == 7u) return 0; /* group box */
+        win_queue_command_notify(w, 0u);
+        return 1;
+    }
+    return 0;
+}
+
+int tmnf_win32_ui_select(uint32_t hwnd, int index) {
+    Win32Window *w = win_window_find(hwnd);
+    if (!w || !w->used || !w->enabled) return 0;
+    Win32Items *it = win_items_get(w);
+    if (!it || index < -1 || index >= it->count) return 0;
+    it->sel = index;
+    win_ui_touch();
+    if (strcasecmp(w->cls, "SysTabControl32") == 0) win_ui_notify_tab_change(w);
+    else win_queue_command_notify(w, 1u); /* CBN_SELCHANGE */
+    return 1;
+}
+
+int tmnf_win32_ui_set_text(uint32_t hwnd, const char *text) {
+    Win32Window *w = win_window_find(hwnd);
+    if (!w || !w->used || !w->enabled) return 0;
+    snprintf(w->text, sizeof(w->text), "%s", text ? text : "");
+    win_ui_touch();
+    return 1;
+}
+
+int tmnf_win32_ui_set_track(uint32_t hwnd, int value) {
+    Win32Window *w = win_window_find(hwnd);
+    if (!w || !w->used || !w->enabled) return 0;
+    if (value < w->track_min) value = w->track_min;
+    if (value > w->track_max) value = w->track_max;
+    w->track_pos = value;
+    win_ui_touch();
+    return 1;
 }
 
 static int win_create_dialog_indirect_w(CpuState *c) {
@@ -8948,7 +9450,14 @@ static uint32_t win_dlg_item_message_common(uint32_t dlg, uint32_t id, uint32_t 
             char t[512];
             guest_cstr(lp, t, sizeof(t));
             snprintf(w->text, sizeof(w->text), "%s", t);
+            win_ui_touch();
             return 1u;
+        }
+        if (msg == 0x0143u) {
+            char t[WIN32_ITEM_LEN];
+            if (!lp) return 0xFFFFFFFFu;
+            guest_cstr(lp, t, sizeof(t));
+            return win_items_add(w, t, -1);
         }
         if (msg == 0x000Du) {
             size_t n = strlen(w->text);
@@ -8985,17 +9494,18 @@ static int win_get_dlg_item_text_a(CpuState *c) {
 }
 static int win_set_dlg_item_text_w(CpuState *c) {
     Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
-    if (w && arg(c, 2)) { char t[512]; guest_wstr(arg(c, 2), t, sizeof(t)); snprintf(w->text, sizeof(w->text), "%s", t); }
+    if (w && arg(c, 2)) { char t[512]; guest_wstr(arg(c, 2), t, sizeof(t)); snprintf(w->text, sizeof(w->text), "%s", t); win_ui_touch(); }
     return win_ret(c, 3u, 1u);
 }
 static int win_set_dlg_item_text_a(CpuState *c) {
     Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
-    if (w && arg(c, 2)) { char t[512]; guest_cstr(arg(c, 2), t, sizeof(t)); snprintf(w->text, sizeof(w->text), "%s", t); }
+    if (w && arg(c, 2)) { char t[512]; guest_cstr(arg(c, 2), t, sizeof(t)); snprintf(w->text, sizeof(w->text), "%s", t); win_ui_touch(); }
     return win_ret(c, 3u, 1u);
 }
 static int win_check_dlg_button(CpuState *c) {
     Win32Window *w = win_find_dlg_item(arg(c, 0), arg(c, 1));
     if (w) w->checked = (uint8_t)(arg(c, 2) & 3u);
+    win_ui_touch();
     return win_ret(c, 3u, 1u);
 }
 static int win_is_dlg_button_checked(CpuState *c) {
@@ -9059,6 +9569,7 @@ static int win_enable_window(CpuState *c) {
     Win32Window *w = win_window_find(arg(c, 0));
     int old = w ? w->enabled : 1;
     if (w) w->enabled = arg(c, 1) ? 1 : 0;
+    win_ui_touch();
     return win_ret(c, 2u, old ? 1u : 0u);
 }
 static int win_is_window_enabled(CpuState *c) {
@@ -9070,23 +9581,94 @@ static int win_is_window_visible(CpuState *c) {
     return win_ret(c, 1u, (!w || w->visible) ? 1u : 0u);
 }
 static int win_show_window(CpuState *c) {
-    Win32Window *w = win_window_find(arg(c, 0));
+    uint32_t hwnd = arg(c, 0);
+    Win32Window *w = win_window_find(hwnd);
     int old = w ? w->visible : 1;
-    if (w) w->visible = (arg(c, 1) != 0u) ? 1 : 0;
+    if (w) {
+        w->visible = (arg(c, 1) != 0u) ? 1 : 0;
+        /* 0.16.71: top-level dialogs activate when shown; MFC's modal dialog
+         * owner lookup (GetSafeOwner/GetActiveWindow) needs this to give a
+         * configure/advanced dialog the right parent. */
+        if ((w->style & 0x40000000u) == 0u) {
+            if (w->visible) g_active_hwnd = hwnd;
+            else win_update_active_after_hide(hwnd);
+        }
+    }
+    win_ui_touch();
     return win_ret(c, 2u, old ? 1u : 0u);
 }
+static void win_update_active_after_hide(uint32_t hidden) {
+    if (g_active_hwnd != hidden) return;
+    uint32_t best = 0;
+    for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+        Win32Window *w = &g_windows[i];
+        if (!w->used || w->hwnd == hidden) continue;
+        if ((w->style & 0x40000000u) != 0u) continue;
+        if (!w->visible) continue;
+        if (w->hwnd > best) best = w->hwnd;
+    }
+    g_active_hwnd = best ? best : g_main_hwnd;
+}
+static void win_destroy_window_tree(uint32_t hwnd) {
+    if (!hwnd) return;
+    int changed = 1;
+    for (int guard = 0; guard < 8 && changed; guard++) {
+        changed = 0;
+        for (int i = 0; i < WIN32_MAX_WINDOWS; i++) {
+            Win32Window *w = &g_windows[i];
+            if (!w->used || w->hwnd == hwnd || w->hwnd == g_main_hwnd) continue;
+            uint32_t p = w->parent;
+            int under = 0;
+            for (int depth = 0; depth < 8 && p; depth++) {
+                if (p == hwnd) { under = 1; break; }
+                Win32Window *pw = win_window_find(p);
+                if (!pw) break;
+                p = pw->parent;
+            }
+            if (under) {
+                win_items_release(w);
+                w->used = 0;
+                changed = 1;
+            }
+        }
+    }
+    Win32Window *self = win_window_find(hwnd);
+    if (self && self->hwnd != g_main_hwnd) {
+        win_items_release(self);
+        self->used = 0;
+    }
+    win_update_active_after_hide(hwnd);
+    win_ui_touch();
+}
 static int win_destroy_window(CpuState *c) {
-    Win32Window *w = win_window_find(arg(c, 0));
-    if (w && w->hwnd != g_main_hwnd) w->used = 0;
+    win_destroy_window_tree(arg(c, 0));
     return win_ret(c, 1u, 1u);
 }
+static int win_end_dialog(CpuState *c) {
+    uint32_t hwnd = arg(c, 0);
+    Win32Window *w = win_window_find(hwnd);
+    if (w) w->visible = 0;
+    win_update_active_after_hide(hwnd);
+    win_ui_touch();
+    return win_ret(c, 2u, 1u);
+}
 static int win_set_window_pos(CpuState *c) {
-    Win32Window *w = win_window_find(arg(c, 0));
+    uint32_t hwnd = arg(c, 0);
+    uint32_t flags = arg(c, 6);
+    Win32Window *w = win_window_find(hwnd);
     if (w) {
-        if (arg(c, 4) & 0x0001u) { w->w = (int32_t)arg(c, 5); }
-        if (arg(c, 4) & 0x0002u) { w->h = (int32_t)arg(c, 6); }
-        if (arg(c, 4) & 0x0004u) { w->x = (int32_t)arg(c, 1); }
-        if (arg(c, 4) & 0x0008u) { w->y = (int32_t)arg(c, 2); }
+        if (!(flags & 0x0001u)) { w->w = (int32_t)arg(c, 4); w->h = (int32_t)arg(c, 5); }
+        if (!(flags & 0x0002u)) { w->x = (int32_t)arg(c, 2); w->y = (int32_t)arg(c, 3); }
+        /* 0.16.71: MFC shows a property page by moving it with SWP_SHOWWINDOW. */
+        if (flags & 0x0040u) {
+            w->visible = 1;
+            if ((w->style & 0x40000000u) == 0u) g_active_hwnd = hwnd;
+        }
+        if (flags & 0x0080u) {
+            w->visible = 0;
+            win_update_active_after_hide(hwnd);
+        }
+        win_ui_touch();
     }
     return win_ret(c, 7u, 1u);
 }
@@ -10499,7 +11081,7 @@ static const Win32Def g_defs[] = {
     U_FN("MessageBoxW", 4, win_message_box_w),
     U_FN("MessageBoxA", 4, win_message_box_a),
     U_FN("DialogBoxParamW", 5, win_create_dialog_param_w),
-    U_SIMPLE("EndDialog", 2, 1u),
+    U_FN("EndDialog", 2, win_end_dialog),
     U_FN("GetDlgItem", 2, win_get_dlg_item),
     U_FN("EnableWindow", 2, win_enable_window),
     U_SIMPLE("FindWindowExW", 4, 0u),
@@ -11795,6 +12377,13 @@ void tmnf_win32_reset_launch(const char *game_root, const char *exe_path, const 
     }
     if (!*base) base = "TmForever.exe";
     snprintf(g_exe_name, sizeof(g_exe_name), "%s", base);
+    /* 0.16.71: the launcher's Configuration dialog parses every translation
+     * .mo file inside its WM_INITDIALOG callback (~100M guest instructions),
+     * which exceeds the game's 50M/2s re-entrant callback budget. */
+    if (strcasecmp(g_exe_name, "TmForeverLauncher.exe") == 0)
+        tmnf_core_set_guest_call_budget(1000000000ULL, 30.0);
+    else
+        tmnf_core_set_guest_call_budget(50000000ULL, 2.0);
     snprintf(g_module_win, sizeof(g_module_win), "C:\\TrackMania\\%s", g_exe_name);
     snprintf(g_cmd_args, sizeof(g_cmd_args), "%s", arguments ? arguments : "");
     g_launch_pending = 0;

@@ -10,6 +10,11 @@ bar, the edit bar, the log panel and the 440 Hz sound test button.
 - `GameScreenView.swift` — the screen and the overlay layout.
 - `GameMetalView.swift` — `MTKView` wrapper and `GameMetalCoordinator`.
 - `GameScreenModel.swift` — screen state, `GameScreenBridge`, `GameScreenCommands`.
+- `LauncherModel.swift` — decodes the C launcher dialog snapshot and builds the
+  native launcher form (tabs, sections, paired labels and buttons).
+- `LauncherDialogView.swift` — the full-screen launcher panel shown while the
+  TMNF launcher's Win32 dialog is open; taps and values go back through
+  `GameScreenModel` to the launcher's Win32 controls.
 - `GameTopBar.swift` — status line and the top bar buttons. Its Menu also opens
   the Game files, Startup executable, Frame rate and Diagnostics sheets.
 - `GameEditBar.swift` — edit bar for the touch buttons.
@@ -71,6 +76,11 @@ disappears and when the app leaves the active state.
   `session` and are safe from any thread.
 - `phase`, `gameState`, `logLines`, `showLog`, `startupLine`, `versionLine`,
   `statusLine`, `isGameActive`.
+- `launcher` — the decoded `LauncherSnapshot` while `TmForeverLauncher.exe`'s
+  dialog is open; `launcherClick`, `launcherSelect`, `launcherSetText` and
+  `launcherSetTrack` forward taps to `GameSession.performLauncherAction`.
+  The launcher panel covers the game screen until Play hands off to
+  `TmForever.exe` or the launcher closes.
 - `logText`, `copyLog()`, `exportLog()` — the whole log as text, clipboard
   copy and share sheet for `TMNF-Native-log.txt`.
 - UI updates after background work are posted back to the main actor.
