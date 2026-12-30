@@ -44,6 +44,9 @@
 /* 0.16.49: converted canonical-format buffers, keyed by OpenAL buffer id and
  * checked against the buffer data revision. */
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfAudioClipCacheEntry *> *clipCache;
+/* 0.16.68: the clip cache is read/written while converting on the OpenAL
+ * caller thread and cleared on the audio work queue during shutdown. */
+@property (nonatomic, strong) NSLock *clipCacheLock;
 @property (nonatomic, assign) BOOL running;
 /* 0.16.51: all AVAudioEngine node work (play, stop, pause, schedule, graph
  * changes) runs on this serial queue. The OpenAL entry points convert the
