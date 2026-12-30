@@ -337,14 +337,8 @@ static int parse_url(const char *url, NetUrl *u) {
         u->port = port;
     }
     const char *path = auth_end;
-    if (*path == '\0') {
+    if (*path == '\0' || *path == '#') {
         snprintf(u->path, sizeof(u->path), "/");
-    } else if (*path == '#') {
-        snprintf(u->path, sizeof(u->path), "/");
-    } else if (*path == '?') {
-        snprintf(u->path, sizeof(u->path), "/%s", path + 1);
-        char *hash = strchr(u->path, '#');
-        if (hash) *hash = '\0';
     } else {
         snprintf(u->path, sizeof(u->path), "%s", path);
         char *hash = strchr(u->path, '#');
@@ -381,6 +375,10 @@ static void resolve_redirect_url(const NetUrl *base, const char *loc, char *out,
         snprintf(out, cap, "%s:%s", scheme, clean);
     } else if (clean[0] == '/') {
         snprintf(out, cap, "%s://%s%s%s", scheme, base->host, port_part, clean);
+    } else if (clean[0] == '?') {
+        size_t plen = strcspn(base->path, "?#");
+        snprintf(out, cap, "%s://%s%s%.*s%s", scheme, base->host, port_part,
+                 (int)plen, base->path, clean);
     } else {
         const char *slash = strrchr(base->path, '/');
         size_t dir = slash ? (size_t)(slash - base->path + 1) : 1u;
@@ -388,6 +386,38 @@ static void resolve_redirect_url(const NetUrl *base, const char *loc, char *out,
         snprintf(out, cap, "%s://%s%s%.*s%s", scheme, base->host, port_part,
                  (int)dir, base->path, clean);
     }
+}
+
+/* 0.16.68: checks HTTP URL parsing for query-only URLs, explicit ports,
+ * fragments and query-only redirects (all go through the same path builder). */
+int tmnf_net_url_parse_self_test(char *log, size_t log_cap) {
+    int ok = 1;
+    NetUrl u;
+    ok &= parse_url("http://example.com?probe=1", &u) &&
+          strcmp(u.host, "example.com") == 0 && u.port == 80 && !u.is_https &&
+          strcmp(u.path, "/?probe=1") == 0;
+    ok &= parse_url("https://example.com:8443/a/b?x=1#frag", &u) &&
+          strcmp(u.host, "example.com") == 0 && u.port == 8443 && u.is_https &&
+          strcmp(u.path, "/a/b?x=1") == 0;
+    ok &= parse_url("http://example.com:8080?x=1", &u) &&
+          u.port == 8080 && strcmp(u.path, "/?x=1") == 0;
+    ok &= parse_url("http://example.com#frag", &u) &&
+          strcmp(u.path, "/") == 0;
+    ok &= !parse_url("http://example.com:99999/", &u);
+    ok &= !parse_url("ftp://example.com/", &u);
+    if (parse_url("http://example.com/dir/file?old=1", &u)) {
+        char next[NET_MAX_URL];
+        resolve_redirect_url(&u, "?new=2", next, sizeof(next));
+        ok &= strcmp(next, "http://example.com/dir/file?new=2") == 0;
+        resolve_redirect_url(&u, "next", next, sizeof(next));
+        ok &= strcmp(next, "http://example.com/dir/next") == 0;
+    } else {
+        ok = 0;
+    }
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap, "TMNFNet URL parse self-test %s", ok ? "PASS" : "FAIL");
+    }
+    return ok ? 1 : 0;
 }
 
 /* ---- HTTP request job ---------------------------------------------------- */
@@ -1212,14 +1242,17 @@ TmnfHttpJob *tmnf_net_http_start(const char *method, const char *url,
     job->method = strdup((method && method[0]) ? method : "GET");
     job->url = strdup(url ? url : "");
     job->headers = headers ? strdup(headers) : NULL;
+    int alloc_ok = job->method && job->url && (!headers || job->headers);
     if (body && body_len > 0u) {
         job->body = (uint8_t *)malloc(body_len);
         if (job->body) {
             memcpy(job->body, body, body_len);
             job->body_len = body_len;
+        } else {
+            alloc_ok = 0;
         }
     }
-    if (!job->method || !job->url) {
+    if (!alloc_ok) {
         job_set_result_error(&job->result, 12029, "out of memory");
         job->done = 1;
         job_unref(job);
