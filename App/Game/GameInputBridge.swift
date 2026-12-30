@@ -116,6 +116,9 @@ final class GameInputBridge: GameInputDelegate {
     private let log: (String) -> Void
     private var loggedEvents = 0
     private var lastPointer: CGPoint?
+    private var heldKeys = Set<UInt8>()
+    private var textReleaseTokens: [UInt8: UInt64] = [:]
+    private var nextTextReleaseToken: UInt64 = 0
 
     /// Size of the view that shows the game (points, full screen), reported
     /// by the input layer so taps map through the aspect-fit game frame.
@@ -192,6 +195,8 @@ final class GameInputBridge: GameInputDelegate {
     func inputKeyDown(_ key: TmnfKey) {
         guard isRunning() else { return }
         let dik = Self.dik(for: key)
+        cancelTextRelease(for: dik)
+        heldKeys.insert(dik)
         sink.setKey(dik: dik, down: true)
         sink.setWin32Key(vk: key.virtualKey, dik: dik, extended: key.extended, down: true)
         if let ch = Self.char(for: key) {
@@ -204,6 +209,8 @@ final class GameInputBridge: GameInputDelegate {
     func inputKeyUp(_ key: TmnfKey) {
         guard isRunning() else { return }
         let dik = Self.dik(for: key)
+        cancelTextRelease(for: dik)
+        heldKeys.remove(dik)
         sink.setKey(dik: dik, down: false)
         sink.setWin32Key(vk: key.virtualKey, dik: dik, extended: key.extended, down: false)
         note("key up \(key.name) dik=\(String(format: "0x%02X", dik))")
@@ -224,11 +231,16 @@ final class GameInputBridge: GameInputDelegate {
                 continue
             }
             let dik = Self.dik(for: key)
+            nextTextReleaseToken &+= 1
+            let token = nextTextReleaseToken
+            textReleaseTokens[dik] = token
             sink.setKey(dik: dik, down: true)
             sink.setWin32Key(vk: key.virtualKey, dik: dik, extended: key.extended, down: true)
             note("text \(key.name) down dik=\(String(format: "0x%02X", dik)) char=\(String(format: "0x%02X", value ?? 0))")
             DispatchQueue.main.asyncAfter(deadline: .now() + textTapSeconds) { [weak self] in
-                guard let self, self.isRunning() else { return }
+                guard let self, self.isRunning(), self.textReleaseTokens[dik] == token else { return }
+                self.textReleaseTokens.removeValue(forKey: dik)
+                if self.heldKeys.contains(dik) { return }
                 self.sink.setKey(dik: dik, down: false)
                 self.sink.setWin32Key(vk: key.virtualKey, dik: dik, extended: key.extended, down: false)
             }
@@ -323,6 +335,8 @@ final class GameInputBridge: GameInputDelegate {
 
     /// Releases every key, every mouse button and forgets the pointer.
     func inputReleaseAll() {
+        textReleaseTokens.removeAll()
+        heldKeys.removeAll()
         sink.releaseAll()
         sink.releaseWin32Input()
         lastPointer = nil
@@ -335,6 +349,10 @@ final class GameInputBridge: GameInputDelegate {
     }
 
     // MARK: Helpers
+
+    private func cancelTextRelease(for dik: UInt8) {
+        textReleaseTokens.removeValue(forKey: dik)
+    }
 
     private func note(_ line: String) {
         guard loggedEvents < maxLoggedEvents else { return }
