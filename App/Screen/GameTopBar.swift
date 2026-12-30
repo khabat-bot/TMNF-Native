@@ -14,9 +14,11 @@ struct GameTopBar: View {
     @ObservedObject var chrome: GameChromeModel
     @StateObject private var steamModel = SteamSignInModel()
     @StateObject private var filesModel = GameFilesModel()
+    @StateObject private var startupExeModel = StartupExeModel()
     @StateObject private var fpsModel = FpsCapSettingsModel()
     @State private var showSteamSheet = false
     @State private var showFilesSheet = false
+    @State private var showStartupExeSheet = false
     @State private var showFpsSheet = false
     @State private var showDiagnostics = false
 
@@ -43,6 +45,9 @@ struct GameTopBar: View {
         }
         .sheet(isPresented: $showFilesSheet) {
             GameFilesSheet(model: filesModel)
+        }
+        .sheet(isPresented: $showStartupExeSheet) {
+            StartupExeSheet(model: startupExeModel)
         }
         .sheet(isPresented: $showFpsSheet) {
             FpsCapSheet(model: fpsModel)
@@ -147,6 +152,12 @@ struct GameTopBar: View {
                 showFilesSheet = true
             } label: {
                 Label("Game files", systemImage: "folder")
+            }
+            Button {
+                startupExeModel.refresh()
+                showStartupExeSheet = true
+            } label: {
+                Label("Startup executable", systemImage: "terminal")
             }
             Button {
                 steamModel.refreshStatus()

@@ -10,7 +10,21 @@ bar, the edit bar, the log panel and the 440 Hz sound test button.
 - `GameScreenView.swift` — the screen and the overlay layout.
 - `GameMetalView.swift` — `MTKView` wrapper and `GameMetalCoordinator`.
 - `GameScreenModel.swift` — screen state, `GameScreenBridge`, `GameScreenCommands`.
-- `GameTopBar.swift` — status line and the top bar buttons.
+- `LauncherModel.swift` — decodes the C launcher dialog snapshot and builds the
+  native launcher form model (tabs, sections, paired labels and buttons).
+- `LauncherWindowLayout.swift` — geometry and hit testing for the rendered
+  launcher window (client area, title bar, controls, tabs and child property
+  pages, scale-to-fit transform).
+- `LauncherWindowRenderer.swift` — draws the active launcher dialog as the
+  classic Windows window: title bar, dialog face, bitmap image, buttons,
+  check boxes, combo boxes, edits, trackbars, tabs and property pages.
+- `LauncherDialogView.swift` — the full-screen launcher window shown while the
+  TMNF launcher's Win32 dialog is open; taps, typed text, combo selections and
+  trackbar drags go back through `GameScreenModel` to the launcher's Win32
+  controls. Editing an edit control shows an input bar with Done; tapping
+  outside or Return dismisses the keyboard.
+- `GameTopBar.swift` — status line and the top bar buttons. Its Menu also opens
+  the Game files, Startup executable, Frame rate and Diagnostics sheets.
 - `GameEditBar.swift` — edit bar for the touch buttons.
 - `GameScreenFeature.swift` — on/off switch used by the root view.
 
@@ -70,6 +84,13 @@ disappears and when the app leaves the active state.
   `session` and are safe from any thread.
 - `phase`, `gameState`, `logLines`, `showLog`, `startupLine`, `versionLine`,
   `statusLine`, `isGameActive`.
+- `launcher` — the decoded `LauncherSnapshot` while `TmForeverLauncher.exe`'s
+  dialog is open; `launcherClick`, `launcherSelect`, `launcherSetText`,
+  `launcherSetTrack` forward taps to `GameSession.performLauncherAction`, and
+  `launcherImage` returns the cached bitmap for an image control
+  (`GameSession.launcherImage` decodes the C bitmap). The launcher window
+  covers the game screen until Play hands off to `TmForever.exe` or the
+  launcher closes.
 - `logText`, `copyLog()`, `exportLog()` — the whole log as text, clipboard
   copy and share sheet for `TMNF-Native-log.txt`.
 - UI updates after background work are posted back to the main actor.

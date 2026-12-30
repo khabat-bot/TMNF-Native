@@ -93,6 +93,19 @@ void tmnf_core_set_callbacks(const TmnfCoreCallbacks *callbacks);
 
 /* Re-entrant guest call used by WndProc, timer callbacks and _initterm. */
 uint32_t tmnf_core_call_guest(uint32_t addr, const uint32_t *args, int nargs);
+/* 0.16.71: a window/dialog procedure call that the frame runner may park
+ * while the guest pumps an empty modal message loop (the launcher's own
+ * Configuration dialog runs its DoModal inside DispatchMessageW). */
+uint32_t tmnf_core_call_guest_yieldable(uint32_t addr, const uint32_t *args, int nargs);
+/* True while a yieldable callback may be parked and resumed later. */
+int tmnf_core_callback_can_yield(void);
+/* Called by GetMessageW when the queue is empty so an idle modal loop parks
+ * and the app can handle the launcher panel between frame steps. */
+void tmnf_core_request_callback_yield(void);
+/* 0.16.71: bounds for re-entrant guest callbacks. The launcher's dialog
+ * initialization parses every translation file, which takes far more than the
+ * game's default callback budget; the Win32 layer raises it for the launcher. */
+void tmnf_core_set_guest_call_budget(uint64_t max_instructions, double timeout_seconds);
 /* Ask the frame runner to stop after the current API call (D3D9 Present). */
 void tmnf_core_request_frame_stop(void);
 void tmnf_core_clear_frame_stop(void);
@@ -119,6 +132,10 @@ const char *tmnf_pe_last_log(void);
 /* Step 4 startup path: synthetic import test or an imported app-private exe. */
 const TmnfStartupResult *tmnf_startup_run_synthetic(void);
 const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root);
+/* 0.16.68: run an imported exe with a Win32 command line (the launcher passes
+ * e.g. /bench or userdir=... to TmForever.exe). */
+const TmnfStartupResult *tmnf_startup_run_file_args(const char *exe_path, const char *game_root,
+                                                    const char *arguments);
 /* 0.16.5: frame runner. After the imported game stops at its first Present
  * (STOP_YIELD), these calls resume the CPU for one frame or a per-frame
  * instruction budget, present/yield again, stop cleanly, or report a fault. */
