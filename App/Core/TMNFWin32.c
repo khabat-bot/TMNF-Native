@@ -451,6 +451,10 @@ static Win32RegValue g_reg_values[WIN32_MAX_REG_VALUES];
 #define WIN32_MAX_ATOMS 64
 static char g_atoms[WIN32_MAX_ATOMS][128];
 
+/* 0.16.69: ids handed out by RegisterWindowMessage (commctrl_DragListMsg). */
+#define WIN32_MAX_REGWIN_MSGS 16
+static char g_regwin_msgs[WIN32_MAX_REGWIN_MSGS][128];
+
 static void win_register_class_common(const char *name, uint32_t proc);
 static uint32_t win_create_window_common(uint32_t parent, const char *cls, const char *title,
                                          uint32_t style, int x, int y, int w, int h,
@@ -463,6 +467,9 @@ static void win_window_set_text(uint32_t hwnd, const char *text);
 static uint32_t win_send_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 static uint32_t win_dispatch_to_window(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 static void win32_reset_ui_state(void);
+static void win_cbt_hook_window_created(uint32_t hwnd, uint32_t parent, const char *cls,
+                                        const char *title, uint32_t style, uint32_t exstyle,
+                                        int x, int y, int w, int h);
 #define WIN32_MAX_TIMERS 16
 typedef struct {
     uint32_t hwnd;
@@ -474,6 +481,20 @@ typedef struct {
 } WinTimer;
 static WinTimer g_timers[WIN32_MAX_TIMERS];
 static uint32_t g_next_timer_id = 1u;
+
+/* 0.16.69: SetWindowsHookEx hooks. MFC's dialog creation installs a WH_CBT
+ * hook, throws when SetWindowsHookEx fails, and expects HCBT_CREATEWND so it
+ * can attach the new HWND to its CWnd. */
+#define WIN32_MAX_HOOKS 8
+typedef struct {
+    uint32_t handle;
+    uint32_t proc;
+    uint32_t thread_id;
+    int id;
+    int used;
+} Win32Hook;
+static Win32Hook g_hooks[WIN32_MAX_HOOKS];
+static uint32_t g_next_hook_handle = 0x00300010u;
 
 /* OpenAL guest handles and returned-string slots.  Host pointers are 64-bit on
  * arm64, so the guest sees small opaque handles and we keep the real device
@@ -535,6 +556,7 @@ static int g_wsa_started = 0;
 static uint32_t g_wsa_last_error = 0u;
 static uint32_t g_wsa_ntoa_ptr = 0u;
 static void wininet_pump(void);
+static int wininet_pending_jobs(void);
 
 static int gw_valid(uint32_t addr, uint32_t len);
 static uint8_t gr8(uint32_t a);
@@ -1397,6 +1419,32 @@ static int win_local_free(CpuState *c) {
     heap_free_block(arg(c, 0));
     return win_ret(c, 1u, 0u);
 }
+/* LocalReAlloc and GlobalReAlloc share one contract: a null handle allocates,
+ * zero bytes frees the block, and any other size moves the old bytes into a
+ * fresh block. LMEM_MOVEABLE (0x0002) needs no special handling because every
+ * handle here is already a movable guest-heap pointer. A failed grow leaves
+ * the old block alive, as Windows does. */
+static uint32_t win_handle_realloc(uint32_t ptr, uint32_t size, uint32_t flags) {
+    if (!ptr) return heap_alloc_size(size, (flags & 0x40u) != 0u);
+    if (size == 0u) { heap_free_block(ptr); return 0u; }
+    uint32_t old = heap_size_of(ptr);
+    uint32_t np = heap_alloc_size(size, (flags & 0x40u) != 0u);
+    if (!np) return 0u;
+    uint32_t copy = old < size ? old : size;
+    if (copy > 0u && gw_valid(ptr, copy) && gw_valid(np, copy))
+        memmove(g_tmnf_guest_base + np, g_tmnf_guest_base + ptr, copy);
+    heap_free_block(ptr);
+    return np;
+}
+static int win_local_realloc(CpuState *c) {
+    return win_ret(c, 3u, win_handle_realloc(arg(c, 0), arg(c, 1), arg(c, 2)));
+}
+static int win_global_realloc(CpuState *c) {
+    return win_ret(c, 3u, win_handle_realloc(arg(c, 0), arg(c, 1), arg(c, 2)));
+}
+static int win_handle_size(CpuState *c) {
+    return win_ret(c, 1u, heap_size_of(arg(c, 0)));
+}
 static int win_isbad(CpuState *c) {
     uint32_t p = arg(c, 0);
     return win_ret(c, 2u, (!gw_valid(p, 1u) || p < 0x1000u) ? 1u : 0u);
@@ -1586,6 +1634,19 @@ static int win_wait_for_single_impl(CpuState *c, uint32_t nargs) {
 
 static int win_sleep_impl(CpuState *c, uint32_t nargs) {
     (void)win_ret(c, nargs, 0u);
+    /* 0.16.69: WinINet completion callbacks are normally delivered between
+     * frames. The launcher waits for its update check in a SleepEx loop during
+     * startup, so deliver finished requests here as Windows does. */
+    if (g_tmnf_guest_base) {
+        wininet_pump();
+        if (wininet_pending_jobs()) {
+            /* A pending request gets a brief host wait so a guest Sleep or
+             * SleepEx loop (the launcher's update check) does not spin out the
+             * startup instruction budget. */
+            usleep(2000);
+            wininet_pump();
+        }
+    }
     int cur = g_current_thread;
     if (cur >= 0 && cur < WIN32_MAX_THREADS && g_threads[cur].used) {
         if (g_threads[cur].state == WIN32_THREAD_WAITING) g_threads[cur].state = WIN32_THREAD_READY;
@@ -1805,18 +1866,27 @@ static const char *module_base_name(const char *name) {
     for (const char *p = name; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
     return base;
 }
+/* Windows accepts both "KERNEL32" and "KERNEL32.DLL" for the same module,
+ * and MFC's startup asks for GetModuleHandleW(TEXT("KERNEL32")). */
+static int module_name_matches(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la > 4u && strcasecmp(a + la - 4u, ".dll") == 0) la -= 4u;
+    if (lb > 4u && strcasecmp(b + lb - 4u, ".dll") == 0) lb -= 4u;
+    return la == lb && strncasecmp(a, b, la) == 0;
+}
 static uint32_t module_handle_for(const char *name, int create) {
     if (!name || !*name) return g_image_base;
     const char *base = module_base_name(name);
     for (int i = 0; i < WIN32_MAX_MODULES; i++) {
-        if (g_modules[i][0] && strcasecmp(g_modules[i], base) == 0) {
+        if (g_modules[i][0] && module_name_matches(g_modules[i], base)) {
             return g_next_module_handle + (uint32_t)i * 0x10000u;
         }
     }
     if (!create) return 0u;
     for (int i = 0; i < WIN32_MAX_MODULES; i++) {
         if (!g_modules[i][0]) {
-            snprintf(g_modules[i], sizeof(g_modules[i]), "%s", base);
+            if (strchr(base, '.')) snprintf(g_modules[i], sizeof(g_modules[i]), "%s", base);
+            else snprintf(g_modules[i], sizeof(g_modules[i]), "%s.dll", base);
             return g_next_module_handle + (uint32_t)i * 0x10000u;
         }
     }
@@ -7320,6 +7390,13 @@ static void wininet_apply_result(WinInetObj *o, TmnfHttpResult *res) {
     o->have_response = 1;
     o->read_pos = 0u;
 }
+static int wininet_pending_jobs(void) {
+    for (int i = 0; i < WININET_MAX_HANDLES; i++) {
+        WinInetObj *o = &g_wininet[i];
+        if (o->used && o->kind == WININET_KIND_REQUEST && o->job) return 1;
+    }
+    return 0;
+}
 static void wininet_pump(void) {
     for (int i = 0; i < WININET_MAX_HANDLES; i++) {
         WinInetObj *o = &g_wininet[i];
@@ -8313,6 +8390,8 @@ static Win32Window *win_window_alloc(uint32_t hwnd, uint32_t parent, uint32_t pr
 static void win32_reset_ui_state(void) {
     memset(g_windows, 0, sizeof(g_windows));
     memset(g_classes, 0, sizeof(g_classes));
+    memset(g_hooks, 0, sizeof(g_hooks));
+    g_next_hook_handle = 0x00300010u;
     g_next_hwnd = 0x00110000u;
     g_active_hwnd = g_main_hwnd;
     g_focus_hwnd = g_main_hwnd;
@@ -8367,6 +8446,9 @@ static uint32_t win_create_window_common(uint32_t parent, const char *cls, const
         g_window_style = style;
         if (!g_main_title[0]) snprintf(g_main_title, sizeof(g_main_title), "%s", title ? title : "");
     }
+    if (parent == 0u && dlg_id == 0u)
+        win_cbt_hook_window_created(win->hwnd, parent, cls, title, style, 0u,
+                                    win->x, win->y, win->w, win->h);
     return win->hwnd;
 }
 
@@ -8789,6 +8871,8 @@ static uint32_t win_create_dialog_from_template(uint32_t tmpl, uint32_t parent, 
     if (cx > 0) dlg->w = cx * 2;
     if (cy > 0) dlg->h = cy * 2;
     dlg->x = x * 2; dlg->y = y * 2;
+    win_cbt_hook_window_created(dlg->hwnd, parent, "#32770", title, style, exstyle,
+                                dlg->x, dlg->y, dlg->w, dlg->h);
     uint32_t play_hwnd = 0u;
     for (uint32_t i = 0u; i < nitems && i < 256u; i++) {
         if (ex) pos = (pos + 3u) & ~3u;
@@ -9029,6 +9113,72 @@ static int win_post_message_w(CpuState *c) {
     return win_ret(c, 4u, 1u);
 }
 static int win_post_message_a(CpuState *c) { return win_post_message_w(c); }
+static int win_set_windows_hook_ex(CpuState *c) {
+    uint32_t id = arg(c, 0), proc = arg(c, 1), tid = arg(c, 3);
+    if (!proc) return win_ret(c, 4u, 0u);
+    for (int i = 0; i < WIN32_MAX_HOOKS; i++) {
+        if (g_hooks[i].used) continue;
+        g_hooks[i].used = 1;
+        g_hooks[i].id = (int)id;
+        g_hooks[i].proc = proc;
+        g_hooks[i].thread_id = tid;
+        g_hooks[i].handle = g_next_hook_handle;
+        g_next_hook_handle += 4u;
+        log_append("USER32 SetWindowsHookEx(id=%u, proc=0x%08X) -> 0x%08X\n",
+                   id, proc, g_hooks[i].handle);
+        return win_ret(c, 4u, g_hooks[i].handle);
+    }
+    return win_ret(c, 4u, 0u);
+}
+static int win_unhook_windows_hook(CpuState *c) {
+    uint32_t h = arg(c, 0);
+    for (int i = 0; i < WIN32_MAX_HOOKS; i++) {
+        if (g_hooks[i].used && g_hooks[i].handle == h) g_hooks[i].used = 0;
+    }
+    return win_ret(c, 1u, 1u);
+}
+static int win_call_next_hook(CpuState *c) {
+    (void)arg(c, 0); (void)arg(c, 1); (void)arg(c, 2); (void)arg(c, 3);
+    return win_ret(c, 4u, 0u);
+}
+/* Builds the CBT_CREATEWND/CREATESTRUCT pair in guest memory and calls every
+ * WH_CBT hook with HCBT_CREATEWND (3), as Windows does after creating a
+ * window. MFC reads the class, title and parent here and attaches the HWND. */
+static void win_cbt_hook_window_created(uint32_t hwnd, uint32_t parent, const char *cls,
+                                        const char *title, uint32_t style, uint32_t exstyle,
+                                        int x, int y, int w, int h) {
+    int any = 0;
+    for (int i = 0; i < WIN32_MAX_HOOKS; i++)
+        if (g_hooks[i].used && g_hooks[i].id == 5) any = 1;
+    if (!any || !g_tmnf_guest_base) return;
+    uint32_t mem = heap_alloc_size(0x500u, 1);
+    if (!mem) return;
+    uint32_t cs = mem, cbt = mem + 0x40u, wcls = mem + 0x80u, wtitle = mem + 0x280u;
+    guest_write_wstr(wcls, cls ? cls : "", 128u);
+    guest_write_wstr(wtitle, title ? title : "", 128u);
+    gw32(cs + 0u, 0u);
+    gw32(cs + 4u, g_image_base);
+    gw32(cs + 8u, 0u);
+    gw32(cs + 12u, parent);
+    gw32(cs + 16u, (uint32_t)h);
+    gw32(cs + 20u, (uint32_t)w);
+    gw32(cs + 24u, (uint32_t)y);
+    gw32(cs + 28u, (uint32_t)x);
+    gw32(cs + 32u, style);
+    gw32(cs + 36u, wtitle);
+    gw32(cs + 40u, wcls);
+    gw32(cs + 44u, exstyle);
+    gw32(cbt + 0u, cs);
+    gw32(cbt + 4u, 0u);
+    for (int i = 0; i < WIN32_MAX_HOOKS; i++) {
+        if (!g_hooks[i].used || g_hooks[i].id != 5) continue;
+        uint32_t a[3] = { 3u, hwnd, cbt };
+        uint32_t r = tmnf_core_call_guest(g_hooks[i].proc, a, 3);
+        log_append("USER32 CBT hook proc=0x%08X hwnd=0x%08X -> 0x%08X\n",
+                   g_hooks[i].proc, hwnd, r);
+    }
+    heap_free_block(mem);
+}
 static int win_is_dialog_message_w(CpuState *c) {
     (void)arg(c, 0); (void)arg(c, 1);
     return win_ret(c, 2u, 0u);
@@ -9133,6 +9283,45 @@ static int win_global_delete_atom(CpuState *c) {
     if (a >= 0xC001u && a < 0xC001u + WIN32_MAX_ATOMS)
         g_atoms[a - 0xC001u][0] = '\0';
     return win_ret(c, 1u, 0u);
+}
+static uint32_t win_register_window_message_id(const char *s) {
+    if (!s[0]) return 0u;
+    for (int i = 0; i < WIN32_MAX_REGWIN_MSGS; i++) {
+        if (g_regwin_msgs[i][0] && strcasecmp(g_regwin_msgs[i], s) == 0)
+            return 0xD000u + (uint32_t)i;
+    }
+    for (int i = 0; i < WIN32_MAX_REGWIN_MSGS; i++) {
+        if (!g_regwin_msgs[i][0]) {
+            snprintf(g_regwin_msgs[i], sizeof(g_regwin_msgs[i]), "%s", s);
+            return 0xD000u + (uint32_t)i;
+        }
+    }
+    return 0u;
+}
+static int win_register_window_message_w(CpuState *c) {
+    char s[128];
+    guest_wstr(arg(c, 0), s, sizeof(s));
+    return win_ret(c, 1u, win_register_window_message_id(s));
+}
+static int win_register_window_message_a(CpuState *c) {
+    char s[128];
+    guest_cstr(arg(c, 0), s, sizeof(s));
+    return win_ret(c, 1u, win_register_window_message_id(s));
+}
+static int win_get_sys_color(CpuState *c) {
+    static const uint32_t kColors[25] = {
+        0x00C8C8C8u, 0x00000000u, 0x00D77800u, 0x00C8C8C8u, 0x00F0F0F0u,
+        0x00FFFFFFu, 0x00646464u, 0x00000000u, 0x00000000u, 0x00FFFFFFu,
+        0x00C8C8C8u, 0x00F0F0F0u, 0x00808080u, 0x00D77800u, 0x00FFFFFFu,
+        0x00F0F0F0u, 0x00A0A0A0u, 0x006D6D6Du, 0x00000000u, 0x00D0D0D0u,
+        0x00FFFFFFu, 0x00696969u, 0x00E3E3E3u, 0x00000000u, 0x00E1FFFFu,
+    };
+    uint32_t idx = arg(c, 0);
+    return win_ret(c, 1u, idx < 25u ? kColors[idx] : 0u);
+}
+static int win_get_sys_color_brush(CpuState *c) {
+    uint32_t idx = arg(c, 0);
+    return win_ret(c, 1u, 0x00400030u + (idx < 32u ? idx : 0u));
 }
 static int win_path_find_filename_w(CpuState *c) {
     uint32_t p = arg(c, 0), base = p, cur = p;
@@ -9706,9 +9895,7 @@ static const Win32Def g_defs[] = {
     K_SIMPLE("HeapValidate", 3, 1u),
     K_SIMPLE("HeapCompact", 2, 0u),
     K_SIMPLE("GetProcessHeaps", 2, 1u),
-    K_SIMPLE("GlobalSize", 1, 0u),
     K_SIMPLE("GlobalFlags", 1, 0u),
-    K_SIMPLE("LocalSize", 1, 0u),
     K_SIMPLE("InterlockedExchangeAdd", 2, 0u),
     K_SIMPLE("DeviceIoControl", 8, 1u),
     K_SIMPLE("GetSystemTimeAdjustment", 3, 1u),
@@ -9747,6 +9934,14 @@ static const Win32Def g_defs[] = {
     U_FN("SetRectEmpty", 1, win_rect_empty),
     U_FN("CopyRect", 2, win_rect_copy),
     U_FN("GetCursorPos", 1, win_cursor_pos),
+    U_FN("RegisterWindowMessageW", 1, win_register_window_message_w),
+    U_FN("RegisterWindowMessageA", 1, win_register_window_message_a),
+    U_FN("GetSysColor", 1, win_get_sys_color),
+    U_FN("GetSysColorBrush", 1, win_get_sys_color_brush),
+    U_FN("SetWindowsHookExW", 4, win_set_windows_hook_ex),
+    U_FN("SetWindowsHookExA", 4, win_set_windows_hook_ex),
+    U_FN("UnhookWindowsHookEx", 1, win_unhook_windows_hook),
+    U_FN("CallNextHookEx", 4, win_call_next_hook),
     U_FN("GetCursorInfo", 1, win_get_cursor_info),
     U_FN("GetKeyboardState", 1, win_get_keyboard_state),
     U_FN("SetKeyboardState", 1, win_set_keyboard_state),
@@ -10090,11 +10285,18 @@ static const Win32Def g_defs[] = {
     K_FN("VirtualAlloc", 4, win_virtual_alloc),
     K_FN("VirtualFree", 3, win_virtual_free),
     K_FN("GlobalAlloc", 2, win_global_alloc),
+    K_FN("GlobalReAlloc", 3, win_global_realloc),
     K_FN("GlobalLock", 1, win_global_lock),
     K_SIMPLE("GlobalUnlock", 1, 1u),
     K_FN("GlobalFree", 1, win_global_free),
+    K_FN("GlobalSize", 1, win_handle_size),
+    K_FN("GlobalHandle", 1, win_global_lock),
     K_FN("LocalAlloc", 2, win_local_alloc),
+    K_FN("LocalReAlloc", 3, win_local_realloc),
+    K_FN("LocalLock", 1, win_global_lock),
+    K_SIMPLE("LocalUnlock", 1, 1u),
     K_FN("LocalFree", 1, win_local_free),
+    K_FN("LocalSize", 1, win_handle_size),
     K_FN("IsBadReadPtr", 2, win_isbad),
     K_FN("IsBadWritePtr", 2, win_isbad),
     K_FN("IsBadCodePtr", 1, win_isbad_code),
@@ -10649,9 +10851,7 @@ static const Win32StubDef g_stub_defs[] = {
     { "kernel32.dll", "WriteProcessMemory", 5 }, { "kernel32.dll", "VirtualLock", 2 },
     { "kernel32.dll", "VirtualUnlock", 2 }, { "kernel32.dll", "HeapSetInformation", 4 },
     { "kernel32.dll", "HeapQueryInformation", 5 }, { "kernel32.dll", "HeapLock", 1 },
-    { "kernel32.dll", "HeapUnlock", 1 }, { "kernel32.dll", "LocalReAlloc", 3 },
-    { "kernel32.dll", "LocalLock", 1 }, { "kernel32.dll", "LocalUnlock", 1 },
-    { "kernel32.dll", "GlobalReAlloc", 3 }, { "kernel32.dll", "GlobalHandle", 1 },
+    { "kernel32.dll", "HeapUnlock", 1 },
     { "kernel32.dll", "InterlockedCompareExchange64", 3 }, { "kernel32.dll", "InterlockedExchange64", 2 },
     { "kernel32.dll", "InterlockedIncrement64", 1 }, { "kernel32.dll", "InterlockedDecrement64", 1 },
     { "kernel32.dll", "InterlockedExchangeAdd64", 2 },
@@ -10817,7 +11017,6 @@ static const Win32StubDef g_stub_defs[] = {
     { "user32.dll", "PostMessageA", 4 }, { "user32.dll", "SendMessageTimeoutW", 7 },
     { "user32.dll", "SendMessageTimeoutA", 7 }, { "user32.dll", "SendNotifyMessageW", 4 },
     { "user32.dll", "SendNotifyMessageA", 4 }, { "user32.dll", "PostThreadMessageW", 4 },
-    { "user32.dll", "RegisterWindowMessageW", 1 }, { "user32.dll", "RegisterWindowMessageA", 1 },
     { "user32.dll", "GetMessageExtraInfo", 0 }, { "user32.dll", "SetMessageExtraInfo", 1 },
     { "user32.dll", "GetInputState", 0 }, { "user32.dll", "MessageBeep", 1 },
     { "user32.dll", "FlashWindow", 2 }, { "user32.dll", "FlashWindowEx", 1 },
@@ -10839,10 +11038,7 @@ static const Win32StubDef g_stub_defs[] = {
     { "user32.dll", "SetMenuItemInfoA", 4 }, { "user32.dll", "GetMenuItemInfoW", 4 },
     { "user32.dll", "GetMenuItemInfoA", 4 }, { "user32.dll", "DrawMenuBar", 1 },
     { "user32.dll", "GetSystemMenu", 2 }, { "user32.dll", "GetMenuItemCount", 1 },
-    { "user32.dll", "SetWindowsHookExW", 4 }, { "user32.dll", "SetWindowsHookExA", 4 },
-    { "user32.dll", "UnhookWindowsHookEx", 1 }, { "user32.dll", "CallNextHookEx", 4 },
     { "user32.dll", "SystemParametersInfoW", 4 }, { "user32.dll", "SystemParametersInfoA", 4 },
-    { "user32.dll", "GetSysColor", 1 }, { "user32.dll", "GetSysColorBrush", 1 },
     { "user32.dll", "DrawTextW", 5 }, { "user32.dll", "DrawTextA", 5 },
     { "user32.dll", "DrawTextExW", 6 }, { "user32.dll", "DrawTextExA", 6 },
     { "user32.dll", "FillRect", 3 }, { "user32.dll", "FrameRect", 3 },
@@ -17416,15 +17612,54 @@ int tmnf_win32_heap_self_test(char *log, size_t log_cap) {
                          after_free == base_avail) ? 1 : 0;
         }
     }
+    int realloc_ok = 0;
+    {
+        /* 0.16.69: the launcher's MFC code builds its maps with LocalReAlloc;
+         * the old stub returned null and threw a memory exception during
+         * startup. Growing and shrinking must keep the old bytes. */
+        uint32_t th_lra = tmnf_win32_register_import("KERNEL32.dll", "LocalReAlloc");
+        uint32_t th_gra = tmnf_win32_register_import("KERNEL32.dll", "GlobalReAlloc");
+        CpuState cpu;
+        uint32_t args[4];
+        tmnf_win32_heap_rewind(0u);
+        args[0] = 0u; args[1] = 8u; args[2] = 0x0002u;
+        uint32_t p = win_self_call(&cpu, th_lra, args, 3);
+        if (p) {
+            gw32(p, 0x11223344u);
+            gw32(p + 4u, 0x55667788u);
+            args[0] = p; args[1] = 64u; args[2] = 0x0002u;
+            uint32_t grown = win_self_call(&cpu, th_lra, args, 3);
+            int grow_ok = (grown && gr32(grown) == 0x11223344u && gr32(grown + 4u) == 0x55667788u &&
+                           heap_size_of(grown) == 64u) ? 1 : 0;
+            uint32_t shrunk = 0;
+            if (grown) {
+                args[0] = grown; args[1] = 16u; args[2] = 0x0002u;
+                shrunk = win_self_call(&cpu, th_gra, args, 3);
+            }
+            int shrink_ok = (shrunk && gr32(shrunk) == 0x11223344u &&
+                             gr32(shrunk + 4u) == 0x55667788u && heap_size_of(shrunk) == 16u) ? 1 : 0;
+            if (shrunk) {
+                args[0] = shrunk; args[1] = 0u; args[2] = 0x0040u;
+                uint32_t freed = win_self_call(&cpu, th_gra, args, 3);
+                args[0] = 0u; args[1] = 8u; args[2] = 0x0040u;
+                uint32_t fresh = win_self_call(&cpu, th_gra, args, 3);
+                realloc_ok = (grow_ok && shrink_ok && freed == 0u && fresh != 0u) ? 1 : 0;
+                if (fresh) tmnf_win32_heap_free(fresh);
+            }
+        }
+        tmnf_win32_heap_rewind(0u);
+    }
     int pass = (reuse_ok && zero_ok && double_free_ok && size_ok && avail_ok &&
-                decommit_ok && release_ok && coalesce_ok && nocap_ok && window_ok) ? 1 : 0;
+                decommit_ok && release_ok && coalesce_ok && nocap_ok && window_ok &&
+                realloc_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "Win32 heap self-test %s: reuse_ok=%d zero_ok=%d double_free_ok=%d "
                  "size_ok=%d avail_ok=%d decommit_ok=%d release_ok=%d "
-                 "coalesce_ok=%d nocap_ok=%d window_ok=%d",
+                 "coalesce_ok=%d nocap_ok=%d window_ok=%d realloc_ok=%d",
                  pass ? "PASS" : "FAIL", reuse_ok, zero_ok, double_free_ok, size_ok,
-                 avail_ok, decommit_ok, release_ok, coalesce_ok, nocap_ok, window_ok);
+                 avail_ok, decommit_ok, release_ok, coalesce_ok, nocap_ok, window_ok,
+                 realloc_ok);
     }
     tmnf_win32_reset(NULL);
     g_tmnf_guest_base = saved_base;

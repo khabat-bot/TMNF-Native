@@ -1,9 +1,24 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.68 (build 98). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.69 (build 99). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.69
+
+The launcher now reaches its Play button on device. The 0.16.68 log showed `TmForeverLauncher.exe` stopping
+right after `LocalReAlloc` returned 0: MFC threw a memory exception (`RaiseException(0xE06D7363)`) and no frame
+was ever presented. `App/Core/TMNFWin32.c` now implements `LocalReAlloc`/`GlobalReAlloc` (plus `LocalSize`/
+`GlobalSize`/`LocalLock`/`GlobalHandle`), matches module names with or without `.dll` so MFC's
+`GetModuleHandleW(L"KERNEL32")` succeeds, returns real values for `RegisterWindowMessageW/A`, `GetSysColor`
+and `GetSysColorBrush`, and implements `SetWindowsHookEx`/`UnhookWindowsHookEx`/`CallNextHookEx`: a `WH_CBT`
+hook receives `HCBT_CREATEWND` with a guest `CREATESTRUCT` when the dialog window is created, which MFC needs
+to attach its `CWnd` (it throws when the hook cannot be installed). WinINet completion callbacks are also
+pumped from `Sleep`/`SleepEx` and the wait gives a pending worker a moment, so the launcher's asynchronous
+update check finishes during startup instead of spinning out the instruction budget. Verified in the host
+harness: the dialog is created with 7 controls, the queued Play command dispatches `ShellExecuteExW`, which
+stages `TmForever.exe`; both the "up to date" and the connection-failed update paths reach the launch request.
 
 ### step 16.68
 
