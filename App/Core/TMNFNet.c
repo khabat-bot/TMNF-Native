@@ -244,9 +244,10 @@ static int parse_header_block(const char *raw, NetHeaderKV *kv, int max_kv) {
         const char *end = p;
         if (*p == '\n') p++;
         const char *s = line, *e = end;
+        int continued = (line < end && (*line == ' ' || *line == '\t'));
         trim_span(&s, &e);
         if (s >= e) continue;
-        if ((*s == ' ' || *s == '\t') && count > 0) {
+        if (continued && count > 0) {
             const char *cs = s, *ce = e;
             trim_span(&cs, &ce);
             size_t cur = strlen(kv[count - 1].value);
