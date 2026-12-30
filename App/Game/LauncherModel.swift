@@ -88,11 +88,11 @@ struct LauncherForm: Equatable {
 
         var id: String {
             switch self {
-            case .toggle(let item): return "toggle-\(item.hwnd)"
-            case .field(let item): return "field-\(item.hwnd)"
-            case .slider(let item): return "slider-\(item.hwnd)"
+            case .toggle(let item): return "toggle-\(item.control.hwnd)"
+            case .field(let item): return "field-\(item.control.hwnd)"
+            case .slider(let item): return "slider-\(item.control.hwnd)"
             case .note(let item): return item.id
-            case .progress(let item): return "progress-\(item.hwnd)"
+            case .progress(let item): return "progress-\(item.control.hwnd)"
             }
         }
     }
