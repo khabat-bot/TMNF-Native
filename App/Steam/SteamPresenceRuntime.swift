@@ -34,6 +34,7 @@ final class SteamPresenceRuntime {
 
     private var running = false
     private var loggedIn = false
+    private var sessionGeneration = 0
     private var tokens: SteamTokens?
     private var gameAppID: UInt64 = 0
     private var gameName = ""
@@ -114,8 +115,17 @@ final class SteamPresenceRuntime {
             statusBox.set(state: SteamPresenceState.failed.rawValue, line: "Steam presence: account name and password are required")
             return
         }
+        let useSavedToken = saved?.hasToken == true &&
+            ((saved?.accountName.isEmpty ?? true) || saved?.accountName == account)
+        guard useSavedToken || !password.isEmpty else {
+            log("sign-in: account name and password are required")
+            statusBox.set(state: SteamPresenceState.failed.rawValue, line: "Steam presence: account name and password are required")
+            return
+        }
         running = true
         loggedIn = false
+        sessionGeneration += 1
+        let session = sessionGeneration
         tokens = nil
         guardPrompt = nil
         submittingGuard = false
@@ -123,28 +133,25 @@ final class SteamPresenceRuntime {
         guardTask?.cancel()
         guardTask = nil
         loginTask?.cancel()
-        if let saved, saved.hasToken, saved.accountName.isEmpty || saved.accountName == account {
+        if useSavedToken, let saved {
             // A saved refresh token signs in without a Steam Guard code.
             statusBox.set(state: SteamPresenceState.signingIn.rawValue, line: "Steam presence: signing in with saved sign-in")
             log("sign-in: using saved sign-in")
             loginTask = Task { @MainActor [weak self] in
-                await self?.runSavedTokenLogin(token: saved.refreshToken)
+                await self?.runSavedTokenLogin(token: saved.refreshToken, session: session)
             }
-            return
-        }
-        guard !password.isEmpty else {
-            log("sign-in: account name and password are required")
-            statusBox.set(state: SteamPresenceState.failed.rawValue, line: "Steam presence: account name and password are required")
             return
         }
         statusBox.set(state: SteamPresenceState.signingIn.rawValue, line: "Steam presence: signing in")
         log("sign-in: starting")
         loginTask = Task { @MainActor [weak self] in
-            await self?.runLogin()
+            await self?.runLogin(session: session)
         }
     }
 
     func stop() {
+        sessionGeneration += 1
+        let logoffSession = sessionGeneration
         running = false
         loggedIn = false
         loginTask?.cancel()
@@ -162,10 +169,11 @@ final class SteamPresenceRuntime {
         log("sign-in: stopped")
         let wasAuthenticated = cm.isAuthenticated
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionGeneration == logoffSession else { return }
             if wasAuthenticated {
                 try? await self.cm.sendGamesPlayed(appID: nil, gameName: "")
             }
+            guard self.sessionGeneration == logoffSession else { return }
             await self.cm.logoffAndClose()
         }
     }
@@ -183,12 +191,15 @@ final class SteamPresenceRuntime {
     private func sendPresence() {
         let appID: UInt64? = (playing && gameAppID != 0) ? gameAppID : nil
         let name = appID == nil ? "" : gameName
+        let session = sessionGeneration
         Task { @MainActor [weak self] in
-            guard let self, self.loggedIn else { return }
+            guard let self, self.loggedIn, self.sessionGeneration == session else { return }
             do {
                 try await self.cm.sendGamesPlayed(appID: appID, gameName: name)
+                guard self.sessionGeneration == session else { return }
                 self.updateOnlineStatus()
             } catch {
+                guard self.sessionGeneration == session else { return }
                 self.connectionLost()
             }
         }
@@ -201,6 +212,7 @@ final class SteamPresenceRuntime {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard running, !trimmed.isEmpty, guardPrompt != nil, !submittingGuard else { return }
         submittingGuard = true
+        let session = sessionGeneration
         guardTask?.cancel()
         statusBox.set(state: SteamPresenceState.signingIn.rawValue, line: "Steam presence: checking Steam Guard code")
         log("guard: submitting code")
@@ -208,18 +220,22 @@ final class SteamPresenceRuntime {
             guard let self else { return }
             do {
                 try await self.auth.submitGuardCode(trimmed)
-                guard self.running, !Task.isCancelled else { return }
+                guard self.running, self.sessionGeneration == session, !Task.isCancelled else { return }
                 self.submittingGuard = false
                 self.guardTask = nil
                 self.guardPrompt = nil
                 self.statusBox.set(state: SteamPresenceState.signingIn.rawValue, line: "Steam presence: waiting for Steam to confirm")
             } catch is CancellationError {
-                self.submittingGuard = false
+                if self.sessionGeneration == session {
+                    self.submittingGuard = false
+                }
             } catch let error as SteamPresenceError {
+                guard self.sessionGeneration == session else { return }
                 self.submittingGuard = false
                 if error == .cancelled || !self.running || Task.isCancelled { return }
                 self.fail(error)
             } catch {
+                guard self.sessionGeneration == session else { return }
                 self.submittingGuard = false
                 if self.running && !Task.isCancelled {
                     self.fail(.connectionFailed("network error"))
@@ -230,10 +246,10 @@ final class SteamPresenceRuntime {
 
     // MARK: Login flow
 
-    private func runLogin() async {
+    private func runLogin(session: Int) async {
         do {
             let prompt = try await auth.begin(accountName: account, password: password)
-            guard running else { return }
+            guard running, sessionGeneration == session else { return }
             guardPrompt = prompt
             if let prompt {
                 if let kind = prompt.kind {
@@ -252,7 +268,7 @@ final class SteamPresenceRuntime {
                 }
             }
             let newTokens = try await auth.pollForTokens()
-            guard running else { return }
+            guard running, sessionGeneration == session else { return }
             guardPrompt = nil
             submittingGuard = false
             guardTask?.cancel()
@@ -262,8 +278,8 @@ final class SteamPresenceRuntime {
             defaults.set(account, forKey: Self.accountKey)
             statusBox.set(state: SteamPresenceState.signingIn.rawValue, line: "Steam presence: connecting to Steam")
             try await cm.connectAndLogon(token: newTokens.refreshToken, accountName: account)
-            guard running else {
-                await cm.logoffAndClose()
+            guard running, sessionGeneration == session else {
+                if !running { await cm.logoffAndClose() }
                 return
             }
             savedSignIn.save(SteamSavedSignIn(accountName: account, refreshToken: newTokens.refreshToken))
@@ -278,10 +294,10 @@ final class SteamPresenceRuntime {
         } catch is CancellationError {
             return
         } catch let error as SteamPresenceError {
-            if error == .cancelled || !running { return }
+            if error == .cancelled || !running || sessionGeneration != session { return }
             fail(error)
         } catch {
-            if !running { return }
+            if !running || sessionGeneration != session { return }
             fail(.connectionFailed("network error"))
         }
     }
@@ -289,11 +305,11 @@ final class SteamPresenceRuntime {
     /// Sign in with a saved refresh token (no Steam Guard). When Steam rejects
     /// the token, the saved token is deleted and the normal sign-in runs when
     /// a password is available.
-    private func runSavedTokenLogin(token: String) async {
+    private func runSavedTokenLogin(token: String, session: Int) async {
         do {
             try await cm.connectAndLogon(token: token, accountName: account)
-            guard running else {
-                await cm.logoffAndClose()
+            guard running, sessionGeneration == session else {
+                if !running { await cm.logoffAndClose() }
                 return
             }
             tokens = SteamTokens(accountName: account, refreshToken: token, accessToken: "")
@@ -307,12 +323,12 @@ final class SteamPresenceRuntime {
         } catch is CancellationError {
             return
         } catch let error as SteamPresenceError {
-            if error == .cancelled || !running { return }
+            if error == .cancelled || !running || sessionGeneration != session { return }
             if case .logonDenied = error {
                 savedSignIn.clearToken()
                 log("sign-in: saved sign-in rejected, signing in again")
                 if !password.isEmpty {
-                    await runLogin()
+                    await runLogin(session: session)
                 } else {
                     running = false
                     log("failed: saved sign-in expired, sign in again")
@@ -325,7 +341,7 @@ final class SteamPresenceRuntime {
                 fail(error)
             }
         } catch {
-            if running { fail(.connectionFailed("network error")) }
+            if running && sessionGeneration == session { fail(.connectionFailed("network error")) }
         }
     }
 
@@ -344,6 +360,7 @@ final class SteamPresenceRuntime {
     private func fail(_ error: SteamPresenceError) {
         loggedIn = false
         running = false
+        sessionGeneration += 1
         stopHeartbeat()
         guardTask?.cancel()
         guardTask = nil
@@ -383,21 +400,25 @@ final class SteamPresenceRuntime {
     private func connectionLost() {
         guard running, loggedIn, reconnectTask == nil else { return }
         loggedIn = false
+        let session = sessionGeneration
         stopHeartbeat()
         log("CM: connection lost, retrying")
         statusBox.set(state: SteamPresenceState.retrying.rawValue, line: "Steam presence: connection lost, retrying")
         reconnectTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let ok = await self.reconnect.run { [weak self] in
-                guard let self, self.running, let tokens = self.tokens else { return false }
+                guard let self, self.running, self.sessionGeneration == session,
+                      let tokens = self.tokens else { return false }
                 do {
                     try await self.cm.connectAndLogon(token: tokens.refreshToken, accountName: self.account)
+                    guard self.running, self.sessionGeneration == session else { return false }
                     self.loggedIn = true
                     self.heartbeatSeconds = Double(max(10, self.cm.heartbeatSeconds))
                     self.startHeartbeat()
                     if self.playing && self.gameAppID != 0 {
                         try? await self.cm.sendGamesPlayed(appID: self.gameAppID, gameName: self.gameName)
                     }
+                    guard self.sessionGeneration == session else { return false }
                     self.updateOnlineStatus()
                     self.log("CM: reconnected")
                     return true
@@ -405,11 +426,13 @@ final class SteamPresenceRuntime {
                     return false
                 }
             }
+            guard self.sessionGeneration == session else { return }
             self.reconnectTask = nil
             if ok {
                 self.reconnect.reset()
             } else if self.running {
                 self.running = false
+                self.sessionGeneration += 1
                 self.log("failed: connection lost, \(self.reconnect.policy.maxAttempts) retries failed")
                 self.statusBox.set(
                     state: SteamPresenceState.failed.rawValue,
