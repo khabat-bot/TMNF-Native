@@ -414,7 +414,6 @@ final class GameSession: @unchecked Sendable {
             }
         }
         while true {
-            guard isCurrent(token) else { return }
             var change: LauncherSnapshotChange?
             driverLock.lock()
             let launcherActive = driver.launcherAvailable()
