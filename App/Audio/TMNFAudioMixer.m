@@ -377,49 +377,16 @@ void tmnf_audio_backend_log(NSString *text) {
     }
 }
 
-/* Schedules one round of a queued source. The last buffer of a looping
- * source starts the next round. Completions hop to the work queue so the
- * source dictionary is only ever touched there. */
-- (void)scheduleRoundForSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid generation:(uint32_t)gen {
-    NSArray<AVAudioPCMBuffer *> *buffers = [src.roundBuffers copy];
-    NSUInteger count = buffers.count;
-    if (count == 0) return;
-    dispatch_queue_t queue = self.workQueue;
-    __weak TmnfAudioBackend *weakBackend = self;
-    for (NSUInteger i = 0; i < count; i++) {
-        AVAudioPCMBuffer *buffer = buffers[i];
-        BOOL isLast = (i == count - 1);
-        [src.player scheduleBuffer:buffer atTime:nil options:(AVAudioPlayerNodeBufferOptions)0 completionHandler:^{
-            dispatch_async(queue, ^{
-                @autoreleasepool {
-                    TmnfAudioBackend *strongBackend = weakBackend;
-                    if (!strongBackend) return;
-                    BOOL loopAgain = NO;
-                    BOOL done = NO;
-                    TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
-                    if (s2 && s2.generation == gen) {
-                        if (isLast && s2.looping) loopAgain = YES;
-                        else if (isLast) done = YES;
-                    }
-                    tmnf_audio_on_backend_buffer_done(sid, gen);
-                    if (loopAgain) {
-                        TmnfBackendSource *s3 = strongBackend.sources[@(sid)];
-                        if (s3 && s3.generation == gen && s3.looping) {
-                            [strongBackend scheduleRoundForSource:s3 sourceId:sid generation:gen];
-                        }
-                    } else if (done) {
-                        tmnf_audio_on_backend_finished(sid, gen);
-                    }
-                }
-            });
-        }];
-    }
-}
-
-/* Schedules one clip that was queued while the source was already playing. */
-- (void)scheduleAppendedBuffer:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid generation:(uint32_t)gen {
-    TmnfBackendSource *src = self.sources[@(sid)];
-    if (!src) return;
+/* Schedules one buffer of a queued source. The source's scheduledBuffers
+ * count decides when the stream is empty: a fixed round with looping set
+ * starts its next round then, a streamed source with looping set stays
+ * playing and waits for appended buffers, and a non-looping source reports
+ * that it finished. Completions hop to the work queue so the source
+ * dictionary is only ever touched there. */
+- (void)scheduleQueuedBuffer:(AVAudioPCMBuffer *)buffer source:(TmnfBackendSource *)src
+                    sourceId:(uint32_t)sid generation:(uint32_t)gen {
+    if (!buffer || !src) return;
+    src.scheduledBuffers += 1;
     dispatch_queue_t queue = self.workQueue;
     __weak TmnfAudioBackend *weakBackend = self;
     [src.player scheduleBuffer:buffer atTime:nil options:(AVAudioPlayerNodeBufferOptions)0 completionHandler:^{
@@ -427,24 +394,30 @@ void tmnf_audio_backend_log(NSString *text) {
             @autoreleasepool {
                 TmnfAudioBackend *strongBackend = weakBackend;
                 if (!strongBackend) return;
-                BOOL again = NO;
-                BOOL done = NO;
                 TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
-                if (s2 && s2.generation == gen) {
-                    if (s2.looping) again = YES;
-                    else done = YES;
-                }
+                BOOL current = (s2 && s2.generation == gen);
+                if (current && s2.scheduledBuffers > 0) s2.scheduledBuffers -= 1;
                 tmnf_audio_on_backend_buffer_done(sid, gen);
-                if (again) {
-                    TmnfBackendSource *s3 = strongBackend.sources[@(sid)];
-                    if (s3 && s3.generation == gen && s3.looping) {
-                        [strongBackend scheduleAppendedBuffer:buffer sourceId:sid generation:gen];
-                    }
-                } else if (done) {
+                if (!current || s2.scheduledBuffers > 0) return;
+                if (s2.looping && !s2.streamed) {
+                    [strongBackend scheduleRoundForSource:s2 sourceId:sid generation:gen];
+                } else if (!s2.looping) {
                     tmnf_audio_on_backend_finished(sid, gen);
                 }
+                /* A looping stream waits for its next appended buffers here;
+                 * repeating the chunk or the initial round would layer old
+                 * audio on top of the new stream. */
             }
         });
     }];
+}
+
+/* Schedules one round of a fixed queued source. Used for the initial queue
+ * when the source starts and for a looping fixed round when it wraps. */
+- (void)scheduleRoundForSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid generation:(uint32_t)gen {
+    NSArray<AVAudioPCMBuffer *> *buffers = [src.roundBuffers copy];
+    for (AVAudioPCMBuffer *buffer in buffers) {
+        [self scheduleQueuedBuffer:buffer source:src sourceId:sid generation:gen];
+    }
 }
 @end

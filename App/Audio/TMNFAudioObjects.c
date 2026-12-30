@@ -228,7 +228,7 @@ void tmnf_audio_destroy_source(TmnfAudioSource *s) {
 /* MARK: Attenuation and source parameters */
 
 static float clampf(float v, float lo, float hi) {
-    if (v < lo) return lo;
+    if (!(v >= lo)) return lo;
     if (v > hi) return hi;
     return v;
 }
@@ -243,6 +243,7 @@ void tmnf_audio_push_source(TmnfAudioSource *s) {
         return;
     }
     float requested = s->gain * g_audio.listener.gain;
+    if (!isfinite(requested)) requested = 0.0f;
     if (requested < s->minGain) requested = s->minGain;
     if (requested > s->maxGain) requested = s->maxGain;
     float attenuation = 1.0f;
@@ -252,6 +253,7 @@ void tmnf_audio_push_source(TmnfAudioSource *s) {
         float dy = s->pos[1] - g_audio.listener.pos[1];
         float dz = s->pos[2] - g_audio.listener.pos[2];
         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (!isfinite(dist)) dist = 1.0e9f;
         float ref = s->refDist > 0.001f ? s->refDist : 0.001f;
         float roll = s->rolloff > 0.0f ? s->rolloff : 0.0f;
         float maxd = s->maxDist > ref ? s->maxDist : ref * 1000.0f;
@@ -279,11 +281,17 @@ void tmnf_audio_push_source(TmnfAudioSource *s) {
                 break;
             }
         }
+        if (!isfinite(attenuation)) attenuation = 0.0f;
         attenuation = clampf(attenuation, 0.0f, 1.0f);
-        pan = clampf((s->pos[0] - g_audio.listener.pos[0]) / (ref * 4.0f), -1.0f, 1.0f);
+        pan = (s->pos[0] - g_audio.listener.pos[0]) / (ref * 4.0f);
+        if (!isfinite(pan)) pan = 0.0f;
+        pan = clampf(pan, -1.0f, 1.0f);
     }
-    float volume = clampf(requested * attenuation, 0.0f, 1.0f);
-    float pitch = clampf(s->pitch, 0.25f, 4.0f);
+    float volume = requested * attenuation;
+    if (!isfinite(volume)) volume = 0.0f;
+    volume = clampf(volume, 0.0f, 1.0f);
+    float pitch = isfinite(s->pitch) ? s->pitch : 1.0f;
+    pitch = clampf(pitch, 0.25f, 4.0f);
     if (s->backendPushed && s->backendVolume == volume &&
         s->backendPitch == pitch && s->backendPan == pan) {
         return;

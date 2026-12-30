@@ -238,6 +238,11 @@ const TmnfAudioSelfTestResult *tmnf_audio_self_test_run(void);
  * queued. Returns 1 on pass and writes a one-line log. */
 int tmnf_audio_queue_finish_self_test(char *log, size_t log_cap);
 
+/* 0.16.73: checks that non-finite AL_GAIN/AL_PITCH/AL_POSITION values are
+ * ignored and that AL_LOOPING can be toggled on a playing source. Returns 1
+ * on pass and writes a one-line log. */
+int tmnf_audio_source_param_self_test(char *log, size_t log_cap);
+
 /* Audio log buffer (engine start/stop, source start/stop, errors). */
 const char *tmnf_audio_last_log(void);
 void tmnf_audio_clear_log(void);

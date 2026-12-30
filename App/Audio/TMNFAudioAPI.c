@@ -1,5 +1,12 @@
 #include "TMNFAudioInternal.h"
 
+/* 0.16.73: the game can pass NaN/infinite floats for a source that has not
+ * been positioned yet; keep them out of the attenuation math and the
+ * AVAudioPlayerNode parameters (fminf/fmaxf turn NaN into full volume). */
+static int audio_finite(float value) {
+    return isfinite(value) ? 1 : 0;
+}
+
 /* MARK: Buffers */
 
 void alGenBuffers(ALsizei n, ALuint *buffers) {
@@ -136,7 +143,12 @@ void alSourcei(ALuint source, ALenum param, ALint value) {
             break;
         case AL_LOOPING: {
             int looping = value != 0 ? 1 : 0;
-            if (s->looping != looping) s->looping = looping;
+            if (s->looping != looping) {
+                s->looping = looping;
+                if ((s->state == AL_PLAYING || s->state == AL_PAUSED) && g_audio.engineRunning) {
+                    tmnf_audio_backend_set_looping(s->id, looping);
+                }
+            }
             break;
         }
         case AL_SOURCE_RELATIVE: {
@@ -171,6 +183,10 @@ void alSourcef(ALuint source, ALenum param, ALfloat value) {
         return;
     }
     int push = 0;
+    if (!audio_finite(value)) {
+        tmnf_audio_unlock();
+        return;
+    }
     switch (param) {
         case AL_GAIN:
             if (value < 0.0f) { tmnf_audio_set_al_error(AL_INVALID_VALUE); break; }
@@ -226,6 +242,7 @@ void alSource3f(ALuint source, ALenum param, ALfloat value1, ALfloat value2, ALf
     }
     switch (param) {
         case AL_POSITION:
+            if (!audio_finite(value1) || !audio_finite(value2) || !audio_finite(value3)) break;
             if (s->pos[0] != value1 || s->pos[1] != value2 || s->pos[2] != value3) {
                 s->pos[0] = value1; s->pos[1] = value2; s->pos[2] = value3;
                 tmnf_audio_push_source(s);
@@ -459,6 +476,7 @@ void alGetSourcefv(ALuint source, ALenum param, ALfloat *values) {
 
 void alListenerf(ALenum param, ALfloat value) {
     int refresh = 0;
+    if (!audio_finite(value)) return;
     tmnf_audio_lock();
     switch (param) {
         case AL_GAIN:
@@ -479,6 +497,7 @@ void alListenerf(ALenum param, ALfloat value) {
 
 void alListener3f(ALenum param, ALfloat value1, ALfloat value2, ALfloat value3) {
     int refresh = 0;
+    if (!audio_finite(value1) || !audio_finite(value2) || !audio_finite(value3)) return;
     tmnf_audio_lock();
     switch (param) {
         case AL_POSITION:
@@ -515,6 +534,9 @@ void alListenerfv(ALenum param, const ALfloat *values) {
             alListener3f(param, values[0], values[1], values[2]);
             break;
         case AL_ORIENTATION:
+            for (int i = 0; i < 6; i++) {
+                if (!audio_finite(values[i])) return;
+            }
             tmnf_audio_lock();
             for (int i = 0; i < 3; i++) g_audio.listener.forward[i] = values[i];
             for (int i = 0; i < 3; i++) g_audio.listener.up[i] = values[3 + i];

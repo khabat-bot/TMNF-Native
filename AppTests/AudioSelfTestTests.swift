@@ -65,4 +65,19 @@ final class AudioSelfTestTests: XCTestCase {
         XCTAssertTrue(log.contains("mid_ok=1"), log)
         XCTAssertTrue(log.contains("end_ok=1"), log)
     }
+
+    func testNonFiniteSourceParamsAreIgnoredAndLoopingCanToggle() {
+        // 0.16.73: NaN/infinite source params must not turn into full volume
+        // or invalid node values, and AL_LOOPING changes reach the backend.
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_audio_source_param_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("audio source param self-test PASS"), log)
+        XCTAssertTrue(log.contains("values_ok=1"), log)
+        XCTAssertTrue(log.contains("loop_ok=1"), log)
+        XCTAssertTrue(log.contains("finite_ok=1"), log)
+    }
 }

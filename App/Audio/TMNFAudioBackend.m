@@ -29,6 +29,12 @@ static BOOL backend_configure_session(void) {
     return YES;
 }
 
+/* 0.16.73: headroom on the main mixer (the browser port's master gain is
+ * 0.7). The game mixes a full-scale engine, tyres, surface, ambient and
+ * music together; without headroom their sum clips at the output and some
+ * map parts produce a loud distorted burst. */
+static const float kTmnfMasterGain = 0.7f;
+
 /* 0.16.51: the AVAudioEngine graph is driven only from the backend's serial
  * work queue. Starting or stopping an AVAudioPlayerNode on a running engine
  * blocks for about one output render quantum (21 ms at 48 kHz / 1024 frames):
@@ -45,6 +51,7 @@ static BOOL backend_configure_session(void) {
                     looping:(BOOL)looping generation:(uint32_t)generation;
 - (void)workAppendClip:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid
                looping:(BOOL)looping generation:(uint32_t)generation;
+- (void)workSetLoopingSource:(uint32_t)sid looping:(BOOL)looping;
 - (void)workReleaseSource:(uint32_t)sid;
 - (void)workPauseSource:(uint32_t)sid paused:(BOOL)paused;
 - (void)requestParamUpdate:(uint32_t)sid volume:(float)volume pitch:(float)pitch pan:(float)pan;
@@ -58,6 +65,7 @@ static int backend_start_on_worker(TmnfAudioBackend *b) {
     @try {
         if (!backend_configure_session()) return 0;
         b.engine = [[AVAudioEngine alloc] init];
+        b.engine.mainMixerNode.outputVolume = kTmnfMasterGain;
         [b.idleSources removeAllObjects];
         [b.paramLock lock];
         [b.pendingParams removeAllObjects];
@@ -153,6 +161,7 @@ static int backend_ensure_engine_running(TmnfAudioBackend *b) {
             return 0;
         }
         NSError *error = nil;
+        b.engine.mainMixerNode.outputVolume = kTmnfMasterGain;
         [b.engine prepare];
         BOOL started = [b.engine startAndReturnError:&error];
         if (!started || !b.engine.isRunning) {
@@ -242,6 +251,8 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
     }
     src.generation += 1u;
     src.looping = NO;
+    src.scheduledBuffers = 0;
+    src.streamed = NO;
     src.sourceId = 0u;
     BOOL pooled = NO;
     if (b.engine && src.connected && b.idleSources.count < TMNF_AUDIO_VOICE_POOL_MAX) {
@@ -289,6 +300,8 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
                 backend_ensure_engine_running(self)) {
                 src.generation = generation;
                 src.looping = looping;
+                src.scheduledBuffers = 0;
+                src.streamed = NO;
                 [src.roundBuffers removeAllObjects];
                 [src.player stop];
                 [self applyPendingParamsToSource:src sourceId:sid];
@@ -332,6 +345,8 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
                 backend_ensure_engine_running(self)) {
                 src.generation = generation;
                 src.looping = looping;
+                src.scheduledBuffers = 0;
+                src.streamed = NO;
                 [src.player stop];
                 [src.roundBuffers setArray:buffers];
                 [self applyPendingParamsToSource:src sourceId:sid];
@@ -356,10 +371,25 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
             src.formatRate == buffer.format.sampleRate) {
             src.looping = looping;
             src.generation = generation;
-            [self scheduleAppendedBuffer:buffer sourceId:sid generation:generation];
+            src.streamed = YES;
+            [self scheduleQueuedBuffer:buffer source:src sourceId:sid generation:generation];
         }
     } @catch (NSException *ex) {
         tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] append failed: %@", ex.reason ?: @"exception"]);
+    }
+}
+
+- (void)workSetLoopingSource:(uint32_t)sid looping:(BOOL)looping {
+    TmnfBackendSource *src = self.sources[@(sid)];
+    if (!src) return;
+    /* Single-buffer loops carry their loop option on the scheduled buffer;
+     * queued streams follow this flag for the next round or append. */
+    if (src.scheduledBuffers > 0 || src.streamed || src.roundBuffers.count > 0) {
+        BOOL wasLooping = src.looping;
+        src.looping = looping;
+        if (wasLooping && !looping && src.streamed && src.scheduledBuffers == 0) {
+            tmnf_audio_on_backend_finished(sid, src.generation);
+        }
     }
 }
 
@@ -552,6 +582,16 @@ void tmnf_audio_backend_update_source(uint32_t source_id, float volume, float pi
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
     if (!b.running) return;
     [b requestParamUpdate:source_id volume:volume pitch:pitch pan:pan];
+}
+
+void tmnf_audio_backend_set_looping(uint32_t source_id, int looping) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    BOOL loops = looping != 0;
+    dispatch_async(b.workQueue, ^{
+        @autoreleasepool {
+            [b workSetLoopingSource:source_id looping:loops];
+        }
+    });
 }
 
 void tmnf_audio_backend_pause(uint32_t source_id, int paused) {

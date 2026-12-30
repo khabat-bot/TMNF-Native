@@ -33,6 +33,12 @@
 @property (nonatomic, assign) BOOL looping;
 @property (nonatomic, assign) uint32_t generation;
 @property (nonatomic, strong) NSMutableArray<AVAudioPCMBuffer *> *roundBuffers;
+/* 0.16.73: buffers of a queued stream that are still scheduled on the
+ * player. A looping queued source replays its fixed round only while no
+ * buffers have been appended; streaming sources wait for more instead of
+ * repeating every chunk on top of the others. */
+@property (nonatomic, assign) NSInteger scheduledBuffers;
+@property (nonatomic, assign) BOOL streamed;
 @end
 
 @interface TmnfAudioBackend : NSObject
@@ -76,7 +82,8 @@
 - (BOOL)connectSource:(TmnfBackendSource *)src format:(AVAudioFormat *)format;
 - (void)prewarmVoicePool:(NSUInteger)count;
 - (void)scheduleRoundForSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid generation:(uint32_t)gen;
-- (void)scheduleAppendedBuffer:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid generation:(uint32_t)gen;
+- (void)scheduleQueuedBuffer:(AVAudioPCMBuffer *)buffer source:(TmnfBackendSource *)src
+                    sourceId:(uint32_t)sid generation:(uint32_t)gen;
 @end
 
 void tmnf_audio_backend_log(NSString *text);

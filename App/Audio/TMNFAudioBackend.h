@@ -42,6 +42,7 @@ int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips
 int tmnf_audio_backend_append_clip(uint32_t source_id, const TmnfAudioClip *clip,
                                    int looping, uint32_t generation);
 void tmnf_audio_backend_update_source(uint32_t source_id, float volume, float pitch, float pan);
+void tmnf_audio_backend_set_looping(uint32_t source_id, int looping);
 void tmnf_audio_backend_pause(uint32_t source_id, int paused);
 void tmnf_audio_backend_stop(uint32_t source_id);
 

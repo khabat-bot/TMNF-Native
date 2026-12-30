@@ -1,9 +1,25 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.72 (build 102). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.73 (build 103). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.73
+
+Audio fixes for the loud, distorted sound heard on some map parts. Streamed queued sources (the game's Ogg
+Vorbis music/ambient streamer keeps four 0.25 s buffers queued and appends a new one as each finishes) no
+longer repeat every appended chunk or the initial round on top of the stream when `AL_LOOPING` is set: the
+backend now counts scheduled buffers, plays appended buffers once in order, keeps a looping stream alive while
+it waits for the next buffer, and only replays the fixed round for a non-streamed looping queue
+(`scheduleQueuedBuffer:source:sourceId:generation:`). `alSourcei(AL_LOOPING)` on a playing queued source now
+updates the backend loop flag (`tmnf_audio_backend_set_looping`). The AVAudioEngine main mixer runs at 0.7
+output volume (the browser port's master gain) so full-scale engine/tyre/ambient/music sources have headroom
+instead of clipping into a loud burst. Non-finite `AL_GAIN`, `AL_PITCH`, source/listener positions and related
+floats are ignored like the browser port's `Number.isFinite` guard, and the attenuation/volume/pitch math
+clamps NaN instead of letting `fminf`/`fmaxf` turn it into full volume. `tmnf_audio_source_param_self_test`
+and `AudioSelfTestTests.testNonFiniteSourceParamsAreIgnoredAndLoopingCanToggle` cover the parameter guards and
+looping toggle.
 
 ### step 16.72
 
