@@ -1524,4 +1524,35 @@ final class SteamPresenceTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Int(steam_presence_get_state()), 0)
         XCTAssertFalse(String(cString: steam_presence_status()).isEmpty)
     }
+
+    func testStatusPointerOnOneThreadSurvivesAnotherThreadCall() {
+        let ready = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var first = ""
+        var second = ""
+        let firstLine = "Steam presence: status lifetime test"
+        let secondLine = "Steam presence: status lifetime test 2"
+        SteamPresenceStatusBox.shared.set(state: SteamPresenceState.online.rawValue, line: firstLine)
+
+        let thread = Thread {
+            let pointer = steam_presence_status()!
+            first = String(cString: pointer)
+            ready.signal()
+            release.wait()
+            second = String(cString: pointer)
+            finished.signal()
+        }
+        thread.start()
+        ready.wait()
+        SteamPresenceStatusBox.shared.set(state: SteamPresenceState.online.rawValue, line: secondLine)
+        let mainLine = String(cString: steam_presence_status())
+        release.signal()
+        finished.wait()
+
+        XCTAssertEqual(first, firstLine)
+        XCTAssertEqual(second, firstLine)
+        XCTAssertEqual(mainLine, secondLine)
+        SteamPresenceStatusBox.shared.set(state: SteamPresenceState.idle.rawValue, line: "Steam presence: idle")
+    }
 }
