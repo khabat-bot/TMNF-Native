@@ -263,6 +263,10 @@ final class GameSession: @unchecked Sendable {
             self.onStateChange?(.running)
             if result.frameReady {
                 self.runFrameLoop(token: token, emit: emit)
+            } else if let pending = self.frameDriver.takeLaunch() {
+                // A guest can stage a ShellExecute hand-off and exit before its
+                // first Present (the TMNF launcher does); start that executable.
+                self.runFrameLoop(token: token, emit: emit, pendingLaunch: pending)
             }
         }
     }
@@ -292,7 +296,8 @@ final class GameSession: @unchecked Sendable {
 
     /// Drives the C frame runner until Stop, a fault, or the game exiting.
     /// Log lines appended by the runner are forwarded through `emit`.
-    private func runFrameLoop(token: Int, emit: @escaping (String) -> Void) {
+    private func runFrameLoop(token: Int, emit: @escaping (String) -> Void,
+                              pendingLaunch: GameLaunchRequest? = nil) {
         let driver = frameDriver
         lock.lock()
         guard generation == token, storedState == .running else {
@@ -307,7 +312,7 @@ final class GameSession: @unchecked Sendable {
             lock.unlock()
         }
         var logOffset = driver.logLength()
-        if let request = driver.takeLaunch() {
+        if let request = pendingLaunch ?? driver.takeLaunch() {
             guard launchAndStart(request, token: token, emit: emit) else { return }
             logOffset = driver.logLength()
         } else {

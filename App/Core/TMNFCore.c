@@ -1203,7 +1203,11 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     }
 
     if (!synthetic && g_startup_result.passed) {
-        if (stop == STOP_YIELD && tmnf_win32_launch_pending()) {
+        if (tmnf_win32_launch_pending()) {
+            /* 0.16.70: the launcher's Play button calls ShellExecuteExW for
+             * TmForever.exe and the launcher then exits before its first
+             * Present, so the hand-off must be recognised whatever stopped
+             * startup (stop=6 from ExitProcess in the 0.16.69 device log). */
             frame_runner_mark_ready(info.image_base, info.image_size, c);
             startup_log_append("Startup yielded for a requested executable launch\n");
         } else if (stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {

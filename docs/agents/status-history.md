@@ -1,9 +1,23 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.69 (build 99). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.70 (build 100). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.70
+
+Starting `TmForeverLauncher.exe` now hands off to `TmForever.exe` on device. The 0.16.69 log showed the
+launcher reaching its Play button and logging `shell launch queued: C:\TrackMania\TmForever.exe`, then
+exiting with `stop=6` (`STOP_RET_HOST` from `ExitProcess`) before its first Present. `TMNFCore.c` only
+marked the frame runner ready for a pending ShellExecute launch when startup stopped with `STOP_YIELD`, so
+`tmnf_game_frame_ready()` stayed 0 and `GameSession` never entered the frame loop to take the request.
+`App/Core/TMNFCore.c` now marks the frame runner ready whenever startup ends passed with a launch pending,
+whatever the stop reason, and logs `Startup yielded for a requested executable launch`. `App/Game/GameSession.swift`
+also takes a pending launch after a startup that left no frame ready, so a guest that hands off and exits
+before Present still starts the requested executable; `AppTests/GameFrameLoopTests.swift` covers that path.
+Host harness: the launcher exits with `frame_ready=1` and the launch request, and `TmForever.exe` then starts
+to its first D3D9 Present (`frame_ready=1`, stop=7).
 
 ### step 16.69
 
