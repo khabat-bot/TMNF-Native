@@ -45,7 +45,7 @@ final class LauncherWindowLayoutTests: XCTestCase {
             controlJSON(hwnd: 10, id: 1024, kind: "image", x: 0, y: 0, w: 492, h: 203,
                         style: 0x5000000E),
             controlJSON(hwnd: 11, id: 1027, kind: "button", text: "Configure",
-                        x: 12, y: 210, w: 120, h: 28, style: 0x50010001),
+                        x: 12, y: 210, w: 120, h: 28, style: 0x50010000),
             controlJSON(hwnd: 12, id: 1, kind: "button", text: "Play",
                         x: 350, y: 210, w: 120, h: 28, style: 0x50010001),
             controlJSON(hwnd: 13, id: 2, kind: "button", text: "Exit",
