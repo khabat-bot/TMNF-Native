@@ -1432,6 +1432,83 @@ final class SteamPresenceTests: XCTestCase {
     }
 
     @MainActor
+    func testStartWithoutPasswordCanBeRetried() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { _ in
+            SteamHTTPResponse(statusCode: 500, headers: [:], body: Data())
+        }
+        var logs: [String] = []
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: FakeSocketFactory(),
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            savedSignIn: MemorySavedSignInStore(),
+            log: { line in logs.append(line) }
+        )
+        defer { runtime.stop() }
+        runtime.setCredentials(account: "test_user", password: "")
+        runtime.start()
+        XCTAssertEqual(SteamPresenceStatusBox.shared.state, SteamPresenceState.failed.rawValue)
+        XCTAssertTrue(logs.contains("sign-in: account name and password are required"))
+
+        // A failed validation must not leave the runtime marked as running.
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        runtime.start()
+        let attempted = await waitUntil {
+            logs.contains("begin: signing in as test_user")
+        }
+        XCTAssertTrue(attempted, "second start was ignored; logs: \(logs)")
+    }
+
+    @MainActor
+    func testStopThenImmediateStartKeepsTheNewConnection() async throws {
+        let stub = StubHTTPTransport()
+        stub.handler = { request in
+            guard request.url.path.contains("GetCMListForConnect") else {
+                throw SteamPresenceError.authenticationFailed("unexpected request \(request.url.path)")
+            }
+            return SteamHTTPResponse(statusCode: 200, headers: [:], body: directoryJSON)
+        }
+        let store = MemorySavedSignInStore()
+        store.saved = SteamSavedSignIn(accountName: "test_user", refreshToken: "refresh-token-test")
+        var logs: [String] = []
+        let runtime = SteamPresenceRuntime(
+            http: stub,
+            sockets: FakeSocketFactory(),
+            sleep: { _ in },
+            pollTimeoutSeconds: 5,
+            savedSignIn: store,
+            log: { line in logs.append(line) }
+        )
+        runtime.setCredentials(account: "test_user", password: "")
+        runtime.start()
+        let online = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.online.rawValue
+        }
+        XCTAssertTrue(online, "first sign-in: \(SteamPresenceStatusBox.shared.line)")
+
+        runtime.stop()
+        runtime.start()
+        let onlineAgain = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.online.rawValue
+        }
+        XCTAssertTrue(onlineAgain, "second sign-in: \(SteamPresenceStatusBox.shared.line)")
+
+        // LogoffAndClose sleeps 250 ms before closing the socket. Wait past
+        // that so a stop cleanup from the first session would have closed the
+        // new session's socket by now.
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        runtime.setGame(appID: 11020, name: "TrackMania Nations Forever", playing: true)
+        let playing = await waitUntil {
+            SteamPresenceStatusBox.shared.state == SteamPresenceState.playing.rawValue
+        }
+        XCTAssertTrue(playing, "new session was closed by old stop: \(SteamPresenceStatusBox.shared.line)")
+        XCTAssertFalse(logs.joined(separator: "\n").contains("refresh-token-test"))
+        runtime.stop()
+    }
+
+    @MainActor
     private func waitUntil(timeoutSeconds: Double = 5, _ condition: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
@@ -1446,5 +1523,36 @@ final class SteamPresenceTests: XCTestCase {
     func testCStatusGetterReturnsText() {
         XCTAssertGreaterThanOrEqual(Int(steam_presence_get_state()), 0)
         XCTAssertFalse(String(cString: steam_presence_status()).isEmpty)
+    }
+
+    func testStatusPointerOnOneThreadSurvivesAnotherThreadCall() {
+        let ready = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var first = ""
+        var second = ""
+        let firstLine = "Steam presence: status lifetime test"
+        let secondLine = "Steam presence: status lifetime test 2"
+        SteamPresenceStatusBox.shared.set(state: SteamPresenceState.online.rawValue, line: firstLine)
+
+        let thread = Thread {
+            let pointer = steam_presence_status()!
+            first = String(cString: pointer)
+            ready.signal()
+            release.wait()
+            second = String(cString: pointer)
+            finished.signal()
+        }
+        thread.start()
+        ready.wait()
+        SteamPresenceStatusBox.shared.set(state: SteamPresenceState.online.rawValue, line: secondLine)
+        let mainLine = String(cString: steam_presence_status())
+        release.signal()
+        finished.wait()
+
+        XCTAssertEqual(first, firstLine)
+        XCTAssertEqual(second, firstLine)
+        XCTAssertEqual(mainLine, secondLine)
+        SteamPresenceStatusBox.shared.set(state: SteamPresenceState.idle.rawValue, line: "Steam presence: idle")
     }
 }

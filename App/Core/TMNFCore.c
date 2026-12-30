@@ -41,6 +41,29 @@ static TmnfPeSelfTestResult g_pe_result;
 static char g_startup_log[4u * 1024u * 1024u];
 static TmnfStartupResult g_startup_result;
 static int g_frame_stop_requested = 0;
+static uint64_t g_guest_call_max_insns = 50000000ULL;
+static double g_guest_call_timeout_s = 2.0;
+
+/* 0.16.71: suspendable guest callbacks. The launcher's dialog handlers run a
+ * nested modal message loop inside DispatchMessageW. When the loop has no
+ * message to pump, the callback is parked and control returns to the app's
+ * frame loop; a later frame step resumes it. Without this the nested callback
+ * spun until its instruction/time budget ran out and its C++ dialog object was
+ * left on an abandoned stack frame. */
+#define TMNF_CALL_STACK_MAX 16
+typedef struct {
+    CpuState state;
+    uint32_t seh;
+    int waiting;
+} TmnfSuspendedCall;
+static TmnfSuspendedCall g_suspended_calls[TMNF_CALL_STACK_MAX];
+static int g_suspended_call_count = 0;
+static TmnfSuspendedCall g_unwind_chain[TMNF_CALL_STACK_MAX];
+static int g_unwind_chain_count = 0;
+static int g_guest_call_suspending = 0;
+static int g_guest_call_yield_request = 0;
+static int g_guest_call_yieldable_depth = 0;
+static int g_guest_call_blocking_depth = 0;
 
 /* 0.16.5: frame runner state. The CPU state stays in guest memory at
  * CPU_STATE_ADDR; the runner resumes it at the frame boundary until the next
@@ -499,18 +522,212 @@ int js_dispatch_thunk(void) {
      * non-limit reasons (STOP_UNIMPL) are inspected by the caller. */
     uint32_t eip_before = c->eip;
     (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+    if (g_guest_call_suspending) return 1;
     if (c->stop_reason == STOP_YIELD) return 1;
     if (c->stop_reason != STOP_LIMIT) return 0;
     return c->eip == eip_before ? 1 : 0;
 }
 
 /* Re-entrant x86 call from a host callback (WndProc, qsort, timer, ...). */
-uint32_t tmnf_core_call_guest(uint32_t addr, const uint32_t *args, int nargs) {
+void tmnf_core_set_guest_call_budget(uint64_t max_instructions, double timeout_seconds) {
+    g_guest_call_max_insns = max_instructions ? max_instructions : 50000000ULL;
+    g_guest_call_timeout_s = timeout_seconds > 0.0 ? timeout_seconds : 2.0;
+}
+
+static int core_fs_valid(CpuState *c) {
+    return g_tmnf_guest_base && g_tmnf_guest_size >= 4u && c->fs_base &&
+           c->fs_base < g_tmnf_guest_size - 3u;
+}
+
+static uint32_t core_read_seh(CpuState *c) {
+    return core_fs_valid(c) ? mem_r32(c, c->fs_base) : 0u;
+}
+
+static void core_write_seh(CpuState *c, uint32_t seh) {
+    if (core_fs_valid(c)) mem_w32(c, c->fs_base, seh);
+}
+
+static void core_reset_suspended_calls(void) {
+    g_suspended_call_count = 0;
+    g_unwind_chain_count = 0;
+    g_guest_call_suspending = 0;
+    g_guest_call_yield_request = 0;
+    g_guest_call_yieldable_depth = 0;
+    g_guest_call_blocking_depth = 0;
+}
+
+int tmnf_core_callback_can_yield(void) {
+    return g_guest_call_yieldable_depth > 0 && g_guest_call_blocking_depth == 0 &&
+           !g_guest_call_suspending && g_unwind_chain_count == 0 &&
+           g_suspended_call_count + 3 <= TMNF_CALL_STACK_MAX;
+}
+
+void tmnf_core_request_callback_yield(void) {
+    if (!tmnf_core_callback_can_yield()) return;
+    g_guest_call_yield_request = 1;
+    if (g_tmnf_guest_base) {
+        CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
+        c->stop_reason = STOP_YIELD;
+    }
+}
+
+/* Adds a parent context in front of the chain collected while unwinding a
+ * nested callback suspension (bottom-to-top order). */
+static void core_unwind_add_parent(const CpuState *state, uint32_t seh) {
+    if (g_unwind_chain_count >= TMNF_CALL_STACK_MAX) return;
+    if (g_unwind_chain_count > 0) {
+        memmove(&g_unwind_chain[1], &g_unwind_chain[0],
+                (size_t)g_unwind_chain_count * sizeof(g_unwind_chain[0]));
+    }
+    g_unwind_chain[0].state = *state;
+    g_unwind_chain[0].state.stop_reason = STOP_LIMIT;
+    g_unwind_chain[0].seh = seh;
+    g_unwind_chain[0].waiting = 1;
+    g_unwind_chain_count++;
+}
+
+static void core_commit_unwind_chain(void) {
+    for (int i = 0; i < g_unwind_chain_count &&
+                    g_suspended_call_count < TMNF_CALL_STACK_MAX; i++) {
+        g_suspended_calls[g_suspended_call_count++] = g_unwind_chain[i];
+    }
+    g_unwind_chain_count = 0;
+    g_guest_call_suspending = 0;
+}
+
+/* The callback at the top level (a frame step or startup) is now paused after
+ * the HLE call that invoked the nested callback. */
+static void core_commit_parent_suspension(CpuState *c) {
+    core_unwind_add_parent(c, core_read_seh(c));
+    core_commit_unwind_chain();
+}
+
+static void core_append_suspended_callee(CpuState *c) {
+    if (g_suspended_call_count >= TMNF_CALL_STACK_MAX) return;
+    TmnfSuspendedCall *slot = &g_suspended_calls[g_suspended_call_count++];
+    slot->state = *c;
+    slot->state.stop_reason = STOP_LIMIT;
+    slot->seh = core_read_seh(c);
+    slot->waiting = 0;
+}
+
+/* Resumes parked callbacks. Returns 0 when the whole chain finished and the
+ * top-level state is back in guest CPU state, 1 when a callback parked again
+ * (bottom state restored for the app), 2 when the guest stopped and 3 on a
+ * fault. */
+static int core_resume_suspended(uint32_t budget, uint64_t *used_out) {
+    CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
+    uint64_t used = 0;
+    if (g_suspended_call_count <= 0) {
+        if (used_out) *used_out = 0;
+        return 0;
+    }
+    TmnfSuspendedCall active = g_suspended_calls[--g_suspended_call_count];
+    *c = active.state;
+    c->stop_reason = STOP_LIMIT;
+    core_write_seh(c, active.seh);
+    g_guest_call_yieldable_depth++;
+    int result = 1;
+    while (1) {
+        int completed = 0;
+        uint32_t ret = 0;
+        int status = 0;
+        uint32_t guard = 0;
+        while (used < budget) {
+            if (++guard > 4000000u) { status = 11; break; }
+            uint64_t before = c->insn_count;
+            uint32_t batch = (budget - used) > 100000ULL ? 100000u : (uint32_t)(budget - used);
+            if (batch == 0u) break;
+            uint32_t reason = x86_run(batch);
+            uint64_t delta = c->insn_count - before;
+            if (delta > 0) used += delta;
+            if (reason == STOP_RET_HOST || c->eip == HOST_RETURN_ADDR) {
+                completed = 1;
+                ret = c->gpr[REG_EAX];
+                break;
+            }
+            if (reason == STOP_YIELD) {
+                if (g_guest_call_suspending) {
+                    core_commit_parent_suspension(c);
+                    status = 10;
+                    break;
+                }
+                if (g_guest_call_yield_request) {
+                    g_guest_call_yield_request = 0;
+                    core_append_suspended_callee(c);
+                    status = 10; /* parked: whole callback stays suspended */
+                    break;
+                }
+                c->stop_reason = STOP_LIMIT;
+                continue;
+            }
+            if (reason == STOP_LIMIT) {
+                c->stop_reason = STOP_LIMIT;
+                continue;
+            }
+            if (reason == STOP_THUNK) {
+                (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+                if (g_guest_call_suspending) {
+                    core_commit_parent_suspension(c);
+                    status = 10;
+                    break;
+                }
+                if (c->stop_reason == STOP_UNIMPL) { status = 11; break; }
+                c->stop_reason = STOP_LIMIT;
+                continue;
+            }
+            if (reason == STOP_FAULT) { status = 12; break; }
+            status = 13;
+            break;
+        }
+        if (status == 10) { result = 1; break; }
+        if (status == 12) { result = 3; break; }
+        if (status >= 11) { result = 2; break; }
+        if (!completed) {
+            core_append_suspended_callee(c);
+            result = 1;
+            break;
+        }
+        if (g_suspended_call_count == 0) {
+            result = 0;
+            break;
+        }
+        TmnfSuspendedCall parent = g_suspended_calls[--g_suspended_call_count];
+        parent.state.gpr[REG_EAX] = ret;
+        parent.state.insn_count = c->insn_count;
+        parent.state.tsc = c->tsc;
+        parent.state.stop_reason = STOP_LIMIT;
+        if (g_suspended_call_count == 0) {
+            *c = parent.state;
+            core_write_seh(c, parent.seh);
+            result = 0;
+            break;
+        }
+        *c = parent.state;
+        core_write_seh(c, parent.seh);
+    }
+    g_guest_call_yieldable_depth--;
+    if (result == 1) {
+        if (g_suspended_call_count > 0) {
+            *c = g_suspended_calls[0].state;
+            c->stop_reason = STOP_LIMIT;
+            core_write_seh(c, g_suspended_calls[0].seh);
+        }
+    } else if (result >= 2) {
+        g_suspended_call_count = 0;
+        g_unwind_chain_count = 0;
+        g_guest_call_suspending = 0;
+        g_guest_call_yield_request = 0;
+    }
+    if (used_out) *used_out = used;
+    return result;
+}
+
+static uint32_t core_call_guest_impl(uint32_t addr, const uint32_t *args, int nargs, int yieldable) {
     if (!g_tmnf_guest_base || addr < 0x1000u) return 0u;
     CpuState *c = (CpuState *)(g_tmnf_guest_base + CPU_STATE_ADDR);
     CpuState saved = *c;
-    uint32_t saved_seh = (c->fs_base && c->fs_base < g_tmnf_guest_size - 4u)
-                             ? mem_r32(c, c->fs_base) : 0u;
+    uint32_t saved_seh = core_read_seh(c);
 
     uint32_t esp = c->gpr[REG_ESP];
     if (nargs < 0) nargs = 0;
@@ -525,33 +742,66 @@ uint32_t tmnf_core_call_guest(uint32_t addr, const uint32_t *args, int nargs) {
     c->eip = addr;
     c->stop_reason = STOP_LIMIT;
 
-    const uint64_t max_insns = 50000000ULL;
+    if (yieldable) g_guest_call_yieldable_depth++;
+    else g_guest_call_blocking_depth++;
+
+    const uint64_t max_insns = g_guest_call_max_insns;
     uint64_t start_insn = c->insn_count;
-    double deadline = core_now_seconds() + 2.0;
+    double deadline = core_now_seconds() + g_guest_call_timeout_s;
     int completed = 0;
+    int suspended = 0;
     while (c->insn_count - start_insn < max_insns && core_now_seconds() < deadline) {
         uint32_t reason = x86_run(2000000u);
         if (reason == STOP_RET_HOST) { completed = 1; break; }
         if (reason == STOP_YIELD || reason == STOP_LIMIT) {
             if (c->eip == HOST_RETURN_ADDR) { completed = 1; break; }
+            if (yieldable && reason == STOP_YIELD && g_guest_call_suspending) {
+                core_unwind_add_parent(c, core_read_seh(c));
+                suspended = 1;
+                break;
+            }
+            if (yieldable && reason == STOP_YIELD && g_guest_call_yield_request) {
+                g_guest_call_yield_request = 0;
+                g_unwind_chain_count = 1;
+                g_unwind_chain[0].state = *c;
+                g_unwind_chain[0].state.stop_reason = STOP_LIMIT;
+                g_unwind_chain[0].seh = core_read_seh(c);
+                g_unwind_chain[0].waiting = 0;
+                g_guest_call_suspending = 1;
+                suspended = 1;
+                break;
+            }
             c->stop_reason = STOP_LIMIT;
             continue;
         }
         if (reason == STOP_THUNK) {
             (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+            if (g_guest_call_suspending && yieldable) {
+                core_unwind_add_parent(c, core_read_seh(c));
+                suspended = 1;
+                break;
+            }
             if (c->stop_reason == STOP_YIELD) { c->stop_reason = STOP_LIMIT; continue; }
             c->stop_reason = STOP_LIMIT;
             continue;
         }
         break;
     }
-    if (!completed) {
-        /* The guest callback ran out of budget; restore the outer CPU state. */
-    }
-    uint32_t ret = c->gpr[REG_EAX];
+    (void)completed;
+    uint32_t ret = suspended ? 0u : c->gpr[REG_EAX];
     *c = saved;
-    if (c->fs_base && c->fs_base < g_tmnf_guest_size - 4u) mem_w32(c, c->fs_base, saved_seh);
+    core_write_seh(c, saved_seh);
+    if (yieldable) g_guest_call_yieldable_depth--;
+    else g_guest_call_blocking_depth--;
     return ret;
+}
+
+uint32_t tmnf_core_call_guest(uint32_t addr, const uint32_t *args, int nargs) {
+    return core_call_guest_impl(addr, args, nargs, 0);
+}
+
+uint32_t tmnf_core_call_guest_yieldable(uint32_t addr, const uint32_t *args, int nargs) {
+    return core_call_guest_impl(addr, args, nargs, 1);
 }
 
 void tmnf_core_set_callbacks(const TmnfCoreCallbacks *callbacks) {
@@ -1024,7 +1274,9 @@ static int core_install_fast_hle(uint8_t *memory, uint32_t memory_size, uint32_t
 static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t size,
                                                   uint32_t force_base,
                                                   const char *game_root,
-                                                  int synthetic) {
+                                                  int synthetic,
+                                                  const char *exe_path,
+                                                  const char *arguments) {
     memset(&g_startup_result, 0, sizeof(g_startup_result));
     g_startup_log[0] = '\0';
     frame_runner_reset_state();
@@ -1045,7 +1297,8 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         return &g_startup_result;
     }
 
-    tmnf_win32_reset(game_root);
+    tmnf_win32_reset_launch(game_root, synthetic ? NULL : exe_path, synthetic ? NULL : arguments);
+    core_reset_suspended_calls();
 
     TmnfPeInfo info;
     if (!tmnf_pe_load_ex(memory, memory_size, bytes, size, force_base,
@@ -1125,8 +1378,20 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     const double deadline = core_now_seconds() + 30.0;
     uint32_t stop = STOP_LIMIT;
     int time_capped = 0;
+    int launcher_ui_wait = 0;
 
     for (int round = 0; round < 200000; round++) {
+        if (!synthetic && tmnf_win32_launch_pending()) {
+            stop = STOP_YIELD;
+            break;
+        }
+        if (!synthetic && tmnf_win32_ui_available()) {
+            /* 0.16.71: the launcher created its dialog and is pumping
+             * messages; hand control to the app's launcher panel. */
+            stop = STOP_YIELD;
+            launcher_ui_wait = 1;
+            break;
+        }
         uint64_t used = c->insn_count - start_insn;
         if (used >= budget) { stop = STOP_LIMIT; break; }
         if (core_now_seconds() > deadline) { time_capped = 1; stop = STOP_LIMIT; break; }
@@ -1136,6 +1401,12 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         if (stop == STOP_YIELD) {
             if (c->eip == HOST_RETURN_ADDR) {
                 stop = STOP_RET_HOST;
+                break;
+            }
+            if (g_guest_call_suspending) {
+                core_commit_parent_suspension(c);
+                launcher_ui_wait = 1;
+                stop = STOP_YIELD;
                 break;
             }
             if (tmnf_core_frame_stop_requested()) {
@@ -1153,6 +1424,14 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
         }
         if (stop == STOP_THUNK) {
             (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+            if (g_guest_call_suspending) {
+                /* 0.16.71: a dialog callback parked inside its modal message
+                 * loop; keep its stack alive for the frame runner to resume. */
+                core_commit_parent_suspension(c);
+                launcher_ui_wait = 1;
+                stop = STOP_YIELD;
+                break;
+            }
             if (c->stop_reason == STOP_UNIMPL) break;
             c->stop_reason = STOP_LIMIT;
             continue;
@@ -1197,7 +1476,18 @@ static const TmnfStartupResult *startup_run_bytes(const uint8_t *bytes, uint32_t
     }
 
     if (!synthetic && g_startup_result.passed) {
-        if (stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
+        if (tmnf_win32_launch_pending()) {
+            /* 0.16.70: the launcher's Play button calls ShellExecuteExW for
+             * TmForever.exe and the launcher then exits before its first
+             * Present, so the hand-off must be recognised whatever stopped
+             * startup (stop=6 from ExitProcess in the 0.16.69 device log). */
+            frame_runner_mark_ready(info.image_base, info.image_size, c);
+            startup_log_append("Startup yielded for a requested executable launch\n");
+        } else if (launcher_ui_wait || tmnf_win32_ui_available()) {
+            /* 0.16.71: the launcher dialog is open and waiting for the user. */
+            frame_runner_mark_ready(info.image_base, info.image_size, c);
+            startup_log_append("Startup yielded for the launcher window\n");
+        } else if (stop == STOP_YIELD && tmnf_core_frame_stop_requested()) {
             frame_runner_mark_ready(info.image_base, info.image_size, c);
             startup_log_append("Startup first frame reached: D3D9 Present requested a frame yield (Metal present)\n");
         } else if (stop == STOP_LIMIT) {
@@ -1235,10 +1525,11 @@ const TmnfStartupResult *tmnf_startup_run_synthetic(void) {
         startup_log_append("Startup FAIL: could not build synthetic import PE\n");
         return &g_startup_result;
     }
-    return startup_run_bytes(pe, pe_size, TMNF_PE_TEST_LOAD_BASE, NULL, 1);
+    return startup_run_bytes(pe, pe_size, TMNF_PE_TEST_LOAD_BASE, NULL, 1, NULL, NULL);
 }
 
-const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root) {
+const TmnfStartupResult *tmnf_startup_run_file_args(const char *exe_path, const char *game_root,
+                                                    const char *arguments) {
     memset(&g_startup_result, 0, sizeof(g_startup_result));
     g_startup_log[0] = '\0';
     if (!exe_path || !*exe_path) {
@@ -1276,10 +1567,17 @@ const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char 
         startup_log_append("Startup FAIL: short read on exe\n");
         return &g_startup_result;
     }
-    startup_log_append("Imported exe: %s (%u bytes)\n", exe_path, size);
-    const TmnfStartupResult *r = startup_run_bytes(bytes, size, 0u, game_root, 0);
+    startup_log_append("Imported exe: %s (%u bytes)%s%s\n", exe_path, size,
+                       arguments && *arguments ? " args: " : "",
+                       arguments && *arguments ? arguments : "");
+    const TmnfStartupResult *r = startup_run_bytes(bytes, size, 0u, game_root, 0,
+                                                   exe_path, arguments);
     free(bytes);
     return r;
+}
+
+const TmnfStartupResult *tmnf_startup_run_file(const char *exe_path, const char *game_root) {
+    return tmnf_startup_run_file_args(exe_path, game_root, NULL);
 }
 
 /* ------------------------------------------------------------------------
@@ -1787,7 +2085,7 @@ static int game_frame_step_inner(uint32_t max_instructions) {
         g_frame_last_result = TMNF_FRAME_RESULT_STOPPED;
         return TMNF_FRAME_RESULT_STOPPED;
     }
-    if (tmnf_win32_pump_messages()) {
+    if (g_suspended_call_count == 0 && tmnf_win32_pump_messages()) {
         frame_runner_log_stop("quit", 0u, c);
         g_frame_running = 0;
         g_frame_ready = 0;
@@ -1796,18 +2094,45 @@ static int game_frame_step_inner(uint32_t max_instructions) {
         return TMNF_FRAME_RESULT_STOPPED;
     }
     tmnf_core_clear_frame_stop();
-    uint64_t start_insn = c->insn_count;
+    uint64_t remaining_budget = (uint64_t)max_instructions;
     uint32_t stop = STOP_LIMIT;
     int result = TMNF_FRAME_RESULT_BUDGET;
-    while (c->insn_count - start_insn < (uint64_t)max_instructions) {
+    if (g_suspended_call_count > 0) {
+        uint64_t used = 0;
+        int resumed = core_resume_suspended(max_instructions, &used);
+        if (resumed == 1) {
+            stop = STOP_YIELD;
+            remaining_budget = 0;
+        } else if (resumed == 2) {
+            result = TMNF_FRAME_RESULT_STOPPED;
+            stop = c->stop_reason;
+            remaining_budget = 0;
+        } else if (resumed == 3) {
+            result = TMNF_FRAME_RESULT_FAULT;
+            stop = STOP_FAULT;
+            remaining_budget = 0;
+        } else {
+            remaining_budget = used >= remaining_budget ? 0 : remaining_budget - used;
+        }
+    }
+    uint64_t start_insn = c->insn_count;
+    while (remaining_budget > 0 && c->insn_count - start_insn < remaining_budget) {
         if (g_frame_abort) { result = TMNF_FRAME_RESULT_STOPPED; stop = c->stop_reason; break; }
         uint64_t done = c->insn_count - start_insn;
-        uint64_t remain = (uint64_t)max_instructions - done;
+        uint64_t remain = remaining_budget - done;
         uint32_t batch = remain > 100000ULL ? 100000u : (uint32_t)remain;
         if (batch == 0u) break;
         stop = x86_run(batch);
         if (stop == STOP_YIELD) {
             if (c->eip == HOST_RETURN_ADDR) { result = TMNF_FRAME_RESULT_STOPPED; break; }
+            if (g_guest_call_suspending) {
+                /* 0.16.71: a dialog callback parked inside its modal message
+                 * loop; keep the top-level state for the next frame step. */
+                core_commit_parent_suspension(c);
+                stop = STOP_YIELD;
+                result = TMNF_FRAME_RESULT_BUDGET;
+                break;
+            }
             if (tmnf_core_frame_stop_requested()) { result = TMNF_FRAME_RESULT_PRESENT; break; }
             if (g_frame_abort) { result = TMNF_FRAME_RESULT_STOPPED; break; }
             c->stop_reason = STOP_LIMIT;
@@ -1826,6 +2151,14 @@ static int game_frame_step_inner(uint32_t max_instructions) {
         }
         if (stop == STOP_THUNK) {
             (void)tmnf_core_dispatch_thunk(c, c->thunk_id);
+            if (g_guest_call_suspending) {
+                /* 0.16.71: the dialog proc parked in its modal message loop;
+                 * keep the top-level state for the next frame step. */
+                core_commit_parent_suspension(c);
+                stop = STOP_YIELD;
+                result = TMNF_FRAME_RESULT_BUDGET;
+                break;
+            }
             if (c->stop_reason == STOP_UNIMPL) { result = TMNF_FRAME_RESULT_STOPPED; break; }
             c->stop_reason = STOP_LIMIT;
             continue;

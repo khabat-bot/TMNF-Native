@@ -322,4 +322,21 @@ final class GameInputBridgeTests: XCTestCase {
         XCTAssertEqual(sink.releasedWin32, 1)
         XCTAssertEqual(sink.events.last, "release all")
     }
+
+    @MainActor
+    func testTypedCharacterDoesNotReleaseAKeyHeldOnScreen() async {
+        let sink = RecordingSink()
+        let bridge = GameInputBridge(sink: sink, isRunning: { true }, log: { _ in })
+        let keyA = TmnfKeyCatalog.key(named: "A")!
+
+        bridge.inputKeyDown(keyA)
+        bridge.inputText("a")
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertFalse(sink.events.contains("dik 0x1E up"), "events: \(sink.events)")
+        XCTAssertFalse(sink.win32Keys.contains("vk=0x41 dik=0x1E ext=0 up"))
+
+        bridge.inputKeyUp(keyA)
+        XCTAssertEqual(sink.events.last, "dik 0x1E up")
+    }
 }

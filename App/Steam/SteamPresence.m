@@ -50,17 +50,14 @@ int steam_presence_has_saved_sign_in(void) {
 }
 
 const char *steam_presence_saved_account_name(void) {
-    static char *nameBuffer = NULL;
-    static pthread_mutex_t nameLock = PTHREAD_MUTEX_INITIALIZER;
+    static _Thread_local char nameBuffer[1024];
     NSString *name = [SteamPresenceFacade savedAccountName] ?: @"";
     const char *utf8 = name.UTF8String ?: "";
-
-    pthread_mutex_lock(&nameLock);
-    free(nameBuffer);
-    nameBuffer = strdup(utf8);
-    char *result = nameBuffer;
-    pthread_mutex_unlock(&nameLock);
-    return result ? result : "";
+    size_t n = strlen(utf8);
+    if (n >= sizeof(nameBuffer)) n = sizeof(nameBuffer) - 1u;
+    memcpy(nameBuffer, utf8, n);
+    nameBuffer[n] = '\0';
+    return nameBuffer;
 }
 
 int steam_presence_get_state(void) {
@@ -68,15 +65,12 @@ int steam_presence_get_state(void) {
 }
 
 const char *steam_presence_status(void) {
-    static char *buffer = NULL;
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static _Thread_local char statusBuffer[1024];
     NSString *line = [SteamPresenceFacade statusLine];
     const char *utf8 = line.UTF8String ?: "";
-
-    pthread_mutex_lock(&lock);
-    free(buffer);
-    buffer = strdup(utf8);
-    char *result = buffer;
-    pthread_mutex_unlock(&lock);
-    return result ? result : "";
+    size_t n = strlen(utf8);
+    if (n >= sizeof(statusBuffer)) n = sizeof(statusBuffer) - 1u;
+    memcpy(statusBuffer, utf8, n);
+    statusBuffer[n] = '\0';
+    return statusBuffer;
 }

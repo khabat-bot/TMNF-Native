@@ -250,36 +250,37 @@ final class SteamCMClient {
     }
 
     private func waitForLogon(socket: SteamSocket, logonData: Data) async throws -> SteamIncomingMessage {
-        try await withTaskCancellationHandler {
+        let gate = SteamOnce()
+        return try await withTaskCancellationHandler {
             let response = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SteamIncomingMessage, Error>) in
                 pendingMatch = PendingMatch(
                     match: { message in
                         message.rawEMsg == SteamEMsg.clientLogonResponse.rawValue || message.rawEMsg == 751
                     },
                     continuation: continuation,
-                    gate: SteamOnce()
+                    gate: gate
                 )
                 if Task.isCancelled {
-                    finishPending(.failure(SteamPresenceError.cancelled))
+                    finishPending(.failure(SteamPresenceError.cancelled), gate: gate)
                     return
                 }
                 Task { @MainActor [weak self] in
                     do {
                         try await self?.sendFrame(logonData, socket: socket)
                     } catch {
-                        self?.finishPending(.failure(SteamPresenceError.disconnected))
+                        self?.finishPending(.failure(SteamPresenceError.disconnected), gate: gate)
                     }
                 }
                 Task { @MainActor [weak self] in
                     let seconds = self?.logonTimeoutSeconds ?? 8
                     try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                    self?.finishPending(.failure(SteamPresenceError.connectionTimeout))
+                    self?.finishPending(.failure(SteamPresenceError.connectionTimeout), gate: gate)
                 }
             }
             return response
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.finishPending(.failure(SteamPresenceError.cancelled))
+                self?.finishPending(.failure(SteamPresenceError.cancelled), gate: gate)
             }
         }
     }
@@ -293,27 +294,33 @@ final class SteamCMClient {
         if let index = earlyMessages.firstIndex(where: match) {
             return earlyMessages.remove(at: index)
         }
+        let gate = SteamOnce()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SteamIncomingMessage, Error>) in
-                pendingMatch = PendingMatch(match: match, continuation: continuation, gate: SteamOnce())
+                pendingMatch = PendingMatch(match: match, continuation: continuation, gate: gate)
                 if Task.isCancelled {
-                    finishPending(.failure(SteamPresenceError.cancelled))
+                    finishPending(.failure(SteamPresenceError.cancelled), gate: gate)
                     return
                 }
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(max(0.05, timeoutSeconds) * 1_000_000_000))
-                    self?.finishPending(.failure(SteamPresenceError.connectionTimeout))
+                    self?.finishPending(.failure(SteamPresenceError.connectionTimeout), gate: gate)
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.finishPending(.failure(SteamPresenceError.cancelled))
+                self?.finishPending(.failure(SteamPresenceError.cancelled), gate: gate)
             }
         }
     }
 
-    private func finishPending(_ result: Result<SteamIncomingMessage, Error>) {
-        guard let pending = pendingMatch, pending.gate.claim() else { return }
+    /// Resumes the current wait once. A timeout, send failure or cancellation
+    /// from an earlier wait carries its own gate, so a stale callback cannot
+    /// fail a later attempt's wait.
+    private func finishPending(_ result: Result<SteamIncomingMessage, Error>, gate: SteamOnce? = nil) {
+        guard let pending = pendingMatch,
+              gate == nil || pending.gate === gate,
+              pending.gate.claim() else { return }
         pendingMatch = nil
         switch result {
         case .success(let message):

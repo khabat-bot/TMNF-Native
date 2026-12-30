@@ -102,6 +102,71 @@ enum GameFileStore {
         }
     }
 
+    private static let selectedExecutableKey = "tmnf.launch.executable"
+
+    static func isExecutableFile(_ url: URL) -> Bool {
+        guard url.pathExtension.caseInsensitiveCompare("exe") == .orderedSame else { return false }
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+        return values?.isRegularFile ?? FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// Executable files in the Game folder, with the game and its launcher
+    /// first so the usual choices are at the top of the menu sheet.
+    static func executableFiles() -> [URL] {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .nameKey]
+        guard let enumerator = fm.enumerator(
+            at: gameDirectory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var found: [URL] = []
+        for case let url as URL in enumerator {
+            if isExecutableFile(url) { found.append(url) }
+        }
+        let preferred = ["tmforever.exe", "tmforeverlauncher.exe"]
+        func rank(_ url: URL) -> Int {
+            preferred.firstIndex(of: url.lastPathComponent.lowercased()) ?? preferred.count
+        }
+        return found.sorted { a, b in
+            let ra = rank(a), rb = rank(b)
+            if ra != rb { return ra < rb }
+            return relativePath(for: a).localizedCaseInsensitiveCompare(relativePath(for: b)) == .orderedAscending
+        }
+    }
+
+    /// The executable the user picked in the startup menu, when it is still in
+    /// the Game folder. It is kept as a relative path so the Documents folder
+    /// can move without breaking the choice.
+    static func selectedExecutable() -> URL? {
+        guard let rel = UserDefaults.standard.string(forKey: selectedExecutableKey), !rel.isEmpty else {
+            return nil
+        }
+        let url = gameDirectory.appendingPathComponent(rel)
+        return isExecutableFile(url) ? url : nil
+    }
+
+    /// Saves the executable to run on Start. Returns false for a file that is
+    /// not an .exe inside the Game folder.
+    @discardableResult
+    static func selectExecutable(_ url: URL) -> Bool {
+        let root = gameDirectory.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix(root + "/"), isExecutableFile(url) else { return false }
+        let rel = String(path.dropFirst(root.count + 1))
+        UserDefaults.standard.set(rel, forKey: selectedExecutableKey)
+        return true
+    }
+
+    static func clearSelectedExecutable() {
+        UserDefaults.standard.removeObject(forKey: selectedExecutableKey)
+    }
+
+    /// The exe Start runs: the chosen one, otherwise TmForever.exe.
+    static func launchExecutable() -> URL? {
+        selectedExecutable() ?? findExecutable()
+    }
+
     static func findExecutable() -> URL? {
         let fm = FileManager.default
         let top = gameDirectory.appendingPathComponent("TmForever.exe")

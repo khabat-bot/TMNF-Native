@@ -6,7 +6,7 @@ The x86 core, the x86 translator and the Windows side come from [tmnf-wasm](http
 
 The game itself is **not** in this repo. You must own TrackMania Nations Forever on Steam and import your own `TmForever.exe` or game files. The repo does not include game files or Steam content.
 
-Version: **0.16.67** (build 97)
+Version: **0.16.72** (build 102)
 
 ## Get the unsigned IPA
 
@@ -38,8 +38,9 @@ You need an iPhone with iOS 16.4 or newer, a free Apple ID, and your own game fi
 - Online play over the internet: sign in with a Nadeo account, see the server list, join multiplayer servers and race with other players.
 - Game menus and frames render through Metal, including translated D3D9 shaders.
 - On-screen touch controls, cursor mode (like a laptop touchpad), and an on-screen keyboard. The control layout, size, fade and position can be edited and are saved.
-- The game screen: Start/Stop, and a Menu with Edit controls, Frame rate, Game files, Steam, Log, Diagnostics and Sound. Frame rate cap and an optional FPS overlay are available.
+- The game screen: Start/Stop, and a Menu with Edit controls, Frame rate, Game files, Startup executable, Steam, Log, Diagnostics and Sound. Frame rate cap and an optional FPS overlay are available.
 - Game files import (installer, `TmForever.exe`, or folder) into `Documents/TMNFNative/Game`, visible in the Files app.
+- Choose which .exe Start runs from **Menu → Startup executable** (for example `TmForever.exe` or `TmForeverLauncher.exe`). Starting `TmForeverLauncher.exe` now shows the real Windows launcher window in the app (its title bar, launcher image, buttons, check boxes, combo boxes, edit fields, tabs and property pages); Configure opens the launcher's Configuration and Advanced Settings dialogs so graphics options (fullscreen, resolution, quality, advanced tabs) can be changed and saved before Play hands off to the game. Tapping an edit field opens an input bar with Done, and tapping elsewhere closes the keyboard.
 - The native arm64 JIT when the app is launched through StikDebug, with a slower interpreter fallback.
 - Audio is implemented (OpenAL on AVAudioEngine), with a 440 Hz sound test in the app.
 
@@ -53,7 +54,7 @@ You need an iPhone with iOS 16.4 or newer, a free Apple ID, and your own game fi
 
 Open an issue: https://github.com/khabat-bot/TMNF-Native/issues
 
-Please include the app version (0.16.67), your iPhone model and iOS version, and the log from the app (**Menu → Log → Export**). Do **not** attach game files, `TmForever.exe`, installers, or Steam account details.
+Please include the app version (0.16.72), your iPhone model and iOS version, and the log from the app (**Menu → Log → Export**). Do **not** attach game files, `TmForever.exe`, installers, or Steam account details.
 
 ## How it works
 

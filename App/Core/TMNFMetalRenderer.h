@@ -235,6 +235,9 @@ uint64_t tmnf_metal_view_present_us_total(void);
 int tmnf_metal_present_latest_to_view(void *mtk_view, char *log, size_t log_cap);
 int tmnf_metal_has_latest(void);
 void tmnf_metal_clear_latest(void);
+/* Monotonic serial of the latest scene (0 when there is none), used to skip
+ * presenting an unchanged frame. */
+uint64_t tmnf_metal_latest_serial(void);
 /* 0.16.57: drained occlusion query sample counts (one per submitted query,
  * with the query object id and its create serial), and a wait for all
  * in-flight scene command buffers (diagnostics and self-tests). */

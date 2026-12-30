@@ -42,6 +42,9 @@ HTTP/TLS/DNS engine in `App/Core/TMNFNet.c/.h`.
   `INTERNET_STATUS_REQUEST_COMPLETE` (100) with `INTERNET_ASYNC_RESULT`
   (`dwResult`, `dwError`) and calls the game's status callback through
   `tmnf_core_call_guest()` (5 arguments).
+- `Sleep`/`SleepEx` also pump finished HTTP jobs and wait 2 ms while a request
+  is still running, so an async request can complete inside a startup wait
+  loop (the TMNF launcher's update check) instead of on the next frame.
 - `HttpQueryInfoA/W` supports status code/text, raw headers, content type,
   length, range, location and the standard header query levels, including
   `HTTP_QUERY_FLAG_NUMBER`. `InternetReadFile`/`InternetReadFileExA/W` stream

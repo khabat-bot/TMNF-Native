@@ -1,9 +1,106 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.67 (build 97). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.72 (build 102). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.72
+
+The launcher now shows the real Windows launcher window instead of a native iOS form. `App/Screen/LauncherWindowLayout.swift`
+lays out the active Win32 dialog from its real 96-dpi dialog pixels (title bar, border, client area, tab headers and
+clipped child property pages, child pages placed at the tab pane origin) and hit-tests taps against the rendered
+controls. `App/Screen/LauncherWindowRenderer.swift` draws the classic window with CoreGraphics: blue gradient title bar
+with close button, `#F0F0F0` dialog face, the launcher's own bitmap image, static labels with their real alignments,
+raised/sunken buttons (default button frame), check boxes, edits (password bullets, focus caret), combo boxes, trackbars,
+progress bars, tabs and property pages. `App/Screen/LauncherDialogView.swift` shows that rendered window, scales it to
+fit, opens a classic Windows combo popup for combo boxes, drags trackbars, and forwards taps/values to the existing
+`tmnf_win32_ui_click/select/set_text/set_track` calls. Editing an edit control shows a compact input bar above the
+window with a Done button; Return and tapping anywhere outside the edit also dismiss the keyboard, and the launcher
+view now respects the keyboard safe area so the window stays visible above it.
+
+`App/Core/TMNFWin32.c` converts dialog template units with the real 8pt MS Shell Dlg base units (6x13 per 4x8 dialog
+units, matching Windows' MapDialogRect) instead of `x2`, exports each dialog's and control's `style`, and adds GDI
+bitmap handles for the launcher's resource bitmaps: `LoadBitmapW/A` and `LoadImageW` look up the BITMAP resource and
+`STM_SETIMAGE`/`STM_GETIMAGE` store it on the static control. A new `tmnf_win32_ui_image(hwnd, out, cap, &w, &h)`
+returns the control's bitmap as RGBA8888, top-down (8bpp palette, 24/32bpp, 1/4bpp supported); `GameSession` decodes it
+to a `CGImage` under `driverLock` and `GameScreenModel` caches the `UIImage` per control while the launcher is open.
+Host harness with all 17 translations: the main dialog's image control returns the launcher's 492x203 bitmap, Configure
+shows the 372x299 Configuration dialog, Save/Cancel/Play and Advanced Settings tab switching and option persistence
+still work with the real coordinates, and the image test harness logs no faults.
+`AppTests/LauncherWindowLayoutTests.swift` covers window sizing, title-bar close mapping, hit testing, tab page
+placement/clipping, label lookup, canvas transform fit and rendering both a main and an Advanced Settings window.
+
+### step 16.71
+
+Starting `TmForeverLauncher.exe` no longer auto-sends Play: the launcher's main dialog now waits for the user as
+a native launcher panel in the app, so graphics and other settings can be changed before the game starts.
+`App/Core/TMNFWin32.c` exports the launcher's visible dialogs, controls, combo/tab item lists and state as a JSON
+snapshot (`tmnf_win32_ui_available/generation/snapshot`) and sends taps/values back as Win32 messages
+(`tmnf_win32_ui_click/select/set_text/set_track`); `App/Game/LauncherModel.swift` and
+`App/Screen/LauncherDialogView.swift` render the snapshot as a SwiftUI form (buttons, checkboxes, combos, edits,
+sliders, tabs and child property pages). `GameSession` publishes snapshots and forwards launcher actions under
+`driverLock`, and runs the launcher with a small step budget and pause; `GameScreenModel`/`GameScreenView` show
+the panel over the game screen. The launcher's Configuration dialog parses every translation `.mo` file inside
+`WM_INITDIALOG`, so `TMNFCore.c` now exposes `tmnf_core_set_guest_call_budget` and the launcher's re-entrant
+callback budget is raised to 1e9 instructions / 30s (the game keeps 50M / 2s).
+
+The Configuration and Advanced Settings dialogs run their MFC `DoModal` loops inside `DispatchMessageW`.
+`TMNFCore.c` now parks yieldable window/dialog procedure calls when `GetMessageW` finds an empty queue and resumes
+them on later frame steps, keeping the nested call stack and its C++ dialog object alive across the panel; without
+this the nested call spun until its budget expired and left the dialog object on an abandoned stack, so Save and
+Cancel failed. `App/Core/TMNFWin32.c` also keeps combo/tab/trackbar item lists and state (including TBM_SETPOS /
+TBM_SETRANGEMIN / TBM_SETRANGEMAX values, TCM messages and TCN_SELCHANGE WM_NOTIFY), maps SetWindowPos arguments
+and SWP_SHOWWINDOW correctly so property pages switch, tracks the active/top-level dialog owner so GetParent on
+Advanced Settings' Ok finds the Configuration dialog, and hides/closes dialogs cleanly. Host harness with all 17
+translations: Configure shows the full labels, 17 languages and resolution/quality/profile combos and edits;
+toggling fullscreen, selecting resolution/quality/profile and editing upload then Save updates
+`Config/Default.SystemConfig.Gbx` and reopening shows the saved values; Cancel returns to the main dialog; Advanced
+Settings opens, tabs switch pages (Display/Audio/Network/PeerToPeer/Game), toggling options persists after Ok and
+Save; Play queues `TmForever.exe`. `AppTests/LauncherPanelTests.swift` covers snapshot decoding/form pairing and
+`GameSession` launcher snapshot/action forwarding.
+
+### step 16.70
+
+Starting `TmForeverLauncher.exe` now hands off to `TmForever.exe` on device. The 0.16.69 log showed the
+launcher reaching its Play button and logging `shell launch queued: C:\TrackMania\TmForever.exe`, then
+exiting with `stop=6` (`STOP_RET_HOST` from `ExitProcess`) before its first Present. `TMNFCore.c` only
+marked the frame runner ready for a pending ShellExecute launch when startup stopped with `STOP_YIELD`, so
+`tmnf_game_frame_ready()` stayed 0 and `GameSession` never entered the frame loop to take the request.
+`App/Core/TMNFCore.c` now marks the frame runner ready whenever startup ends passed with a launch pending,
+whatever the stop reason, and logs `Startup yielded for a requested executable launch`. `App/Game/GameSession.swift`
+also takes a pending launch after a startup that left no frame ready, so a guest that hands off and exits
+before Present still starts the requested executable; `AppTests/GameFrameLoopTests.swift` covers that path.
+Host harness: the launcher exits with `frame_ready=1` and the launch request, and `TmForever.exe` then starts
+to its first D3D9 Present (`frame_ready=1`, stop=7).
+
+### step 16.69
+
+The launcher now reaches its Play button on device. The 0.16.68 log showed `TmForeverLauncher.exe` stopping
+right after `LocalReAlloc` returned 0: MFC threw a memory exception (`RaiseException(0xE06D7363)`) and no frame
+was ever presented. `App/Core/TMNFWin32.c` now implements `LocalReAlloc`/`GlobalReAlloc` (plus `LocalSize`/
+`GlobalSize`/`LocalLock`/`GlobalHandle`), matches module names with or without `.dll` so MFC's
+`GetModuleHandleW(L"KERNEL32")` succeeds, returns real values for `RegisterWindowMessageW/A`, `GetSysColor`
+and `GetSysColorBrush`, and implements `SetWindowsHookEx`/`UnhookWindowsHookEx`/`CallNextHookEx`: a `WH_CBT`
+hook receives `HCBT_CREATEWND` with a guest `CREATESTRUCT` when the dialog window is created, which MFC needs
+to attach its `CWnd` (it throws when the hook cannot be installed). WinINet completion callbacks are also
+pumped from `Sleep`/`SleepEx` and the wait gives a pending worker a moment, so the launcher's asynchronous
+update check finishes during startup instead of spinning out the instruction budget. Verified in the host
+harness: the dialog is created with 7 controls, the queued Play command dispatches `ShellExecuteExW`, which
+stages `TmForever.exe`; both the "up to date" and the connection-failed update paths reach the launch request.
+
+### step 16.68
+
+The Start action can now run a chosen executable from the Game folder: **Menu -> Startup executable** lists
+every `.exe` found there, remembers the pick (relative path in UserDefaults), and can import another `.exe`
+from Files. `TmForever.exe` remains the default. The Win32 layer now reports the running exe's path and
+command line through `GetModuleFileNameW`/`GetCommandLineW`, parses the PE resource directory (`FindResource`,
+`LoadResource`, `LockResource`, `SizeofResource`, string tables), creates the MFC main dialog with its child
+controls, dispatches its messages, and implements the launcher's missing Win32/User32/GDI/registry/shell/SHLWAPI and
+Winspool imports. `ShellExecuteExW` of an `.exe` stages a launch request that `GameSession` hands to the next
+startup (so `TmForeverLauncher.exe` hands off to `TmForever.exe` through its Play action); the launcher's
+`/bench` probe is acknowledged without interrupting the dialog. Swift tests cover the executable choice and
+the hand-off; 16.68
 
 ### step 16.67
 

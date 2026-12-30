@@ -176,6 +176,8 @@ final class GameScreenModel: ObservableObject {
     let log = GameLogStore()
     @Published var showLog = false
     @Published private(set) var startupLine: String?
+    /// Launcher panel snapshot while the TMNF launcher's dialog is open.
+    @Published private(set) var launcher: LauncherSnapshot?
     /// Complete log lines, read synchronously by tests and diagnostics.
     var logLines: [String] { log.snapshot }
 
@@ -197,6 +199,9 @@ final class GameScreenModel: ObservableObject {
 
     /// Game layer hooks, called on the game queue (not the main thread).
     var handlers = GameScreenHandlers()
+    /// Decoded launcher image bitmaps, keyed by control handle; cleared when
+    /// the launcher panel closes or a run starts/stops.
+    private var launcherImageCache: [UInt32: UIImage] = [:]
 
     /// Input sink: set to replace the built-in `GameInputBridge`. The bridge
     /// is the default delegate, so the on-screen controls reach the game.
@@ -285,6 +290,11 @@ final class GameScreenModel: ObservableObject {
                 }
             }
         }
+        session.onLauncherSnapshot = { [weak self] json in
+            Task { @MainActor [weak self] in
+                self?.applyLauncher(json)
+            }
+        }
         appendLog("[screen] game screen ready, version \(versionLine)")
     }
 
@@ -321,15 +331,16 @@ final class GameScreenModel: ObservableObject {
             let result = StartupRunner.runAtLaunch()
             let lines = result.logLines.map { "[startup] \($0)" }
             let line = result.summaryLine
+            let render = MetalRenderer.runSelfTest()
+            let metalLines = render.logLines.map { "[metal] \($0)" }
+            // The Metal self-test renders its own test scene; do not leave
+            // that as the latest frame before the game starts. Clear it here,
+            // before the queue can run a Start that renders a real frame.
+            tmnf_metal_clear_latest()
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.startupLine = line
-                self.appendLogBatch(lines)
-                let render = MetalRenderer.runSelfTest()
-                self.appendLogBatch(render.logLines.map { "[metal] \($0)" })
-                // The Metal self-test renders its own test scene; do not leave
-                // that as the latest frame before the game starts.
-                tmnf_metal_clear_latest()
+                self.appendLogBatch(lines + metalLines)
             }
         }
     }
@@ -400,6 +411,9 @@ final class GameScreenModel: ObservableObject {
         guard !isGameActive else { return }
         x86_jit_arm64_set_enabled(jitEnabled ? 1 : 0)
         appendLog("[launch] Version \(versionLine)")
+        if let exe = GameFileStore.launchExecutable() {
+            appendLog("[game] launch executable: Game/\(GameFileStore.relativePath(for: exe))")
+        }
         appendLog("[game] start requested")
         session.start()
     }
@@ -408,6 +422,50 @@ final class GameScreenModel: ObservableObject {
         guard isGameActive else { return }
         appendLog("[game] stop requested")
         session.stop()
+    }
+
+    // MARK: Launcher panel
+
+    private func applyLauncher(_ json: String?) {
+        guard let json, let data = json.data(using: .utf8),
+              let snapshot = try? JSONDecoder().decode(LauncherSnapshot.self, from: data),
+              snapshot.activeDialog != nil else {
+            launcher = nil
+            launcherImageCache.removeAll()
+            return
+        }
+        launcher = snapshot
+    }
+
+    func launcherClick(_ control: LauncherControl) {
+        guard control.isEnabled else { return }
+        session.performLauncherAction(.click(control.hwnd))
+    }
+
+    func launcherSelect(_ control: LauncherControl, index: Int) {
+        guard control.isEnabled else { return }
+        session.performLauncherAction(.select(control.hwnd, index))
+    }
+
+    func launcherSetText(_ control: LauncherControl, text: String) {
+        guard control.isEnabled else { return }
+        session.performLauncherAction(.setText(control.hwnd, text))
+    }
+
+    func launcherSetTrack(_ control: LauncherControl, value: Int) {
+        guard control.isEnabled else { return }
+        session.performLauncherAction(.setTrack(control.hwnd, value))
+    }
+
+    /// Decoded image for a launcher image control (the launcher's own bitmap
+    /// resource), cached per control handle.
+    func launcherImage(_ control: LauncherControl) -> UIImage? {
+        guard launcher != nil else { return nil }
+        if let cached = launcherImageCache[control.hwnd] { return cached }
+        guard let cg = session.launcherImage(control.hwnd) else { return nil }
+        let image = UIImage(cgImage: cg)
+        launcherImageCache[control.hwnd] = image
+        return image
     }
 
     /// Applies a `GameSession` state on the main actor: updates the phase,
@@ -420,10 +478,14 @@ final class GameScreenModel: ObservableObject {
             phase = .idle
             stateBox.setRunning(false)
             inputBridge.releaseAll()
+            launcher = nil
+            launcherImageCache.removeAll()
         case .starting:
             phase = .starting
             stateBox.setRunning(false)
             appendLog("[game] starting")
+            launcher = nil
+            launcherImageCache.removeAll()
         case .running:
             phase = .running
             stateBox.setRunning(true)
@@ -432,6 +494,8 @@ final class GameScreenModel: ObservableObject {
             phase = .idle
             stateBox.setRunning(false)
             inputBridge.releaseAll()
+            launcher = nil
+            launcherImageCache.removeAll()
             appendLog("[game] game stopped (\(reason))")
         }
     }
