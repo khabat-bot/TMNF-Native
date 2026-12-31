@@ -1,9 +1,22 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.73 (build 103). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.74 (build 104). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.74
+
+More audio fixes for the loud sound heard on some map parts. The pre-warmed voice pool is now 96 chains
+(up from 48, idle pool max 128): TMNF allocates 75 OpenAL sources at startup, and when a race section
+needed more than 48 voices at once the backend created a new chain with a live node attach, which stops
+and restarts the whole AVAudioEngine (a loud glitch across every playing sound). With the pool covering
+the game's sources the graph no longer changes during a race. A static single-buffer source now
+reschedules its buffer when `AL_LOOPING` changes while it is playing (`scheduleSingleBuffer:source:sourceId:generation:looping:`
+with a per-schedule token so an old completion cannot stop the new playback), so a surface or ambient loop
+switched off/on mid-play behaves correctly instead of looping forever or stopping early. Source start log
+lines now include the sound file name (`tmnf_win32_last_read_sound` / `tmnf_audio_set_buffer_name`) so a
+log shows which sound is playing at a loud spot. Version 0.16.74 (104).
 
 ### step 16.73
 

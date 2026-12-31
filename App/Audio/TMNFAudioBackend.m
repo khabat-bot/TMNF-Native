@@ -253,6 +253,8 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
     src.looping = NO;
     src.scheduledBuffers = 0;
     src.streamed = NO;
+    src.singleBuffer = nil;
+    src.singleToken += 1u;
     src.sourceId = 0u;
     BOOL pooled = NO;
     if (b.engine && src.connected && b.idleSources.count < TMNF_AUDIO_VOICE_POOL_MAX) {
@@ -300,29 +302,9 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
                 backend_ensure_engine_running(self)) {
                 src.generation = generation;
                 src.looping = looping;
-                src.scheduledBuffers = 0;
-                src.streamed = NO;
-                [src.roundBuffers removeAllObjects];
-                [src.player stop];
                 [self applyPendingParamsToSource:src sourceId:sid];
-                AVAudioPlayerNodeBufferOptions options = looping
-                    ? AVAudioPlayerNodeBufferLoops
-                    : (AVAudioPlayerNodeBufferOptions)0;
-                dispatch_queue_t queue = self.workQueue;
-                __weak TmnfAudioBackend *weakBackend = self;
-                [src.player scheduleBuffer:buffer atTime:nil options:options completionHandler:^{
-                    dispatch_async(queue, ^{
-                        @autoreleasepool {
-                            TmnfAudioBackend *strongBackend = weakBackend;
-                            if (!strongBackend) return;
-                            BOOL done = NO;
-                            TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
-                            if (s2 && s2.generation == generation && !s2.looping) done = YES;
-                            if (done) tmnf_audio_on_backend_finished(sid, generation);
-                        }
-                    });
-                }];
-                [src.player play];
+                [self scheduleSingleBuffer:buffer source:src sourceId:sid
+                                 generation:generation looping:looping];
                 started = YES;
             }
         }
@@ -347,6 +329,8 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
                 src.looping = looping;
                 src.scheduledBuffers = 0;
                 src.streamed = NO;
+                src.singleBuffer = nil;
+                src.singleToken += 1u;
                 [src.player stop];
                 [src.roundBuffers setArray:buffers];
                 [self applyPendingParamsToSource:src sourceId:sid];
@@ -371,6 +355,8 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
             src.formatRate == buffer.format.sampleRate) {
             src.looping = looping;
             src.generation = generation;
+            src.singleBuffer = nil;
+            src.singleToken += 1u;
             src.streamed = YES;
             [self scheduleQueuedBuffer:buffer source:src sourceId:sid generation:generation];
         }
@@ -382,6 +368,15 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
 - (void)workSetLoopingSource:(uint32_t)sid looping:(BOOL)looping {
     TmnfBackendSource *src = self.sources[@(sid)];
     if (!src) return;
+    if (src.singleBuffer != nil) {
+        if (src.looping == looping) return;
+        src.looping = looping;
+        if (src.player.isPlaying) {
+            [self scheduleSingleBuffer:src.singleBuffer source:src sourceId:sid
+                            generation:src.generation looping:looping];
+        }
+        return;
+    }
     /* Single-buffer loops carry their loop option on the scheduled buffer;
      * queued streams follow this flag for the next round or append. */
     if (src.scheduledBuffers > 0 || src.streamed || src.roundBuffers.count > 0) {

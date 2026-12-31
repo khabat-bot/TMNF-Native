@@ -56,6 +56,16 @@ void alBufferData(ALuint buffer, ALenum format, const void *data, ALsizei size, 
     tmnf_audio_unlock();
 }
 
+void tmnf_audio_set_buffer_name(ALuint buffer, const char *name) {
+    if (!name || !name[0]) return;
+    tmnf_audio_lock();
+    TmnfAudioBuffer *b = tmnf_audio_find_buffer(buffer);
+    if (b) {
+        snprintf(b->name, sizeof(b->name), "%s", name);
+    }
+    tmnf_audio_unlock();
+}
+
 void alGetBufferi(ALuint buffer, ALenum param, ALint *value) {
     if (!value) {
         tmnf_audio_set_al_error(AL_INVALID_VALUE);

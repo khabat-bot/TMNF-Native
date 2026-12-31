@@ -109,6 +109,10 @@ void tmnf_audio_backend_log(NSString *text) {
             }
             src.looping = NO;
             src.generation = 0u;
+            src.scheduledBuffers = 0;
+            src.streamed = NO;
+            src.singleBuffer = nil;
+            src.singleToken += 1u;
             [src.roundBuffers removeAllObjects];
         } else {
             src = [[TmnfBackendSource alloc] init];
@@ -375,6 +379,38 @@ void tmnf_audio_backend_log(NSString *text) {
         src.connected = NO;
         return NO;
     }
+}
+
+/* Schedules a static single-buffer source. The token lets a loop-flag change
+ * reschedule the buffer without an old completion stopping the new one. */
+- (void)scheduleSingleBuffer:(AVAudioPCMBuffer *)buffer source:(TmnfBackendSource *)src
+                    sourceId:(uint32_t)sid generation:(uint32_t)gen looping:(BOOL)looping {
+    if (!buffer || !src) return;
+    src.singleBuffer = buffer;
+    src.singleToken += 1u;
+    uint32_t token = src.singleToken;
+    src.scheduledBuffers = 0;
+    src.streamed = NO;
+    [src.roundBuffers removeAllObjects];
+    [src.player stop];
+    dispatch_queue_t queue = self.workQueue;
+    __weak TmnfAudioBackend *weakBackend = self;
+    AVAudioPlayerNodeBufferOptions options = looping
+        ? AVAudioPlayerNodeBufferLoops
+        : (AVAudioPlayerNodeBufferOptions)0;
+    [src.player scheduleBuffer:buffer atTime:nil options:options completionHandler:^{
+        dispatch_async(queue, ^{
+            @autoreleasepool {
+                TmnfAudioBackend *strongBackend = weakBackend;
+                if (!strongBackend) return;
+                TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
+                if (s2 && s2.generation == gen && s2.singleToken == token && !s2.looping) {
+                    tmnf_audio_on_backend_finished(sid, gen);
+                }
+            }
+        });
+    }];
+    [src.player play];
 }
 
 /* Schedules one buffer of a queued source. The source's scheduledBuffers

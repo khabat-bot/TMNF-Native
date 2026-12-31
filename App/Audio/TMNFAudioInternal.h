@@ -42,6 +42,9 @@ typedef struct {
     size_t size;
     int attached;
     int deletePending;
+    /* 0.16.74: basename of the sound file last read before alBufferData, for
+     * the launcher/game log (which sound a source plays). */
+    char name[96];
     /* 0.16.49: bumped on alBufferData so the backend's converted-buffer cache
      * never serves stale audio for a reused OpenAL buffer id. */
     uint32_t revision;

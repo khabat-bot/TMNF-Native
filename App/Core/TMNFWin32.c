@@ -180,6 +180,7 @@ static int g_fault_call_count = 0;
 static int g_fault_call_next = 0;
 static uint32_t g_last_error = 0;
 static char g_last_read_image[128];
+static char g_last_read_sound[128];
 static uint8_t g_tls_used[64];
 static uint32_t g_tls[64];
 static uint8_t g_fls_used[1024];
@@ -2512,6 +2513,28 @@ static int win_is_image_path(const char *p) {
            strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0;
 }
 
+static int win_is_sound_path(const char *p) {
+    if (!p) return 0;
+    const char *dot = strrchr(p, '.');
+    if (!dot) return 0;
+    return strcasecmp(dot, ".wav") == 0 || strcasecmp(dot, ".ogg") == 0 ||
+           strcasecmp(dot, ".mp3") == 0;
+}
+
+static void win_note_read_sound(const char *rel, const char *path) {
+    const char *src = (rel && rel[0]) ? rel : path;
+    if (!win_is_sound_path(src)) return;
+    const char *base = src;
+    for (const char *q = src; *q; q++) {
+        if (*q == '/' || *q == '\\') base = q + 1;
+    }
+    snprintf(g_last_read_sound, sizeof(g_last_read_sound), "%s", base);
+}
+
+const char *tmnf_win32_last_read_sound(void) {
+    return g_last_read_sound;
+}
+
 static void win_note_read_image(const char *rel, const char *path) {
     const char *src = (rel && rel[0]) ? rel : path;
     if (!win_is_image_path(src)) return;
@@ -2563,6 +2586,7 @@ static uint32_t file_open_handle(const char *winpath, uint32_t access, uint32_t 
              * then opened it with different case). */
             if (writable || creation != 3u) fs_dir_cache_clear();
             if (!writable) win_note_read_image(rel, path);
+            if (!writable) win_note_read_sound(rel, path);
             if (rel[0] && g_file_open_logs < 160) {
                 g_file_open_logs++;
                 log_append("file open: Game/%s (%s%s)\n", rel, mode, readonly ? ", read-only" : "");
@@ -5554,6 +5578,8 @@ static uint32_t win_openal_dispatch(CpuState *c, const char *name) {
         const void *data = oa_bytes(a2, a3);
         alBufferData((ALuint)a0, (ALenum)a1, data,
                      data ? (ALsizei)a3 : 0, (ALsizei)a4);
+        const char *snd = tmnf_win32_last_read_sound();
+        if (snd && snd[0]) tmnf_audio_set_buffer_name((ALuint)a0, snd);
         return win_ret_cdecl(c, 0u);
     }
     if (strcasecmp(name, "alSourcei") == 0) {
@@ -12420,6 +12446,7 @@ void tmnf_win32_reset_launch(const char *game_root, const char *exe_path, const 
     g_fault_call_count = 0; g_fault_call_next = 0;
     g_last_error = 0;
     g_last_read_image[0] = '\0';
+    g_last_read_sound[0] = '\0';
     fs_dir_cache_clear();
     memset(g_tls_used, 0, sizeof(g_tls_used));
     memset(g_tls, 0, sizeof(g_tls));

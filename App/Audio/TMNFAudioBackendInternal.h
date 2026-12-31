@@ -39,6 +39,10 @@
  * repeating every chunk on top of the others. */
 @property (nonatomic, assign) NSInteger scheduledBuffers;
 @property (nonatomic, assign) BOOL streamed;
+/* 0.16.74: the static buffer currently scheduled on a single-buffer source
+ * and a token so a stale completion from before a loop change is ignored. */
+@property (nonatomic, strong) AVAudioPCMBuffer *singleBuffer;
+@property (nonatomic, assign) uint32_t singleToken;
 @end
 
 @interface TmnfAudioBackend : NSObject
@@ -73,14 +77,16 @@
  * running AVAudioEngine leaves the new player unplayable until the engine is
  * restarted. A source takes a voice from the pool when it plays and returns
  * it when it stops, so the game never edits the graph. */
-#define TMNF_AUDIO_VOICE_PREWARM 48u
-#define TMNF_AUDIO_VOICE_POOL_MAX 64u
+#define TMNF_AUDIO_VOICE_PREWARM 96u
+#define TMNF_AUDIO_VOICE_POOL_MAX 128u
 
 + (instancetype)shared;
 - (TmnfBackendSource *)sourceForId:(uint32_t)sid create:(BOOL)create;
 - (AVAudioPCMBuffer *)bufferForClip:(const TmnfAudioClip *)clip;
 - (BOOL)connectSource:(TmnfBackendSource *)src format:(AVAudioFormat *)format;
 - (void)prewarmVoicePool:(NSUInteger)count;
+- (void)scheduleSingleBuffer:(AVAudioPCMBuffer *)buffer source:(TmnfBackendSource *)src
+                    sourceId:(uint32_t)sid generation:(uint32_t)gen looping:(BOOL)looping;
 - (void)scheduleRoundForSource:(TmnfBackendSource *)src sourceId:(uint32_t)sid generation:(uint32_t)gen;
 - (void)scheduleQueuedBuffer:(AVAudioPCMBuffer *)buffer source:(TmnfBackendSource *)src
                     sourceId:(uint32_t)sid generation:(uint32_t)gen;

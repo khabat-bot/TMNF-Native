@@ -380,11 +380,14 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
     size_t samples = 0u;
     ALenum format = 0u;
     ALsizei rate = 0;
+    char bname[96];
+    bname[0] = '\0';
     if (s->buffer != 0u) {
         TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->buffer);
         if (b && b->data) {
             format = b->format;
             rate = b->freq;
+            snprintf(bname, sizeof(bname), "%s", b->name);
             size_t fb = tmnf_audio_frame_bytes(b->format);
             samples = fb ? b->size / fb : 0u;
         }
@@ -393,6 +396,7 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         if (b && b->data) {
             format = b->format;
             rate = b->freq;
+            snprintf(bname, sizeof(bname), "%s", b->name);
         }
         for (int i = 0; i < s->queueCount; i++) {
             TmnfAudioBuffer *qb = tmnf_audio_find_buffer(s->queue[i]);
@@ -404,8 +408,9 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
     if (!g_audio.engineRunning) {
         start_silent(s);
         if (audio_source_log_allowed())
-            tmnf_audio_logf("[audio] source %u start (silent): format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
-                            s->id, tmnf_audio_format_name(format), (int)rate, samples, duration,
+            tmnf_audio_logf("[audio] source %u start (silent): file=%s format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
+                            s->id, bname[0] ? bname : "-", tmnf_audio_format_name(format),
+                            (int)rate, samples, duration,
                             (double)s->gain, (double)s->pitch, s->looping);
         return;
     }
@@ -448,8 +453,9 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         return;
     }
     if (audio_source_log_allowed())
-        tmnf_audio_logf("[audio] source %u start: buffer=%u format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
-                        s->id, s->buffer, tmnf_audio_format_name(format), (int)rate, samples, duration,
+        tmnf_audio_logf("[audio] source %u start: buffer=%u file=%s format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
+                        s->id, s->buffer, bname[0] ? bname : "-", tmnf_audio_format_name(format),
+                        (int)rate, samples, duration,
                         (double)s->gain, (double)s->pitch, s->looping);
 }
 
