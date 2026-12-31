@@ -19,7 +19,7 @@ notes live in [docs/agents/](docs/agents/).
 - Never commit game files, `TmForever.exe`, installers, Steam content,
   passwords or tokens. The user imports their own game files at runtime; they
   live in `Documents/TMNFNative/Game` (visible in the Files app).
-- Current version: **0.16.75** (build 105). It is set in `project.yml`
+- Current version: **0.16.76** (build 106). It is set in `project.yml`
   (`MARKETING_VERSION`, `CURRENT_PROJECT_VERSION`, and the Info.plist
   properties `CFBundleShortVersionString` / `CFBundleVersion`) and checked in
   `.github/workflows/build-unsigned-ipa.yml`.

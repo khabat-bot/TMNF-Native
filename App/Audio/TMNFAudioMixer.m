@@ -112,6 +112,7 @@ void tmnf_audio_backend_log(NSString *text) {
             src.scheduledBuffers = 0;
             src.streamed = NO;
             src.singleBuffer = nil;
+            src.scheduledLooping = NO;
             src.singleToken += 1u;
             [src.roundBuffers removeAllObjects];
         } else {
@@ -381,16 +382,18 @@ void tmnf_audio_backend_log(NSString *text) {
     }
 }
 
-/* Schedules a static single-buffer source. The token lets a loop-flag change
- * reschedule the buffer without an old completion stopping the new one. */
+/* Schedules one pass of a static single-buffer source. `buffer` is what plays
+ * this pass (the whole clip, or the remaining tail when looping was turned off
+ * mid-pass); the full clip stays in src.singleBuffer. The token lets a stale
+ * completion from before a reschedule be ignored. */
 - (void)scheduleSingleBuffer:(AVAudioPCMBuffer *)buffer source:(TmnfBackendSource *)src
                     sourceId:(uint32_t)sid generation:(uint32_t)gen looping:(BOOL)looping {
     if (!buffer || !src) return;
-    src.singleBuffer = buffer;
     src.singleToken += 1u;
     uint32_t token = src.singleToken;
     src.scheduledBuffers = 0;
     src.streamed = NO;
+    src.scheduledLooping = looping;
     [src.roundBuffers removeAllObjects];
     [src.player stop];
     dispatch_queue_t queue = self.workQueue;
@@ -404,8 +407,16 @@ void tmnf_audio_backend_log(NSString *text) {
                 TmnfAudioBackend *strongBackend = weakBackend;
                 if (!strongBackend) return;
                 TmnfBackendSource *s2 = strongBackend.sources[@(sid)];
-                if (s2 && s2.generation == gen && s2.singleToken == token && !s2.looping) {
+                if (!s2 || s2.generation != gen || s2.singleToken != token) return;
+                /* 0.16.76: a completion only matters while the source loops
+                 * off; AL_LOOPING may have been turned on while this
+                 * non-looping pass was playing, in which case it starts
+                 * looping at the pass end instead of stopping. */
+                if (!s2.looping) {
                     tmnf_audio_on_backend_finished(sid, gen);
+                } else if (!looping && s2.singleBuffer != nil) {
+                    [strongBackend scheduleSingleBuffer:s2.singleBuffer source:s2 sourceId:sid
+                                             generation:gen looping:YES];
                 }
             }
         });

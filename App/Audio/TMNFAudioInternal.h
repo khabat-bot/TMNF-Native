@@ -83,6 +83,8 @@ typedef struct {
     float backendPitch;
     float backendPan;
     int backendPushed;
+    /* 0.16.76: set once a non-zero AL_POSITION has been logged for the source. */
+    uint8_t posLogged;
 } TmnfAudioSource;
 
 typedef struct {

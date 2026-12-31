@@ -47,6 +47,13 @@ final class AudioSelfTestTests: XCTestCase {
             XCTAssertTrue(result.logLines.contains(where: {
                 $0.contains("AVAudioEngine running:") && $0.contains("session=playback")
             }), result.logLines.joined(separator: "\n"))
+            // 0.16.76: the output limiter and the main mixer level tap are
+            // installed when the engine runs (a fallback is only for a device
+            // without the peak limiter unit).
+            XCTAssertFalse(result.logLines.contains(where: { $0.contains("output limiter unavailable") }),
+                           result.logLines.joined(separator: "\n"))
+            XCTAssertFalse(result.logLines.contains(where: { $0.contains("level tap unavailable") }),
+                           result.logLines.joined(separator: "\n"))
         }
         print(result.summary)
     }

@@ -255,6 +255,20 @@ void alSource3f(ALuint source, ALenum param, ALfloat value1, ALfloat value2, ALf
             if (!audio_finite(value1) || !audio_finite(value2) || !audio_finite(value3)) break;
             if (s->pos[0] != value1 || s->pos[1] != value2 || s->pos[2] != value3) {
                 s->pos[0] = value1; s->pos[1] = value2; s->pos[2] = value3;
+                /* 0.16.76: log the first non-zero position per source so the
+                 * log shows whether the game uses 3D placement and what the
+                 * attenuation/pan see. */
+                if (!s->posLogged &&
+                    (value1 != 0.0f || value2 != 0.0f || value3 != 0.0f)) {
+                    static int pos_logs = 0;
+                    s->posLogged = 1;
+                    if (pos_logs < 64) {
+                        pos_logs++;
+                        tmnf_audio_logf("[audio] source %u pos=(%.2f,%.2f,%.2f) rel=%d\n",
+                                        s->id, (double)value1, (double)value2, (double)value3,
+                                        s->sourceRelative);
+                    }
+                }
                 tmnf_audio_push_source(s);
             }
             break;

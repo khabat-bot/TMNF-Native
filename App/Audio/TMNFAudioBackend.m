@@ -1,9 +1,205 @@
 #import "TMNFAudioBackendInternal.h"
+#import <AudioToolbox/AudioToolbox.h>
+#if __has_include(<AudioUnit/AudioUnit.h>)
+#import <AudioUnit/AudioUnit.h>
+#endif
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 /* Engine, audio session and the C backend entry points. Every function is
  * safe to call when the engine is not running: it returns 0 and the C
  * front-end keeps its own silent-mode clock. */
+
+/* 0.16.76: output level meter. The main mixer tap runs on the audio render
+ * thread and only writes these atomics (fixed point: amplitude * 10000); the
+ * 60-frame game log reads and clears them in tmnf_audio_backend_take_level. */
+static uint32_t g_mix_peak_q = 0u;
+static uint32_t g_mix_rms_q = 0u;
+static uint32_t g_mix_clipped = 0u;
+
+static void backend_level_reset(void) {
+    __atomic_store_n(&g_mix_peak_q, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mix_rms_q, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mix_clipped, 0u, __ATOMIC_RELAXED);
+}
+
+static void backend_level_max(uint32_t *slot, uint32_t value) {
+    uint32_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (value > cur) {
+        if (__atomic_compare_exchange_n(slot, &cur, value, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
+
+static void backend_level_accumulate(float value, double *sumsq, uint64_t *count,
+                                     float *peak, uint32_t *clipped) {
+    float a;
+    if (!isfinite(value)) {
+        (*clipped)++;
+        a = 2.0f;
+        value = 0.0f;
+    } else {
+        a = fabsf(value);
+        if (a > 1.0f) (*clipped)++;
+    }
+    if (a > *peak) *peak = a;
+    *sumsq += (double)value * (double)value;
+    (*count)++;
+}
+
+static void backend_level_tap_cb(AVAudioPCMBuffer *buffer) {
+    if (!buffer) return;
+    AVAudioFrameCount frames = buffer.frameLength;
+    if (frames == 0u) return;
+    AVAudioChannelCount channels = buffer.format.channelCount;
+    double sumsq = 0.0;
+    uint64_t count = 0u;
+    float peak = 0.0f;
+    uint32_t clipped = 0u;
+    if (buffer.format.commonFormat == AVAudioPCMFormatFloat32 && buffer.floatChannelData) {
+        if (buffer.format.isInterleaved) {
+            const float *p = buffer.floatChannelData[0];
+            uint64_t total = (uint64_t)frames * (uint64_t)channels;
+            for (uint64_t i = 0u; i < total; i++) {
+                backend_level_accumulate(p[i], &sumsq, &count, &peak, &clipped);
+            }
+        } else {
+            for (AVAudioChannelCount ch = 0u; ch < channels; ch++) {
+                const float *p = buffer.floatChannelData[ch];
+                if (!p) continue;
+                for (AVAudioFrameCount i = 0u; i < frames; i++) {
+                    backend_level_accumulate(p[i], &sumsq, &count, &peak, &clipped);
+                }
+            }
+        }
+    } else if (buffer.int16ChannelData) {
+        for (AVAudioChannelCount ch = 0u; ch < channels; ch++) {
+            const int16_t *p = buffer.int16ChannelData[ch];
+            if (!p) continue;
+            for (AVAudioFrameCount i = 0u; i < frames; i++) {
+                backend_level_accumulate((float)p[i] * (1.0f / 32768.0f),
+                                         &sumsq, &count, &peak, &clipped);
+            }
+        }
+    } else if (buffer.int32ChannelData) {
+        for (AVAudioChannelCount ch = 0u; ch < channels; ch++) {
+            const int32_t *p = buffer.int32ChannelData[ch];
+            if (!p) continue;
+            for (AVAudioFrameCount i = 0u; i < frames; i++) {
+                backend_level_accumulate((float)((double)p[i] * (1.0 / 2147483648.0)),
+                                         &sumsq, &count, &peak, &clipped);
+            }
+        }
+    }
+    if (count == 0u) return;
+    float rms = (float)sqrt(sumsq / (double)count);
+    uint32_t pq = (uint32_t)(peak * 10000.0f + 0.5f);
+    if (pq > 4000000u) pq = 4000000u;
+    uint32_t rq = (uint32_t)(rms * 10000.0f + 0.5f);
+    if (rq > 4000000u) rq = 4000000u;
+    backend_level_max(&g_mix_peak_q, pq);
+    backend_level_max(&g_mix_rms_q, rq);
+    if (clipped > 0u) __atomic_fetch_add(&g_mix_clipped, clipped, __ATOMIC_RELAXED);
+}
+
+/* Installs the main mixer level tap. Safe to call when it is already
+ * installed: the old tap is removed first (a missing tap may throw). */
+static void backend_install_level_tap(TmnfAudioBackend *b) {
+    if (!b || !b.engine) return;
+    @try {
+        [b.engine.mainMixerNode removeTapOnBus:0];
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    b.levelTapInstalled = NO;
+    @try {
+        AVAudioFormat *fmt = [b.engine.mainMixerNode outputFormatForBus:0];
+        if (!fmt) return;
+        [b.engine.mainMixerNode installTapOnBus:0 bufferSize:1024 format:fmt
+                                         block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+                                             (void)when;
+                                             backend_level_tap_cb(buffer);
+                                         }];
+        b.levelTapInstalled = YES;
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] level tap unavailable: %@",
+                                ex.reason ?: @"exception"]);
+    }
+}
+
+static void backend_remove_level_tap(TmnfAudioBackend *b) {
+    if (!b || !b.engine || !b.levelTapInstalled) return;
+    @try {
+        [b.engine.mainMixerNode removeTapOnBus:0];
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    b.levelTapInstalled = NO;
+}
+
+/* 0.16.76: peak limiter after the main mixer. The game sums an engine loop,
+ * tyres, surface, wind, whoosh and boosters into one mixer; when several full
+ * gain sources overlap their sum goes past 1.0 and the output clips into a
+ * loud distorted burst. The limiter keeps the peaks at full scale. If the
+ * audio unit cannot be created or connected the default mixer -> output
+ * connection stays in place. */
+static void backend_install_output_limiter(TmnfAudioBackend *b) {
+    if (!b || !b.engine) return;
+    AVAudioUnitEffect *limiter = nil;
+    @try {
+        AudioComponentDescription desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.componentType = kAudioUnitType_Effect;
+        desc.componentSubType = kAudioUnitSubType_PeakLimiter;
+        desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+        limiter = [[AVAudioUnitEffect alloc] initWithAudioComponentDescription:desc];
+    } @catch (NSException *ex) {
+        limiter = nil;
+    }
+    if (!limiter) return;
+    AVAudioFormat *fmt = nil;
+    @try {
+        fmt = [b.engine.mainMixerNode outputFormatForBus:0];
+    } @catch (NSException *ex) {
+        fmt = nil;
+    }
+    if (!fmt) {
+        @try {
+            fmt = [b.engine.outputNode outputFormatForBus:0];
+        } @catch (NSException *ex) {
+            fmt = nil;
+        }
+    }
+    if (!fmt) return;
+    @try {
+        [b.engine attachNode:limiter];
+        @try {
+            [b.engine disconnectNodeOutput:b.engine.mainMixerNode];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        [b.engine connect:b.engine.mainMixerNode to:limiter format:fmt];
+        [b.engine connect:limiter to:b.engine.outputNode format:fmt];
+        b.outputLimiter = limiter;
+    } @catch (NSException *ex) {
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] output limiter unavailable: %@",
+                                ex.reason ?: @"exception"]);
+        b.outputLimiter = nil;
+        @try {
+            [b.engine connect:b.engine.mainMixerNode to:b.engine.outputNode format:fmt];
+        } @catch (NSException *ex2) {
+            @try {
+                [b.engine connect:b.engine.mainMixerNode to:b.engine.outputNode format:nil];
+            } @catch (NSException *ex3) {
+                (void)ex3;
+            }
+        }
+    }
+}
 
 static BOOL backend_configure_session(void) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
@@ -67,6 +263,8 @@ static int backend_start_on_worker(TmnfAudioBackend *b) {
     @try {
         if (!backend_configure_session()) return 0;
         b.engine = [[AVAudioEngine alloc] init];
+        b.outputLimiter = nil;
+        b.levelTapInstalled = NO;
         b.engine.mainMixerNode.outputVolume = kTmnfMasterGain;
         [b.idleSources removeAllObjects];
         [b.paramLock lock];
@@ -75,6 +273,7 @@ static int backend_start_on_worker(TmnfAudioBackend *b) {
         /* 0.16.50: build the source voices before the engine starts so the
          * game never attaches or connects nodes to a running engine. */
         [b prewarmVoicePool:TMNF_AUDIO_VOICE_PREWARM];
+        backend_install_output_limiter(b);
         AVAudioFormat *outputFormat = [b.engine.outputNode outputFormatForBus:0];
         b.outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
         b.outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
@@ -85,14 +284,17 @@ static int backend_start_on_worker(TmnfAudioBackend *b) {
             tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine start failed: %@",
                                     error.localizedDescription ?: @"not running"]);
             b.engine = nil;
+            b.outputLimiter = nil;
             [[AVAudioSession sharedInstance] setActive:NO
                                            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                                                  error:nil];
             return 0;
         }
         b.running = YES;
-        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine running: output_rate=%.0f channels=%u session=playback mixable",
-                                b.outputRate, b.outputChannels]);
+        backend_level_reset();
+        backend_install_level_tap(b);
+        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine running: output_rate=%.0f channels=%u session=playback mixable limiter=%s",
+                                b.outputRate, b.outputChannels, b.outputLimiter ? "on" : "off"]);
     } @catch (NSException *ex) {
         tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] audio start exception: %@", ex.reason ?: @"exception"]);
         b.running = NO;
@@ -164,6 +366,7 @@ static int backend_ensure_engine_running(TmnfAudioBackend *b) {
         }
         NSError *error = nil;
         b.engine.mainMixerNode.outputVolume = kTmnfMasterGain;
+        b.levelTapInstalled = NO;
         [b.engine prepare];
         BOOL started = [b.engine startAndReturnError:&error];
         if (!started || !b.engine.isRunning) {
@@ -173,6 +376,8 @@ static int backend_ensure_engine_running(TmnfAudioBackend *b) {
             return 0;
         }
         b.running = YES;
+        backend_level_reset();
+        backend_install_level_tap(b);
         tmnf_audio_note_backend_restart();
         tmnf_audio_backend_log(@"[audio] AVAudioEngine restarted");
         return 1;
@@ -186,6 +391,7 @@ static int backend_ensure_engine_running(TmnfAudioBackend *b) {
 
 static void backend_shutdown_on_worker(TmnfAudioBackend *b) {
     @try {
+        backend_remove_level_tap(b);
         for (NSNumber *key in [b.sources allKeys]) {
             TmnfBackendSource *src = b.sources[key];
             @try {
@@ -210,6 +416,8 @@ static void backend_shutdown_on_worker(TmnfAudioBackend *b) {
             }
             b.engine = nil;
         }
+        b.outputLimiter = nil;
+        backend_level_reset();
         if (b.running) {
             tmnf_audio_backend_log(@"[audio] engine stopped");
             @try {
@@ -256,6 +464,7 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
     src.scheduledBuffers = 0;
     src.streamed = NO;
     src.singleBuffer = nil;
+    src.scheduledLooping = NO;
     src.singleToken += 1u;
     src.sourceId = 0u;
     BOOL pooled = NO;
@@ -303,6 +512,55 @@ static void backend_apply_params(TmnfBackendSource *src, float volume, float pit
     }
 }
 
+/* 0.16.76: builds a buffer with the rest of a looping single-buffer source's
+ * current pass, starting where the player is now, so turning AL_LOOPING off
+ * finishes the pass instead of restarting the clip from its beginning. Returns
+ * nil when the position is unavailable (the caller plays the whole clip once),
+ * and the player's current position is clamped to the clip so a stale render
+ * time cannot produce an empty or oversized slice. */
+static AVAudioPCMBuffer *backend_single_buffer_tail(TmnfBackendSource *src) {
+    if (!src || !src.singleBuffer) return nil;
+    AVAudioPCMBuffer *full = src.singleBuffer;
+    AVAudioFrameCount total = full.frameLength;
+    if (total == 0u || full.format.commonFormat != AVAudioPCMFormatFloat32 ||
+        full.format.isInterleaved || !full.floatChannelData) {
+        return nil;
+    }
+    AVAudioFrameCount offset = 0u;
+    @try {
+        AVAudioTime *last = src.player.lastRenderTime;
+        AVAudioTime *pt = last ? [src.player playerTimeForNodeTime:last] : nil;
+        if (pt && pt.sampleTime >= 0 && pt.sampleRate > 0.0) {
+            double seconds = (double)pt.sampleTime / pt.sampleRate;
+            double frames = seconds * full.format.sampleRate;
+            double wrapped = fmod(frames, (double)total);
+            if (wrapped < 0.0) wrapped += (double)total;
+            offset = (AVAudioFrameCount)wrapped;
+        }
+    } @catch (NSException *ex) {
+        offset = 0u;
+    }
+    if (offset == 0u || offset >= total) return nil;
+    AVAudioFrameCount remain = total - offset;
+    AVAudioPCMBuffer *tail = nil;
+    @try {
+        tail = [[AVAudioPCMBuffer alloc] initWithPCMFormat:full.format frameCapacity:remain];
+        if (tail) {
+            tail.frameLength = remain;
+            AVAudioChannelCount channels = full.format.channelCount;
+            for (AVAudioChannelCount ch = 0u; ch < channels; ch++) {
+                const float *s = full.floatChannelData[ch];
+                float *d = tail.floatChannelData[ch];
+                if (!s || !d) return nil;
+                memcpy(d, s + offset, (size_t)remain * sizeof(float));
+            }
+        }
+    } @catch (NSException *ex) {
+        tail = nil;
+    }
+    return tail;
+}
+
 @implementation TmnfAudioBackend (WorkQueue)
 
 - (void)workPlaySingleSource:(uint32_t)sid buffer:(AVAudioPCMBuffer *)buffer
@@ -316,6 +574,7 @@ static void backend_apply_params(TmnfBackendSource *src, float volume, float pit
                 backend_ensure_engine_running(self)) {
                 src.generation = generation;
                 src.looping = looping;
+                src.singleBuffer = buffer;
                 /* 0.16.75: the play call carries the start params, so a
                  * stop/release task queued behind it can never leave the
                  * reused voice at its default full volume. */
@@ -349,6 +608,7 @@ static void backend_apply_params(TmnfBackendSource *src, float volume, float pit
                 src.scheduledBuffers = 0;
                 src.streamed = NO;
                 src.singleBuffer = nil;
+                src.scheduledLooping = NO;
                 src.singleToken += 1u;
                 [src.player stop];
                 [src.roundBuffers setArray:buffers];
@@ -376,6 +636,7 @@ static void backend_apply_params(TmnfBackendSource *src, float volume, float pit
             src.looping = looping;
             src.generation = generation;
             src.singleBuffer = nil;
+            src.scheduledLooping = NO;
             src.singleToken += 1u;
             src.streamed = YES;
             [self scheduleQueuedBuffer:buffer source:src sourceId:sid generation:generation];
@@ -391,10 +652,18 @@ static void backend_apply_params(TmnfBackendSource *src, float volume, float pit
     if (src.singleBuffer != nil) {
         if (src.looping == looping) return;
         src.looping = looping;
-        if (src.player.isPlaying) {
-            [self scheduleSingleBuffer:src.singleBuffer source:src sourceId:sid
-                            generation:src.generation looping:looping];
-        }
+        /* 0.16.76: changing AL_LOOPING must not restart the sound. When
+         * looping turns on mid-pass the completion handler keeps looping the
+         * full clip at the pass end; when it turns off the remaining tail of
+         * the current pass plays once. A paused player is handled when it
+         * resumes (workPauseSource). */
+        if (!src.player.isPlaying) return;
+        if (looping) return;
+        if (src.scheduledLooping == looping) return;
+        AVAudioPCMBuffer *pass = backend_single_buffer_tail(src);
+        if (!pass) pass = src.singleBuffer;
+        [self scheduleSingleBuffer:pass source:src sourceId:sid
+                         generation:src.generation looping:NO];
         return;
     }
     /* Single-buffer loops carry their loop option on the scheduled buffer;
@@ -428,8 +697,21 @@ static void backend_apply_params(TmnfBackendSource *src, float volume, float pit
     @try {
         TmnfBackendSource *src = self.sources[@(sid)];
         if (src) {
-            if (paused) [src.player pause];
-            else if (backend_ensure_engine_running(self)) [src.player play];
+            if (paused) {
+                [src.player pause];
+            } else if (backend_ensure_engine_running(self)) {
+                if (src.singleBuffer != nil && src.scheduledLooping != src.looping) {
+                    /* AL_LOOPING changed while paused: reschedule with the
+                     * right loop option before resuming. */
+                    AVAudioPCMBuffer *pass = src.looping
+                        ? src.singleBuffer : backend_single_buffer_tail(src);
+                    if (!pass) pass = src.singleBuffer;
+                    [self scheduleSingleBuffer:pass source:src sourceId:sid
+                                     generation:src.generation looping:src.looping];
+                } else {
+                    [src.player play];
+                }
+            }
         }
     } @catch (NSException *ex) {
         (void)ex;
@@ -656,4 +938,13 @@ int tmnf_audio_backend_test_source_params(uint32_t source_id, float *volume,
     if (pitch) *pitch = p;
     if (pan) *pan = pn;
     return found;
+}
+
+void tmnf_audio_backend_take_level(float *peak, float *rms, uint32_t *clipped) {
+    uint32_t p = __atomic_exchange_n(&g_mix_peak_q, 0u, __ATOMIC_RELAXED);
+    uint32_t r = __atomic_exchange_n(&g_mix_rms_q, 0u, __ATOMIC_RELAXED);
+    uint32_t c = __atomic_exchange_n(&g_mix_clipped, 0u, __ATOMIC_RELAXED);
+    if (peak) *peak = (float)p / 10000.0f;
+    if (rms) *rms = (float)r / 10000.0f;
+    if (clipped) *clipped = c;
 }

@@ -11,11 +11,11 @@ static inline uint32_t audio_lookup_hash(ALuint id) {
     return ((uint32_t)id * 2654435761u) >> 24;
 }
 
-/* 0.16.49: source start/stop lines dominate the phone log during races; keep
- * the first few hundred for diagnostics and suppress the rest (counters in
- * the 60-frame log still report every start/stop). */
+/* 0.16.76: source start/stop/position lines are the main diagnostic for a
+ * loud sound on the phone; keep the first 1200 events (400 was used up by
+ * race-start sound setup alone, so stops were missing from the log). */
 static int audio_source_log_allowed(void) {
-    if (g_audio.sourceLogEvents >= 400) return 0;
+    if (g_audio.sourceLogEvents >= 1200) return 0;
     g_audio.sourceLogEvents++;
     return 1;
 }
@@ -308,6 +308,120 @@ void tmnf_audio_push_all_sources(void) {
         TmnfAudioSource *s = &g_audio.sources[i];
         if (s->inUse && s->state == AL_PLAYING) tmnf_audio_push_source(s);
     }
+}
+
+/* 0.16.76: one line per 60-frame report with the main mixer output level and
+ * the loudest playing sources (what the game asked for next to what the
+ * backend actually has, plus loop/queue/position). When the output clips or
+ * comes close to full scale the line is written every report instead of every
+ * other one. */
+void tmnf_audio_log_mix_snapshot(void) {
+    if (!g_audio.engineRunning) return;
+    float peak = 0.0f, rms = 0.0f;
+    uint32_t clipped = 0u;
+    tmnf_audio_backend_take_level(&peak, &rms, &clipped);
+    /* The meter is reset on every read; keep the loudest values until the
+     * snapshot is actually written so skipped reports lose nothing. */
+    static float acc_peak = 0.0f, acc_rms = 0.0f;
+    static uint32_t acc_clipped = 0u;
+    if (peak > acc_peak) acc_peak = peak;
+    if (rms > acc_rms) acc_rms = rms;
+    if (clipped > 0u) acc_clipped += clipped;
+    enum { TMNF_MIX_TOP = 4 };
+    typedef struct {
+        ALuint id;
+        float gain;
+        float pitch;
+        float volume;
+        float rate;
+        float px;
+        float py;
+        float pz;
+        int looping;
+        int relative;
+        int queued;
+        char name[40];
+    } TmnfMixEntry;
+    TmnfMixEntry top[TMNF_MIX_TOP];
+    int topCount = 0;
+    int playing = 0;
+    tmnf_audio_lock();
+    for (int i = 0; i < TMNF_AUDIO_MAX_SOURCES; i++) {
+        TmnfAudioSource *s = &g_audio.sources[i];
+        if (!s->inUse || s->state != AL_PLAYING) continue;
+        playing++;
+        float vol = s->backendPushed ? s->backendVolume : 0.0f;
+        if (vol < 0.02f) continue;
+        TmnfMixEntry e;
+        memset(&e, 0, sizeof(e));
+        e.id = s->id;
+        e.gain = s->gain;
+        e.pitch = s->pitch;
+        e.volume = vol;
+        e.rate = s->backendPitch;
+        e.px = s->pos[0];
+        e.py = s->pos[1];
+        e.pz = s->pos[2];
+        e.looping = s->looping;
+        e.relative = s->sourceRelative;
+        e.queued = s->queueCount;
+        TmnfAudioBuffer *b = NULL;
+        if (s->buffer != 0u) b = tmnf_audio_find_buffer(s->buffer);
+        else if (s->queueCount > 0) b = tmnf_audio_find_buffer(s->queue[0]);
+        const char *nm = (b && b->name[0]) ? b->name : "-";
+        size_t k = 0u;
+        for (; nm[k] && k + 1u < sizeof(e.name); k++) {
+            char ch = nm[k];
+            e.name[k] = (ch == ' ' || ch == '[' || ch == ']') ? '_' : ch;
+        }
+        e.name[k] = '\0';
+        int pos = topCount;
+        while (pos > 0 && top[pos - 1].volume < e.volume) pos--;
+        int last = topCount < TMNF_MIX_TOP ? topCount : TMNF_MIX_TOP - 1;
+        if (pos < TMNF_MIX_TOP) {
+            for (int j = last; j > pos; j--) top[j] = top[j - 1];
+            top[pos] = e;
+            if (topCount < TMNF_MIX_TOP) topCount++;
+        }
+    }
+    tmnf_audio_unlock();
+    if (playing == 0 && acc_clipped == 0u && acc_peak < 0.01f) return;
+    static int mix_snapshot_ticks = 0;
+    mix_snapshot_ticks++;
+    if (acc_clipped == 0u && acc_peak < 0.9f && (mix_snapshot_ticks & 1) != 0) return;
+    peak = acc_peak;
+    rms = acc_rms;
+    clipped = acc_clipped;
+    acc_peak = 0.0f;
+    acc_rms = 0.0f;
+    acc_clipped = 0u;
+    char line[700];
+    int n = snprintf(line, sizeof(line), "[audio] mix peak=%.2f rms=%.2f clip=%u play=%d",
+                     (double)peak, (double)rms, (unsigned)clipped, playing);
+    if (n < 0) n = 0;
+    for (int i = 0; i < topCount && n < (int)sizeof(line) - 160; i++) {
+        int wrote = snprintf(line + n, sizeof(line) - (size_t)n,
+                             " [s%u %s g=%.2f p=%.2f v=%.2f r=%.2f l=%d q=%d%s",
+                             (unsigned)top[i].id, top[i].name,
+                             (double)top[i].gain, (double)top[i].pitch,
+                             (double)top[i].volume, (double)top[i].rate,
+                             top[i].looping, top[i].queued,
+                             top[i].relative ? " rel" : "");
+        if (wrote < 0) break;
+        n += wrote;
+        if (n >= (int)sizeof(line)) { n = (int)sizeof(line) - 1; break; }
+        if (top[i].px != 0.0f || top[i].py != 0.0f || top[i].pz != 0.0f) {
+            wrote = snprintf(line + n, sizeof(line) - (size_t)n, " x=%.1f,%.1f,%.1f]",
+                             (double)top[i].px, (double)top[i].py, (double)top[i].pz);
+        } else {
+            wrote = snprintf(line + n, sizeof(line) - (size_t)n, "]");
+        }
+        if (wrote < 0) break;
+        n += wrote;
+        if (n >= (int)sizeof(line)) { n = (int)sizeof(line) - 1; break; }
+    }
+    line[n] = '\0';
+    tmnf_audio_log_line(line);
 }
 
 /* MARK: Source state helpers */

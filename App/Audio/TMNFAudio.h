@@ -238,6 +238,11 @@ const TmnfAudioSelfTestResult *tmnf_audio_self_test_run(void);
  * queued. Returns 1 on pass and writes a one-line log. */
 int tmnf_audio_queue_finish_self_test(char *log, size_t log_cap);
 
+/* 0.16.76: logs one [audio] mix line with the main mixer peak/RMS/clip count
+ * and the loudest playing sources (requested and applied gain/pitch, loop,
+ * queue count, position). Called from the 60-frame game log. */
+void tmnf_audio_log_mix_snapshot(void);
+
 /* 0.16.73: checks that non-finite AL_GAIN/AL_PITCH/AL_POSITION values are
  * ignored and that AL_LOOPING can be toggled on a playing source. Returns 1
  * on pass and writes a one-line log. */

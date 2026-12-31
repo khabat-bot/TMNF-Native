@@ -53,6 +53,11 @@ void tmnf_audio_backend_stop(uint32_t source_id);
 int tmnf_audio_backend_test_source_params(uint32_t source_id, float *volume,
                                           float *pitch, float *pan);
 
+/* 0.16.76: reads and clears the main mixer output level measured since the
+ * last call: peak and RMS amplitude (full scale is 1.0) and how many samples
+ * went past full scale. All zero when the level meter is not installed. */
+void tmnf_audio_backend_take_level(float *peak, float *rms, uint32_t *clipped);
+
 /* 0.16.49: diagnostics counters for the frame log: a source graph connect (new
  * node or format reconnect, and whether it restarted the engine) and an engine
  * restart from backend_ensure_engine_running. Implemented in TMNFAudioContext.c. */

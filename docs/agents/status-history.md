@@ -1,9 +1,28 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.75 (build 105). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.76 (build 106). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.76
+
+Audio diagnostics and output protection for the loud, fan/jet-like sound heard on some map parts after 0.16.75.
+Changing `AL_LOOPING` on a playing single-buffer source no longer restarts the clip: turning looping on keeps the
+running pass and loops the full clip from its end, and turning looping off plays only the remaining tail of the
+current pass once (`backend_single_buffer_tail` via `playerTimeForNodeTime:`), then reports finished — before,
+0.16.74 rescheduled the whole buffer from the start, so ending a loop replayed the entire sound (a loud whoosh in
+full). The AVAudioEngine main mixer now has a level tap (`TMNFAudioBackend.m`) that measures the mixed output peak,
+RMS and clipped sample count on the render thread into atomics; every 60-frame game log report writes an
+`[audio] mix peak=.. rms=.. clip=.. play=..` line with the loudest four playing sources, showing each source's
+sound file, requested AL_GAIN/AL_PITCH next to the applied backend volume/varispeed rate, loop flag, queue count
+and first non-zero 3D position (`tmnf_audio_log_mix_snapshot` in `TMNFAudioObjects.c`, called from
+`TMNFCore.c`). The line is written every report when the mix clips or reaches 0.9, otherwise every other report.
+A `kAudioUnitSubType_PeakLimiter` effect is inserted between the main mixer and the output node when it can be
+created and connected, so summed full-scale sources (engine, tyres, surface, wind, whoosh, boosters) cannot clip
+the output into a distorted burst; the engine start log says `limiter=on|off`. `alSource3f(AL_POSITION)` logs
+the first non-zero position of each source and source start/stop/position logs keep 1200 events instead of 400,
+so a stuck or loud loop is visible in the exported log. Version 0.16.76 (106).
 
 ### step 16.75
 

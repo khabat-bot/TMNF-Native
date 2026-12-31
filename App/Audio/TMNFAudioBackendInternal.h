@@ -41,8 +41,11 @@
 @property (nonatomic, assign) NSInteger scheduledBuffers;
 @property (nonatomic, assign) BOOL streamed;
 /* 0.16.74: the static buffer currently scheduled on a single-buffer source
- * and a token so a stale completion from before a loop change is ignored. */
+ * and a token so a stale completion from before a loop change is ignored.
+ * 0.16.76: scheduledLooping is the loop option the running pass was scheduled
+ * with, so a loop change mid-pass can finish the pass or keep looping. */
 @property (nonatomic, strong) AVAudioPCMBuffer *singleBuffer;
+@property (nonatomic, assign) BOOL scheduledLooping;
 @property (nonatomic, assign) uint32_t singleToken;
 @end
 
@@ -72,6 +75,11 @@
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, TmnfAudioPendingParams *> *pendingParams;
 @property (atomic, assign) double outputRate;
 @property (atomic, assign) unsigned outputChannels;
+/* 0.16.76: peak limiter placed after the main mixer so a sum of loud sources
+ * does not clip the output, and the output level tap installed on the main
+ * mixer for the [audio] mix log snapshot. */
+@property (nonatomic, strong) AVAudioUnitEffect *outputLimiter;
+@property (nonatomic, assign) BOOL levelTapInstalled;
 
 /* 0.16.50: voices (player -> varispeed -> main mixer chains) are built
  * before the engine starts, because attaching and connecting a node to a
