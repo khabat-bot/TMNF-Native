@@ -351,10 +351,14 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
     if (!s || !s->inUse) return;
     if (s->state == AL_PAUSED) {
         s->state = AL_PLAYING;
-        if (g_audio.engineRunning) tmnf_audio_backend_pause(s->id, 0);
-        else s->silentStart = tmnf_audio_now();
         s->backendPushed = 0;
-        tmnf_audio_push_source(s);
+        if (g_audio.engineRunning) {
+            /* Apply the current parameters before the player resumes. */
+            tmnf_audio_push_source(s);
+            tmnf_audio_backend_pause(s->id, 0);
+        } else {
+            s->silentStart = tmnf_audio_now();
+        }
         if (audio_source_log_allowed())
             tmnf_audio_logf("[audio] source %u resume\n", s->id);
         return;
@@ -426,7 +430,8 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->buffer);
         if (b && b->data) {
             TmnfAudioClip clip = { b->data, b->size, (int)b->format, (int)b->freq, b->id, b->revision };
-            ok = tmnf_audio_backend_play_single(s->id, &clip, s->looping, gen);
+            ok = tmnf_audio_backend_play_single(s->id, &clip, s->looping, gen,
+                                                s->backendVolume, s->backendPitch, s->backendPan);
         }
     } else {
         TmnfAudioClip clips[64];
@@ -443,7 +448,8 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
             n++;
         }
         s->processed = 0;
-        if (n > 0) ok = tmnf_audio_backend_play_queue(s->id, clips, n, s->looping, gen);
+        if (n > 0) ok = tmnf_audio_backend_play_queue(s->id, clips, n, s->looping, gen,
+                                                      s->backendVolume, s->backendPitch, s->backendPan);
     }
     if (!ok) {
         /* The backend refused (for example the audio device is gone). Keep

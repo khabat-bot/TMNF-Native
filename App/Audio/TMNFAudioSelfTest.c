@@ -354,3 +354,81 @@ int tmnf_audio_source_param_self_test(char *log, size_t log_cap) {
     if (device) alcCloseDevice(device);
     return pass;
 }
+
+
+/* 0.16.75: TMNF retriggers a source by calling alSourceStop and alSourcePlay
+ * in the same frame (surface loops, gear changes, impacts, whooshes). The
+ * queued release task used to clear the pending gain/pitch of the new sound,
+ * leaving the reused voice at full volume. */
+int tmnf_audio_retrigger_param_self_test(char *log, size_t log_cap) {
+    if (log && log_cap > 0u) log[0] = '\0';
+    int created = 0, engine = 0, initial_ok = 0, retrigger_ok = 0;
+    ALCdevice *device = alcOpenDevice(NULL);
+    ALCcontext *context = device ? alcCreateContext(device, NULL) : NULL;
+    if (context && alcMakeContextCurrent(context)) created = 1;
+    ALuint buffer = 0u, source = 0u;
+    if (created) {
+        const size_t pcm_bytes = 44100u * 2u; /* 1 s of silence */
+        int16_t *pcm = (int16_t *)calloc(1u, pcm_bytes);
+        if (pcm) {
+            (void)alGetError();
+            alGenBuffers(1, &buffer);
+            alGenSources(1, &source);
+            if (buffer != 0u && source != 0u) {
+                alBufferData(buffer, AL_FORMAT_MONO16, pcm, (ALsizei)pcm_bytes, 44100);
+                alSourcei(source, AL_BUFFER, (ALint)buffer);
+                alSourcei(source, AL_SOURCE_RELATIVE, 1);
+                alListenerf(AL_GAIN, 1.0f);
+                alSourcef(source, AL_GAIN, 0.25f);
+                alSourcef(source, AL_PITCH, 1.5f);
+                engine = tmnf_audio_backend_is_running();
+                alSourcePlay(source);
+                if (!engine) {
+                    /* Silent mode has no backend voice to inspect. */
+                    initial_ok = 1;
+                    retrigger_ok = 1;
+                } else {
+                    float volume = -1.0f, pitch = -1.0f, pan = 0.0f;
+                    if (tmnf_audio_backend_test_source_params(source, &volume, &pitch, &pan) &&
+                        fabsf(volume - 0.25f) < 0.01f && fabsf(pitch - 1.5f) < 0.01f) {
+                        initial_ok = 1;
+                    }
+                    retrigger_ok = initial_ok;
+                    for (int i = 0; i < 16 && retrigger_ok; i++) {
+                        alSourceStop(source);
+                        alSourcePlay(source);
+                        volume = -1.0f;
+                        pitch = -1.0f;
+                        pan = 0.0f;
+                        if (!tmnf_audio_backend_test_source_params(source, &volume, &pitch, &pan) ||
+                            fabsf(volume - 0.25f) > 0.01f || fabsf(pitch - 1.5f) > 0.01f) {
+                            retrigger_ok = 0;
+                        }
+                    }
+                }
+            }
+            free(pcm);
+        }
+    }
+    int pass = (created && initial_ok && retrigger_ok) ? 1 : 0;
+    if (log && log_cap > 0u) {
+        snprintf(log, log_cap,
+                 "audio retrigger self-test %s: created=%d engine=%d initial_ok=%d retrigger_ok=%d",
+                 pass ? "PASS" : "FAIL", created, engine, initial_ok, retrigger_ok);
+    }
+    if (source != 0u) {
+        alSourceStop(source);
+        ALuint tmp = source;
+        alDeleteSources(1, &tmp);
+    }
+    if (buffer != 0u) {
+        ALuint tmp = buffer;
+        alDeleteBuffers(1, &tmp);
+    }
+    if (context) {
+        alcMakeContextCurrent(NULL);
+        alcDestroyContext(context);
+    }
+    if (device) alcCloseDevice(device);
+    return pass;
+}

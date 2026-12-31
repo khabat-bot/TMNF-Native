@@ -243,6 +243,11 @@ int tmnf_audio_queue_finish_self_test(char *log, size_t log_cap);
  * on pass and writes a one-line log. */
 int tmnf_audio_source_param_self_test(char *log, size_t log_cap);
 
+/* 0.16.75: a source stopped and immediately played again in the same frame
+ * must keep the new sound's gain and pitch instead of falling back to full
+ * volume. Returns 1 on pass and writes a one-line log. */
+int tmnf_audio_retrigger_param_self_test(char *log, size_t log_cap);
+
 /* 0.16.74: names an OpenAL buffer after the sound file it came from so the
  * source start log lines say which sound is playing. */
 void tmnf_audio_set_buffer_name(ALuint buffer, const char *name);

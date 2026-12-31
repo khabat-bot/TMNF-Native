@@ -80,4 +80,18 @@ final class AudioSelfTestTests: XCTestCase {
         XCTAssertTrue(log.contains("loop_ok=1"), log)
         XCTAssertTrue(log.contains("finite_ok=1"), log)
     }
+
+    func testRapidStopPlayKeepsSourceParams() {
+        // 0.16.75: a source stopped and played again in the same frame keeps
+        // its gain and pitch instead of playing at full volume.
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_audio_retrigger_param_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("audio retrigger self-test PASS"), log)
+        XCTAssertTrue(log.contains("initial_ok=1"), log)
+        XCTAssertTrue(log.contains("retrigger_ok=1"), log)
+    }
 }

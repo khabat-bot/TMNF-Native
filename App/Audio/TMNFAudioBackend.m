@@ -46,13 +46,15 @@ static const float kTmnfMasterGain = 0.7f;
 
 @interface TmnfAudioBackend (WorkQueue)
 - (void)workPlaySingleSource:(uint32_t)sid buffer:(AVAudioPCMBuffer *)buffer
-                     looping:(BOOL)looping generation:(uint32_t)generation;
+                     looping:(BOOL)looping generation:(uint32_t)generation
+                      volume:(float)volume pitch:(float)pitch pan:(float)pan;
 - (void)workPlayQueueSource:(uint32_t)sid buffers:(NSArray<AVAudioPCMBuffer *> *)buffers
-                    looping:(BOOL)looping generation:(uint32_t)generation;
+                    looping:(BOOL)looping generation:(uint32_t)generation
+                     volume:(float)volume pitch:(float)pitch pan:(float)pan;
 - (void)workAppendClip:(AVAudioPCMBuffer *)buffer sourceId:(uint32_t)sid
                looping:(BOOL)looping generation:(uint32_t)generation;
 - (void)workSetLoopingSource:(uint32_t)sid looping:(BOOL)looping;
-- (void)workReleaseSource:(uint32_t)sid;
+- (void)workReleaseSource:(uint32_t)sid clearParams:(BOOL)clearParams;
 - (void)workPauseSource:(uint32_t)sid paused:(BOOL)paused;
 - (void)requestParamUpdate:(uint32_t)sid volume:(float)volume pitch:(float)pitch pan:(float)pan;
 - (void)applyPendingParams:(uint32_t)sid;
@@ -290,10 +292,22 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
 
 /* MARK: Work queue entry points */
 
+static void backend_apply_params(TmnfBackendSource *src, float volume, float pitch, float pan) {
+    if (!src) return;
+    @try {
+        src.player.volume = fmaxf(0.0f, fminf(1.0f, volume));
+        src.player.pan = fmaxf(-1.0f, fminf(1.0f, pan));
+        src.varispeed.rate = fmaxf(0.25f, fminf(4.0f, pitch));
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
 @implementation TmnfAudioBackend (WorkQueue)
 
 - (void)workPlaySingleSource:(uint32_t)sid buffer:(AVAudioPCMBuffer *)buffer
-                     looping:(BOOL)looping generation:(uint32_t)generation {
+                     looping:(BOOL)looping generation:(uint32_t)generation
+                      volume:(float)volume pitch:(float)pitch pan:(float)pan {
     BOOL started = NO;
     @try {
         if (self.engine && buffer) {
@@ -302,6 +316,10 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
                 backend_ensure_engine_running(self)) {
                 src.generation = generation;
                 src.looping = looping;
+                /* 0.16.75: the play call carries the start params, so a
+                 * stop/release task queued behind it can never leave the
+                 * reused voice at its default full volume. */
+                backend_apply_params(src, volume, pitch, pan);
                 [self applyPendingParamsToSource:src sourceId:sid];
                 [self scheduleSingleBuffer:buffer source:src sourceId:sid
                                  generation:generation looping:looping];
@@ -317,7 +335,8 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
 }
 
 - (void)workPlayQueueSource:(uint32_t)sid buffers:(NSArray<AVAudioPCMBuffer *> *)buffers
-                    looping:(BOOL)looping generation:(uint32_t)generation {
+                    looping:(BOOL)looping generation:(uint32_t)generation
+                     volume:(float)volume pitch:(float)pitch pan:(float)pan {
     BOOL started = NO;
     @try {
         AVAudioFormat *format = buffers.firstObject.format;
@@ -333,6 +352,7 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
                 src.singleToken += 1u;
                 [src.player stop];
                 [src.roundBuffers setArray:buffers];
+                backend_apply_params(src, volume, pitch, pan);
                 [self applyPendingParamsToSource:src sourceId:sid];
                 [self scheduleRoundForSource:src sourceId:sid generation:generation];
                 [src.player play];
@@ -388,8 +408,15 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
     }
 }
 
-- (void)workReleaseSource:(uint32_t)sid {
-    [self clearPendingParams:sid];
+- (void)workReleaseSource:(uint32_t)sid clearParams:(BOOL)clearParams {
+    /* 0.16.75: a stop followed by a play in the same game frame is a common
+     * retrigger (surface loops, gear changes, impacts, whooshes). The play
+     * already put the new sound's gain/pitch/pan in pendingParams before this
+     * release task runs; clearing them here left the reused voice at its
+     * default full volume, so the new sound played loud for its whole length
+     * (the C side also skipped resending the same gain). Only a destroyed
+     * source drops its pending values. */
+    if (clearParams) [self clearPendingParams:sid];
     NSNumber *key = @(sid);
     TmnfBackendSource *src = self.sources[key];
     if (!src) return;
@@ -456,14 +483,7 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
         have = YES;
     }
     [self.paramLock unlock];
-    if (!have) return;
-    @try {
-        src.player.volume = fmaxf(0.0f, fminf(1.0f, volume));
-        src.player.pan = fmaxf(-1.0f, fminf(1.0f, pan));
-        src.varispeed.rate = fmaxf(0.25f, fminf(4.0f, pitch));
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
+    if (have) backend_apply_params(src, volume, pitch, pan);
 }
 
 - (void)applyPendingParams:(uint32_t)sid {
@@ -484,13 +504,7 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
         if (!have) return;
         TmnfBackendSource *src = self.sources[key];
         if (!src) return;
-        @try {
-            src.player.volume = fmaxf(0.0f, fminf(1.0f, volume));
-            src.player.pan = fmaxf(-1.0f, fminf(1.0f, pan));
-            src.varispeed.rate = fmaxf(0.25f, fminf(4.0f, pitch));
-        } @catch (NSException *ex) {
-            (void)ex;
-        }
+        backend_apply_params(src, volume, pitch, pan);
         BOOL changed = NO;
         [self.paramLock lock];
         TmnfAudioPendingParams *pp2 = self.pendingParams[key];
@@ -516,7 +530,8 @@ static void backend_release_voice(TmnfAudioBackend *b, TmnfBackendSource *src) {
 /* MARK: C backend entry points */
 
 int tmnf_audio_backend_play_single(uint32_t source_id, const TmnfAudioClip *clip,
-                                   int looping, uint32_t generation) {
+                                   int looping, uint32_t generation,
+                                   float volume, float pitch, float pan) {
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
     if (!b.running || !b.engine || !clip) return 0;
     AVAudioPCMBuffer *buffer = [b bufferForClip:clip];
@@ -524,14 +539,16 @@ int tmnf_audio_backend_play_single(uint32_t source_id, const TmnfAudioClip *clip
     BOOL loops = looping != 0;
     dispatch_async(b.workQueue, ^{
         @autoreleasepool {
-            [b workPlaySingleSource:source_id buffer:buffer looping:loops generation:generation];
+            [b workPlaySingleSource:source_id buffer:buffer looping:loops generation:generation
+                             volume:volume pitch:pitch pan:pan];
         }
     });
     return 1;
 }
 
 int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips,
-                                  int count, int looping, uint32_t generation) {
+                                  int count, int looping, uint32_t generation,
+                                  float volume, float pitch, float pan) {
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
     if (!b.running || !b.engine || !clips || count <= 0) return 0;
     NSMutableArray<AVAudioPCMBuffer *> *buffers = [NSMutableArray array];
@@ -552,7 +569,8 @@ int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips
     BOOL loops = looping != 0;
     dispatch_async(b.workQueue, ^{
         @autoreleasepool {
-            [b workPlayQueueSource:source_id buffers:round looping:loops generation:generation];
+            [b workPlayQueueSource:source_id buffers:round looping:loops generation:generation
+                            volume:volume pitch:pitch pan:pan];
         }
     });
     return 1;
@@ -604,7 +622,7 @@ void tmnf_audio_backend_stop(uint32_t source_id) {
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
     dispatch_async(b.workQueue, ^{
         @autoreleasepool {
-            [b workReleaseSource:source_id];
+            [b workReleaseSource:source_id clearParams:NO];
         }
     });
 }
@@ -613,7 +631,29 @@ void tmnf_audio_backend_destroy_source(uint32_t source_id) {
     TmnfAudioBackend *b = [TmnfAudioBackend shared];
     dispatch_async(b.workQueue, ^{
         @autoreleasepool {
-            [b workReleaseSource:source_id];
+            [b workReleaseSource:source_id clearParams:YES];
         }
     });
+}
+
+int tmnf_audio_backend_test_source_params(uint32_t source_id, float *volume,
+                                          float *pitch, float *pan) {
+    TmnfAudioBackend *b = [TmnfAudioBackend shared];
+    __block int found = 0;
+    __block float v = 0.0f, p = 1.0f, pn = 0.0f;
+    dispatch_sync(b.workQueue, ^{
+        @autoreleasepool {
+            TmnfBackendSource *src = b.sources[@(source_id)];
+            if (src && src.player && src.varispeed) {
+                v = src.player.volume;
+                p = src.varispeed.rate;
+                pn = src.player.pan;
+                found = 1;
+            }
+        }
+    });
+    if (volume) *volume = v;
+    if (pitch) *pitch = p;
+    if (pan) *pan = pn;
+    return found;
 }

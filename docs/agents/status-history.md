@@ -1,9 +1,21 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.74 (build 104). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.75 (build 105). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.75
+
+Fix for the loud sound on some map parts that remained after 0.16.74: a source retriggered by the game in the
+same frame (`alSourceStop` immediately followed by `alSourcePlay`, e.g. surface loops, gear changes, impacts,
+whooshes) played its new sound at full volume. The stop queues a release task that cleared the source's
+pending gain/pitch/pan, and because the release task runs after the play call already stored the new sound's
+values, the reused voice kept its default volume 1.0; the front-end's cached `backendVolume` then matched the
+game's repeated `AL_GAIN` value and skipped resending it, so the sound stayed loud for its whole length.
+Play now carries the start volume/pitch/pan into the backend work task and a stop no longer clears pending
+params (only source destruction does); `tmnf_audio_retrigger_param_self_test` and
+`AudioSelfTestTests.testRapidStopPlayKeepsSourceParams` cover rapid stop/play. Version 0.16.75 (105).
 
 ### step 16.74
 
