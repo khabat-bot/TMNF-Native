@@ -16,7 +16,9 @@ reschedules its buffer when `AL_LOOPING` changes while it is playing (`scheduleS
 with a per-schedule token so an old completion cannot stop the new playback), so a surface or ambient loop
 switched off/on mid-play behaves correctly instead of looping forever or stopping early. Source start log
 lines now include the sound file name (`tmnf_win32_last_read_sound` / `tmnf_audio_set_buffer_name`) so a
-log shows which sound is playing at a loud spot. Version 0.16.74 (104).
+log shows which sound is playing at a loud spot. The simulator keeps a smaller pool (16 pre-warmed, idle
+max 32) because its audio graph is slow to build and the self-test restarts the backend several times.
+Version 0.16.74 (104).
 
 ### step 16.73
 

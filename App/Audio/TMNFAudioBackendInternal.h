@@ -3,6 +3,7 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
 #import "TMNFAudioBackend.h"
 
 /* Shared between TMNFAudioMixer.m (nodes, conversion, scheduling) and
@@ -77,8 +78,16 @@
  * running AVAudioEngine leaves the new player unplayable until the engine is
  * restarted. A source takes a voice from the pool when it plays and returns
  * it when it stops, so the game never edits the graph. */
+/* 0.16.74: the simulator's audio graph is slow and memory hungry to build, and
+ * the self-test starts and stops the backend several times, so keep a small
+ * pool there; a device gets the full 96/128 pool. */
+#if TARGET_OS_SIMULATOR
+#define TMNF_AUDIO_VOICE_PREWARM 16u
+#define TMNF_AUDIO_VOICE_POOL_MAX 32u
+#else
 #define TMNF_AUDIO_VOICE_PREWARM 96u
 #define TMNF_AUDIO_VOICE_POOL_MAX 128u
+#endif
 
 + (instancetype)shared;
 - (TmnfBackendSource *)sourceForId:(uint32_t)sid create:(BOOL)create;
