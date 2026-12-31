@@ -552,7 +552,10 @@ final class GameSession: @unchecked Sendable {
             finishFrameLoop(reason: "launch failed", token: token)
             return false
         }
-        guard result.frameReady else { return false }
+        guard result.frameReady else {
+            finishFrameLoop(reason: "game exited", token: token)
+            return false
+        }
         driverLock.lock()
         let ready = frameDriver.isReady() && frameDriver.start()
         driverLock.unlock()

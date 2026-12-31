@@ -26,6 +26,8 @@ final class Win32WinInetTests: XCTestCase {
         XCTAssertTrue(log.contains("closing_ok=1"), log)
         XCTAssertTrue(log.contains("sync_ok=1"), log)
         XCTAssertTrue(log.contains("post_ok=1"), log)
+        XCTAssertTrue(log.contains("long_ok=1"), log)
+        XCTAssertTrue(log.contains("read_ex_ok=1"), log)
         XCTAssertTrue(log.contains("stack_ok=1"), log)
         XCTAssertTrue(log.contains("log_ok=1"), log)
     }

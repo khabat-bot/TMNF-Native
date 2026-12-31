@@ -71,6 +71,38 @@ private final class FakeSteamPresenceClient: SteamPresenceClient {
 final class SteamSignInTests: XCTestCase {
 
     @MainActor
+    func testSavedAccountNamePrefillsAndSavedTokenRequiresMatchingAccount() {
+        let fake = FakeSteamPresenceClient()
+        fake.savedSignInAvailable = true
+        fake.savedAccount = "kawarshrek"
+        let model = SteamSignInModel(client: fake, pollIntervalNanoseconds: 1_000_000_000)
+
+        XCTAssertEqual(model.accountName, "kawarshrek")
+        XCTAssertTrue(model.canConnect)
+
+        model.accountName = "other_account"
+        XCTAssertFalse(model.canConnect)
+        model.refreshStatus()
+        XCTAssertFalse(model.canConnect)
+
+        model.password = "SuperSecretPass!99"
+        XCTAssertTrue(model.canConnect)
+    }
+
+    @MainActor
+    func testSavedAccountNamePrefillsWithoutTokenButNeedsPassword() {
+        let fake = FakeSteamPresenceClient()
+        fake.savedSignInAvailable = false
+        fake.savedAccount = "kawarshrek"
+        let model = SteamSignInModel(client: fake, pollIntervalNanoseconds: 1_000_000_000)
+
+        XCTAssertEqual(model.accountName, "kawarshrek")
+        XCTAssertFalse(model.canConnect)
+        model.password = "SuperSecretPass!99"
+        XCTAssertTrue(model.canConnect)
+    }
+
+    @MainActor
     func testResumeSavedSignInStartsWithoutAPassword() {
         let fake = FakeSteamPresenceClient()
         fake.savedSignInAvailable = true
@@ -365,5 +397,23 @@ final class SteamSignInTests: XCTestCase {
 
         XCTAssertEqual(SteamPresenceFacade.getState(), SteamPresenceState.idle.rawValue)
         XCTAssertEqual(SteamPresenceFacade.statusLine(), "Steam presence: stopped")
+    }
+
+    @MainActor
+    func testRememberedPasswordSurvivesSavedTokenCredentialsWithoutPassword() {
+        let runtime = SteamPresenceRuntime(
+            log: { _ in }
+        )
+        runtime.setRememberPassword(false)
+        runtime.setCredentials(account: "test_user", password: "Secret123")
+        runtime.setRememberPassword(true)
+        XCTAssertEqual(SteamPasswordStore.load(), "Secret123")
+
+        runtime.setCredentials(account: "test_user", password: "")
+        XCTAssertEqual(SteamPasswordStore.load(), "Secret123")
+
+        runtime.setRememberPassword(false)
+        runtime.setCredentials(account: "test_user", password: "")
+        XCTAssertNil(SteamPasswordStore.load())
     }
 }

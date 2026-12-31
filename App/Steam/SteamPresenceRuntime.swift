@@ -77,12 +77,8 @@ final class SteamPresenceRuntime {
     func setCredentials(account newAccount: String, password newPassword: String) {
         account = newAccount.trimmingCharacters(in: .whitespacesAndNewlines)
         password = newPassword
-        if rememberPassword {
-            if password.isEmpty {
-                SteamPasswordStore.delete()
-            } else {
-                SteamPasswordStore.save(password)
-            }
+        if rememberPassword && !password.isEmpty {
+            SteamPasswordStore.save(password)
         }
     }
 

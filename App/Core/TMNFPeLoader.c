@@ -383,6 +383,10 @@ int tmnf_pe_load_ex(uint8_t *guest_memory, uint32_t guest_size,
         PE_REFUSE("SizeOfHeaders (0x%08X) does not cover the headers\n", header_size);
     }
     if (header_size > file_size) PE_REFUSE("SizeOfHeaders is larger than the file\n");
+    if (header_size > image_size) {
+        PE_REFUSE("SizeOfHeaders (0x%08X) is larger than SizeOfImage (0x%08X)\n",
+                  header_size, image_size);
+    }
 
     uint32_t base = force_base ? force_base : preferred_base;
     if (base < 0x10000u || base >= guest_size || image_size > guest_size - base) {
