@@ -260,45 +260,57 @@ static const float kTmnfMasterGain = 0.7f;
 
 static int backend_start_on_worker(TmnfAudioBackend *b) {
     if (b.running) return 1;
-    @try {
-        if (!backend_configure_session()) return 0;
-        b.engine = [[AVAudioEngine alloc] init];
-        b.outputLimiter = nil;
-        b.levelTapInstalled = NO;
-        b.engine.mainMixerNode.outputVolume = kTmnfMasterGain;
-        [b.idleSources removeAllObjects];
-        [b.paramLock lock];
-        [b.pendingParams removeAllObjects];
-        [b.paramLock unlock];
-        /* 0.16.50: build the source voices before the engine starts so the
-         * game never attaches or connects nodes to a running engine. */
-        [b prewarmVoicePool:TMNF_AUDIO_VOICE_PREWARM];
-        backend_install_output_limiter(b);
-        AVAudioFormat *outputFormat = [b.engine.outputNode outputFormatForBus:0];
-        b.outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
-        b.outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
-        [b.engine prepare];
-        NSError *error = nil;
-        BOOL started = [b.engine startAndReturnError:&error];
-        if (!started || !b.engine.isRunning) {
-            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine start failed: %@",
-                                    error.localizedDescription ?: @"not running"]);
+    /* 0.16.76: first try with the output peak limiter; if the engine refuses
+     * to start with it (unsupported audio unit or format), build the plain
+     * mixer-to-output graph and start again. */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        BOOL useLimiter = (attempt == 0);
+        @try {
+            if (!backend_configure_session()) return 0;
+            b.engine = [[AVAudioEngine alloc] init];
+            b.outputLimiter = nil;
+            b.levelTapInstalled = NO;
+            b.engine.mainMixerNode.outputVolume = kTmnfMasterGain;
+            [b.idleSources removeAllObjects];
+            [b.paramLock lock];
+            [b.pendingParams removeAllObjects];
+            [b.paramLock unlock];
+            /* 0.16.50: build the source voices before the engine starts so the
+             * game never attaches or connects nodes to a running engine. */
+            [b prewarmVoicePool:TMNF_AUDIO_VOICE_PREWARM];
+            if (useLimiter) backend_install_output_limiter(b);
+            AVAudioFormat *outputFormat = [b.engine.outputNode outputFormatForBus:0];
+            b.outputRate = outputFormat ? outputFormat.sampleRate : 0.0;
+            b.outputChannels = outputFormat ? (unsigned)outputFormat.channelCount : 0u;
+            [b.engine prepare];
+            NSError *error = nil;
+            BOOL started = [b.engine startAndReturnError:&error];
+            if (!started || !b.engine.isRunning) {
+                tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine start failed: %@",
+                                        error.localizedDescription ?: @"not running"]);
+                BOOL retry = (useLimiter && b.outputLimiter != nil);
+                b.engine = nil;
+                b.outputLimiter = nil;
+                if (retry) continue;
+                [[AVAudioSession sharedInstance] setActive:NO
+                                               withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                                     error:nil];
+                return 0;
+            }
+            b.running = YES;
+            backend_level_reset();
+            backend_install_level_tap(b);
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine running: output_rate=%.0f channels=%u session=playback mixable limiter=%s",
+                                    b.outputRate, b.outputChannels, b.outputLimiter ? "on" : "off"]);
+            return 1;
+        } @catch (NSException *ex) {
+            tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] audio start exception: %@", ex.reason ?: @"exception"]);
+            BOOL retry = (useLimiter && b.outputLimiter != nil);
+            b.running = NO;
             b.engine = nil;
             b.outputLimiter = nil;
-            [[AVAudioSession sharedInstance] setActive:NO
-                                           withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                                                 error:nil];
-            return 0;
+            if (retry) continue;
         }
-        b.running = YES;
-        backend_level_reset();
-        backend_install_level_tap(b);
-        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] AVAudioEngine running: output_rate=%.0f channels=%u session=playback mixable limiter=%s",
-                                b.outputRate, b.outputChannels, b.outputLimiter ? "on" : "off"]);
-    } @catch (NSException *ex) {
-        tmnf_audio_backend_log([NSString stringWithFormat:@"[audio] audio start exception: %@", ex.reason ?: @"exception"]);
-        b.running = NO;
-        b.engine = nil;
     }
     return b.running ? 1 : 0;
 }
