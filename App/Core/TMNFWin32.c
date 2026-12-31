@@ -833,8 +833,9 @@ static int guest_wstr(uint32_t addr, char *out, size_t cap) {
 
 static void guest_write_cstr(uint32_t addr, const char *s, uint32_t cap) {
     if (!s || cap == 0u) return;
-    for (uint32_t i = 0u; i < cap - 1u && s[i]; i++) gw8(addr + i, (uint8_t)s[i]);
-    gw8(addr + cap - 1u, 0u);
+    uint32_t i = 0u;
+    for (; i < cap - 1u && s[i]; i++) gw8(addr + i, (uint8_t)s[i]);
+    gw8(addr + i, 0u);
 }
 
 static void guest_write_wstr(uint32_t addr, const char *s, uint32_t cap) {
@@ -3816,7 +3817,10 @@ static int win_get_private_profile_string_a(CpuState *c) {
         fclose(fp);
     }
     guest_write_cstr(arg(c, 3), val, arg(c, 4));
-    return win_ret(c, 6u, (uint32_t)strlen(val));
+    size_t vlen = strlen(val);
+    uint32_t cap = arg(c, 4);
+    if (cap == 0u) return win_ret(c, 6u, 0u);
+    return win_ret(c, 6u, vlen >= cap ? cap - 1u : (uint32_t)vlen);
 }
 static int win_get_volume_information_w(CpuState *c) {
     if (arg(c, 1)) guest_write_wstr(arg(c, 1), "TMNF", arg(c, 2));
@@ -8047,12 +8051,13 @@ static int wininet_read_file_ex_common(CpuState *c, int wide) {
         wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
         return win_ret(c, 4u, 0u);
     }
-    if (!buffers || !gw_valid(buffers, 36u)) {
+    /* 32-bit INTERNET_BUFFERS: dwStructSize +0, lpvBuffer +20, dwBufferLength +24, 40 bytes. */
+    if (!buffers || !gw_valid(buffers, 40u)) {
         wininet_set_last_error(87u); /* ERROR_INVALID_PARAMETER */
         return win_ret(c, 4u, 0u);
     }
-    uint32_t dst = gr32(buffers + 16u); /* lpvBuffer */
-    uint32_t want = gr32(buffers + 20u); /* dwBufferLength */
+    uint32_t dst = gr32(buffers + 20u); /* lpvBuffer */
+    uint32_t want = gr32(buffers + 24u); /* dwBufferLength */
     uint32_t got = 0u;
     if (o->read_pos < o->response.body_len && want > 0u) {
         size_t avail = o->response.body_len - o->read_pos;
@@ -8061,7 +8066,7 @@ static int wininet_read_file_ex_common(CpuState *c, int wide) {
         o->read_pos += n;
         got = (uint32_t)n;
     }
-    gw32(buffers + 20u, got);
+    gw32(buffers + 24u, got);
     wininet_set_last_error(0u);
     return win_ret(c, 4u, 1u);
 }
@@ -17813,7 +17818,7 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
 
     /* The launcher's long status line and headers must fit the raw header
      * query, and InternetReadFileExA uses the 32-bit INTERNET_BUFFERS layout
-     * (lpvBuffer at +16, dwBufferLength at +20, 36 bytes). */
+     * (lpvBuffer at +20, dwBufferLength at +24, 40 bytes). */
     memset(args, 0, sizeof(args));
     guest_write_cstr(0x00352000u, "GET", 16u);
     guest_write_cstr(0x00352040u, "/long", 64u);
@@ -17841,22 +17846,22 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
                     memcmp(longhdr + longhdr_len - 4u, "\r\n\r\n", 4u) == 0) ? 1 : 0;
     stack_all_ok &= wi_test_stack_ok(&c, 5);
     uint32_t ib = 0x00353000u;
-    gzero(ib, 36u);
-    gw32(ib + 0u, 36u);
-    gw32(ib + 16u, buf_ptr);
-    gw32(ib + 20u, 8u);
-    gw32(ib + 24u, 0u);
+    gzero(ib, 40u);
+    gw32(ib + 0u, 40u);
+    gw32(ib + 20u, buf_ptr);
+    gw32(ib + 24u, 8u);
+    gw32(ib + 28u, 0u);
     gzero(buf_ptr, 32u);
     args[0] = long_req; args[1] = ib; args[2] = 0u; args[3] = 0u;
     r = wi_test_call(th_read_ex, args, 4, &c);
     int read_ex = (r == 1u && wi_test_stack_ok(&c, 4) &&
-                   gr32(ib + 20u) == 8u && gr32(ib + 24u) == 0u &&
+                   gr32(ib + 24u) == 8u && gr32(ib + 28u) == 0u &&
                    memcmp(temp + buf_ptr, "longbody", 8u) == 0) ? 1 : 0;
     stack_all_ok &= wi_test_stack_ok(&c, 4);
-    gw32(ib + 20u, 8u);
+    gw32(ib + 24u, 8u);
     args[0] = long_req; args[1] = ib; args[2] = 0u; args[3] = 0u;
     r = wi_test_call(th_read_ex, args, 4, &c);
-    read_ex = (read_ex && r == 1u && wi_test_stack_ok(&c, 4) && gr32(ib + 20u) == 0u) ? 1 : 0;
+    read_ex = (read_ex && r == 1u && wi_test_stack_ok(&c, 4) && gr32(ib + 24u) == 0u) ? 1 : 0;
     stack_all_ok &= wi_test_stack_ok(&c, 4);
     long_ok = (long_open && long_send && long_raw) ? 1 : 0;
     read_ex_ok = read_ex;
