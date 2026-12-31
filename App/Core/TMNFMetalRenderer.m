@@ -674,6 +674,18 @@ typedef struct {
 static SceneShaderPipeCacheEntry g_shader_pipe_cache[SCENE_SHADER_PIPE_SETS][SCENE_SHADER_PIPE_WAYS];
 static uint32_t g_shader_pipe_cache_clock = 0u;
 
+/* 0.16.77: compiled MSL libraries/functions, keyed by the source hash, so a
+ * shader used with several blend/depth pipeline states is compiled once
+ * instead of once per state combination. */
+#define SCENE_SHADER_LIB_SLOTS 64u
+typedef struct {
+    uint8_t valid;
+    uint64_t key;
+    void *library;
+    void *function;
+} SceneShaderLibEntry;
+static SceneShaderLibEntry g_shader_lib_cache[SCENE_SHADER_LIB_SLOTS];
+
 #define SCENE_TARGET_SLOTS 4u
 static id<MTLBuffer> g_scene_frame_vb[SCENE_TARGET_SLOTS];
 static size_t g_scene_frame_vb_cap[SCENE_TARGET_SLOTS];
@@ -782,6 +794,41 @@ static uint32_t g_occ_result_tail = 0u;
 
 static void scene_release_cached_object(void *ptr) {
     if (ptr) CFRelease((CFTypeRef)ptr);
+}
+
+static uint64_t scene_shader_lib_key(uint64_t hash, int is_vertex) {
+    return hash ^ (is_vertex ? 0x5653000000000000ULL : 0x4653000000000000ULL);
+}
+static uint32_t scene_shader_lib_slot(uint64_t key) {
+    return (uint32_t)((key * 11400714819323198485ULL) >> 58) & (SCENE_SHADER_LIB_SLOTS - 1u);
+}
+static int scene_shader_lib_get(uint64_t key, id<MTLLibrary> *out_lib, id<MTLFunction> *out_fn) {
+    SceneShaderLibEntry *e = &g_shader_lib_cache[scene_shader_lib_slot(key)];
+    if (!e->valid || e->key != key || !e->library || !e->function) return 0;
+    if (out_lib) *out_lib = (__bridge id<MTLLibrary>)e->library;
+    if (out_fn) *out_fn = (__bridge id<MTLFunction>)e->function;
+    return 1;
+}
+static void scene_shader_lib_put(uint64_t key, id<MTLLibrary> lib, id<MTLFunction> fn) {
+    if (!lib || !fn) return;
+    SceneShaderLibEntry *e = &g_shader_lib_cache[scene_shader_lib_slot(key)];
+    if (e->valid) {
+        scene_release_cached_object(e->library);
+        scene_release_cached_object(e->function);
+    }
+    e->valid = 1u;
+    e->key = key;
+    e->library = (__bridge_retained void *)lib;
+    e->function = (__bridge_retained void *)fn;
+}
+static void scene_shader_lib_cache_clear(void) {
+    for (uint32_t i = 0u; i < SCENE_SHADER_LIB_SLOTS; i++) {
+        if (g_shader_lib_cache[i].valid) {
+            scene_release_cached_object(g_shader_lib_cache[i].library);
+            scene_release_cached_object(g_shader_lib_cache[i].function);
+        }
+    }
+    memset(g_shader_lib_cache, 0, sizeof(g_shader_lib_cache));
 }
 
 /* 0.16.59: persistent off-screen render targets keyed by the D3D9 object id.
@@ -1309,6 +1356,7 @@ static int scene_init(char *log, size_t cap) {
     g_scene_texture_cache_clock = 0u;
     memset(g_shader_pipe_cache, 0, sizeof(g_shader_pipe_cache));
     g_shader_pipe_cache_clock = 0u;
+    scene_shader_lib_cache_clear();
     g_scene_ready = 1;
     return 1;
 }
@@ -1444,6 +1492,47 @@ static uint32_t scene_texture_level_count(const TmnfMetalShaderTexture *st) {
     return levels;
 }
 
+/* CPU box-filter fallback for mip generation (used only when the blit
+ * encoder is unavailable). The normal path builds the mip chain on the GPU. */
+static int scene_generate_mips_cpu(id<MTLTexture> t, const uint8_t *rgba,
+                                   uint32_t width, uint32_t height, uint32_t levels) {
+    uint8_t *prev = (uint8_t *)malloc((size_t)width * height * 4u);
+    if (!prev) return 0;
+    memcpy(prev, rgba, (size_t)width * height * 4u);
+    uint32_t sw = width, sh = height;
+    int ok = 1;
+    for (uint32_t lvl = 1u; lvl < levels; lvl++) {
+        uint32_t dw = sw > 1u ? (sw >> 1) : 1u;
+        uint32_t dh = sh > 1u ? (sh >> 1) : 1u;
+        uint8_t *next = (uint8_t *)malloc((size_t)dw * dh * 4u);
+        if (!next) { ok = 0; break; }
+        for (uint32_t y = 0u; y < dh; y++) {
+            uint32_t sy0 = y * 2u < sh ? y * 2u : sh - 1u;
+            uint32_t sy1 = (sy0 + 1u) < sh ? (sy0 + 1u) : sy0;
+            for (uint32_t x = 0u; x < dw; x++) {
+                uint32_t sx0 = x * 2u < sw ? x * 2u : sw - 1u;
+                uint32_t sx1 = (sx0 + 1u) < sw ? (sx0 + 1u) : sx0;
+                const uint8_t *p00 = prev + ((size_t)sy0 * sw + sx0) * 4u;
+                const uint8_t *p10 = prev + ((size_t)sy0 * sw + sx1) * 4u;
+                const uint8_t *p01 = prev + ((size_t)sy1 * sw + sx0) * 4u;
+                const uint8_t *p11 = prev + ((size_t)sy1 * sw + sx1) * 4u;
+                uint8_t *d = next + ((size_t)y * dw + x) * 4u;
+                for (int k = 0; k < 4; k++)
+                    d[k] = (uint8_t)((p00[k] + p10[k] + p01[k] + p11[k] + 2) >> 2);
+            }
+        }
+        [t replaceRegion:MTLRegionMake2D(0, 0, dw, dh)
+             mipmapLevel:lvl
+               withBytes:next
+             bytesPerRow:dw * 4u];
+        free(prev);
+        prev = next;
+        sw = dw; sh = dh;
+    }
+    free(prev);
+    return ok;
+}
+
 /* 0.16.10: builds the GPU texture once per (pixels, size, revision) and keeps
  * a full mip chain when the sampler asks for mip filtering, matching the
  * browser renderer's texture upload and generateMipmap behaviour. */
@@ -1540,7 +1629,9 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
                                                                                        width:st->width
                                                                                       height:st->height
                                                                                    mipmapped:(levels > 1u ? YES : NO)];
-        td.usage = MTLTextureUsageShaderRead;
+        td.usage = MTLTextureUsageShaderRead |
+                   (levels > 1u ? MTLTextureUsageRenderTarget : 0);
+        td.mipmapLevelCount = levels;
         td.storageMode = MTLStorageModeShared;
         id<MTLTexture> t = [g_scene_device newTextureWithDescriptor:td];
         if (!t) return nil;
@@ -1550,46 +1641,28 @@ static id<MTLTexture> scene_shader_texture(const TmnfMetalShaderTexture *st) {
                    withBytes:st->rgba
                  bytesPerRow:st->width * 4u];
         } else {
-            uint8_t *prev = (uint8_t *)malloc((size_t)st->width * st->height * 4u);
-            if (!prev) return nil;
-            memcpy(prev, st->rgba, (size_t)st->width * st->height * 4u);
+            /* 0.16.77: upload level 0 and let the GPU blit encoder build the
+             * mip chain (the CPU box-filter loop was a map-load hot spot). */
             [t replaceRegion:MTLRegionMake2D(0, 0, st->width, st->height)
                  mipmapLevel:0
-                   withBytes:prev
+                   withBytes:st->rgba
                  bytesPerRow:st->width * 4u];
-            uint32_t sw = st->width, sh = st->height;
-            int ok = 1;
-            for (uint32_t lvl = 1u; lvl < levels; lvl++) {
-                uint32_t dw = sw > 1u ? (sw >> 1) : 1u;
-                uint32_t dh = sh > 1u ? (sh >> 1) : 1u;
-                uint8_t *next = (uint8_t *)malloc((size_t)dw * dh * 4u);
-                if (!next) { ok = 0; break; }
-                for (uint32_t y = 0u; y < dh; y++) {
-                    uint32_t sy0 = y * 2u < sh ? y * 2u : sh - 1u;
-                    uint32_t sy1 = (sy0 + 1u) < sh ? (sy0 + 1u) : sy0;
-                    for (uint32_t x = 0u; x < dw; x++) {
-                        uint32_t sx0 = x * 2u < sw ? x * 2u : sw - 1u;
-                        uint32_t sx1 = (sx0 + 1u) < sw ? (sx0 + 1u) : sx0;
-                        const uint8_t *p00 = prev + ((size_t)sy0 * sw + sx0) * 4u;
-                        const uint8_t *p10 = prev + ((size_t)sy0 * sw + sx1) * 4u;
-                        const uint8_t *p01 = prev + ((size_t)sy1 * sw + sx0) * 4u;
-                        const uint8_t *p11 = prev + ((size_t)sy1 * sw + sx1) * 4u;
-                        uint8_t *d = next + ((size_t)y * dw + x) * 4u;
-                        for (int k = 0; k < 4; k++) {
-                            d[k] = (uint8_t)((p00[k] + p10[k] + p01[k] + p11[k] + 2) >> 2);
-                        }
+            int gpu_mips = 0;
+            if (g_scene_queue) {
+                id<MTLCommandBuffer> mipcmd = [g_scene_queue commandBuffer];
+                if (mipcmd) {
+                    id<MTLBlitCommandEncoder> blit = [mipcmd blitCommandEncoder];
+                    if (blit) {
+                        [blit generateMipmapsForTexture:t];
+                        [blit endEncoding];
+                        [mipcmd commit];
+                        gpu_mips = 1;
                     }
                 }
-                [t replaceRegion:MTLRegionMake2D(0, 0, dw, dh)
-                     mipmapLevel:lvl
-                       withBytes:next
-                     bytesPerRow:dw * 4u];
-                free(prev);
-                prev = next;
-                sw = dw; sh = dh;
             }
-            free(prev);
-            if (!ok) return nil;
+            if (!gpu_mips &&
+                !scene_generate_mips_cpu(t, st->rgba, st->width, st->height, levels))
+                return nil;
         }
         if (ce->texture) scene_release_cached_object(ce->texture);
         ce->rgba = st->rgba;
@@ -1734,28 +1807,96 @@ static id<MTLDepthStencilState> scene_depth_state(const TmnfMetalDrawCall *dc) {
     return ds;
 }
 
+/* 0.16.77: per-encoder cache of the state already set on the current
+ * MTLRenderCommandEncoder. A race frame has hundreds of draws that mostly
+ * repeat depth/cull/viewport/scissor/blend/texture state, so comparing these
+ * plain C fields avoids thousands of redundant Objective-C Metal calls. */
+typedef struct {
+    int state_valid;
+    void *pipeline;
+    void *depth_state;
+    uint32_t stencil_ref;
+    int stencil_ref_set;
+    float depth_bias;
+    float slope_bias;
+    uint32_t cull_mode;
+    MTLViewport viewport;
+    MTLScissorRect scissor;
+    uint32_t blend_color;
+    int blend_color_set;
+    void *ftex[16];
+    void *fsamp[16];
+    void *vtex[4];
+    void *vsamp[4];
+    TmnfMetalFixedPixel fixed_pixel;
+    int fixed_pixel_valid;
+    const void *vs_consts;
+    uint32_t vs_const_len;
+    const void *ps_consts;
+    uint32_t ps_const_len;
+    float fog[4];
+    float alpha[4];
+    int fog_valid;
+    int alpha_valid;
+} SceneEncoderCache;
+
+static void scene_set_pipeline_cached(id<MTLRenderCommandEncoder> enc,
+                                      SceneEncoderCache *cache,
+                                      id<MTLRenderPipelineState> pipe) {
+    void *p = (__bridge void *)pipe;
+    if (cache->pipeline == p) return;
+    [enc setRenderPipelineState:pipe];
+    cache->pipeline = p;
+}
 static void scene_apply_encoder_state(id<MTLRenderCommandEncoder> enc,
                                       const TmnfMetalDrawCall *dc,
-                                      uint32_t scene_w, uint32_t scene_h) {
+                                      uint32_t scene_w, uint32_t scene_h,
+                                      SceneEncoderCache *cache) {
     id<MTLDepthStencilState> ds = scene_depth_state(dc);
-    if (ds) [enc setDepthStencilState:ds];
-    if (dc->stencil_enable) [enc setStencilReferenceValue:(dc->stencil_ref & 0xFFu)];
+    if (ds) {
+        void *dp = (__bridge void *)ds;
+        if (cache->depth_state != dp) {
+            [enc setDepthStencilState:ds];
+            cache->depth_state = dp;
+        }
+    }
+    if (dc->stencil_enable) {
+        uint32_t ref = dc->stencil_ref & 0xFFu;
+        if (!cache->state_valid || !cache->stencil_ref_set || cache->stencil_ref != ref) {
+            [enc setStencilReferenceValue:ref];
+            cache->stencil_ref = ref;
+            cache->stencil_ref_set = 1;
+        }
+    }
     /* 0.16.57: D3D9 depth bias (D3DRS_DEPTHBIAS in depth-range units) mapped
      * to Metal's minimum-resolvable-difference units. */
     float db = dc->depth_bias;
     if (db != 0.0f) db *= 16777215.0f;
     float ss = dc->slope_depth_bias;
-    [enc setDepthBias:db slopeScale:ss clamp:0.0f];
+    if (!cache->state_valid || cache->depth_bias != db || cache->slope_bias != ss) {
+        [enc setDepthBias:db slopeScale:ss clamp:0.0f];
+        cache->depth_bias = db;
+        cache->slope_bias = ss;
+    }
     uint32_t cull = dc->cull_mode ? dc->cull_mode : 3u;
-    [enc setFrontFacingWinding:MTLWindingClockwise];
-    if (cull == 1u) [enc setCullMode:MTLCullModeNone];
-    else if (cull == 2u) [enc setCullMode:MTLCullModeFront];
-    else [enc setCullMode:MTLCullModeBack];
+    uint32_t culln = (cull == 1u) ? 0u : (cull == 2u ? 1u : 2u);
+    if (!cache->state_valid) [enc setFrontFacingWinding:MTLWindingClockwise];
+    if (!cache->state_valid || cache->cull_mode != culln) {
+        if (culln == 0u) [enc setCullMode:MTLCullModeNone];
+        else if (culln == 1u) [enc setCullMode:MTLCullModeFront];
+        else [enc setCullMode:MTLCullModeBack];
+        cache->cull_mode = culln;
+    }
     float vx = dc->viewport[0], vy = dc->viewport[1], vw = dc->viewport[2], vh = dc->viewport[3];
     if (vw <= 0.0f) vw = (float)scene_w;
     if (vh <= 0.0f) vh = (float)scene_h;
     MTLViewport vp = { vx, vy, vw, vh, 0.0, 1.0 };
-    [enc setViewport:vp];
+    if (!cache->state_valid ||
+        cache->viewport.originX != vp.originX || cache->viewport.originY != vp.originY ||
+        cache->viewport.width != vp.width || cache->viewport.height != vp.height) {
+        [enc setViewport:vp];
+        cache->viewport = vp;
+    }
     MTLScissorRect sc;
     if (dc->scissor_enable) {
         float l = dc->scissor[0], t = dc->scissor[1], r = dc->scissor[2], b = dc->scissor[3];
@@ -1772,19 +1913,29 @@ static void scene_apply_encoder_state(id<MTLRenderCommandEncoder> enc,
     } else {
         sc.x = 0u; sc.y = 0u; sc.width = scene_w; sc.height = scene_h;
     }
-    [enc setScissorRect:sc];
+    if (!cache->state_valid ||
+        cache->scissor.x != sc.x || cache->scissor.y != sc.y ||
+        cache->scissor.width != sc.width || cache->scissor.height != sc.height) {
+        [enc setScissorRect:sc];
+        cache->scissor = sc;
+    }
     uint32_t bs = dc->blend_state;
     if (bs & TMNF_BLEND_ENABLE) {
         uint32_t src = (bs >> TMNF_BLEND_SRC_SHIFT) & 0xFu;
         uint32_t dst = (bs >> TMNF_BLEND_DST_SHIFT) & 0xFu;
         if (src == 14u || src == 15u || dst == 14u || dst == 15u) {
             uint32_t bf = dc->blend_factor;
-            [enc setBlendColorRed:(float)((bf >> 16) & 0xFFu) / 255.0f
-                            green:(float)((bf >> 8) & 0xFFu) / 255.0f
-                             blue:(float)(bf & 0xFFu) / 255.0f
-                            alpha:(float)((bf >> 24) & 0xFFu) / 255.0f];
+            if (!cache->blend_color_set || cache->blend_color != bf) {
+                [enc setBlendColorRed:(float)((bf >> 16) & 0xFFu) / 255.0f
+                                green:(float)((bf >> 8) & 0xFFu) / 255.0f
+                                 blue:(float)(bf & 0xFFu) / 255.0f
+                                alpha:(float)((bf >> 24) & 0xFFu) / 255.0f];
+                cache->blend_color = bf;
+                cache->blend_color_set = 1;
+            }
         }
     }
+    cache->state_valid = 1;
 }
 
 static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMetalDrawCall *dc,
@@ -1844,19 +1995,24 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     id<MTLFunction> vfn = g_scene_vs;
     MTLVertexDescriptor *vd = g_scene_vd;
     if (!sp->fixed_vertex) {
-        NSString *vsSrc = [NSString stringWithUTF8String:sp->vertex_msl];
-        if (!vsSrc) return 0;
-        NSError *error = nil;
-        id<MTLLibrary> vlib = [g_scene_device newLibraryWithSource:vsSrc options:nil error:&error];
-        if (!vlib) {
-            scene_log(log, cap, "Metal shader FAIL (VS compile): %s",
-                      error ? [[error localizedDescription] UTF8String] : "unknown");
-            return 0;
-        }
-        vfn = [vlib newFunctionWithName:@"tmnf_vertex"];
-        if (!vfn) {
-            scene_log(log, cap, "Metal shader FAIL: vertex function missing");
-            return 0;
+        id<MTLLibrary> vlib = nil;
+        uint64_t vkey = scene_shader_lib_key(vs_hash, 1);
+        if (!scene_shader_lib_get(vkey, &vlib, &vfn)) {
+            NSString *vsSrc = [NSString stringWithUTF8String:sp->vertex_msl];
+            if (!vsSrc) return 0;
+            NSError *ves = nil;
+            vlib = [g_scene_device newLibraryWithSource:vsSrc options:nil error:&ves];
+            if (!vlib) {
+                scene_log(log, cap, "Metal shader FAIL (VS compile): %s",
+                          ves ? [[ves localizedDescription] UTF8String] : "unknown");
+                return 0;
+            }
+            vfn = [vlib newFunctionWithName:@"tmnf_vertex"];
+            if (!vfn) {
+                scene_log(log, cap, "Metal shader FAIL: vertex function missing");
+                return 0;
+            }
+            scene_shader_lib_put(vkey, vlib, vfn);
         }
         vd = [MTLVertexDescriptor vertexDescriptor];
         for (uint32_t i = 0u; i < sp->input_count; i++) {
@@ -1869,25 +2025,34 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
         vd.layouts[0].stride = (NSUInteger)sp->input_count * 16u;
         vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
     }
-    NSError *error = nil;
-    NSString *fsSrc = fsKey ? [NSString stringWithUTF8String:fsKey] : @"";
     int fixed_fragment = 1;
     id<MTLFunction> ffn = g_shader_fixed_ps;
-    if (fsSrc.length > 0u) {
-        error = nil;
-        id<MTLLibrary> flib = [g_scene_device newLibraryWithSource:fsSrc options:nil error:&error];
-        if (flib) {
-            id<MTLFunction> ps = [flib newFunctionWithName:@"tmnf_fragment"];
-            if (ps) {
-                ffn = ps;
-                fixed_fragment = 0;
+    if (fsKey) {
+        uint64_t fkey = scene_shader_lib_key(fs_hash, 0);
+        id<MTLLibrary> flib = nil;
+        if (scene_shader_lib_get(fkey, &flib, &ffn)) {
+            fixed_fragment = 0;
+        } else {
+            NSError *fes = nil;
+            NSString *fsSrc = [NSString stringWithUTF8String:fsKey];
+            if (fsSrc.length > 0u) {
+                flib = [g_scene_device newLibraryWithSource:fsSrc options:nil error:&fes];
+                if (flib) {
+                    id<MTLFunction> ps = [flib newFunctionWithName:@"tmnf_fragment"];
+                    if (ps) {
+                        ffn = ps;
+                        fixed_fragment = 0;
+                        scene_shader_lib_put(fkey, flib, ps);
+                    }
+                }
+            }
+            if (fixed_fragment) {
+                scene_log(log, cap, "Metal shader note: pixel shader compile failed (%s), using fixed pixel stage",
+                          fes ? [[fes localizedDescription] UTF8String] : "function missing");
             }
         }
-        if (fixed_fragment) {
-            scene_log(log, cap, "Metal shader note: pixel shader compile failed (%s), using fixed pixel stage",
-                      error ? [[error localizedDescription] UTF8String] : "function missing");
-        }
     }
+    NSError *error = nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
     pd.vertexFunction = vfn;
     pd.fragmentFunction = ffn;
@@ -1928,9 +2093,45 @@ static int scene_shader_pipeline(const TmnfMetalShaderPipeline *sp, const TmnfMe
     return 1;
 }
 
+static void scene_set_fragment_texture_cached(id<MTLRenderCommandEncoder> enc,
+                                              SceneEncoderCache *cache,
+                                              uint32_t index, id<MTLTexture> tex) {
+    void *p = (__bridge void *)tex;
+    if (cache->ftex[index] == p) return;
+    [enc setFragmentTexture:tex atIndex:(NSUInteger)index];
+    cache->ftex[index] = p;
+}
+static void scene_set_fragment_sampler_cached(id<MTLRenderCommandEncoder> enc,
+                                              SceneEncoderCache *cache,
+                                              uint32_t index, id<MTLSamplerState> samp) {
+    if (!samp) return;
+    void *p = (__bridge void *)samp;
+    if (cache->fsamp[index] == p) return;
+    [enc setFragmentSamplerState:samp atIndex:(NSUInteger)index];
+    cache->fsamp[index] = p;
+}
+static void scene_set_vertex_texture_cached(id<MTLRenderCommandEncoder> enc,
+                                            SceneEncoderCache *cache,
+                                            uint32_t index, id<MTLTexture> tex) {
+    void *p = (__bridge void *)tex;
+    if (cache->vtex[index] == p) return;
+    [enc setVertexTexture:tex atIndex:(NSUInteger)index];
+    cache->vtex[index] = p;
+}
+static void scene_set_vertex_sampler_cached(id<MTLRenderCommandEncoder> enc,
+                                            SceneEncoderCache *cache,
+                                            uint32_t index, id<MTLSamplerState> samp) {
+    if (!samp) return;
+    void *p = (__bridge void *)samp;
+    if (cache->vsamp[index] == p) return;
+    [enc setVertexSamplerState:samp atIndex:(NSUInteger)index];
+    cache->vsamp[index] = p;
+}
+
 static void scene_bind_fixed_pixel(id<MTLRenderCommandEncoder> enc,
                                    const TmnfMetalFixedPixel *fp,
-                                   const TmnfMetalShaderTexture *textures) {
+                                   const TmnfMetalShaderTexture *textures,
+                                   SceneEncoderCache *cache) {
     for (uint32_t i = 0u; i < TMNF_FIXED_MAX_STAGES; i++) {
         id<MTLTexture> tex2d = g_scene_white;
         id<MTLTexture> texcube = g_scene_white_cube;
@@ -1950,18 +2151,40 @@ static void scene_bind_fixed_pixel(id<MTLRenderCommandEncoder> enc,
             state = textures[i].sampler_state;
         }
         if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);
-        [enc setFragmentTexture:tex2d atIndex:i];
-        [enc setFragmentTexture:texcube atIndex:4u + i];
+        scene_set_fragment_texture_cached(enc, cache, i, tex2d);
+        scene_set_fragment_texture_cached(enc, cache, 4u + i, texcube);
         id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips, 0);
-        if (samp) [enc setFragmentSamplerState:samp atIndex:i];
+        scene_set_fragment_sampler_cached(enc, cache, i, samp);
     }
-    [enc setFragmentBytes:fp length:sizeof(*fp) atIndex:0];
+    if (!cache->fixed_pixel_valid ||
+        memcmp(&cache->fixed_pixel, fp, sizeof(*fp)) != 0) {
+        [enc setFragmentBytes:fp length:sizeof(*fp) atIndex:0];
+        cache->fixed_pixel = *fp;
+        cache->fixed_pixel_valid = 1;
+    }
+}
+
+static void scene_set_vertex_consts_cached(id<MTLRenderCommandEncoder> enc,
+                                           SceneEncoderCache *cache,
+                                           const void *p, uint32_t len) {
+    if (cache->vs_consts == p && cache->vs_const_len == len) return;
+    [enc setVertexBytes:p length:(NSUInteger)len atIndex:1];
+    cache->vs_consts = p;
+    cache->vs_const_len = len;
+}
+static void scene_set_fragment_consts_cached(id<MTLRenderCommandEncoder> enc,
+                                             SceneEncoderCache *cache,
+                                             const void *p, uint32_t len) {
+    if (cache->ps_consts == p && cache->ps_const_len == len) return;
+    [enc setFragmentBytes:p length:(NSUInteger)len atIndex:2];
+    cache->ps_consts = p;
+    cache->ps_const_len = len;
 }
 
 static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfMetalDrawCall *dc,
                                     id<MTLBuffer> scene_vb, NSUInteger vb_offset,
                                     uint32_t scene_w, uint32_t scene_h,
-                                    char *log, size_t cap) {
+                                    char *log, size_t cap, SceneEncoderCache *cache) {
     const TmnfMetalShaderPipeline *sp = dc->shader;
     if (!sp || sp->vertex_count < 3u) return 0;
     if (sp->fixed_vertex) {
@@ -1983,9 +2206,9 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
     static float zero_consts[256 * 4];
     if (sp->vs_constants && sp->vs_constant_count > 0u) {
         uint32_t cnt = sp->vs_constant_count > 256u ? 256u : sp->vs_constant_count;
-        [enc setVertexBytes:sp->vs_constants length:(NSUInteger)cnt * 16u atIndex:1];
+        scene_set_vertex_consts_cached(enc, cache, sp->vs_constants, cnt * 16u);
     } else {
-        [enc setVertexBytes:zero_consts length:sizeof(zero_consts) atIndex:1];
+        scene_set_vertex_consts_cached(enc, cache, zero_consts, (uint32_t)sizeof(zero_consts));
     }
     for (uint32_t i = 0u; i < 4u; i++) {
         if (!(sp->vertex_sampler_mask & (1u << i))) continue;
@@ -2002,13 +2225,13 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
         if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);
         int has_mips = scene_texture_level_count(&sp->vertex_textures[i]) > 1u ? 1 : 0;
         id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips, sp->vertex_textures[i].is_depth ? 1 : 0);
-        if (samp) [enc setVertexSamplerState:samp atIndex:i];
-        [enc setVertexTexture:tex atIndex:i];
+        scene_set_vertex_sampler_cached(enc, cache, i, samp);
+        scene_set_vertex_texture_cached(enc, cache, i, tex);
     }
-    [enc setRenderPipelineState:pipe];
-    scene_apply_encoder_state(enc, dc, scene_w, scene_h);
+    scene_set_pipeline_cached(enc, cache, pipe);
+    scene_apply_encoder_state(enc, dc, scene_w, scene_h, cache);
     if (fixed_fragment) {
-        scene_bind_fixed_pixel(enc, &sp->fixed_pixel, sp->fragment_textures);
+        scene_bind_fixed_pixel(enc, &sp->fixed_pixel, sp->fragment_textures, cache);
     } else {
         for (uint32_t i = 0u; i < 16u; i++) {
             if (!(sp->fragment_sampler_mask & (1u << i))) continue;
@@ -2021,23 +2244,31 @@ static int scene_render_shader_draw(id<MTLRenderCommandEncoder> enc, const TmnfM
                 tex = scene_shader_texture(&sp->fragment_textures[i]);
                 if (!tex) tex = g_scene_white;
             }
-            [enc setFragmentTexture:tex atIndex:i];
+            scene_set_fragment_texture_cached(enc, cache, i, tex);
             uint32_t state = sp->fragment_textures[i].sampler_state;
             if (state == 0u) state = TMNF_SAMPLER_PACK(1u, 1u, 2u, 1u);
             int has_mips = scene_texture_level_count(&sp->fragment_textures[i]) > 1u ? 1 : 0;
             id<MTLSamplerState> samp = scene_shader_sampler(state, has_mips, sp->fragment_textures[i].is_depth ? 1 : 0);
-            if (samp) [enc setFragmentSamplerState:samp atIndex:i];
+            scene_set_fragment_sampler_cached(enc, cache, i, samp);
         }
         if (sp->ps_constants && sp->ps_constant_count > 0u) {
             uint32_t cnt = sp->ps_constant_count > 224u ? 224u : sp->ps_constant_count;
-            [enc setFragmentBytes:sp->ps_constants length:(NSUInteger)cnt * 16u atIndex:2];
+            scene_set_fragment_consts_cached(enc, cache, sp->ps_constants, cnt * 16u);
         } else {
-            [enc setFragmentBytes:zero_consts length:224u * 16u atIndex:2];
+            scene_set_fragment_consts_cached(enc, cache, zero_consts, 224u * 16u);
         }
         float fog[4] = { dc->fog_color[0], dc->fog_color[1], dc->fog_color[2], dc->fog_color[3] };
         float alphaParams[4] = { dc->alpha_ref, dc->alpha_test ? 1.0f : 0.0f, (float)dc->alpha_func, 0.0f };
-        [enc setFragmentBytes:fog length:sizeof(fog) atIndex:3];
-        [enc setFragmentBytes:alphaParams length:sizeof(alphaParams) atIndex:4];
+        if (!cache->fog_valid || memcmp(cache->fog, fog, sizeof(fog)) != 0) {
+            [enc setFragmentBytes:fog length:sizeof(fog) atIndex:3];
+            memcpy(cache->fog, fog, sizeof(fog));
+            cache->fog_valid = 1;
+        }
+        if (!cache->alpha_valid || memcmp(cache->alpha, alphaParams, sizeof(alphaParams)) != 0) {
+            [enc setFragmentBytes:alphaParams length:sizeof(alphaParams) atIndex:4];
+            memcpy(cache->alpha, alphaParams, sizeof(alphaParams));
+            cache->alpha_valid = 1;
+        }
     }
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:sp->vertex_count];
     return 1;
@@ -2257,6 +2488,8 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         }
     }
     id<MTLCommandBuffer> cmd = [g_scene_queue commandBuffer];
+    SceneEncoderCache cache;
+    memset(&cache, 0, sizeof(cache));
     id<MTLTexture> cur_color = nil;
     id<MTLTexture> cur_depth = nil;
     id<MTLRenderCommandEncoder> enc = nil;
@@ -2369,6 +2602,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                 vis_buf);
             enc = [cmd renderCommandEncoderWithDescriptor:rp2];
             if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: clear pass encoder"); return 0; }
+            memset(&cache, 0, sizeof(cache));
             cur_color = want_color;
             cur_depth = want_depth;
             cur_target = want_target;
@@ -2405,6 +2639,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                 vis_buf);
             enc = [cmd renderCommandEncoderWithDescriptor:rn];
             if (!enc) { scene_log(log, log_cap, "Metal scene FAIL: encoder"); return 0; }
+            memset(&cache, 0, sizeof(cache));
             cur_color = want_color;
             cur_depth = want_depth;
             cur_target = want_target;
@@ -2441,7 +2676,7 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
                                             : (const void *)dc->shader->vertices,
                    vbytes);
             if (!scene_render_shader_draw(enc, dc, frame_vb, (NSUInteger)vb_cursor,
-                                          pass_w, pass_h, log, log_cap)) {
+                                          pass_w, pass_h, log, log_cap, &cache)) {
                 [enc endEncoding];
                 return 0;
             }
@@ -2458,11 +2693,11 @@ int tmnf_metal_render_scene(const TmnfMetalScene *scene, uint8_t *readback_rgba,
         memcpy(vb_host + vb_cursor, dc->vertices, vbytes);
         [enc setVertexBuffer:frame_vb offset:(NSUInteger)vb_cursor atIndex:0];
         vb_cursor += vbytes;
-        scene_bind_fixed_pixel(enc, &dc->fixed_pixel, dc->fixed_textures);
+        scene_bind_fixed_pixel(enc, &dc->fixed_pixel, dc->fixed_textures, &cache);
         id<MTLRenderPipelineState> pipe = scene_pipeline(dc, log, log_cap);
         if (!pipe) { [enc endEncoding]; return 0; }
-        [enc setRenderPipelineState:pipe];
-        scene_apply_encoder_state(enc, dc, pass_w, pass_h);
+        scene_set_pipeline_cached(enc, &cache, pipe);
+        scene_apply_encoder_state(enc, dc, pass_w, pass_h, &cache);
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:dc->vertex_count];
         triangles += dc->vertex_count / 3u;
     }

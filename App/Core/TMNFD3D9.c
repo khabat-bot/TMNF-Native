@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -39,6 +42,29 @@ static uint64_t d3d9_now_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
+static void d3d9_sleep_us(uint64_t wait_us) {
+#if defined(__APPLE__)
+    /* mach_wait_until takes an absolute deadline in mach ticks and has much
+     * lower wake-up overshoot than a relative nanosleep on iOS. */
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0u) (void)mach_timebase_info(&tb);
+    if (tb.denom != 0u) {
+        uint64_t ns = wait_us * 1000ULL;
+        uint64_t ticks = (ns / (uint64_t)tb.numer) * (uint64_t)tb.denom;
+        uint64_t rem = ns % (uint64_t)tb.numer;
+        ticks += (rem * (uint64_t)tb.denom) / (uint64_t)tb.numer;
+        if (ticks > 0u) {
+            (void)mach_wait_until(mach_absolute_time() + ticks);
+            return;
+        }
+    }
+#endif
+    struct timespec req;
+    req.tv_sec = (time_t)(wait_us / 1000000ULL);
+    req.tv_nsec = (long)((wait_us % 1000000ULL) * 1000ULL);
+    nanosleep(&req, NULL);
+}
+
 /* Sleeps until the next Present slot for the cap. The first Present after a
  * cap change only sets the baseline. 0 (uncapped) never sleeps. */
 static void d3d9_pace_present(void) {
@@ -53,10 +79,7 @@ static void d3d9_pace_present(void) {
     }
     if (now < g_d3d9_present_next_us) {
         uint64_t wait_us = g_d3d9_present_next_us - now;
-        struct timespec req;
-        req.tv_sec = (time_t)(wait_us / 1000000ULL);
-        req.tv_nsec = (long)((wait_us % 1000000ULL) * 1000ULL);
-        nanosleep(&req, NULL);
+        d3d9_sleep_us(wait_us);
         now = d3d9_now_us();
     }
     uint64_t next = g_d3d9_present_next_us + step;
@@ -2981,6 +3004,25 @@ typedef struct {
     uint8_t is_position;
 } D3D9ShaderInput;
 
+/* 0.16.77: precomputed fixed-function vertex fetch plan. When every attribute
+ * a draw reads lives in one stream, with no texture-coordinate generation or
+ * texture matrix, the per-vertex work is one bounds check and direct host
+ * pointer reads instead of a guest_ok() and attribute decode lookup for every
+ * component. */
+typedef struct {
+    int ok;
+    uint32_t base;
+    uint32_t stride;
+    uint8_t nstages;
+    uint8_t pos_valid, pos_type;
+    uint8_t color_valid, color_type;
+    uint8_t color1_valid, color1_type;
+    uint32_t pos_off, color_off, color1_off;
+    uint8_t tex_valid[TMNF_FIXED_MAX_STAGES];
+    uint8_t tex_type[TMNF_FIXED_MAX_STAGES];
+    uint32_t tex_off[TMNF_FIXED_MAX_STAGES];
+} D3D9FastVertexPlan;
+
 typedef struct {
     D3D9VertexLayout lay;
     int stride;
@@ -3054,6 +3096,7 @@ typedef struct {
     uint32_t stencil_fail;
     uint32_t stencil_zfail;
     uint32_t stencil_pass;
+    D3D9FastVertexPlan fast;
 } D3D9DrawCtx;
 
 static uint32_t d3d9_pack_sampler_state(const uint32_t row[16]) {
@@ -3238,6 +3281,66 @@ static void d3d9_build_fixed_pixel(const D3D9DeviceState *d,
         count = i + 1u;
     }
     out->stage_count = count;
+}
+
+static void d3d9_build_fast_vertex_plan(D3D9DrawCtx *ctx) {
+    D3D9FastVertexPlan *P = &ctx->fast;
+    memset(P, 0, sizeof(*P));
+    if (!ctx->lay.valid || !ctx->lay.pos.valid) return;
+    if (ctx->use_shader && !ctx->fixed_vs) return;
+    uint32_t nstages = ctx->fixed_pixel.stage_count;
+    if (nstages > TMNF_FIXED_MAX_STAGES) nstages = TMNF_FIXED_MAX_STAGES;
+    int stream = ctx->lay.pos.stream & 15;
+    uint32_t base = ctx->use_up ? ctx->up_base : ctx->stream_base[stream];
+    uint32_t stride = ctx->use_up ? ctx->up_stride : (uint32_t)ctx->stream_stride[stream];
+    if (!base || stride == 0u) return;
+    int psz = d3d9_decl_type_size(ctx->lay.pos.type);
+    if (psz <= 0 || ctx->lay.pos.offset < 0 ||
+        (uint32_t)ctx->lay.pos.offset + (uint32_t)psz > stride) return;
+    P->pos_valid = 1;
+    P->pos_type = ctx->lay.pos.type;
+    P->pos_off = (uint32_t)ctx->lay.pos.offset;
+    if (ctx->lay.color.valid) {
+        int csz = d3d9_decl_type_size(ctx->lay.color.type);
+        if (csz <= 0 || ctx->lay.color.offset < 0 ||
+            (uint32_t)ctx->lay.color.offset + (uint32_t)csz > stride ||
+            (ctx->lay.color.stream & 15) != stream) return;
+        P->color_valid = 1;
+        P->color_type = ctx->lay.color.type;
+        P->color_off = (uint32_t)ctx->lay.color.offset;
+    }
+    if (ctx->lay.color1.valid) {
+        int c1sz = d3d9_decl_type_size(ctx->lay.color1.type);
+        if (c1sz <= 0 || ctx->lay.color1.offset < 0 ||
+            (uint32_t)ctx->lay.color1.offset + (uint32_t)c1sz > stride ||
+            (ctx->lay.color1.stream & 15) != stream) return;
+        P->color1_valid = 1;
+        P->color1_type = ctx->lay.color1.type;
+        P->color1_off = (uint32_t)ctx->lay.color1.offset;
+    }
+    for (uint32_t i = 0u; i < nstages; i++) {
+        uint32_t raw = ctx->stage_tci_raw[i];
+        uint32_t gen = (raw == 0xFFFFFFFFu) ? 0u : (raw & 0xFFFF0000u);
+        if (gen != 0u) return; /* texture coordinate generation: slow path */
+        uint32_t ttf = ctx->stage_ttf_raw[i];
+        uint32_t cnt = (ttf == 0xFFFFFFFFu) ? 0u : (ttf & 0xFFu);
+        if (cnt >= 1u && cnt <= 4u) return; /* texture matrix transform */
+        int idx = (raw == 0xFFFFFFFFu) ? (int)i : (int)(raw & 0xFFFFu);
+        if (idx < 0 || idx >= 8) continue;
+        const D3D9VAttr *a = &ctx->lay.tex[idx];
+        if (!a->valid) continue;
+        int tsz = d3d9_decl_type_size(a->type);
+        if (tsz <= 0 || a->offset < 0 ||
+            (uint32_t)a->offset + (uint32_t)tsz > stride ||
+            (a->stream & 15) != stream) return;
+        P->tex_valid[i] = 1;
+        P->tex_type[i] = a->type;
+        P->tex_off[i] = (uint32_t)a->offset;
+    }
+    P->base = base;
+    P->stride = stride;
+    P->nstages = (uint8_t)nstages;
+    P->ok = 1;
 }
 
 static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
@@ -3553,6 +3656,7 @@ static void d3d9_prepare_draw(const D3D9DeviceState *d, D3D9DrawCtx *ctx,
                      d->vs_const_f[28], d->vs_const_f[29], d->vs_const_f[30], d->vs_const_f[31]);
         }
     }
+    d3d9_build_fast_vertex_plan(ctx);
 }
 
 /* 0.16.44: fetch one vertex attribute directly from host memory. This is the
@@ -3661,8 +3765,8 @@ static void d3d9_vec3_norm(float v[3]) {
     }
 }
 
-static int d3d9_fetch_vertex(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
-                             uint32_t vertex_index, TmnfMetalVertex *out) {
+static int d3d9_fetch_vertex_slow(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
+                                  uint32_t vertex_index, TmnfMetalVertex *out) {
     if (!ctx->lay.valid || !ctx->lay.pos.valid) return 0;
     uint32_t nstages = ctx->fixed_pixel.stage_count;
     if (nstages > TMNF_FIXED_MAX_STAGES) nstages = TMNF_FIXED_MAX_STAGES;
@@ -3862,6 +3966,84 @@ static int d3d9_decode_decl_elem_host(const uint8_t *p, uint8_t type, float out[
     }
     return 1;
 }
+/* 0.16.77: fast fixed-function vertex fetch. The plan verified at draw setup
+ * that every attribute is inside the vertex stride and in one stream, so the
+ * per-vertex path does one guest bounds check on the vertex and direct loads
+ * for the common float/colour element types. */
+static inline void d3d9_decode_fast_attr(const uint8_t *p, uint8_t type, float out[4]) {
+    out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+    switch (type) {
+        case 1u: __builtin_memcpy(out, p, 8u); break;        /* FLOAT2 */
+        case 2u: __builtin_memcpy(out, p, 12u); break;       /* FLOAT3 */
+        case 3u: __builtin_memcpy(out, p, 16u); break;       /* FLOAT4 */
+        case 4u: {                                            /* D3DCOLOR */
+            uint32_t v = d3d9_rd32_host(p);
+            out[0] = (float)((v >> 16) & 0xFFu) / 255.0f;
+            out[1] = (float)((v >> 8) & 0xFFu) / 255.0f;
+            out[2] = (float)(v & 0xFFu) / 255.0f;
+            out[3] = (float)((v >> 24) & 0xFFu) / 255.0f;
+            break;
+        }
+        default:
+            (void)d3d9_decode_decl_elem_host(p, type, out);
+            break;
+    }
+}
+
+static int d3d9_fetch_vertex_fast(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
+                                  uint32_t vertex_index, TmnfMetalVertex *out) {
+    const D3D9FastVertexPlan *P = &ctx->fast;
+    if (!g_tmnf_guest_base) return d3d9_fetch_vertex_slow(ctx, d, vertex_index, out);
+    uint64_t off = (uint64_t)vertex_index * (uint64_t)P->stride;
+    uint64_t a64 = (uint64_t)P->base + off;
+    if (a64 >= (uint64_t)g_tmnf_guest_size ||
+        (uint64_t)P->stride > (uint64_t)g_tmnf_guest_size - a64)
+        return d3d9_fetch_vertex_slow(ctx, d, vertex_index, out);
+    const uint8_t *vp = g_tmnf_guest_base + (size_t)a64;
+    float pv[4];
+    d3d9_decode_fast_attr(vp + P->pos_off, P->pos_type, pv);
+    if (ctx->lay.is_transformed) {
+        float x = pv[0], y = pv[1], z = pv[2];
+        float rhw = (P->pos_type == 3u) ? pv[3] : 1.0f;
+        if (rhw != 0.0f && rhw != 1.0f) { x /= rhw; y /= rhw; z /= rhw; }
+        float vw = ctx->viewport[2] > 0.0f ? ctx->viewport[2] : (float)d->width;
+        float vh = ctx->viewport[3] > 0.0f ? ctx->viewport[3] : (float)d->height;
+        float vx = ctx->viewport[0];
+        float vy = ctx->viewport[1];
+        out->pos[0] = ((x - vx) / vw) * 2.0f - 1.0f;
+        out->pos[1] = 1.0f - ((y - vy) / vh) * 2.0f;
+        out->pos[2] = z;
+        out->pos[3] = 1.0f;
+    } else {
+        d3d9_xform_pos(ctx->wvp, pv[0], pv[1], pv[2], out->pos);
+    }
+    if (P->color_valid) {
+        d3d9_decode_fast_attr(vp + P->color_off, P->color_type, out->color);
+    } else {
+        out->color[0] = out->color[1] = out->color[2] = out->color[3] = 1.0f;
+    }
+    if (P->color1_valid) {
+        d3d9_decode_fast_attr(vp + P->color1_off, P->color1_type, out->color1);
+    } else {
+        out->color1[0] = out->color1[1] = out->color1[2] = out->color1[3] = 0.0f;
+    }
+    for (uint32_t i = 0u; i < TMNF_FIXED_MAX_STAGES; i++) {
+        out->uv[i][0] = 0.0f; out->uv[i][1] = 0.0f; out->uv[i][2] = 0.0f; out->uv[i][3] = 1.0f;
+    }
+    for (uint32_t i = 0u; i < P->nstages; i++) {
+        if (!P->tex_valid[i]) continue;
+        d3d9_decode_fast_attr(vp + P->tex_off[i], P->tex_type[i], out->uv[i]);
+        out->uv[i][3] = 1.0f;
+    }
+    return 1;
+}
+
+static int d3d9_fetch_vertex(const D3D9DrawCtx *ctx, const D3D9DeviceState *d,
+                             uint32_t vertex_index, TmnfMetalVertex *out) {
+    if (ctx->fast.ok) return d3d9_fetch_vertex_fast(ctx, d, vertex_index, out);
+    return d3d9_fetch_vertex_slow(ctx, d, vertex_index, out);
+}
+
 static int d3d9_decode_decl_elem(uint32_t addr, uint8_t type, float out[4]) {
     out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
     int sz = d3d9_decl_type_size(type);
