@@ -1537,15 +1537,20 @@ static void hle_stricmp(CpuState *c) {
     if (a >= 0x1000u && b >= 0x1000u && a < c->mem_limit && b < c->mem_limit) {
         const uint8_t *pa = (const uint8_t *)tmnf_guest_ptr(a);
         const uint8_t *pb = (const uint8_t *)tmnf_guest_ptr(b);
+        uint64_t alim = (uint64_t)c->mem_limit - a;
+        uint64_t blim = (uint64_t)c->mem_limit - b;
+        uint64_t i = 0u;
         for (;;) {
-            uint8_t ca = *pa++;
-            uint8_t cb = *pb++;
+            if (i >= alim || i >= blim) { diff = 0; break; }
+            uint8_t ca = pa[i];
+            uint8_t cb = pb[i];
             if (ca >= 'A' && ca <= 'Z') ca += 32;
             if (cb >= 'A' && cb <= 'Z') cb += 32;
             if (ca != cb || ca == 0) {
                 diff = (int32_t)ca - (int32_t)cb;
                 break;
             }
+            i++;
         }
     }
     c->gpr[REG_EAX] = (uint32_t)diff;
@@ -2592,7 +2597,7 @@ static int hle_z_run(HleZStream *z, HleZBr *br) {
                 continue;
             }
             if (br->out_avail == 0u) goto suspend;
-            while (n > 0 && br->bits >= 8) {
+            while (n > 0 && br->bits >= 8 && br->out_avail > 0u) {
                 uint8_t v = (uint8_t)hle_z_get(br, 8);
                 hle_z_put(z, br, v);
                 n--;
@@ -2601,12 +2606,15 @@ static int hle_z_run(HleZStream *z, HleZBr *br) {
                 uint32_t k = (uint32_t)n;
                 if (k > br->in_avail) k = br->in_avail;
                 if (k > br->out_avail) k = br->out_avail;
-                __builtin_memcpy(gb + br->out_addr, gb + br->in_addr, k);
-                uint32_t w = HLE_Z_WINSIZE - z->wpos;
-                if (w > k) w = k;
-                __builtin_memcpy(z->win + z->wpos, gb + br->in_addr, w);
-                if (k > w) __builtin_memcpy(z->win, gb + br->in_addr + w, k - w);
-                z->wpos = (z->wpos + k) & (HLE_Z_WINSIZE - 1u);
+                uint32_t copied = 0u;
+                while (copied < k) {
+                    uint32_t w = HLE_Z_WINSIZE - z->wpos;
+                    if (w > k - copied) w = k - copied;
+                    __builtin_memcpy(z->win + z->wpos, gb + br->in_addr + copied, w);
+                    z->wpos = (z->wpos + w) & (HLE_Z_WINSIZE - 1u);
+                    copied += w;
+                }
+                __builtin_memmove(gb + br->out_addr, gb + br->in_addr, k);
                 uint32_t nh = z->hist_len + k;
                 if (nh > HLE_Z_WINSIZE) nh = HLE_Z_WINSIZE;
                 z->hist_len = nh;

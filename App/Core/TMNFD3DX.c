@@ -5031,6 +5031,7 @@ static int d3dx_decode_bmp(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
     if (bpp <= 8u) {
         uint32_t used = d3dx_rd32le(d + 46u);
         if (used == 0u || used > 256u) used = 1u << bpp;
+        if ((uint64_t)dib > (uint64_t)n - 14u) return 0;
         palette = d + 14u + dib;
         pal_count = used;
         if ((uint64_t)(palette - d) + (uint64_t)pal_count * 4u > n) return 0;
@@ -5081,14 +5082,15 @@ static int d3dx_decode_png(const uint8_t *d, uint32_t n, uint8_t **rgba_out,
     uint8_t palette[256 * 3];
     int have_palette = 0;
     memset(palette, 0, sizeof(palette));
+    if ((uint64_t)w * h > 64ULL * 1024ULL * 1024ULL) return 0;
     uint8_t *idat = NULL;
     size_t idat_len = 0u, idat_cap = 0u;
     uint32_t pos = 8u;
     int saw_iend = 0;
-    while (pos + 12u <= n) {
+    while ((uint64_t)pos + 12u <= (uint64_t)n) {
         uint32_t len = d3dx_rd32be(d + pos);
         const uint8_t *type = d + pos + 4u;
-        if (pos + 12u + len > n) break;
+        if ((uint64_t)pos + 12u + len > (uint64_t)n) break;
         const uint8_t *data = d + pos + 8u;
         if (memcmp(type, "IHDR", 4u) == 0 && len >= 13u) {
             bitdepth = data[8]; colortype = data[9]; interlace = data[12];
@@ -6300,8 +6302,26 @@ static int d3dx_read_surface(uint32_t surf, uint8_t **rgba_out, uint32_t *w_out,
     uint32_t bits = d3dx_gr32(locked_ptr + 4u);
     uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4u);
     int ok = 0;
-    if (rgba && bits && pitch && d3dx_guest_ok(bits, 0u)) {
-        ok = d3dx_decode_pixels(g_tmnf_guest_base + bits, pitch, w, h, fmt, NULL, rgba);
+    uint32_t rows = h;
+    uint64_t row_min;
+    if (d3dx_fmt_is_block(fmt)) {
+        rows = (h + 3u) >> 2;
+        row_min = (uint64_t)((w + 3u) >> 2) * ((fmt == D3DX_FMT_DXT1) ? 8u : 16u);
+    } else {
+        uint32_t bpp = d3dx_fmt_bpp(fmt);
+        if (bpp == 0u) bpp = 4u;
+        row_min = (uint64_t)w * bpp;
+    }
+    uint32_t eff_pitch = pitch;
+    int pitch_ok = 1;
+    if ((uint64_t)eff_pitch < row_min) {
+        if (row_min > 0xFFFFFFFFull) pitch_ok = 0;
+        else eff_pitch = (uint32_t)row_min;
+    }
+    uint64_t need = (rows > 1u ? (uint64_t)(rows - 1u) * (uint64_t)eff_pitch : 0ull) + row_min;
+    if (rgba && bits && pitch_ok && g_tmnf_guest_base && bits < g_tmnf_guest_size &&
+        need <= (uint64_t)g_tmnf_guest_size - bits) {
+        ok = d3dx_decode_pixels(g_tmnf_guest_base + bits, eff_pitch, w, h, fmt, NULL, rgba);
     }
     memset(args, 0, sizeof(args));
     args[0] = 0u;
@@ -6484,7 +6504,9 @@ static uint32_t d3dx_create_texture_from_rgba(uint32_t device, const uint8_t *rg
     }
     uint32_t pitch = d3dx_gr32(locked_ptr + 0u);
     uint32_t bits = d3dx_gr32(locked_ptr + 4u);
-    int ok = bits && pitch >= tw * 4u && d3dx_guest_ok(bits, pitch * th);
+    uint64_t need = (uint64_t)pitch * (uint64_t)th;
+    int ok = bits && pitch >= tw * 4u && g_tmnf_guest_base &&
+             bits < g_tmnf_guest_size && need <= (uint64_t)g_tmnf_guest_size - bits;
     if (ok) {
         for (uint32_t y = 0u; y < th; y++) {
             const uint8_t *src = pixels + (size_t)y * tw * 4u;
