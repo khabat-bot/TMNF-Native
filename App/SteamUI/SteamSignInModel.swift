@@ -18,6 +18,7 @@ final class SteamSignInModel: ObservableObject {
     private let pollIntervalNanoseconds: UInt64
     private var didEnableRememberPassword = false
     private var pollTask: Task<Void, Never>?
+    private var savedTokenAccount = ""
 
     init(
         client: SteamPresenceClient = LiveSteamPresenceClient(),
@@ -25,6 +26,10 @@ final class SteamSignInModel: ObservableObject {
     ) {
         self.client = client
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
+        let savedAccount = client.savedAccountName()
+        if !savedAccount.isEmpty {
+            accountName = savedAccount
+        }
         refreshStatus()
     }
 
@@ -52,8 +57,13 @@ final class SteamSignInModel: ObservableObject {
         isConnecting || isGuardRequired || isConnected
     }
 
+    /// True when a saved token belongs to the account currently entered.
+    private var canUseSavedSignIn: Bool {
+        hasSavedSignIn && (savedTokenAccount.isEmpty || trimmedAccount == savedTokenAccount)
+    }
+
     var canConnect: Bool {
-        !fieldsDisabled && !trimmedAccount.isEmpty && (!password.isEmpty || hasSavedSignIn)
+        !fieldsDisabled && !trimmedAccount.isEmpty && (!password.isEmpty || canUseSavedSignIn)
     }
 
     /// True when a saved refresh token can sign in without a code.
@@ -80,7 +90,7 @@ final class SteamSignInModel: ObservableObject {
     func connect() {
         guard !fieldsDisabled else { return }
         let account = trimmedAccount
-        guard !account.isEmpty, !password.isEmpty || hasSavedSignIn else {
+        guard !account.isEmpty, !password.isEmpty || canUseSavedSignIn else {
             statusText = "Enter account name and password."
             return
         }
@@ -128,6 +138,7 @@ final class SteamSignInModel: ObservableObject {
         state = client.getState()
         statusText = sanitizeStatus(client.status(), secret: password)
         hasSavedSignIn = client.hasSavedSignIn()
+        savedTokenAccount = hasSavedSignIn ? client.savedAccountName() : ""
     }
 
     /// At launch, when a saved refresh token is on this device, sign in to

@@ -337,6 +337,78 @@ final class GameFrameLoopTests: XCTestCase {
         XCTAssertEqual(recorder.states, [.starting, .running, .stopped(reason: "user")])
     }
 
+    func testSessionFrameLoopStopsWhenLaunchedExecutableExitsWithoutFrame() {
+        let recorder = FrameRecorder()
+        let stopRequested = FlagBox()
+        let loopExited = FlagBox()
+        let started = CounterBox()
+        let steps = CounterBox()
+        let launches = CounterBox()
+        let didRequest = FlagBox()
+        let request = GameLaunchRequest(
+            exeURL: URL(fileURLWithPath: "/tmp/TmForever.exe"),
+            arguments: ""
+        )
+
+        let driver = GameFrameDriver(
+            isReady: { true },
+            start: {
+                started.increment()
+                return true
+            },
+            step: { _ in
+                if stopRequested.get {
+                    loopExited.set(true)
+                    return .stopped
+                }
+                steps.increment()
+                return .presented
+            },
+            requestStop: { stopRequested.set(true) },
+            info: {
+                GameFrameInfoSnapshot(
+                    frames: UInt64(steps.get),
+                    stopReason: 0,
+                    stopEIP: 0,
+                    faulted: false,
+                    running: !loopExited.get
+                )
+            },
+            logLength: { 0 },
+            drainLog: { offset, _ in offset },
+            takeLaunch: {
+                if steps.get >= 1 && !didRequest.get {
+                    didRequest.set(true)
+                    return request
+                }
+                return nil
+            }
+        )
+        let session = GameSession(
+            queue: DispatchQueue(label: "com.khabat.tmnf.tests.frameloop.launchnofframe"),
+            runner: { _ in GameRunResult(passed: true, frameReady: true) },
+            launchRunner: { req, emit in
+                launches.increment()
+                emit("launching \(req.exeURL.lastPathComponent)")
+                return GameRunResult(passed: true, frameReady: false)
+            },
+            frameDriver: driver
+        )
+        session.onStateChange = { recorder.add(state: $0) }
+        session.onLogLine = { recorder.add(line: $0) }
+
+        session.start()
+        waitUntil {
+            if case .stopped = session.state { return true }
+            return false
+        }
+        XCTAssertEqual(launches.get, 1)
+        XCTAssertEqual(started.get, 1)
+        XCTAssertEqual(session.state, .stopped(reason: "game exited"))
+        XCTAssertEqual(recorder.states, [.starting, .running, .stopped(reason: "game exited")])
+        XCTAssertTrue(recorder.lines.contains("launching TmForever.exe"))
+    }
+
     func testSessionFrameLoopFaultStopsAndReportsReason() {
         let recorder = FrameRecorder()
         let logReady = FlagBox()
