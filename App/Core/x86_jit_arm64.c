@@ -159,7 +159,7 @@ typedef struct JitChainEntry {
     uint8_t *entry;
 } JitChainEntry;
 
-#define JIT_CHAIN_SLOTS 16384u
+#define JIT_CHAIN_SLOTS 32768u
 #define JIT_DISPATCH_RESERVE 256u
 static JitChainEntry g_jit_chain[JIT_CHAIN_SLOTS];
 
@@ -1182,7 +1182,7 @@ static int jit_emit_dispatch_bytes(uint8_t *dst) {
     EM(&x, enc_ldr64_imm(15, C_TAB, TBL_OFF_CHAIN));
     EM(&x, enc_lsr_imm(13, 16, 4));
     EM(&x, enc_logical_reg(2, 0, 0, 13, 13, 16, 1, 16));
-    EM(&x, enc_sbfm(0, 2, 13, 13, 0, 13));
+    EM(&x, enc_sbfm(0, 2, 13, 13, 0, 14));
     EM(&x, enc_addsub_reg(0, 0, 1, 15, 15, 13, 0, 4));
     EM(&x, enc_ldr32_imm(14, 15, 0));
     EM(&x, enc_addsub_reg(1, 1, 0, 31, 14, 16, 0, 0));
@@ -2671,6 +2671,296 @@ static int jit_sse_emit_fast(Ctx *x, uint8_t op2, const JitModRM *m) {
     return 0;
 }
 
+/* 0.16.77: inline the common SSE arithmetic, compare, square root,
+ * reciprocal and conversion forms. Before this every one of these opcodes
+ * ended in the C helper (save the guest registers, call x86_jit_sse_step,
+ * reload them), even though arm64 has the same IEEE operations natively.
+ * Min/max use FCMP/FCSEL (scalar) or FCMGT/BSL (vector) so NaN and signed
+ * zero match the interpreter's C expressions exactly. */
+static uint32_t enc_fp_single(uint32_t base_double, int is_double) {
+    return is_double ? base_double : (base_double & ~0x00400000u);
+}
+static uint32_t enc_fp_scalar3(uint32_t base_double, int is_double, int rd, int rn, int rm) {
+    return enc_fp3(enc_fp_single(base_double, is_double), rd, rn, rm);
+}
+static uint32_t enc_fp_fcmp_op(int is_double, int rn, int rm) {
+    return enc_fp3(enc_fp_single(FP_FCMP, is_double), 0, rn, rm);
+}
+static uint32_t enc_fp_fsqrt_op(int is_double, int rd, int rn) {
+    uint32_t base = is_double ? 0x1E61C000u : 0x1E21C000u;
+    return base | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static uint32_t enc_fp_fcsel_op(int is_double, int rd, int rn, int rm, int cond) {
+    uint32_t base = is_double ? 0x1E600C00u : 0x1E200C00u;
+    return base | ((uint32_t)rm << 16) | ((uint32_t)cond << 12) |
+           ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+/* NEON single-precision / double-precision vector two-source op. base_q0 has
+ * Q=0 and sz=0 already; the x86 XMM destination is always the 128-bit form. */
+static uint32_t enc_vec_fp3(uint32_t base_q0, int is_double, int rd, int rn, int rm) {
+    return base_q0 | 0x40000000u | (is_double ? 0x00400000u : 0u) |
+           ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static uint32_t enc_vec_fp1(uint32_t base_q0, int is_double, int rd, int rn) {
+    return base_q0 | 0x40000000u | (is_double ? 0x00400000u : 0u) |
+           ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+#define VEC_FADD_BASE 0x0E20D400u
+#define VEC_FSUB_BASE 0x0EA0D400u
+#define VEC_FMUL_BASE 0x2E20DC00u
+#define VEC_FDIV_BASE 0x2E20FC00u
+#define VEC_FSQRT_BASE 0x2EA1F800u
+#define VEC_FCMGT_BASE 0x2EA0E400u
+#define VEC_BSL_BASE 0x2E601C00u
+#define VEC_DUP_4S_BASE 0x4E040C00u
+static uint32_t enc_scvtf_s_w(int sd, int wn) { return 0x1E220000u | ((uint32_t)wn << 5) | (uint32_t)sd; }
+static uint32_t enc_fcvtzs_w_s(int wd, int sn) { return 0x1E380000u | ((uint32_t)sn << 5) | (uint32_t)wd; }
+
+/* A memory source for SSE: check the whole operand first and leave its host
+ * address in x16. */
+static void sse_mem_host(Ctx *x, const JitModRM *m, uint32_t size) {
+    em_ea(x, m, x->seg);
+    em_check(x, size);
+    EM(x, enc_addsub_reg(0, 0, 1, 16, C_BASE, TADDR, 0, 0));
+}
+static void sse_load_scalar(Ctx *x, const JitModRM *m, int is_double, int fpreg) {
+    if (m->is_reg) {
+        EM(x, enc_fp_ldst(1, is_double, fpreg, C_REGS, OFF_XMM(m->rm)));
+    } else {
+        sse_mem_host(x, m, is_double ? 8u : 4u);
+        EM(x, enc_fp_ldst(1, is_double, fpreg, 16, 0));
+    }
+}
+static void sse_store_scalar_xmm(Ctx *x, int dst_reg, int is_double, int fpreg) {
+    EM(x, enc_fp_ldst(0, is_double, fpreg, C_REGS, OFF_XMM(dst_reg)));
+}
+static void sse_load_vec(Ctx *x, const JitModRM *m, int q) {
+    if (m->is_reg) {
+        EM(x, enc_ldr_q_imm(q, C_REGS, OFF_XMM(m->rm)));
+    } else {
+        sse_mem_host(x, m, 16u);
+        EM(x, enc_ldr_q_imm(q, 16, 0));
+    }
+}
+/* UCOMISS/UCOMISD/COMISS/COMISD: compare into x86 EFLAGS. */
+static void em_sse_compare_eflags(Ctx *x, int is_double, const JitModRM *m) {
+    sse_load_scalar(x, m, is_double, 2);
+    EM(x, enc_fp_ldst(1, is_double, 1, C_REGS, OFF_XMM(m->reg)));
+    EM(x, enc_fp_fcmp_op(is_double, 1, 2));
+    EM(x, enc_cset(9, COND_MI, 0));      /* a < b */
+    EM(x, enc_cset(10, COND_VS, 0));     /* unordered */
+    EM(x, enc_cset(11, COND_EQ, 0));     /* equal */
+    EM(x, enc_logical_reg(1, 0, 0, 11, 11, 10, 0, 0)); /* ZF: equal or unordered */
+    EM(x, enc_logical_reg(1, 0, 0, 9, 9, 10, 0, 0));   /* CF: less or unordered */
+    EM(x, enc_ldr32_imm(12, C_REGS, OFF_EFLAGS));
+    em_li32(x, 0, 15, 12, ~(ZF_MASK | PF_MASK | CF_MASK | OF_MASK | SF_MASK | AF_MASK));
+    EM(x, enc_logical_reg(0, 0, 0, 12, 12, 15, 0, 0));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 9, 0, 0));
+    EM(x, enc_lsl_imm(11, 11, 6));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 11, 0, 0));
+    EM(x, enc_lsl_imm(10, 10, 2));
+    EM(x, enc_logical_reg(1, 0, 0, 12, 12, 10, 0, 0));
+    EM(x, enc_str32_imm(12, C_REGS, OFF_EFLAGS));
+}
+
+static int jit_sse_emit_arith(Ctx *x, uint8_t op2, const JitModRM *m) {
+    int p = x->prefix_simd;
+    if (op2 >= 0x54 && op2 <= 0x57) {
+        /* Register forms were already emitted by jit_sse_emit_fast; the
+         * memory source forms stay here and use 64-bit integer loads. */
+        if (m->is_reg) return 0;
+        EM(x, enc_ldr64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        EM(x, enc_ldr64_imm(10, C_REGS, OFF_XMM(m->reg) + 8u));
+        sse_mem_host(x, m, 16u);
+        EM(x, enc_ldst_uimm(3, 1, 11, 16, 0, 1));
+        EM(x, enc_ldst_uimm(3, 1, 12, 16, 8, 1));
+        if (op2 == 0x54) {
+            EM(x, enc_logical_reg(0, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(0, 0, 1, 10, 10, 12, 0, 0));
+        } else if (op2 == 0x55) {
+            EM(x, enc_logical_reg(0, 1, 1, 9, 11, 9, 0, 0));
+            EM(x, enc_logical_reg(0, 1, 1, 10, 12, 10, 0, 0));
+        } else if (op2 == 0x56) {
+            EM(x, enc_logical_reg(1, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(1, 0, 1, 10, 10, 12, 0, 0));
+        } else {
+            EM(x, enc_logical_reg(2, 0, 1, 9, 9, 11, 0, 0));
+            EM(x, enc_logical_reg(2, 0, 1, 10, 10, 12, 0, 0));
+        }
+        EM(x, enc_str64_imm(9, C_REGS, OFF_XMM(m->reg)));
+        EM(x, enc_str64_imm(10, C_REGS, OFF_XMM(m->reg) + 8u));
+        return 1;
+    }
+    if (op2 == 0x2E || op2 == 0x2F) {
+        em_sse_compare_eflags(x, p == 1, m);
+        return 1;
+    }
+    if (op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5E) {
+        int scalar = (p == 2 || p == 3);
+        int dbl = (p == 1 || p == 3);
+        uint32_t sbase = (op2 == 0x58) ? FP_FADD :
+                         (op2 == 0x59) ? FP_FMUL :
+                         (op2 == 0x5C) ? FP_FSUB : FP_FDIV;
+        uint32_t vbase = (op2 == 0x58) ? VEC_FADD_BASE :
+                         (op2 == 0x59) ? VEC_FMUL_BASE :
+                         (op2 == 0x5C) ? VEC_FSUB_BASE : VEC_FDIV_BASE;
+        if (scalar) {
+            EM(x, enc_fp_ldst(1, dbl, 1, C_REGS, OFF_XMM(m->reg)));
+            sse_load_scalar(x, m, dbl, 2);
+            EM(x, enc_fp_scalar3(sbase, dbl, 1, 1, 2));
+            sse_store_scalar_xmm(x, m->reg, dbl, 1);
+        } else {
+            EM(x, enc_ldr_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+            sse_load_vec(x, m, 1);
+            EM(x, enc_vec_fp3(vbase, dbl, 0, 0, 1));
+            EM(x, enc_str_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (op2 == 0x5D || op2 == 0x5F) { /* MIN / MAX */
+        int scalar = (p == 2 || p == 3);
+        int dbl = (p == 1 || p == 3);
+        int is_max = (op2 == 0x5F);
+        if (scalar) {
+            EM(x, enc_fp_ldst(1, dbl, 1, C_REGS, OFF_XMM(m->reg)));
+            sse_load_scalar(x, m, dbl, 2);
+            EM(x, enc_fp_fcmp_op(dbl, 1, 2));
+            EM(x, enc_fp_fcsel_op(dbl, 1, 1, 2, is_max ? COND_GT : COND_MI));
+            sse_store_scalar_xmm(x, m->reg, dbl, 1);
+        } else {
+            sse_load_vec(x, m, 1);
+            EM(x, enc_ldr_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+            /* mask = (a > b) for max, or (b > a) for min; comparisons are
+             * false for NaN, so BSL then selects b like the C ternary. */
+            if (is_max) EM(x, enc_vec_fp3(VEC_FCMGT_BASE, dbl, 2, 0, 1));
+            else        EM(x, enc_vec_fp3(VEC_FCMGT_BASE, dbl, 2, 1, 0));
+            EM(x, enc_vec_fp3(VEC_BSL_BASE, 0, 2, 0, 1));
+            EM(x, enc_str_q_imm(2, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (op2 == 0x51) { /* SQRT */
+        int scalar = (p == 2 || p == 3);
+        int dbl = (p == 1 || p == 3);
+        if (scalar) {
+            sse_load_scalar(x, m, dbl, 1);
+            EM(x, enc_fp_fsqrt_op(dbl, 1, 1));
+            sse_store_scalar_xmm(x, m->reg, dbl, 1);
+        } else {
+            sse_load_vec(x, m, 1);
+            EM(x, enc_vec_fp1(VEC_FSQRT_BASE, dbl, 1, 1));
+            EM(x, enc_str_q_imm(1, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (op2 == 0x52 || op2 == 0x53) { /* RSQRT / RCP (single precision only) */
+        if (p == 2) {
+            sse_load_scalar(x, m, 0, 2);
+            em_const32(x, 9, 0x3F800000u);
+            EM(x, enc_fmov_s_w(3, 9));
+            if (op2 == 0x52) EM(x, enc_fp_fsqrt_op(0, 2, 2));
+            EM(x, enc_fp_scalar3(FP_FDIV, 0, 1, 3, 2));
+            sse_store_scalar_xmm(x, m->reg, 0, 1);
+        } else {
+            sse_load_vec(x, m, 1);
+            if (op2 == 0x52) EM(x, enc_vec_fp1(VEC_FSQRT_BASE, 0, 1, 1));
+            em_const32(x, 9, 0x3F800000u);
+            EM(x, VEC_DUP_4S_BASE | (9u << 5) | 2u); /* dup v2.4s, w9 */
+            EM(x, enc_vec_fp3(VEC_FDIV_BASE, 0, 0, 2, 1));
+            EM(x, enc_str_q_imm(0, C_REGS, OFF_XMM(m->reg)));
+        }
+        return 1;
+    }
+    if (op2 == 0x5A) { /* CVTPS2PD / CVTPD2PS / CVTSS2SD / CVTSD2SS */
+        if (p == 0) { /* CVTPS2PD: 64-bit source -> two doubles */
+            if (m->is_reg) {
+                EM(x, enc_ldr64_imm(9, C_REGS, OFF_XMM(m->rm)));
+            } else {
+                sse_mem_host(x, m, 8u);
+                EM(x, enc_ldst_uimm(3, 1, 9, 16, 0, 1));
+            }
+            EM(x, enc_sbfm(1, 2, 10, 9, 32, 63)); /* lsr x10, x9, #32 */
+            EM(x, enc_fmov_s_w(0, 9));
+            EM(x, enc_fmov_s_w(1, 10));
+            EM(x, enc_fcvt_d_s(0, 0));
+            EM(x, enc_fcvt_d_s(1, 1));
+            EM(x, enc_fp_ldst(0, 1, 0, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_fp_ldst(0, 1, 1, C_REGS, OFF_XMM(m->reg) + 8u));
+            return 1;
+        }
+        if (p == 1) { /* CVTPD2PS: two doubles -> two floats, upper half zero */
+            if (m->is_reg) {
+                EM(x, enc_fp_ldst(1, 1, 0, C_REGS, OFF_XMM(m->rm)));
+                EM(x, enc_fp_ldst(1, 1, 1, C_REGS, OFF_XMM(m->rm) + 8u));
+            } else {
+                sse_mem_host(x, m, 16u);
+                EM(x, enc_fp_ldst(1, 1, 0, 16, 0));
+                EM(x, enc_fp_ldst(1, 1, 1, 16, 8));
+            }
+            EM(x, enc_fcvt_s_d(0, 0));
+            EM(x, enc_fcvt_s_d(1, 1));
+            EM(x, enc_fmov_w_s(9, 0));
+            EM(x, enc_fmov_w_s(10, 1));
+            EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->reg)));
+            EM(x, enc_str32_imm(10, C_REGS, OFF_XMM(m->reg) + 4u));
+            EM(x, enc_str32_imm(31, C_REGS, OFF_XMM(m->reg) + 8u));
+            EM(x, enc_str32_imm(31, C_REGS, OFF_XMM(m->reg) + 12u));
+            return 1;
+        }
+        if (p == 2) { /* CVTSS2SD: low float -> low double, rest unchanged */
+            sse_load_scalar(x, m, 0, 0);
+            EM(x, enc_fcvt_d_s(0, 0));
+            EM(x, enc_fp_ldst(0, 1, 0, C_REGS, OFF_XMM(m->reg)));
+            return 1;
+        }
+        if (p == 3) { /* CVTSD2SS: low double -> low float, rest unchanged */
+            sse_load_scalar(x, m, 1, 0);
+            EM(x, enc_fcvt_s_d(0, 0));
+            EM(x, enc_fp_ldst(0, 0, 0, C_REGS, OFF_XMM(m->reg)));
+            return 1;
+        }
+        return 0;
+    }
+    if (op2 == 0x5B) { /* CVTDQ2PS / CVTTPS2DQ */
+        if (p == 0) {
+            if (m->is_reg) {
+                for (uint32_t i = 0; i < 4u; i++) {
+                    EM(x, enc_ldr32_imm(9, C_REGS, OFF_XMM(m->rm) + i * 4u));
+                    EM(x, enc_scvtf_s_w(0, 9));
+                    EM(x, enc_fp_ldst(0, 0, 0, C_REGS, OFF_XMM(m->reg) + i * 4u));
+                }
+            } else {
+                sse_mem_host(x, m, 16u);
+                for (uint32_t i = 0; i < 4u; i++) {
+                    EM(x, enc_ldst_uimm(2, 1, 9, 16, i * 4u, 0));
+                    EM(x, enc_scvtf_s_w(0, 9));
+                    EM(x, enc_fp_ldst(0, 0, 0, C_REGS, OFF_XMM(m->reg) + i * 4u));
+                }
+            }
+            return 1;
+        }
+        if (p == 2) {
+            if (m->is_reg) {
+                for (uint32_t i = 0; i < 4u; i++) {
+                    EM(x, enc_fp_ldst(1, 0, 0, C_REGS, OFF_XMM(m->rm) + i * 4u));
+                    EM(x, enc_fcvtzs_w_s(9, 0));
+                    EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->reg) + i * 4u));
+                }
+            } else {
+                sse_mem_host(x, m, 16u);
+                for (uint32_t i = 0; i < 4u; i++) {
+                    EM(x, enc_fp_ldst(1, 0, 0, 16, i * 4u));
+                    EM(x, enc_fcvtzs_w_s(9, 0));
+                    EM(x, enc_str32_imm(9, C_REGS, OFF_XMM(m->reg) + i * 4u));
+                }
+            }
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 /* 0.16.46: hot SSE instructions are handed to exec_sse from inside the
  * compiled block through a small C helper. That keeps the block going across
  * the SSE opcode instead of ending it and bouncing through the interpreter,
@@ -2923,7 +3213,31 @@ static int translate_one(Ctx *x) {
             break;
         }
 
-        case 0x60: case 0x61: return 0; /* PUSHAD/POPAD left to interpreter */
+        case 0x60: { /* PUSHAD: EAX ECX EDX EBX (old ESP) EBP ESI EDI */
+            EM(x, enc_logical_reg(1, 0, 0, 9, 31, kGuestReg[REG_ESP], 0, 0));
+            em_push32(x, kGuestReg[REG_EAX]);
+            em_push32(x, kGuestReg[REG_ECX]);
+            em_push32(x, kGuestReg[REG_EDX]);
+            em_push32(x, kGuestReg[REG_EBX]);
+            EM(x, enc_logical_reg(1, 0, 0, 3, 31, 9, 0, 0));
+            em_push32(x, 3);
+            em_push32(x, kGuestReg[REG_EBP]);
+            em_push32(x, kGuestReg[REG_ESI]);
+            ld_gpr(x, 7, 3);
+            em_push32(x, 3);
+            break;
+        }
+        case 0x61: { /* POPAD: EDI ESI EBP (skip ESP) EBX EDX ECX EAX */
+            em_pop32(x, 3); st_gpr(x, 7, 3);
+            em_pop32(x, 3); st_gpr(x, 6, 3);
+            em_pop32(x, 3); st_gpr(x, 5, 3);
+            em_pop32(x, 3); /* skipped ESP slot */
+            em_pop32(x, 3); st_gpr(x, 3, 3);
+            em_pop32(x, 3); st_gpr(x, 2, 3);
+            em_pop32(x, 3); st_gpr(x, 1, 3);
+            em_pop32(x, 3); st_gpr(x, 0, 3);
+            break;
+        }
 
         case 0x68: {
             if (x->op16) {
@@ -3325,6 +3639,56 @@ static int translate_one(Ctx *x) {
             st_gpr(x, 5, 3);
             break;
 
+        /* ---- 0xD7: XLAT ---- */
+        case 0xD7: {
+            ld_gpr(x, 0, 9);                    /* EAX */
+            EM(x, enc_uxtb(9, 9));              /* AL */
+            ld_gpr(x, 3, TADDR);                /* EBX */
+            EM(x, enc_addsub_reg(0, 0, 0, TADDR, TADDR, 9, 0, 0));
+            if (x->seg == 1) {
+                EM(x, enc_ldr32_imm(16, C_REGS, OFF_FSBASE));
+                EM(x, enc_addsub_reg(0, 0, 0, TADDR, TADDR, 16, 0, 0));
+            } else if (x->seg == 2) {
+                EM(x, enc_ldr32_imm(16, C_REGS, OFF_GSBASE));
+                EM(x, enc_addsub_reg(0, 0, 0, TADDR, TADDR, 16, 0, 0));
+            }
+            em_load_mem(x, 1, WA);
+            st_r8(x, 0, WA);
+            break;
+        }
+
+        /* ---- 0xE0..0xE3: LOOPNE/LOOPE/LOOP/JECXZ ---- */
+        case 0xE0: case 0xE1: case 0xE2: case 0xE3: {
+            int8_t rel = (int8_t)fetch8v(x);
+            if (x->bad) return 0;
+            uint32_t fall = x->ip;
+            uint32_t taken = fall + (uint32_t)(int32_t)rel;
+            int32_t ecx_reg = kGuestReg[REG_ECX];
+            if (op == 0xE3) {
+                EM(x, enc_addsub_imm(1, 1, 0, 31, ecx_reg, 0, 0)); /* cmp ecx,#0 */
+                EM(x, enc_cset(16, COND_EQ, 0));
+            } else {
+                /* LOOP* decrements ECX without changing x86 EFLAGS; the ARM
+                 * subs only feeds the branch condition below. */
+                EM(x, enc_addsub_imm(1, 1, 0, ecx_reg, ecx_reg, 1, 0));
+                EM(x, enc_cset(16, COND_NE, 0));
+                if (op == 0xE0 || op == 0xE1) {
+                    EM(x, enc_ldr32_imm(13, C_REGS, OFF_EFLAGS));
+                    em_li32(x, 0, 14, 13, ZF_MASK);
+                    EM(x, enc_logical_reg(3, 0, 0, 31, 14, 14, 0, 0)); /* tst ZF */
+                    EM(x, enc_cset(15, op == 0xE1 ? COND_NE : COND_EQ, 0));
+                    EM(x, enc_logical_reg(0, 0, 0, 16, 16, 15, 0, 0));
+                }
+            }
+            int skip = new_label(x);
+            em_cbz_fix(x, 0, 0, 16, skip);
+            em_jcc_taken(x, taken, x->insn_index + 1);
+            bind_label(x, skip);
+            em_exit_chain_to(x, fall, x->insn_index + 1);
+            x->terminal = 1;
+            break;
+        }
+
         /* ---- 0xE8: CALL rel32 ---- */
         case 0xE8: {
             int32_t rel = (int32_t)fetch32v(x);
@@ -3615,6 +3979,16 @@ static int translate_one(Ctx *x) {
                     JitModRM m = decode_modrm_c(x);
                     if (x->bad) return 0;
                     (void)m;
+                    break;
+                }
+                case 0x31: { /* RDTSC: (insn_count + 1) * 4, matching the interpreter */
+                    EM(x, enc_ldr64_imm(9, C_REGS, OFF_INSNS));
+                    uint32_t add = x->insn_index + 1u;
+                    if (add) EM(x, enc_addsub_imm(0, 0, 1, 9, 9, add, 0));
+                    EM(x, enc_lsl_imm64(9, 9, 2));
+                    st_gpr(x, 0, 9);
+                    EM(x, enc_sbfm(1, 2, 10, 9, 32, 63)); /* lsr x10, x9, #32 */
+                    st_gpr(x, 2, 10);
                     break;
                 }
                 case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
@@ -3931,6 +4305,7 @@ static int translate_one(Ctx *x) {
                         if (x->bad) return 0;
                     }
                     if (jit_sse_emit_fast(x, op2, &m)) break;
+                    if (jit_sse_emit_arith(x, op2, &m)) break;
                     emit_sse_helper(x, op2, op_after, &m);
                     break;
                 }
@@ -5468,6 +5843,130 @@ static const uint8_t kCodeEmms[] = {
 static const JitTestInit kInitEmms = {
     { 7, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 0, {{0,0}} };
 
+/* 0.16.77: inline SSE arithmetic, min/max, compare, square root and
+ * conversions must match the interpreter bit for bit, including the scalar
+ * upper-lane preservation, NaN/signed-zero min/max rules and EFLAGS bits. */
+static const uint8_t kCodeSseArith[] = {
+    0xBF,0x00,0x80,0x40,0x00,       /* mov edi,0x00408000 */
+    0x0F,0x10,0x07,                 /* movups xmm0,[edi] */
+    0x0F,0x10,0x4F,0x10,            /* movups xmm1,[edi+0x10] */
+    0x0F,0x58,0xC1,                 /* addps xmm0,xmm1 */
+    0x0F,0x58,0x47,0x10,            /* addps xmm0,[edi+0x10] */
+    0x0F,0x5C,0xC1,                 /* subps xmm0,xmm1 */
+    0x0F,0x59,0xC1,                 /* mulps xmm0,xmm1 */
+    0x0F,0x5E,0xC1,                 /* divps xmm0,xmm1 */
+    0x0F,0x11,0x47,0x20,            /* movups [edi+0x20],xmm0 */
+    0x0F,0x10,0x07,                 /* movups xmm0,[edi] */
+    0xF3,0x0F,0x58,0xC1,            /* addss xmm0,xmm1 */
+    0xF3,0x0F,0x59,0x47,0x10,       /* mulss xmm0,[edi+0x10] */
+    0xF3,0x0F,0x5E,0xC1,            /* divss xmm0,xmm1 */
+    0x0F,0x51,0xD0,                 /* sqrtps xmm2,xmm0 */
+    0xF3,0x0F,0x51,0x5F,0x10,       /* sqrtss xmm3,[edi+0x10] */
+    0x0F,0x5F,0xE1,                 /* maxps xmm4,xmm1 */
+    0xF3,0x0F,0x5D,0xE9,            /* minss xmm5,xmm1 */
+    0xF3,0x0F,0x5C,0x2F,            /* subss xmm5,[edi] */
+    0x0F,0x54,0x67,0x10,            /* andps xmm4,[edi+0x10] */
+    0x0F,0x56,0x6F,0x00,            /* orps xmm5,[edi] */
+    0xF4
+};
+static const JitTestInit kInitSseArith = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 8,
+    { { 0x00408000u, 0x3F800000u }, { 0x00408004u, 0x40000000u },
+      { 0x00408008u, 0x40800000u }, { 0x0040800Cu, 0x41000000u },
+      { 0x00408010u, 0x3F000000u }, { 0x00408014u, 0x40000000u },
+      { 0x00408018u, 0x3E800000u }, { 0x0040801Cu, 0x3F800000u } } };
+
+static const uint8_t kCodeSseMinMaxCmp[] = {
+    0xBF,0x00,0x80,0x40,0x00,       /* mov edi,0x00408000 */
+    0x0F,0x10,0x07,                 /* movups xmm0,[edi] */
+    0x0F,0x10,0x4F,0x10,            /* movups xmm1,[edi+0x10] */
+    0x0F,0x5F,0xC1,                 /* maxps xmm0,xmm1 */
+    0x0F,0x11,0x47,0x20,            /* movups [edi+0x20],xmm0 */
+    0x0F,0x10,0x17,                 /* movups xmm2,[edi] */
+    0x0F,0x5D,0xD1,                 /* minps xmm2,xmm1 */
+    0x0F,0x11,0x57,0x30,            /* movups [edi+0x30],xmm2 */
+    0xF3,0x0F,0x10,0x47,0x04,       /* movss xmm0,[edi+4] (-0) */
+    0x0F,0x2E,0x47,0x10,            /* ucomiss xmm0,[edi+0x10] (-1): greater */
+    0x9C,0x58,                      /* pushfd; pop eax */
+    0x89,0x87,0x40,0x00,0x00,0x00,  /* mov [edi+0x40],eax */
+    0xF3,0x0F,0x10,0x47,0x04,       /* movss xmm0,[edi+4] (-0) */
+    0x0F,0x2E,0x47,0x08,            /* ucomiss xmm0,[edi+8] (+0): equal */
+    0x9C,0x58,
+    0x89,0x87,0x44,0x00,0x00,0x00,
+    0xF3,0x0F,0x10,0x47,0x10,       /* movss xmm0,[edi+0x10] (-1) */
+    0x0F,0x2E,0x47,0x14,            /* ucomiss xmm0,[edi+0x14] (2): less */
+    0x9C,0x58,
+    0x89,0x87,0x48,0x00,0x00,0x00,
+    0xF3,0x0F,0x10,0x07,            /* movss xmm0,[edi] (NaN) */
+    0x0F,0x2E,0x47,0x10,            /* ucomiss xmm0,[edi+0x10]: unordered */
+    0x9C,0x58,
+    0x89,0x87,0x4C,0x00,0x00,0x00,
+    0xF3,0x0F,0x10,0x47,0x10,       /* movss xmm0,[edi+0x10] (-1) */
+    0xF3,0x0F,0x5D,0x07,            /* minss xmm0,[edi] (-> NaN) */
+    0xF3,0x0F,0x11,0x47,0x50,       /* movss [edi+0x50],xmm0 */
+    0xF4
+};
+static const JitTestInit kInitSseMinMaxCmp = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 8,
+    { { 0x00408000u, 0x7FC00001u }, { 0x00408004u, 0x80000000u },
+      { 0x00408008u, 0x00000000u }, { 0x0040800Cu, 0x42C80000u },
+      { 0x00408010u, 0xBF800000u }, { 0x00408014u, 0x40000000u },
+      { 0x00408018u, 0x3F000000u }, { 0x0040801Cu, 0x3F800000u } } };
+
+static const uint8_t kCodeSseConvert[] = {
+    0xBF,0x00,0x80,0x40,0x00,       /* mov edi,0x00408000 */
+    0x0F,0x10,0x07,                 /* movups xmm0,[edi] (two doubles) */
+    0x66,0x0F,0x5A,0xC8,            /* cvtpd2ps xmm1,xmm0 */
+    0x0F,0x11,0x4F,0x20,            /* movups [edi+0x20],xmm1 */
+    0x0F,0x5A,0xD1,                 /* cvtps2pd xmm2,xmm1 */
+    0x0F,0x11,0x57,0x30,            /* movups [edi+0x30],xmm2 */
+    0xF3,0x0F,0x5A,0xD9,            /* cvtss2sd xmm3,xmm1 */
+    0xF2,0x0F,0x5A,0xE0,            /* cvtsd2ss xmm4,xmm0 */
+    0x0F,0x5A,0x6F,0x20,            /* cvtps2pd xmm5,[edi+0x20] */
+    0x0F,0x5B,0x77,0x10,            /* cvtdq2ps xmm6,[edi+0x10] */
+    0xF3,0x0F,0x5B,0x7F,0x20,       /* cvttps2dq xmm7,[edi+0x20] */
+    0x0F,0x11,0x77,0x40,            /* movups [edi+0x40],xmm6 */
+    0x0F,0x11,0x7F,0x50,            /* movups [edi+0x50],xmm7 */
+    0x0F,0x11,0x5F,0x60,            /* movups [edi+0x60],xmm3 */
+    0x0F,0x11,0x67,0x70,            /* movups [edi+0x70],xmm4 */
+    0x0F,0x11,0xAF,0x80,0x00,0x00,0x00, /* movups [edi+0x80],xmm5 */
+    0x66,0x0F,0x2E,0xC0,            /* ucomisd xmm0,xmm0 */
+    0x9C,0x58,                      /* pushfd; pop eax */
+    0x89,0x87,0x90,0x00,0x00,0x00,  /* mov [edi+0x90],eax */
+    0xF4
+};
+static const JitTestInit kInitSseConvert = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 8,
+    { { 0x00408000u, 0x00000000u }, { 0x00408004u, 0x3FF80000u },
+      { 0x00408008u, 0x00000000u }, { 0x0040800Cu, 0xC0020000u },
+      { 0x00408010u, 0xFFFFFFF9u }, { 0x00408014u, 0x0000000Cu },
+      { 0x00408018u, 0x00000000u }, { 0x0040801Cu, 0x00000064u } } };
+
+static const uint8_t kCodeLegacyOps[] = {
+    0xB8,0x11,0x11,0x11,0x11,       /* mov eax,0x11111111 */
+    0xB9,0x22,0x22,0x22,0x22,       /* mov ecx,0x22222222 */
+    0xBA,0x33,0x33,0x33,0x33,       /* mov edx,0x33333333 */
+    0xBB,0x44,0x44,0x44,0x44,       /* mov ebx,0x44444444 */
+    0xBD,0x55,0x55,0x55,0x55,       /* mov ebp,0x55555555 */
+    0xBE,0x66,0x66,0x66,0x66,       /* mov esi,0x66666666 */
+    0xBF,0x77,0x77,0x77,0x77,       /* mov edi,0x77777777 */
+    0x60,                           /* pushad */
+    0x61,                           /* popad */
+    0xB9,0x03,0x00,0x00,0x00,       /* mov ecx,3 */
+    0xE2,0xFE,                      /* L: loop L */
+    0xE3,0x02,                      /* jecxz +2 (skip inc eax; inc eax) */
+    0x40,0x40,
+    0xB9,0x01,0x00,0x00,0x00,       /* mov ecx,1 */
+    0xE3,0x02,                      /* jecxz +2 (not taken) */
+    0x40,0x40,                      /* inc eax; inc eax */
+    0xB8,0x00,0x80,0x40,0x00,       /* mov eax,0x00408000 */
+    0xBB,0x20,0x00,0x00,0x00,       /* mov ebx,0x20 */
+    0xD7,                           /* xlat */
+    0xF4                            /* hlt */
+};
+static const JitTestInit kInitLegacyOps = {
+    { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0, 1, {{ 0x00408020u, 0x0000005Au }} };
+
 static const JitTest kTests[] = {
     { "cmpx-mini", kCodeCmpx, sizeof(kCodeCmpx), &kInitCmpx, 32, 1, 0, 0 },
     { "xadd-mini", kCodeXadd, sizeof(kCodeXadd), &kInitXadd, 16, 1, 0, 0 },
@@ -5499,6 +5998,10 @@ static const JitTest kTests[] = {
     { "sse-helper", kCodeSseHelper, sizeof(kCodeSseHelper), &kInitSseHelper, 64, 1, 0, 0 },
     { "string-rep", kCodeStringRep, sizeof(kCodeStringRep), &kInitStringRep, 64, 1, 0, 0 },
     { "div-helper", kCodeDivHelper, sizeof(kCodeDivHelper), &kInitDivHelper, 32, 1, 0, 0 },
+    { "sse-arith", kCodeSseArith, sizeof(kCodeSseArith), &kInitSseArith, 256, 1, 0, 0 },
+    { "sse-minmax-cmp", kCodeSseMinMaxCmp, sizeof(kCodeSseMinMaxCmp), &kInitSseMinMaxCmp, 256, 1, 0, 0 },
+    { "sse-convert", kCodeSseConvert, sizeof(kCodeSseConvert), &kInitSseConvert, 256, 1, 0, 0 },
+    { "legacy-ops", kCodeLegacyOps, sizeof(kCodeLegacyOps), &kInitLegacyOps, 128, 1, 0, 0 },
 };
 
 int tmnf_jit_arm64_self_test(char *log, size_t log_cap) {

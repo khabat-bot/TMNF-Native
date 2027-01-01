@@ -834,8 +834,9 @@ static int guest_wstr(uint32_t addr, char *out, size_t cap) {
 
 static void guest_write_cstr(uint32_t addr, const char *s, uint32_t cap) {
     if (!s || cap == 0u) return;
-    for (uint32_t i = 0u; i < cap - 1u && s[i]; i++) gw8(addr + i, (uint8_t)s[i]);
-    gw8(addr + cap - 1u, 0u);
+    uint32_t i = 0u;
+    for (; i < cap - 1u && s[i]; i++) gw8(addr + i, (uint8_t)s[i]);
+    gw8(addr + i, 0u);
 }
 
 static void guest_write_wstr(uint32_t addr, const char *s, uint32_t cap) {
@@ -876,18 +877,17 @@ static uint64_t win_monotonic_us(void) {
 
 static uint32_t win_fast_rd32(uint32_t a) {
     if (!g_tmnf_guest_base || a >= g_tmnf_guest_size || g_tmnf_guest_size - a < 4u) return 0u;
-    const uint8_t *p = g_tmnf_guest_base + a;
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    uint32_t v;
+    __builtin_memcpy(&v, g_tmnf_guest_base + a, 4u);
+    return v;
 }
 static void win_fast_wr32(uint32_t a, uint32_t v) {
     if (!g_tmnf_guest_base || a >= g_tmnf_guest_size || g_tmnf_guest_size - a < 4u) return;
-    uint8_t *p = g_tmnf_guest_base + a;
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+    __builtin_memcpy(g_tmnf_guest_base + a, &v, 4u);
 }
 static void win_fast_wr64(uint32_t a, uint64_t v) {
-    win_fast_wr32(a, (uint32_t)v);
-    win_fast_wr32(a + 4u, (uint32_t)(v >> 32));
+    if (!g_tmnf_guest_base || a >= g_tmnf_guest_size || g_tmnf_guest_size - a < 8u) return;
+    __builtin_memcpy(g_tmnf_guest_base + a, &v, 8u);
 }
 
 /* ---- 0.16.24: touch/on-screen input state ------------------------------ */
@@ -2823,14 +2823,18 @@ static int win_get_file_time(CpuState *c) {
      * the game files were copied or extracted later. */
     uint32_t h = arg(c, 0);
     FILE *fp = file_for_handle(h);
+    if (!fp) { g_last_error = 6u; return win_ret(c, 4u, 0u); }
     uint64_t ft = 0u;
     uint32_t slot = h - 0x100u;
-    if (fp && slot < WIN32_MAX_FILES && g_file_readonly[slot]) {
+    if (slot < WIN32_MAX_FILES && g_file_readonly[slot]) {
         ft = WIN32_ASSET_FILETIME;
-    } else if (fp) {
+    } else {
         struct stat st;
-        if (fstat(fileno(fp), &st) == 0)
-            ft = ((uint64_t)st.st_mtime + 11644473600ULL) * 10000000ULL;
+        if (fstat(fileno(fp), &st) != 0) {
+            g_last_error = 5u;
+            return win_ret(c, 4u, 0u);
+        }
+        ft = ((uint64_t)st.st_mtime + 11644473600ULL) * 10000000ULL;
     }
     for (int i = 1; i <= 3; i++) {
         uint32_t p = arg(c, (uint32_t)i);
@@ -3685,8 +3689,18 @@ static int win_copy_file_w(CpuState *c) {
     FILE *out = fopen(dst, "wb");
     if (!out) { fclose(in); g_last_error = 5u; return win_ret(c, 3u, 0u); }
     char buf[8192]; size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
-    fclose(in); fclose(out);
+    int failed = 0;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { failed = 1; break; }
+    }
+    if (ferror(in)) failed = 1;
+    if (fclose(in) != 0) failed = 1;
+    if (fclose(out) != 0) failed = 1;
+    if (failed) {
+        remove(dst);
+        g_last_error = 5u;
+        return win_ret(c, 3u, 0u);
+    }
     fs_dir_cache_clear();
     return win_ret(c, 3u, 1u);
 }
@@ -3827,7 +3841,10 @@ static int win_get_private_profile_string_a(CpuState *c) {
         fclose(fp);
     }
     guest_write_cstr(arg(c, 3), val, arg(c, 4));
-    return win_ret(c, 6u, (uint32_t)strlen(val));
+    size_t vlen = strlen(val);
+    uint32_t cap = arg(c, 4);
+    if (cap == 0u) return win_ret(c, 6u, 0u);
+    return win_ret(c, 6u, vlen >= cap ? cap - 1u : (uint32_t)vlen);
 }
 static int win_get_volume_information_w(CpuState *c) {
     if (arg(c, 1)) guest_write_wstr(arg(c, 1), "TMNF", arg(c, 2));
@@ -8056,33 +8073,26 @@ static int wininet_read_file_ex_common(CpuState *c, int wide) {
     (void)wide;
     uint32_t h = arg(c, 0), buffers = arg(c, 1);
     WinInetObj *o = wininet_find(h);
-    if (buffers && gw_valid(buffers, 40u)) {
-        uint32_t dst = gr32(buffers + 20u);
-        uint32_t want = gr32(buffers + 24u);
-        uint32_t got = 0u;
-        int have = o && o->kind == WININET_KIND_REQUEST && o->have_response;
-        if (have && o->read_pos < o->response.body_len && want > 0u) {
-            size_t avail = o->response.body_len - o->read_pos;
-            size_t n = want < avail ? (size_t)want : avail;
-            if (n > 0u && dst) guest_copy_out(dst, o->response.body + o->read_pos, (uint32_t)n);
-            o->read_pos += n;
-            got = (uint32_t)n;
-        }
-        gw32(buffers + 12u, 0u);
-        gw32(buffers + 24u, got);
-        if (!have) {
-            wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
-            return win_ret(c, 4u, 0u);
-        }
-    }
-    if (!o || o->kind != WININET_KIND_REQUEST) {
+    if (!o || o->kind != WININET_KIND_REQUEST || !o->have_response) {
         wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
         return win_ret(c, 4u, 0u);
     }
-    if (!o->have_response) {
-        wininet_set_last_error(WININET_ERROR_INVALID_HANDLE);
+    /* 32-bit INTERNET_BUFFERS: dwStructSize +0, lpvBuffer +20, dwBufferLength +24, 40 bytes. */
+    if (!buffers || !gw_valid(buffers, 40u)) {
+        wininet_set_last_error(87u); /* ERROR_INVALID_PARAMETER */
         return win_ret(c, 4u, 0u);
     }
+    uint32_t dst = gr32(buffers + 20u); /* lpvBuffer */
+    uint32_t want = gr32(buffers + 24u); /* dwBufferLength */
+    uint32_t got = 0u;
+    if (o->read_pos < o->response.body_len && want > 0u) {
+        size_t avail = o->response.body_len - o->read_pos;
+        size_t n = want < avail ? (size_t)want : avail;
+        if (n > 0u && dst) guest_copy_out(dst, o->response.body + o->read_pos, (uint32_t)n);
+        o->read_pos += n;
+        got = (uint32_t)n;
+    }
+    gw32(buffers + 24u, got);
     wininet_set_last_error(0u);
     return win_ret(c, 4u, 1u);
 }
@@ -8114,25 +8124,35 @@ static int wininet_http_query_info_common(CpuState *c, int wide) {
     } else if (base == 20u) {
         val = res->status_text;
     } else if (base == 21u || base == 22u) {
-        size_t total = 64u;
+        char status_line[128];
+        int status_len = snprintf(status_line, sizeof(status_line), "HTTP/1.1 %d %s\r\n",
+                                  res->status, res->status_text);
+        if (status_len < 0) status_len = 0;
+        if ((size_t)status_len >= sizeof(status_line)) status_len = (int)sizeof(status_line) - 1;
+        size_t total = (size_t)status_len;
         for (int i = 0; i < res->header_count; i++) {
             total += strlen(res->headers[i].name) + strlen(res->headers[i].value) + 4u;
         }
-        raw_headers = (char *)malloc(total + 4u);
+        total += 2u; /* final CRLF */
+        raw_headers = (char *)malloc(total + 1u);
         if (!raw_headers) {
             wininet_set_last_error(8u);
             return win_ret(c, 5u, 0u);
         }
         size_t used = 0u;
-        int n = snprintf(raw_headers, total + 4u, "HTTP/1.1 %d %s\r\n", res->status, res->status_text);
-        if (n > 0) used += (size_t)n;
+        memcpy(raw_headers + used, status_line, (size_t)status_len);
+        used += (size_t)status_len;
         for (int i = 0; i < res->header_count; i++) {
-            n = snprintf(raw_headers + used, total + 4u - used, "%s: %s\r\n",
-                         res->headers[i].name, res->headers[i].value);
-            if (n > 0) used += (size_t)n;
-            if (used + 4u >= total + 4u) break;
+            int n = snprintf(raw_headers + used, total + 1u - used, "%s: %s\r\n",
+                             res->headers[i].name, res->headers[i].value);
+            if (n <= 0) continue;
+            size_t written = (size_t)n;
+            if (written > total - used) written = total - used;
+            used += written;
         }
-        memcpy(raw_headers + used, "\r\n", 3u);
+        raw_headers[used++] = '\r';
+        raw_headers[used++] = '\n';
+        raw_headers[used] = '\0';
         val = raw_headers;
     } else if (base == 5u || base == 29u) {
         if (base == 29u) val = tmnf_net_http_result_header(res, "content-encoding");
@@ -9223,7 +9243,7 @@ static void win_dialog_read_string(uint32_t *pos, int wide, char *out, size_t ca
     if (out && cap) out[0] = '\0';
     if (!gw_valid(p, 2u)) { *pos = p + 2u; return; }
     uint16_t first = gr16(p);
-    if (first == 0u) { *pos = p + 2u; return; }
+    if (first == 0u) { *pos = p + (wide ? 2u : 1u); return; }
     if (first == 0xFFFFu) {
         uint16_t ord = gr16(p + 2u);
         static const char *kSysCls[6] = { "Button", "Edit", "Static", "ListBox", "ScrollBar", "ComboBox" };
@@ -9236,18 +9256,28 @@ static void win_dialog_read_string(uint32_t *pos, int wide, char *out, size_t ca
     }
     size_t n = 0u;
     if (wide) {
-        while (n + 1u < cap && gw_valid(p + (uint32_t)n * 2u, 2u)) {
-            uint16_t ch = gr16(p + (uint32_t)n * 2u);
-            if (ch == 0u) { *pos = p + ((uint32_t)n + 1u) * 2u; break; }
-            if (out) out[n] = ch < 128u ? (char)ch : '?';
-            n++;
+        uint32_t q = 0u;
+        for (;;) {
+            if (!gw_valid(p + q * 2u, 2u)) { *pos = p + q * 2u; break; }
+            uint16_t ch = gr16(p + q * 2u);
+            q++;
+            if (ch == 0u) { *pos = p + q * 2u; break; }
+            if (n + 1u < cap) {
+                if (out) out[n] = ch < 128u ? (char)ch : '?';
+                n++;
+            }
         }
     } else {
-        while (n + 1u < cap && gw_valid(p + (uint32_t)n, 1u)) {
-            uint8_t ch = gr8(p + (uint32_t)n);
-            if (ch == 0u) { *pos = p + (uint32_t)n + 1u; break; }
-            if (out) out[n] = (char)ch;
-            n++;
+        uint32_t q = 0u;
+        for (;;) {
+            if (!gw_valid(p + q, 1u)) { *pos = p + q; break; }
+            uint8_t ch = gr8(p + q);
+            q++;
+            if (ch == 0u) { *pos = p + q; break; }
+            if (n + 1u < cap) {
+                if (out) out[n] = (char)ch;
+                n++;
+            }
         }
     }
     if (out && cap) out[n < cap ? n : cap - 1u] = '\0';
@@ -10812,6 +10842,7 @@ static const Win32Def g_defs[] = {
     A_FN("CryptGenRandom", 3, win_crypt_gen_random),
     A_FN("CryptReleaseContext", 2, win_crypt_release),
     A_FN("SystemFunction036", 2, win_rtl_gen_random),
+    A_FN("RtlGenRandom", 2, win_rtl_gen_random),
     A_FN("OpenProcessToken", 3, win_open_process_token),
     A_SIMPLE("GetTokenInformation", 5, 0u),
     A_SIMPLE("LookupPrivilegeValueA", 3, 1u),
@@ -12898,10 +12929,54 @@ static int win32_fast_dispatch(CpuState *c, uint32_t thunk_id, Win32Import *imp)
     g_call_count++;
     if (thunk_id < WIN32_MAX_IMPORTS) g_epoch_calls[thunk_id]++;
     uint32_t esp = c->gpr[REG_ESP];
-    uint32_t ret = win_fast_rd32(esp);
-    uint32_t a0 = win_fast_rd32(esp + 4u);
-    uint32_t a1 = win_fast_rd32(esp + 8u);
-    uint32_t a2 = win_fast_rd32(esp + 12u);
+    /* Read only the stack arguments this call actually consumes: the 0-arg
+     * GetLastError/GetTickCount make up most calls and used to read four
+     * unused arguments from guest memory every time. */
+    uint32_t narg_read = 0u;
+    switch (imp->fast_kind) {
+        case WIN32_FAST_GET_LAST_ERROR:
+        case WIN32_FAST_GET_TICK_COUNT:
+            narg_read = 0u;
+            break;
+        case WIN32_FAST_SET_LAST_ERROR:
+        case WIN32_FAST_TLS_GET:
+        case WIN32_FAST_FLS_GET:
+        case WIN32_FAST_QPC:
+        case WIN32_FAST_QPC_FREQ:
+        case WIN32_FAST_ENCODE_POINTER:
+        case WIN32_FAST_DECODE_POINTER:
+        case WIN32_FAST_ENTER_CS:
+        case WIN32_FAST_LEAVE_CS:
+        case WIN32_FAST_INTERLOCKED_INC:
+        case WIN32_FAST_INTERLOCKED_DEC:
+            narg_read = 1u;
+            break;
+        case WIN32_FAST_TLS_SET:
+        case WIN32_FAST_FLS_SET:
+        case WIN32_FAST_INTERLOCKED_XCHG:
+            narg_read = 2u;
+            break;
+        case WIN32_FAST_INTERLOCKED_CMPXCHG:
+            narg_read = 3u;
+            break;
+        default:
+            return 0;
+    }
+    uint32_t ret = 0u, a0 = 0u, a1 = 0u, a2 = 0u;
+    uint32_t need = 4u + narg_read * 4u;
+    if (g_tmnf_guest_base && esp < g_tmnf_guest_size &&
+        g_tmnf_guest_size - esp >= need) {
+        const uint8_t *p = g_tmnf_guest_base + esp;
+        __builtin_memcpy(&ret, p, 4u);
+        if (narg_read >= 1u) __builtin_memcpy(&a0, p + 4u, 4u);
+        if (narg_read >= 2u) __builtin_memcpy(&a1, p + 8u, 4u);
+        if (narg_read >= 3u) __builtin_memcpy(&a2, p + 12u, 4u);
+    } else {
+        ret = win_fast_rd32(esp);
+        if (narg_read >= 1u) a0 = win_fast_rd32(esp + 4u);
+        if (narg_read >= 2u) a1 = win_fast_rd32(esp + 8u);
+        if (narg_read >= 3u) a2 = win_fast_rd32(esp + 12u);
+    }
     uint32_t eax = 0u, nargs = 0u;
     switch (imp->fast_kind) {
         case WIN32_FAST_GET_LAST_ERROR:
@@ -17477,6 +17552,8 @@ static void *wi_test_server_main(void *arg) {
             }
         } else if (strncmp(buf, "GET /hello", 10u) == 0) {
             wi_test_srv_send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Reply: yes\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhello native");
+        } else if (strncmp(buf, "GET /long", 9u) == 0) {
+            wi_test_srv_send(cfd, "HTTP/1.1 200 Reason Phrase Long Enough To Exceed The Old Raw Header Budget With Ease\r\nContent-Type: text/plain\r\nX-Long: abcdefghij\r\nContent-Length: 8\r\nConnection: close\r\n\r\nlongbody");
         } else {
             wi_test_srv_send(cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
@@ -17543,6 +17620,7 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     uint32_t th_open = tmnf_win32_register_import("WININET.dll", "InternetOpenA");
     uint32_t th_close = tmnf_win32_register_import("WININET.dll", "InternetCloseHandle");
     uint32_t th_read = tmnf_win32_register_import("WININET.dll", "InternetReadFile");
+    uint32_t th_read_ex = tmnf_win32_register_import("WININET.dll", "InternetReadFileExA");
     uint32_t th_attempt = tmnf_win32_register_import("WININET.dll", "InternetAttemptConnect");
     uint32_t th_connect = tmnf_win32_register_import("WININET.dll", "InternetConnectA");
     uint32_t th_http_open = tmnf_win32_register_import("WININET.dll", "HttpOpenRequestA");
@@ -17570,6 +17648,7 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     int check_ok = 0, state_ok = 0, attempt_ok = 0, open_ok = 0;
     int handle_created_ok = 0, send_async_ok = 0, complete_ok = 0, query_ok = 0;
     int read_ok = 0, close_ok = 0, sync_ok = 0, post_ok = 0;
+    int long_ok = 0, read_ex_ok = 0;
 
     memset(args, 0, sizeof(args));
     args[0] = url_ptr;
@@ -17763,6 +17842,59 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     stack_all_ok &= wi_test_stack_ok(&c, 4);
     args[0] = post_req;
     (void)wi_test_call(th_close, args, 1, &c);
+
+    /* The launcher's long status line and headers must fit the raw header
+     * query, and InternetReadFileExA uses the 32-bit INTERNET_BUFFERS layout
+     * (lpvBuffer at +20, dwBufferLength at +24, 40 bytes). */
+    memset(args, 0, sizeof(args));
+    guest_write_cstr(0x00352000u, "GET", 16u);
+    guest_write_cstr(0x00352040u, "/long", 64u);
+    args[0] = sync_conn; args[1] = 0x00352000u; args[2] = 0x00352040u;
+    uint32_t long_req = wi_test_call(th_http_open, args, 8, &c);
+    int long_open = (long_req != 0u && wi_test_stack_ok(&c, 8)) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 8);
+    memset(args, 0, sizeof(args));
+    args[0] = long_req; args[1] = 0u; args[2] = 0u;
+    r = wi_test_call(th_http_send, args, 5, &c);
+    int long_send = (r == 1u && wi_test_stack_ok(&c, 5)) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 5);
+    gw32(num_ptr, 512u);
+    args[0] = long_req; args[1] = 22u; args[2] = buf_ptr; args[3] = num_ptr; args[4] = 0u;
+    r = wi_test_call(th_query_info, args, 5, &c);
+    char longhdr[520];
+    longhdr[0] = '\0';
+    guest_cstr(buf_ptr, longhdr, sizeof(longhdr));
+    size_t longhdr_len = strlen(longhdr);
+    int long_raw = (r == 1u && wi_test_stack_ok(&c, 5) &&
+                    win_text_contains_ci(longhdr, "Reason Phrase Long Enough") &&
+                    win_text_contains_ci(longhdr, "x-long: abcdefghij") &&
+                    win_text_contains_ci(longhdr, "content-length: 8") &&
+                    longhdr_len >= 4u &&
+                    memcmp(longhdr + longhdr_len - 4u, "\r\n\r\n", 4u) == 0) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 5);
+    uint32_t ib = 0x00353000u;
+    gzero(ib, 40u);
+    gw32(ib + 0u, 40u);
+    gw32(ib + 20u, buf_ptr);
+    gw32(ib + 24u, 8u);
+    gw32(ib + 28u, 0u);
+    gzero(buf_ptr, 32u);
+    args[0] = long_req; args[1] = ib; args[2] = 0u; args[3] = 0u;
+    r = wi_test_call(th_read_ex, args, 4, &c);
+    int read_ex = (r == 1u && wi_test_stack_ok(&c, 4) &&
+                   gr32(ib + 24u) == 8u && gr32(ib + 28u) == 0u &&
+                   memcmp(temp + buf_ptr, "longbody", 8u) == 0) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 4);
+    gw32(ib + 24u, 8u);
+    args[0] = long_req; args[1] = ib; args[2] = 0u; args[3] = 0u;
+    r = wi_test_call(th_read_ex, args, 4, &c);
+    read_ex = (read_ex && r == 1u && wi_test_stack_ok(&c, 4) && gr32(ib + 24u) == 0u) ? 1 : 0;
+    stack_all_ok &= wi_test_stack_ok(&c, 4);
+    long_ok = (long_open && long_send && long_raw) ? 1 : 0;
+    read_ex_ok = read_ex;
+    args[0] = long_req;
+    (void)wi_test_call(th_close, args, 1, &c);
+
     args[0] = sync_conn;
     (void)wi_test_call(th_close, args, 1, &c);
     args[0] = sync_session;
@@ -17776,17 +17908,18 @@ int tmnf_win32_wininet_self_test(char *log, size_t log_cap) {
     int pass = (server_ok && check_ok && state_ok && attempt_ok && open_ok && setcb_ok &&
                 connect_ok && http_open_ok && handle_created_ok && send_async_ok &&
                 complete_ok && query_ok && read_ok && close_ok && closing_ok &&
-                sync_ok && post_ok && stack_all_ok && log_ok) ? 1 : 0;
+                sync_ok && post_ok && long_ok && read_ex_ok && stack_all_ok && log_ok) ? 1 : 0;
     if (log && log_cap > 0u) {
         snprintf(log, log_cap,
                  "WININET self-test %s: check3_ok=%d state_ok=%d attempt_ok=%d open_ok=%d "
                  "setcb_ok=%d connect_ok=%d httpopen_ok=%d handle_created_ok=%d "
                  "send_async_ok=%d complete_ok=%d query_ok=%d read_ok=%d close_ok=%d "
-                 "closing_ok=%d sync_ok=%d post_ok=%d stack_ok=%u log_ok=%d",
+                 "closing_ok=%d sync_ok=%d post_ok=%d long_ok=%d read_ex_ok=%d "
+                 "stack_ok=%u log_ok=%d",
                  pass ? "PASS" : "FAIL", check_ok, state_ok, attempt_ok, open_ok,
                  setcb_ok, connect_ok, http_open_ok, handle_created_ok,
                  send_async_ok, complete_ok, query_ok, read_ok, close_ok,
-                 closing_ok, sync_ok, post_ok, stack_all_ok, log_ok);
+                 closing_ok, sync_ok, post_ok, long_ok, read_ex_ok, stack_all_ok, log_ok);
     }
     if (server_ok) {
         g_wi_test_srv_stop = 1;

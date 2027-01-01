@@ -3,6 +3,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,7 @@ static volatile uint32_t g_progress_done;
 static volatile uint32_t g_progress_total;
 static volatile uint64_t g_progress_bytes;
 static char g_progress_path[256];
+static pthread_mutex_t g_progress_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void log_append(const char *fmt, ...) {
     size_t used = strlen(g_log);
@@ -505,10 +507,12 @@ int tmnf_inno_is_installer(const char *path) {
 const TmnfInnoResult *tmnf_inno_extract_setup(const char *setup_path, const char *out_root) {
     memset(&g_result, 0, sizeof(g_result));
     g_log[0] = '\0';
+    pthread_mutex_lock(&g_progress_mu);
     g_progress_done = 0u;
     g_progress_total = 0u;
     g_progress_bytes = 0u;
     g_progress_path[0] = '\0';
+    pthread_mutex_unlock(&g_progress_mu);
 
     if (!setup_path || !out_root) {
         log_append("Inno FAIL: missing path\n");
@@ -704,8 +708,10 @@ const TmnfInnoResult *tmnf_inno_extract_setup(const char *setup_path, const char
         int di = files[i].data_index;
         if (di >= 0 && di < data_count) total_bytes += data[di].file_size;
     }
+    pthread_mutex_lock(&g_progress_mu);
     g_progress_total = (uint32_t)file_count;
     g_progress_bytes = 0u;
+    pthread_mutex_unlock(&g_progress_mu);
     log_append("Inno file table: %d files, %llu compressed bytes\n", file_count, (unsigned long long)total_bytes);
 
     int extracted = 0;
@@ -762,9 +768,11 @@ const TmnfInnoResult *tmnf_inno_extract_setup(const char *setup_path, const char
             break;
         }
         extracted++;
+        pthread_mutex_lock(&g_progress_mu);
         g_progress_done = (uint32_t)extracted;
         g_progress_bytes = extracted_bytes;
         snprintf(g_progress_path, sizeof(g_progress_path), "%s", files[i].rel_path);
+        pthread_mutex_unlock(&g_progress_mu);
     }
 
     int checksum_ok = build_checksum_xml(files, file_count, data, data_count, out_root);
@@ -791,10 +799,12 @@ const char *tmnf_inno_last_log(void) {
 
 void tmnf_inno_get_progress(uint32_t *done, uint32_t *total, uint64_t *bytes,
                             char *path, size_t path_cap) {
+    pthread_mutex_lock(&g_progress_mu);
     if (done) *done = g_progress_done;
     if (total) *total = g_progress_total;
     if (bytes) *bytes = g_progress_bytes;
     if (path && path_cap) {
         snprintf(path, path_cap, "%s", g_progress_path);
     }
+    pthread_mutex_unlock(&g_progress_mu);
 }

@@ -19,7 +19,7 @@ notes live in [docs/agents/](docs/agents/).
 - Never commit game files, `TmForever.exe`, installers, Steam content,
   passwords or tokens. The user imports their own game files at runtime; they
   live in `Documents/TMNFNative/Game` (visible in the Files app).
-- Current version: **0.16.76** (build 106). It is set in `project.yml`
+- Current version: **0.16.77** (build 107). It is set in `project.yml`
   (`MARKETING_VERSION`, `CURRENT_PROJECT_VERSION`, and the Info.plist
   properties `CFBundleShortVersionString` / `CFBundleVersion`) and checked in
   `.github/workflows/build-unsigned-ipa.yml`.
@@ -29,7 +29,7 @@ notes live in [docs/agents/](docs/agents/).
 | Page | Content |
 | --- | --- |
 | [docs/agents/architecture.md](docs/agents/architecture.md) | Current design: x86 interpreter and arm64 JIT, Windows/DirectX 9/audio layers, components, reference mapping. |
-| [docs/agents/status-history.md](docs/agents/status-history.md) | Round-by-round fix and feature history (steps 15.0 to 16.75). |
+| [docs/agents/status-history.md](docs/agents/status-history.md) | Round-by-round fix and feature history (steps 15.0 to 16.77). |
 | [docs/agents/core.md](docs/agents/core.md) | x86 core, arm64 JIT, hook contract, stop-code/exit-code details, executable memory, JIT tests, debugging, host env vars, logs. |
 | [docs/agents/network.md](docs/agents/network.md) | Online networking: Winsock 2, WinINet, DNS/local IP, mbedTLS legacy TLS, self tests, logs. |
 | [docs/agents/audio.md](docs/agents/audio.md) | OpenAL 1.1 on AVAudioEngine, limits, stubs, self test. |

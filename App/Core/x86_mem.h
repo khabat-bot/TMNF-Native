@@ -94,9 +94,16 @@ static inline double wasm_exp(double x) {
     return js_pow(2.71828182845904523536, x);
 }
 
+static inline int addr_ok(const CpuState *c, uint32_t addr, uint32_t size) {
+    uint64_t limit = (uint64_t)c->mem_limit;
+    if (limit < 0x1000ull + (uint64_t)size) return 0;
+    if (addr < 0x1000u) return 0;
+    return (uint64_t)addr + (uint64_t)size <= limit;
+}
+
 static inline int check_addr(CpuState * __restrict c, uint32_t addr, uint32_t size) {
     /* Single unsigned range check catching null guard (< 0x1000), wraparound, and >= mem_limit */
-    if (__builtin_expect((addr - 0x1000u) > (c->mem_limit - 0x1000u - size), 0)) {
+    if (__builtin_expect(!addr_ok(c, addr, size), 0)) {
         c->stop_reason = STOP_FAULT;
         c->fault_kind = FAULT_DATA;
         c->fault_addr = addr;
