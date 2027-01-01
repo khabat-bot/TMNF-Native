@@ -1,9 +1,27 @@
 # Status history (moved from README.md)
 
-Round-by-round development log kept from the old README. Current app version: 0.16.72 (build 102). New work
+Round-by-round development log kept from the old README. Current app version: 0.16.77 (build 107). New work
 should append an entry here instead of growing the human README.
 
 ## Entries
+
+### step 16.77
+
+Performance pass over the hottest paths without changing behaviour. The arm64 JIT now emits SSE
+arithmetic, compare, square-root, reciprocal and conversion instructions inline (ADD/MUL/SUB/DIV, MIN/MAX
+with exact NaN and signed-zero semantics, SQRT, RCP/RSQRT, UCOMISS/UCOMISD/COMISS/COMISD, CVTPS2PD/CVTPD2PS/
+CVTSS2SD/CVTSD2SS, CVTDQ2PS/CVTTPS2DQ, plus memory-source AND/ANDN/OR/XOR PS/PD) instead of calling the
+C SSE helper, and translates PUSHAD/POPAD, XLAT, LOOPNE/LOOPE/LOOP/JECXZ and RDTSC directly; the direct
+block-chain table is doubled to 32768 entries to cut collisions. The global JIT self-test gains four
+interpreter-vs-JIT cases (`sse-arith`, `sse-minmax-cmp`, `sse-convert`, `legacy-ops`).
+
+`App/Core/TMNFD3D9.c` builds a fixed-function vertex fetch plan once per draw and, when all attributes fit
+in one stream with no texture-coordinate generation or texture matrix, fetches vertices with a single bounds
+check and direct host loads instead of per-attribute guest checks; Present pacing uses `mach_wait_until` on
+Apple platforms for lower wake-up overshoot. `App/Core/TMNFMetalRenderer.m` caches compiled MSL shader
+libraries/functions by source hash across pipeline states, caches the encoder's pipeline, depth-stencil,
+viewport, scissor, blend, texture, sampler, constant and fixed-pixel state within each pass to skip redundant
+Metal calls, and builds texture mip chains with the GPU blit encoder (with a CPU box-filter fallback).
 
 ### step 16.72
 
