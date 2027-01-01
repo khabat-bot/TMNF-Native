@@ -43,6 +43,9 @@ size_t tmnf_win32_ui_image(uint32_t hwnd, uint8_t *out, size_t cap,
  * game opened for reading, used to name textures created through D3DX from
  * memory so draw logs show the file each texture came from. */
 const char *tmnf_win32_last_read_image(void);
+/* 0.16.74: basename of the last sound file (.wav/.ogg/.mp3) opened for
+ * reading, attached to OpenAL buffers for the source start log lines. */
+const char *tmnf_win32_last_read_sound(void);
 void tmnf_win32_set_image_base(uint32_t image_base);
 void tmnf_win32_set_log(char *buf, size_t cap);
 /* 0.16.44: O(1) log cursor updates for TMNFCore and the game log reader. */

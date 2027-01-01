@@ -1910,6 +1910,7 @@ static void frame_log_on_present(void) {
                        (unsigned)audio_restarts_delta,
                        unsup[0] ? unsup : "none",
                        interp);
+    tmnf_audio_log_mix_snapshot();
 
     char prof[192];
     prof_samples_report(prof, sizeof(prof), 6);

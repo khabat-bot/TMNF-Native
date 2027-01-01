@@ -23,6 +23,68 @@ libraries/functions by source hash across pipeline states, caches the encoder's 
 viewport, scissor, blend, texture, sampler, constant and fixed-pixel state within each pass to skip redundant
 Metal calls, and builds texture mip chains with the GPU blit encoder (with a CPU box-filter fallback).
 
+### step 16.76
+
+Audio diagnostics and output protection for the loud, fan/jet-like sound heard on some map parts after 0.16.75.
+Changing `AL_LOOPING` on a playing single-buffer source no longer restarts the clip: turning looping on keeps the
+running pass and loops the full clip from its end, and turning looping off plays only the remaining tail of the
+current pass once (`backend_single_buffer_tail` via `playerTimeForNodeTime:`), then reports finished — before,
+0.16.74 rescheduled the whole buffer from the start, so ending a loop replayed the entire sound (a loud whoosh in
+full). The AVAudioEngine main mixer now has a level tap (`TMNFAudioBackend.m`) that measures the mixed output peak,
+RMS and clipped sample count on the render thread into atomics; every 60-frame game log report writes an
+`[audio] mix peak=.. rms=.. clip=.. play=..` line with the loudest four playing sources, showing each source's
+sound file, requested AL_GAIN/AL_PITCH next to the applied backend volume/varispeed rate, loop flag, queue count
+and first non-zero 3D position (`tmnf_audio_log_mix_snapshot` in `TMNFAudioObjects.c`, called from
+`TMNFCore.c`). The line is written every report when the mix clips or reaches 0.9, otherwise every other report.
+A `kAudioUnitSubType_PeakLimiter` effect is inserted between the main mixer and the output node when it can be
+created and connected, so summed full-scale sources (engine, tyres, surface, wind, whoosh, boosters) cannot clip
+the output into a distorted burst; the engine start log says `limiter=on|off`. `alSource3f(AL_POSITION)` logs
+the first non-zero position of each source and source start/stop/position logs keep 1200 events instead of 400,
+so a stuck or loud loop is visible in the exported log. Version 0.16.76 (106).
+
+### step 16.75
+
+Fix for the loud sound on some map parts that remained after 0.16.74: a source retriggered by the game in the
+same frame (`alSourceStop` immediately followed by `alSourcePlay`, e.g. surface loops, gear changes, impacts,
+whooshes) played its new sound at full volume. The stop queues a release task that cleared the source's
+pending gain/pitch/pan, and because the release task runs after the play call already stored the new sound's
+values, the reused voice kept its default volume 1.0; the front-end's cached `backendVolume` then matched the
+game's repeated `AL_GAIN` value and skipped resending it, so the sound stayed loud for its whole length.
+Play now carries the start volume/pitch/pan into the backend work task and a stop no longer clears pending
+params (only source destruction does); `tmnf_audio_retrigger_param_self_test` and
+`AudioSelfTestTests.testRapidStopPlayKeepsSourceParams` cover rapid stop/play. Version 0.16.75 (105).
+
+### step 16.74
+
+More audio fixes for the loud sound heard on some map parts. The pre-warmed voice pool is now 96 chains
+(up from 48, idle pool max 128): TMNF allocates 75 OpenAL sources at startup, and when a race section
+needed more than 48 voices at once the backend created a new chain with a live node attach, which stops
+and restarts the whole AVAudioEngine (a loud glitch across every playing sound). With the pool covering
+the game's sources the graph no longer changes during a race. A static single-buffer source now
+reschedules its buffer when `AL_LOOPING` changes while it is playing (`scheduleSingleBuffer:source:sourceId:generation:looping:`
+with a per-schedule token so an old completion cannot stop the new playback), so a surface or ambient loop
+switched off/on mid-play behaves correctly instead of looping forever or stopping early. Source start log
+lines now include the sound file name (`tmnf_win32_last_read_sound` / `tmnf_audio_set_buffer_name`) so a
+log shows which sound is playing at a loud spot. The simulator keeps a smaller pool (16 pre-warmed, idle
+max 32) because its audio graph is slow to build and the self-test restarts the backend several times.
+Version 0.16.74 (104).
+
+### step 16.73
+
+Audio fixes for the loud, distorted sound heard on some map parts. Streamed queued sources (the game's Ogg
+Vorbis music/ambient streamer keeps four 0.25 s buffers queued and appends a new one as each finishes) no
+longer repeat every appended chunk or the initial round on top of the stream when `AL_LOOPING` is set: the
+backend now counts scheduled buffers, plays appended buffers once in order, keeps a looping stream alive while
+it waits for the next buffer, and only replays the fixed round for a non-streamed looping queue
+(`scheduleQueuedBuffer:source:sourceId:generation:`). `alSourcei(AL_LOOPING)` on a playing queued source now
+updates the backend loop flag (`tmnf_audio_backend_set_looping`). The AVAudioEngine main mixer runs at 0.7
+output volume (the browser port's master gain) so full-scale engine/tyre/ambient/music sources have headroom
+instead of clipping into a loud burst. Non-finite `AL_GAIN`, `AL_PITCH`, source/listener positions and related
+floats are ignored like the browser port's `Number.isFinite` guard, and the attenuation/volume/pitch math
+clamps NaN instead of letting `fminf`/`fmaxf` turn it into full volume. `tmnf_audio_source_param_self_test`
+and `AudioSelfTestTests.testNonFiniteSourceParamsAreIgnoredAndLoopingCanToggle` cover the parameter guards and
+looping toggle.
+
 ### step 16.72
 
 The launcher now shows the real Windows launcher window instead of a native iOS form. `App/Screen/LauncherWindowLayout.swift`

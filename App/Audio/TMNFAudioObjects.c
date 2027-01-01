@@ -11,11 +11,11 @@ static inline uint32_t audio_lookup_hash(ALuint id) {
     return ((uint32_t)id * 2654435761u) >> 24;
 }
 
-/* 0.16.49: source start/stop lines dominate the phone log during races; keep
- * the first few hundred for diagnostics and suppress the rest (counters in
- * the 60-frame log still report every start/stop). */
+/* 0.16.76: source start/stop/position lines are the main diagnostic for a
+ * loud sound on the phone; keep the first 1200 events (400 was used up by
+ * race-start sound setup alone, so stops were missing from the log). */
 static int audio_source_log_allowed(void) {
-    if (g_audio.sourceLogEvents >= 400) return 0;
+    if (g_audio.sourceLogEvents >= 1200) return 0;
     g_audio.sourceLogEvents++;
     return 1;
 }
@@ -228,7 +228,7 @@ void tmnf_audio_destroy_source(TmnfAudioSource *s) {
 /* MARK: Attenuation and source parameters */
 
 static float clampf(float v, float lo, float hi) {
-    if (v < lo) return lo;
+    if (!(v >= lo)) return lo;
     if (v > hi) return hi;
     return v;
 }
@@ -243,6 +243,7 @@ void tmnf_audio_push_source(TmnfAudioSource *s) {
         return;
     }
     float requested = s->gain * g_audio.listener.gain;
+    if (!isfinite(requested)) requested = 0.0f;
     if (requested < s->minGain) requested = s->minGain;
     if (requested > s->maxGain) requested = s->maxGain;
     float attenuation = 1.0f;
@@ -252,6 +253,7 @@ void tmnf_audio_push_source(TmnfAudioSource *s) {
         float dy = s->pos[1] - g_audio.listener.pos[1];
         float dz = s->pos[2] - g_audio.listener.pos[2];
         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (!isfinite(dist)) dist = 1.0e9f;
         float ref = s->refDist > 0.001f ? s->refDist : 0.001f;
         float roll = s->rolloff > 0.0f ? s->rolloff : 0.0f;
         float maxd = s->maxDist > ref ? s->maxDist : ref * 1000.0f;
@@ -279,11 +281,17 @@ void tmnf_audio_push_source(TmnfAudioSource *s) {
                 break;
             }
         }
+        if (!isfinite(attenuation)) attenuation = 0.0f;
         attenuation = clampf(attenuation, 0.0f, 1.0f);
-        pan = clampf((s->pos[0] - g_audio.listener.pos[0]) / (ref * 4.0f), -1.0f, 1.0f);
+        pan = (s->pos[0] - g_audio.listener.pos[0]) / (ref * 4.0f);
+        if (!isfinite(pan)) pan = 0.0f;
+        pan = clampf(pan, -1.0f, 1.0f);
     }
-    float volume = clampf(requested * attenuation, 0.0f, 1.0f);
-    float pitch = clampf(s->pitch, 0.25f, 4.0f);
+    float volume = requested * attenuation;
+    if (!isfinite(volume)) volume = 0.0f;
+    volume = clampf(volume, 0.0f, 1.0f);
+    float pitch = isfinite(s->pitch) ? s->pitch : 1.0f;
+    pitch = clampf(pitch, 0.25f, 4.0f);
     if (s->backendPushed && s->backendVolume == volume &&
         s->backendPitch == pitch && s->backendPan == pan) {
         return;
@@ -300,6 +308,120 @@ void tmnf_audio_push_all_sources(void) {
         TmnfAudioSource *s = &g_audio.sources[i];
         if (s->inUse && s->state == AL_PLAYING) tmnf_audio_push_source(s);
     }
+}
+
+/* 0.16.76: one line per 60-frame report with the main mixer output level and
+ * the loudest playing sources (what the game asked for next to what the
+ * backend actually has, plus loop/queue/position). When the output clips or
+ * comes close to full scale the line is written every report instead of every
+ * other one. */
+void tmnf_audio_log_mix_snapshot(void) {
+    if (!g_audio.engineRunning) return;
+    float peak = 0.0f, rms = 0.0f;
+    uint32_t clipped = 0u;
+    tmnf_audio_backend_take_level(&peak, &rms, &clipped);
+    /* The meter is reset on every read; keep the loudest values until the
+     * snapshot is actually written so skipped reports lose nothing. */
+    static float acc_peak = 0.0f, acc_rms = 0.0f;
+    static uint32_t acc_clipped = 0u;
+    if (peak > acc_peak) acc_peak = peak;
+    if (rms > acc_rms) acc_rms = rms;
+    if (clipped > 0u) acc_clipped += clipped;
+    enum { TMNF_MIX_TOP = 4 };
+    typedef struct {
+        ALuint id;
+        float gain;
+        float pitch;
+        float volume;
+        float rate;
+        float px;
+        float py;
+        float pz;
+        int looping;
+        int relative;
+        int queued;
+        char name[40];
+    } TmnfMixEntry;
+    TmnfMixEntry top[TMNF_MIX_TOP];
+    int topCount = 0;
+    int playing = 0;
+    tmnf_audio_lock();
+    for (int i = 0; i < TMNF_AUDIO_MAX_SOURCES; i++) {
+        TmnfAudioSource *s = &g_audio.sources[i];
+        if (!s->inUse || s->state != AL_PLAYING) continue;
+        playing++;
+        float vol = s->backendPushed ? s->backendVolume : 0.0f;
+        if (vol < 0.02f) continue;
+        TmnfMixEntry e;
+        memset(&e, 0, sizeof(e));
+        e.id = s->id;
+        e.gain = s->gain;
+        e.pitch = s->pitch;
+        e.volume = vol;
+        e.rate = s->backendPitch;
+        e.px = s->pos[0];
+        e.py = s->pos[1];
+        e.pz = s->pos[2];
+        e.looping = s->looping;
+        e.relative = s->sourceRelative;
+        e.queued = s->queueCount;
+        TmnfAudioBuffer *b = NULL;
+        if (s->buffer != 0u) b = tmnf_audio_find_buffer(s->buffer);
+        else if (s->queueCount > 0) b = tmnf_audio_find_buffer(s->queue[0]);
+        const char *nm = (b && b->name[0]) ? b->name : "-";
+        size_t k = 0u;
+        for (; nm[k] && k + 1u < sizeof(e.name); k++) {
+            char ch = nm[k];
+            e.name[k] = (ch == ' ' || ch == '[' || ch == ']') ? '_' : ch;
+        }
+        e.name[k] = '\0';
+        int pos = topCount;
+        while (pos > 0 && top[pos - 1].volume < e.volume) pos--;
+        int last = topCount < TMNF_MIX_TOP ? topCount : TMNF_MIX_TOP - 1;
+        if (pos < TMNF_MIX_TOP) {
+            for (int j = last; j > pos; j--) top[j] = top[j - 1];
+            top[pos] = e;
+            if (topCount < TMNF_MIX_TOP) topCount++;
+        }
+    }
+    tmnf_audio_unlock();
+    if (playing == 0 && acc_clipped == 0u && acc_peak < 0.01f) return;
+    static int mix_snapshot_ticks = 0;
+    mix_snapshot_ticks++;
+    if (acc_clipped == 0u && acc_peak < 0.9f && (mix_snapshot_ticks & 1) != 0) return;
+    peak = acc_peak;
+    rms = acc_rms;
+    clipped = acc_clipped;
+    acc_peak = 0.0f;
+    acc_rms = 0.0f;
+    acc_clipped = 0u;
+    char line[700];
+    int n = snprintf(line, sizeof(line), "[audio] mix peak=%.2f rms=%.2f clip=%u play=%d",
+                     (double)peak, (double)rms, (unsigned)clipped, playing);
+    if (n < 0) n = 0;
+    for (int i = 0; i < topCount && n < (int)sizeof(line) - 160; i++) {
+        int wrote = snprintf(line + n, sizeof(line) - (size_t)n,
+                             " [s%u %s g=%.2f p=%.2f v=%.2f r=%.2f l=%d q=%d%s",
+                             (unsigned)top[i].id, top[i].name,
+                             (double)top[i].gain, (double)top[i].pitch,
+                             (double)top[i].volume, (double)top[i].rate,
+                             top[i].looping, top[i].queued,
+                             top[i].relative ? " rel" : "");
+        if (wrote < 0) break;
+        n += wrote;
+        if (n >= (int)sizeof(line)) { n = (int)sizeof(line) - 1; break; }
+        if (top[i].px != 0.0f || top[i].py != 0.0f || top[i].pz != 0.0f) {
+            wrote = snprintf(line + n, sizeof(line) - (size_t)n, " x=%.1f,%.1f,%.1f]",
+                             (double)top[i].px, (double)top[i].py, (double)top[i].pz);
+        } else {
+            wrote = snprintf(line + n, sizeof(line) - (size_t)n, "]");
+        }
+        if (wrote < 0) break;
+        n += wrote;
+        if (n >= (int)sizeof(line)) { n = (int)sizeof(line) - 1; break; }
+    }
+    line[n] = '\0';
+    tmnf_audio_log_line(line);
 }
 
 /* MARK: Source state helpers */
@@ -343,10 +465,14 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
     if (!s || !s->inUse) return;
     if (s->state == AL_PAUSED) {
         s->state = AL_PLAYING;
-        if (g_audio.engineRunning) tmnf_audio_backend_pause(s->id, 0);
-        else s->silentStart = tmnf_audio_now();
         s->backendPushed = 0;
-        tmnf_audio_push_source(s);
+        if (g_audio.engineRunning) {
+            /* Apply the current parameters before the player resumes. */
+            tmnf_audio_push_source(s);
+            tmnf_audio_backend_pause(s->id, 0);
+        } else {
+            s->silentStart = tmnf_audio_now();
+        }
         if (audio_source_log_allowed())
             tmnf_audio_logf("[audio] source %u resume\n", s->id);
         return;
@@ -372,11 +498,14 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
     size_t samples = 0u;
     ALenum format = 0u;
     ALsizei rate = 0;
+    char bname[96];
+    bname[0] = '\0';
     if (s->buffer != 0u) {
         TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->buffer);
         if (b && b->data) {
             format = b->format;
             rate = b->freq;
+            snprintf(bname, sizeof(bname), "%s", b->name);
             size_t fb = tmnf_audio_frame_bytes(b->format);
             samples = fb ? b->size / fb : 0u;
         }
@@ -385,6 +514,7 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         if (b && b->data) {
             format = b->format;
             rate = b->freq;
+            snprintf(bname, sizeof(bname), "%s", b->name);
         }
         for (int i = 0; i < s->queueCount; i++) {
             TmnfAudioBuffer *qb = tmnf_audio_find_buffer(s->queue[i]);
@@ -396,8 +526,9 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
     if (!g_audio.engineRunning) {
         start_silent(s);
         if (audio_source_log_allowed())
-            tmnf_audio_logf("[audio] source %u start (silent): format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
-                            s->id, tmnf_audio_format_name(format), (int)rate, samples, duration,
+            tmnf_audio_logf("[audio] source %u start (silent): file=%s format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
+                            s->id, bname[0] ? bname : "-", tmnf_audio_format_name(format),
+                            (int)rate, samples, duration,
                             (double)s->gain, (double)s->pitch, s->looping);
         return;
     }
@@ -413,7 +544,8 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         TmnfAudioBuffer *b = tmnf_audio_find_buffer(s->buffer);
         if (b && b->data) {
             TmnfAudioClip clip = { b->data, b->size, (int)b->format, (int)b->freq, b->id, b->revision };
-            ok = tmnf_audio_backend_play_single(s->id, &clip, s->looping, gen);
+            ok = tmnf_audio_backend_play_single(s->id, &clip, s->looping, gen,
+                                                s->backendVolume, s->backendPitch, s->backendPan);
         }
     } else {
         TmnfAudioClip clips[64];
@@ -430,7 +562,8 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
             n++;
         }
         s->processed = 0;
-        if (n > 0) ok = tmnf_audio_backend_play_queue(s->id, clips, n, s->looping, gen);
+        if (n > 0) ok = tmnf_audio_backend_play_queue(s->id, clips, n, s->looping, gen,
+                                                      s->backendVolume, s->backendPitch, s->backendPan);
     }
     if (!ok) {
         /* The backend refused (for example the audio device is gone). Keep
@@ -440,8 +573,9 @@ void tmnf_audio_impl_play(TmnfAudioSource *s) {
         return;
     }
     if (audio_source_log_allowed())
-        tmnf_audio_logf("[audio] source %u start: buffer=%u format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
-                        s->id, s->buffer, tmnf_audio_format_name(format), (int)rate, samples, duration,
+        tmnf_audio_logf("[audio] source %u start: buffer=%u file=%s format=%s rate=%d samples=%zu duration=%.3fs gain=%.2f pitch=%.2f loop=%d\n",
+                        s->id, s->buffer, bname[0] ? bname : "-", tmnf_audio_format_name(format),
+                        (int)rate, samples, duration,
                         (double)s->gain, (double)s->pitch, s->looping);
 }
 

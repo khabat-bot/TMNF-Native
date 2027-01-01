@@ -47,6 +47,13 @@ final class AudioSelfTestTests: XCTestCase {
             XCTAssertTrue(result.logLines.contains(where: {
                 $0.contains("AVAudioEngine running:") && $0.contains("session=playback")
             }), result.logLines.joined(separator: "\n"))
+            // 0.16.76: the output limiter and the main mixer level tap are
+            // installed when the engine runs (a fallback is only for a device
+            // without the peak limiter unit).
+            XCTAssertFalse(result.logLines.contains(where: { $0.contains("output limiter unavailable") }),
+                           result.logLines.joined(separator: "\n"))
+            XCTAssertFalse(result.logLines.contains(where: { $0.contains("level tap unavailable") }),
+                           result.logLines.joined(separator: "\n"))
         }
         print(result.summary)
     }
@@ -64,5 +71,34 @@ final class AudioSelfTestTests: XCTestCase {
         XCTAssertTrue(log.contains("audio queue finish self-test PASS"), log)
         XCTAssertTrue(log.contains("mid_ok=1"), log)
         XCTAssertTrue(log.contains("end_ok=1"), log)
+    }
+
+    func testNonFiniteSourceParamsAreIgnoredAndLoopingCanToggle() {
+        // 0.16.73: NaN/infinite source params must not turn into full volume
+        // or invalid node values, and AL_LOOPING changes reach the backend.
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_audio_source_param_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("audio source param self-test PASS"), log)
+        XCTAssertTrue(log.contains("values_ok=1"), log)
+        XCTAssertTrue(log.contains("loop_ok=1"), log)
+        XCTAssertTrue(log.contains("finite_ok=1"), log)
+    }
+
+    func testRapidStopPlayKeepsSourceParams() {
+        // 0.16.75: a source stopped and played again in the same frame keeps
+        // its gain and pitch instead of playing at full volume.
+        var buf = [CChar](repeating: 0, count: 1024)
+        let ok = buf.withUnsafeMutableBufferPointer { ptr in
+            tmnf_audio_retrigger_param_self_test(ptr.baseAddress, ptr.count)
+        }
+        let log = String(cString: buf)
+        XCTAssertEqual(ok, 1, log)
+        XCTAssertTrue(log.contains("audio retrigger self-test PASS"), log)
+        XCTAssertTrue(log.contains("initial_ok=1"), log)
+        XCTAssertTrue(log.contains("retrigger_ok=1"), log)
     }
 }

@@ -36,14 +36,27 @@ void tmnf_audio_backend_shutdown(void);
 
 void tmnf_audio_backend_destroy_source(uint32_t source_id);
 int tmnf_audio_backend_play_single(uint32_t source_id, const TmnfAudioClip *clip,
-                                   int looping, uint32_t generation);
+                                   int looping, uint32_t generation,
+                                   float volume, float pitch, float pan);
 int tmnf_audio_backend_play_queue(uint32_t source_id, const TmnfAudioClip *clips,
-                                  int count, int looping, uint32_t generation);
+                                  int count, int looping, uint32_t generation,
+                                  float volume, float pitch, float pan);
 int tmnf_audio_backend_append_clip(uint32_t source_id, const TmnfAudioClip *clip,
                                    int looping, uint32_t generation);
 void tmnf_audio_backend_update_source(uint32_t source_id, float volume, float pitch, float pan);
+void tmnf_audio_backend_set_looping(uint32_t source_id, int looping);
 void tmnf_audio_backend_pause(uint32_t source_id, int paused);
 void tmnf_audio_backend_stop(uint32_t source_id);
+
+/* Test only: reads a backend voice's current volume, varispeed rate and pan
+ * after draining the work queue. Returns 1 when the voice exists. */
+int tmnf_audio_backend_test_source_params(uint32_t source_id, float *volume,
+                                          float *pitch, float *pan);
+
+/* 0.16.76: reads and clears the main mixer output level measured since the
+ * last call: peak and RMS amplitude (full scale is 1.0) and how many samples
+ * went past full scale. All zero when the level meter is not installed. */
+void tmnf_audio_backend_take_level(float *peak, float *rms, uint32_t *clipped);
 
 /* 0.16.49: diagnostics counters for the frame log: a source graph connect (new
  * node or format reconnect, and whether it restarted the engine) and an engine
